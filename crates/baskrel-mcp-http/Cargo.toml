@@ -1,0 +1,16 @@
+[package]
+name = "baskrel-mcp-http"
+description = "Stateless MCP JSON requests for OAuth-protected staff tools"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.22"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+url = "2"
+baskrel-mcp = { path = "../baskrel-mcp" }

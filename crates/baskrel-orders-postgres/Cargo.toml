@@ -1,0 +1,26 @@
+[package]
+name = "baskrel-orders-postgres"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+inventory = ["dep:baskrel-inventory-postgres", "dep:baskrel-inventory"]
+payments = ["dep:baskrel-payments-postgres"]
+
+[dependencies]
+baskrel-inventory-postgres = { path = "../baskrel-inventory-postgres", optional = true }
+baskrel-inventory = { path = "../baskrel-inventory", optional = true }
+baskrel-payments-postgres = { path = "../baskrel-payments-postgres", optional = true }
+sqlx.workspace = true
+baskrel-orders = { path = "../baskrel-orders" }
+baskrel-cart = { path = "../baskrel-cart" }
+baskrel-tax = { path = "../baskrel-tax" }
+baskrel-values = { path = "../baskrel-values" }
+baskrel-pricing = { path = "../baskrel-pricing" }
+
+[dev-dependencies]
+tokio.workspace = true
+baskrel-postgres = { path = "../baskrel-postgres" }

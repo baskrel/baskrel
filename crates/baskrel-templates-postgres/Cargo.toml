@@ -1,0 +1,18 @@
+[package]
+name = "baskrel-templates-postgres"
+description = "Transactional history for typed invoice, receipt and email templates"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-emails = { path = "../baskrel-emails" }
+tokio.workspace = true
+baskrel-invoices = { path = "../baskrel-invoices" }

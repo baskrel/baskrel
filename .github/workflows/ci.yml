@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test local guide search and validate reviewed public export
+        run: |
+          python3 -I -B tools/guide-mcp/test_guide.py
+          python3 -I -B tools/guide-mcp/guide.py --export-public > /dev/null
+          python3 -I -B tools/guide-mcp/guide.py --internal < /dev/null
+      - name: Select stable Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Lint
+        run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: |
+          cargo +stable test --workspace --locked
+          cargo +stable test --locked -p baskrel-catalog --example channel_availability
+      - name: Test optional MCP attachment uploads
+        run: cargo +stable test --locked -p baskrel-mcp --all-features
+      - name: Verify PostgreSQL adapters and payment integration
+        run: |
+          cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+          scripts/check-postgres.sh --workspace --all-features
+          scripts/check-postgres.sh -p baskrel-orders-postgres --no-default-features

@@ -1,0 +1,256 @@
+//! The caller owns the order lock and the enclosing transaction. Persist
+//! requests before dispatch and resolve only authenticated final evidence.
+use super::{Error, insert, load};
+use baskrel_orders::payments::{Attempt, Kind, Outcome, Resolution};
+use baskrel_values::Money;
+use sqlx::{PgConnection, Postgres, Transaction};
+
+fn parent(kind: Kind) -> Option<String> {
+    match kind {
+        Kind::Capture => None,
+        Kind::Refund { capture_id } => Some(capture_id.to_string()),
+    }
+}
+type Tx<'a> = Transaction<'a, Postgres>;
+
+pub(super) async fn reserve(tx: &mut Tx<'_>, id: u64) -> Result<(), Error> {
+    sqlx::query("INSERT INTO baskrel_payments.identities VALUES ($1::text::numeric)")
+        .bind(id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn start<C: Copy>(
+    tx: &mut Tx<'_>,
+    order: i64,
+    revision: i64,
+    code: &str,
+    a: &Attempt<C>,
+) -> Result<(), Error> {
+    start_payment(tx, order, revision, code, Kind::Capture, a).await
+}
+
+/// Reserve the refund capacity by locking the original capture before
+/// recording a pending attempt. Confirmed totals remain unchanged.
+pub async fn start_payment<C: Copy>(
+    tx: &mut Tx<'_>,
+    order: i64,
+    revision: i64,
+    code: &str,
+    kind: Kind,
+    a: &Attempt<C>,
+) -> Result<(), Error> {
+    if a.account.trim().is_empty() || code.trim().is_empty() {
+        return Err(Error::Invalid);
+    }
+    // Match the direct record path lock order: payment identity, then capture.
+    reserve(tx, a.id).await?;
+    let capture = parent(kind);
+    if let Some(id) = &capture {
+        super::lock_refund(tx, id, order, revision, code, a.amount.minor).await?;
+        let source: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT a.account,a.provider_reference FROM baskrel_payments.attempts a
+             JOIN baskrel_payments.events e USING (payment_id,order_id,currency,amount_minor)
+             WHERE a.payment_id=$1::text::numeric AND a.capture_id IS NULL
+               AND a.resolved_revision=e.revision",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((account, Some(reference))) = source else {
+            return Err(Error::Invalid);
+        };
+        if account != a.account || reference.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
+    }
+    sqlx::query(
+        "INSERT INTO baskrel_payments.attempts
+        (payment_id,order_id,requested_revision,account,currency,amount_minor,capture_id)
+        VALUES ($1::text::numeric,$2,$3,$4,$5,$6,$7::text::numeric)",
+    )
+    .bind(a.id.to_string())
+    .bind(order)
+    .bind(revision)
+    .bind(&a.account)
+    .bind(code)
+    .bind(a.amount.minor)
+    .bind(capture)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Discover outstanding (order, payment) IDs after a restart. Recheck under
+/// the order lock. These are candidates for a status lookup, never a new sale.
+pub async fn unresolved(db: &mut PgConnection, account: &str) -> Result<Vec<(i64, u64)>, Error> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT order_id,payment_id::text
+        FROM baskrel_payments.attempts a WHERE account=$1 AND resolved_revision IS NULL
+        ORDER BY a.payment_id",
+    )
+    .bind(account)
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .map(|(order, id)| Ok((order, id.parse().map_err(|_| Error::Invalid)?)))
+        .collect()
+}
+
+pub async fn resolve<C: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    order: i64,
+    revision: i64,
+    code: &str,
+    result: &Resolution<C>,
+) -> Result<(), Error> {
+    resolve_payment(tx, order, revision, code, Kind::Capture, result).await
+}
+
+pub async fn resolve_payment<C: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    order: i64,
+    revision: i64,
+    code: &str,
+    kind: Kind,
+    result: &Resolution<C>,
+) -> Result<(), Error> {
+    let a = &result.attempt;
+    let reference = result.reference(kind).map_err(|_| Error::Invalid)?;
+    let changed = sqlx::query(
+        "UPDATE baskrel_payments.attempts
+        SET resolved_revision=$1, occurred_ms=$2, provider_reference=$3
+        WHERE payment_id=$4::text::numeric AND order_id=$5 AND account=$6 AND currency=$7
+          AND amount_minor=$8 AND resolved_revision IS NULL
+          AND capture_id IS NOT DISTINCT FROM $9::text::numeric",
+    )
+    .bind(revision)
+    .bind(result.occurred_ms)
+    .bind(reference)
+    .bind(a.id.to_string())
+    .bind(order)
+    .bind(&a.account)
+    .bind(code)
+    .bind(a.amount.minor)
+    .bind(parent(kind))
+    .execute(&mut **tx)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(Error::Invalid);
+    }
+    if reference.is_some() {
+        insert(tx, order, revision, code, a.payment(kind)).await?;
+    }
+    Ok(())
+}
+
+pub async fn load_attempt<C: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    order: i64,
+    revision: i64,
+    code: &str,
+    currency: C,
+) -> Result<Attempt<C>, Error> {
+    let (kind, a) = load_payment_attempt(tx, order, revision, code, currency).await?;
+    if kind != Kind::Capture {
+        return Err(Error::Invalid);
+    }
+    Ok(a)
+}
+
+pub async fn load_payment_attempt<C: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    order: i64,
+    revision: i64,
+    code: &str,
+    currency: C,
+) -> Result<(Kind, Attempt<C>), Error> {
+    let (id, account, minor, capture): (String, String, i64, Option<String>) = sqlx::query_as(
+        "SELECT payment_id::text,account,amount_minor,capture_id::text FROM baskrel_payments.attempts
+         WHERE order_id=$1 AND requested_revision=$2 AND currency=$3",
+    )
+    .bind(order)
+    .bind(revision)
+    .bind(code)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((
+        super::kind(capture)?,
+        Attempt {
+            id: id.parse().map_err(|_| Error::Invalid)?,
+            account,
+            amount: Money::from_minor(minor, currency),
+        },
+    ))
+}
+
+pub async fn load_resolution<C: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    order: i64,
+    revision: i64,
+    code: &str,
+    currency: C,
+) -> Result<Resolution<C>, Error> {
+    let (kind, result) = load_payment_resolution(tx, order, revision, code, currency).await?;
+    if kind != Kind::Capture {
+        return Err(Error::Invalid);
+    }
+    Ok(result)
+}
+
+pub async fn load_payment_resolution<C: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    order: i64,
+    revision: i64,
+    code: &str,
+    currency: C,
+) -> Result<(Kind, Resolution<C>), Error> {
+    let (start, occurred_ms, reference): (i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT requested_revision,occurred_ms,provider_reference FROM baskrel_payments.attempts
+         WHERE order_id=$1 AND resolved_revision=$2 AND currency=$3",
+    )
+    .bind(order)
+    .bind(revision)
+    .bind(code)
+    .fetch_one(&mut **tx)
+    .await?;
+    let (kind, attempt) = load_payment_attempt(tx, order, start, code, currency).await?;
+    let outcome = match reference {
+        Some(reference) => {
+            if reference.trim().is_empty()
+                || load(tx, order, revision, code, currency).await? != attempt.payment(kind)
+            {
+                return Err(Error::Invalid);
+            }
+            match kind {
+                Kind::Capture => Outcome::Captured { reference },
+                Kind::Refund { .. } => Outcome::Refunded { reference },
+            }
+        }
+        None => {
+            let allocated: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                SELECT 1 FROM baskrel_payments.events
+                WHERE payment_id=$1::text::numeric OR (order_id=$2 AND revision=$3))",
+            )
+            .bind(attempt.id.to_string())
+            .bind(order)
+            .bind(revision)
+            .fetch_one(&mut **tx)
+            .await?;
+            if allocated {
+                return Err(Error::Invalid);
+            }
+            Outcome::Declined
+        }
+    };
+    Ok((
+        kind,
+        Resolution {
+            attempt,
+            occurred_ms,
+            outcome,
+        },
+    ))
+}

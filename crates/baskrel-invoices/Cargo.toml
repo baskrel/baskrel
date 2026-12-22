@@ -1,0 +1,16 @@
+[package]
+name = "baskrel-invoices"
+description = "Offline PDF rendering of issued invoice snapshots and typed layouts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+pdf-writer = "0.16"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

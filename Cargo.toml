@@ -1,0 +1,41 @@
+[workspace]
+members = [
+    "crates/baskrel-seo",
+    "crates/baskrel-reports",
+    "crates/baskrel-mcp",
+    "crates/baskrel-template-mcp",
+    "crates/baskrel-mcp-http",
+    "crates/baskrel-oauth",
+    "crates/baskrel-passkeys",
+    "crates/baskrel-access",
+    "crates/baskrel-catalog",
+    "crates/baskrel-invoices",
+    "crates/baskrel-receipts",
+    "crates/baskrel-emails",
+    "crates/baskrel-previews",
+    "crates/baskrel-values",
+    "crates/baskrel-decision",
+    "crates/baskrel-pricing",
+    "crates/baskrel-coupons",
+    "crates/baskrel-companies",
+    "crates/baskrel-tax",
+    "crates/baskrel-cart",
+    "crates/baskrel-shipping",
+    "crates/baskrel-inventory",
+    "crates/baskrel-orders",
+    "crates/baskrel-order-workflow",
+    "crates/baskrel-postgres",
+    "crates/baskrel-*-postgres",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.43.0"
+edition = "2024"
+publish = false
+license = "MIT"
+repository = "https://github.com/baskrel/baskrel"
+
+[workspace.dependencies]
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "macros", "migrate"] }
+tokio = { version = "1", features = ["macros", "rt"] }

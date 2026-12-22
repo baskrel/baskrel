@@ -1,0 +1,19 @@
+# Keep checkout totals clear when a cart changes
+
+A customer adds another item and qualifies for a lower unit price. That change can also affect a coupon or a free delivery threshold. Baskrel gives stores the calculations to update the quote before the customer commits.
+
+## Explain the total
+
+A quote can show merchandise, reductions, delivery, fees and tax. The store chooses the eligible products and the rules for its destination. A discount can reduce taxable merchandise. When a gift card pays part of the bill, the remaining balance due changes while the merchandise prices stay the same.
+
+## Hold the order together
+
+Stores can save a customer’s selections and check current prices when the customer returns. At checkout, the store can confirm the reviewed terms and reserve the stock in one database transaction. If another buyer takes the last unit, the customer can review what changed.
+
+## Handle an interruption
+
+A lost connection after payment can leave a shopper unsure whether to try again. A store using Baskrel’s payment records can look up the original attempt and reconcile it with its payment provider before asking for another payment.
+
+## Correct an order
+
+A replacement, quantity change or cancellation leaves a history of what changed. Staff can compare the revised order with confirmed payments and see whether a balance remains to collect or refund.

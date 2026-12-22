@@ -1,0 +1,11 @@
+[package]
+name = "baskrel-order-workflow"
+description = "Store-defined operational stages and audited transitions for an order"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-orders = { path = "../baskrel-orders" }

@@ -1,0 +1,16 @@
+[package]
+name = "baskrel-oauth"
+description = "HTTP authorization code and refresh boundary for registered MCP clients"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.22"
+http = "1"
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+url = "2"

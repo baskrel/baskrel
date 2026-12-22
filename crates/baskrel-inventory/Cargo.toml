@@ -1,0 +1,11 @@
+[package]
+name = "baskrel-inventory"
+description = "Exact inventory coverage and reservation lifecycle for shared stock"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-values = { path = "../baskrel-values" }

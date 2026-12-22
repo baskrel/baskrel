@@ -1,0 +1,19 @@
+[package]
+name = "baskrel-access-postgres"
+description = "Serialized PostgreSQL staff access and approval receipts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sqlx.workspace = true
+baskrel-postgres = { path = "../baskrel-postgres" }
+baskrel-access = { path = "../baskrel-access", features = ["persistence"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync"] }
+baskrel-passkeys = { path = "../baskrel-passkeys" }
+baskrel-mcp = { path = "../baskrel-mcp" }
+webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }

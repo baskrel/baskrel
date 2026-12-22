@@ -1,0 +1,13 @@
+[package]
+name = "baskrel-cart"
+description = "Explainable cart quotes with measured merchandise, discounts, fees and shipping"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-values = { path = "../baskrel-values" }
+baskrel-pricing = { path = "../baskrel-pricing" }
+baskrel-tax = { path = "../baskrel-tax" }

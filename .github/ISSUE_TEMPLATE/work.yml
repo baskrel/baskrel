@@ -1,0 +1,24 @@
+name: Product or engineering work
+description: Track a change and its product guide impact
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Who needs this and what should happen?
+      description: Describe a concrete consuming workflow, its expected outcome and limits. Use synthetic data.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How will we verify it?
+      description: Include an important failure or recovery case and the affected consumer checks.
+    validations:
+      required: true
+  - type: textarea
+    id: guide
+    attributes:
+      label: Which guide pages and tool descriptions will change?
+      description: Name the audience, workflow page, sample MCP question and any public copy affected. If guidance stays accurate, explain why.
+    validations:
+      required: true

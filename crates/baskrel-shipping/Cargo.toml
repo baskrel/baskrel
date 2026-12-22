@@ -1,0 +1,11 @@
+[package]
+name = "baskrel-shipping"
+description = "Zone-specific delivery offers and checkout review"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-values = { path = "../baskrel-values" }

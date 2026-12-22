@@ -1,0 +1,13 @@
+[package]
+name = "baskrel-orders"
+description = "Accepted order revisions and reconciliation of settled amounts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-cart = { path = "../baskrel-cart" }
+baskrel-tax = { path = "../baskrel-tax" }
+baskrel-values = { path = "../baskrel-values" }

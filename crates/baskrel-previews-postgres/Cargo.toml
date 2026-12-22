@@ -1,0 +1,18 @@
+[package]
+name = "baskrel-previews-postgres"
+description = "Shared eight-hour staff previews with live session and permission checks"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sha2 = "0.11"
+sqlx.workspace = true
+baskrel-access = { path = "../baskrel-access", features = ["persistence"] }
+baskrel-access-postgres = { path = "../baskrel-access-postgres" }
+baskrel-previews = { path = "../baskrel-previews" }
+
+[dev-dependencies]
+tokio.workspace = true

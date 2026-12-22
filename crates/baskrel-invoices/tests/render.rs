@@ -1,0 +1,250 @@
+use baskrel_invoices::*;
+
+fn sample() -> Snapshot {
+    Snapshot {
+        number: "SYN-015".into(),
+        issued: "2026-04-21".into(),
+        seller: "Atelier Étoile\nQuébec".into(),
+        bill_to: "Studio Boréal".into(),
+        billing_email: "HIDDENEMAIL".into(),
+        billing_phone: "PHONE555".into(),
+        ship_to: "HIDDENADDRESS".into(),
+        order_reference: "ORDER099".into(),
+        payment_method: "HIDDENPAYMENT".into(),
+        notes: String::new(),
+        lines: vec![Line {
+            description: "Café d’été".into(),
+            sku: "HIDDENSKU".into(),
+            weight: "250 g".into(),
+            quantity: "0,25 kg".into(),
+            unit_price_minor: 1200,
+            amount_minor: 300,
+        }],
+        subtotal_minor: 300,
+        adjustments: vec![Adjustment {
+            label: "Crédit".into(),
+            amount_minor: -25,
+        }],
+        total_minor: 275,
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        required_fields: vec![Field::Issued, Field::Number],
+        required_columns: vec![Column::Quantity],
+    }
+}
+
+#[test]
+fn untrusted_edits_cannot_hide_protected_fields_or_duplicate_values() {
+    let original = Template::default();
+    for field in [
+        Field::Issued,
+        Field::Items,
+        Field::Subtotal,
+        Field::Adjustments,
+        Field::Total,
+    ] {
+        let mut t = original.clone();
+        t.fields.retain(|item| item.field != field);
+        assert!(t.validate(&policy()).is_err());
+        assert!(render(&sample(), &t, &policy()).is_err());
+    }
+    for col in [Column::Amount, Column::Quantity] {
+        let mut t = original.clone();
+        t.columns.retain(|item| item.field != col);
+        assert!(t.validate(&policy()).is_err());
+    }
+    let mut duplicate = original.clone();
+    duplicate.fields.push(duplicate.fields[0].clone());
+    assert!(duplicate.validate(&policy()).is_err());
+    let mut duplicate = original.clone();
+    duplicate.columns.push(duplicate.columns[0].clone());
+    assert!(duplicate.validate(&policy()).is_err());
+    let mut snapshot = sample();
+    snapshot.issued.clear();
+    assert!(render(&snapshot, &original, &policy()).is_err());
+    snapshot = sample();
+    snapshot.lines[0].quantity.clear();
+    assert!(render(&snapshot, &original, &policy()).is_err());
+}
+
+#[test]
+fn template_is_a_closed_vocabulary_and_rejects_unprintable_or_oversized_labels() {
+    let mut data = serde_json::to_value(Template::default()).unwrap();
+    data["fields"][0]["script"] = "fetch".into();
+    assert!(serde_json::from_value::<Template>(data).is_err());
+    for invalid in [
+        "".to_string(),
+        " \n ".into(),
+        "A\u{202e}B".into(),
+        "W".repeat(300),
+    ] {
+        let mut t = Template::default();
+        t.columns[0].label = invalid;
+        assert!(t.validate(&policy()).is_err());
+    }
+    let mut s = sample();
+    s.lines[0].description = "cannot silently drop 🧾".into();
+    assert!(render(&s, &Template::default(), &policy()).is_err());
+}
+
+#[test]
+fn reordered_optional_data_is_omitted_from_pdf_bytes_and_totals_are_exact() {
+    let mut t = Template::default();
+    t.fields.retain(|item| {
+        !matches!(
+            item.field,
+            Field::ShipTo | Field::PaymentMethod | Field::BillingEmail
+        )
+    });
+    t.fields
+        .sort_by_key(|item| item.field != Field::OrderReference);
+    t.columns.retain(|item| item.field != Column::Sku);
+    t.footer = Some("Merci (thanks)".into());
+    let pdf = render(&sample(), &t, &policy()).unwrap();
+    assert_eq!(pdf, render(&sample(), &t, &policy()).unwrap());
+    assert!(pdf.starts_with(b"%PDF-"));
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(!text.contains("HIDDEN"));
+    assert!(text.contains("PHONE555") && text.contains("250 g"));
+    assert!(text.find("ORDER099").unwrap() < text.find("SYN-015").unwrap());
+    assert!(text.contains("-0.25") && text.contains("2.75"));
+}
+
+#[test]
+fn repeated_table_headers_and_every_item_survive_page_breaks_and_long_tokens() {
+    let mut snapshot = sample();
+    let first = snapshot.lines.pop().unwrap();
+    for index in 0..92 {
+        let mut line = first.clone();
+        line.description = format!("ITEM{index:03}");
+        if index == 40 {
+            line.description
+                .push_str(&format!(" {} ENDROW", "W".repeat(3200)))
+        }
+        line.weight = String::new();
+        snapshot.lines.push(line);
+    }
+    snapshot.total_minor = i64::MIN;
+    snapshot.lines[0].unit_price_minor = i64::MAX;
+    let mut t = Template::default();
+    t.columns
+        .iter_mut()
+        .find(|c| c.field == Column::Description)
+        .unwrap()
+        .label = "ITEMHEAD".into();
+    t.footer = Some("PAGEFOOT".into());
+    let out = render(&snapshot, &t, &policy()).unwrap();
+    let pdf = String::from_utf8_lossy(&out);
+    assert!(pdf.matches("PAGEFOOT").count() >= 4);
+    assert!(pdf.matches("ITEMHEAD").count() >= 4);
+    assert_eq!(pdf.matches("ENDROW").count(), 1);
+    for index in 0..92 {
+        assert_eq!(pdf.matches(&format!("ITEM{index:03}")).count(), 1)
+    }
+    assert!(pdf.contains("-92233720368547758.08"));
+    assert!(pdf.contains("92233720368547758.07"));
+}
+
+#[test]
+fn untrusted_data_cannot_inject_pdf_objects() {
+    let mut snapshot = sample();
+    snapshot.notes = ") Tj ET\nendstream\n9 0 obj\n<</Launch>>\n(".into();
+    let pdf = render(&snapshot, &Template::default(), &policy()).unwrap();
+    let raw = String::from_utf8_lossy(&pdf);
+    assert_eq!(raw.matches("\nendstream\n").count(), 1);
+    assert!(!raw.contains("\n9 0 obj\n"));
+}
+
+#[test]
+fn trade_document_uses_explicit_line_prices_and_keeps_dates_independent() {
+    let mut invoice = sample();
+    invoice.number = "A-123".into();
+    let mut t = Template::default();
+    t.columns
+        .insert(1, Label::new(Column::FinalUnitPrice, "Net"));
+    t.fields.push(Label::new(Field::Ordered, "Order date"));
+    let mut info = TradeDetails {
+        ordered: "2026-04-15",
+        items: vec![LineDetail::default()],
+        ..Default::default()
+    };
+    let full = render_trade(&invoice, &t, &policy(), &info).unwrap();
+    let has = |pdf: &[u8], value: &[u8]| pdf.windows(value.len()).any(|part| part == value);
+    assert!(has(&full, b"2026-04-15") && has(&full, b"2026-04-21"));
+    assert!(!has(&full, b"(Net)"));
+    info.items[0].final_unit_minor = Some(1100);
+    let discount = render_trade(&invoice, &t, &policy(), &info).unwrap();
+    assert!(has(&discount, b"(Net)") && has(&discount, b"$11.00") && has(&discount, b"$12.00"));
+    info.items.clear();
+    assert!(render_trade(&invoice, &t, &policy(), &info).is_err());
+}
+
+#[test]
+fn trade_page_breaks_preserve_line_identity_and_both_note_and_adjustment_tails() {
+    let mut invoice = sample();
+    invoice.lines = (0..60)
+        .map(|i| Line {
+            description: format!("Line{i:03}"),
+            ..invoice.lines[0].clone()
+        })
+        .collect();
+    invoice.notes = format!("{} NOTESEND", "W".repeat(3900));
+    invoice.adjustments = (0..80)
+        .map(|i| Adjustment {
+            label: format!("Fee{i:03}"),
+            amount_minor: 100,
+        })
+        .collect();
+    let mut info = TradeDetails {
+        items: (0..60).map(|_| LineDetail::default()).collect(),
+        ..Default::default()
+    };
+    let long = format!("{} METAEND", "M".repeat(3900));
+    info.items[28].metadata = &long;
+    let pdf = render_trade(&invoice, &Template::default(), &policy(), &info).unwrap();
+    let raw = String::from_utf8_lossy(&pdf);
+    for needle in ["METAEND", "NOTESEND", "Fee079"] {
+        assert_eq!(raw.matches(needle).count(), 1);
+    }
+    for i in 0..60 {
+        assert_eq!(raw.matches(&format!("Line{i:03}")).count(), 1);
+    }
+    assert!(raw.matches("(Description)").count() >= 3);
+}
+
+#[test]
+fn trade_keeps_item_options_secondary_and_single_amounts_intact() {
+    let mut s = sample();
+    let t = Template::default();
+    let d = TradeDetails {
+        items: vec![LineDetail {
+            metadata: "CUSTOM_OPTION",
+            final_unit_minor: None,
+        }],
+        ..Default::default()
+    };
+    let pdf = render_trade(&s, &t, &policy(), &d).unwrap();
+    let bytes = String::from_utf8_lossy(&pdf);
+    let option = bytes.split_once("(CUSTOM_OPTION)").unwrap().0;
+    assert!(option.rsplit_once("BT").unwrap().1.contains("7 Tf"));
+    s.total_minor = i64::MAX;
+    assert_eq!(
+        render_trade(&s, &t, &policy(), &d),
+        Err(Error::LimitExceeded)
+    );
+}
+
+#[test]
+fn issuance_reconciles_signed_adjustments_without_wrapping_or_pricing_lines_again() {
+    let mut s = sample();
+    // Measured quantities and discounts can already be settled in line amounts.
+    assert!(s.reconciles());
+    s.total_minor += 1;
+    assert!(!s.reconciles());
+    s.subtotal_minor = i64::MIN;
+    s.total_minor = s.subtotal_minor.wrapping_sub(25);
+    assert!(!s.reconciles());
+}

@@ -1,0 +1,11 @@
+[package]
+name = "baskrel-pricing"
+description = "Quantity-based unit prices and spend-based percentage discounts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-values = { path = "../baskrel-values" }

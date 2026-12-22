@@ -1,0 +1,23 @@
+[package]
+name = "baskrel-passkeys"
+description = "Staff WebAuthn ceremonies and verified transaction approvals"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+local-development = []
+persistence = ["dep:serde", "uuid/serde", "webauthn-rs/danger-allow-state-serialisation"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = "1"
+webauthn-rs = { version = "0.6.3", default-features = false }
+baskrel-access = { path = "../baskrel-access" }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
+sha2 = "0.11"

@@ -1,0 +1,66 @@
+.baskrel-receipt {
+  box-sizing: border-box;
+  margin: 0 auto;
+  max-width: 100%;
+  padding: 3mm;
+  background: white;
+  color: black;
+  font-family: Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.baskrel-receipt.wr-paper-58 { width: 58mm; }
+.baskrel-receipt.wr-paper-80 { width: 80mm; }
+.baskrel-receipt.wr-font-10 { font-size: 10px; }
+.baskrel-receipt.wr-font-11 { font-size: 11px; }
+.baskrel-receipt.wr-font-12 { font-size: 12px; }
+.baskrel-receipt.wr-font-13 { font-size: 13px; }
+.baskrel-receipt.wr-font-14 { font-size: 14px; }
+.baskrel-receipt.wr-font-15 { font-size: 15px; }
+.baskrel-receipt.wr-font-16 { font-size: 16px; }
+.baskrel-receipt .wr-center,
+.baskrel-receipt .wr-brand {
+  display: block;
+  white-space: pre-line;
+  text-align: center;
+}
+.baskrel-receipt .wr-brand { font-size: 1.3em; }
+.baskrel-receipt .wr-logo {
+  display: block;
+  max-width: 72%;
+  max-height: 20mm;
+  margin: 0 auto 1mm;
+}
+.baskrel-receipt .wr-block {
+  border-top: 1px dashed;
+  padding-top: 1.4mm;
+  margin: 1.4mm 0;
+}
+.baskrel-receipt .wr-detail,
+.baskrel-receipt .wr-pair {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: .6em;
+  justify-content: space-between;
+  break-inside: avoid;
+}
+.baskrel-receipt .wr-pair > span:last-child,
+.baskrel-receipt .wr-detail > bdi {
+  max-width: 100%;
+  text-align: right;
+  margin-left: auto;
+}
+.baskrel-receipt .wr-total {
+  font-size: 1.15em;
+  font-weight: 700;
+  margin-top: 1mm;
+}
+.baskrel-receipt .wr-item { break-inside: avoid; }
+.baskrel-receipt .wr-item + .wr-item { margin-top: 1mm; }
+.baskrel-receipt .wr-item > bdi { font-weight: 700; }
+.baskrel-receipt .wr-item del { margin-right: .4em; }
+@media print {
+  .baskrel-receipt { padding: 0; }
+}

@@ -1,0 +1,413 @@
+use super::{Currency, Error, Tx, load, quote};
+#[cfg(feature = "payments")]
+use baskrel_orders::payments::{Kind, Resolution};
+use baskrel_orders::{Action, Order, Reason, Stamp};
+use baskrel_values::Quantity;
+use sqlx::{Row, postgres::PgRow};
+
+#[derive(Debug)]
+pub struct Command<C, U> {
+    /// Unique within this order. Retries keep the payload, actor and expected revision.
+    pub id: i64,
+    pub expected: usize,
+    pub stamp: Stamp,
+    pub action: Action<C, U>,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub revision: i64,
+    pub replayed: bool,
+}
+
+fn reason_name(reason: Reason) -> &'static str {
+    match reason {
+        Reason::OutOfStock => "missing",
+        Reason::CustomerRequest => "customer",
+        Reason::Correction => "correction",
+    }
+}
+
+fn reason(row: &PgRow) -> Result<Reason, Error> {
+    match row.try_get::<&str, _>("reason")? {
+        "missing" => Ok(Reason::OutOfStock),
+        "customer" => Ok(Reason::CustomerRequest),
+        "correction" => Ok(Reason::Correction),
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn line<U: From<i64>>(row: &PgRow) -> Result<(u64, Quantity<U>), Error> {
+    let id = row
+        .try_get::<&str, _>("line_id")?
+        .parse()
+        .map_err(|_| Error::Invalid)?;
+    let unit = U::from(row.try_get::<i64, _>("unit")?);
+    Ok((
+        id,
+        Quantity {
+            unit,
+            thousandths: row.try_get("quantity")?,
+        },
+    ))
+}
+
+async fn action<C: Currency, U: Copy + Eq + From<i64>>(
+    tx: &mut Tx<'_>,
+    row: &PgRow,
+    id: i64,
+    revision: i64,
+    currency: C,
+) -> Result<Action<C, U>, Error> {
+    Ok(match row.try_get::<&str, _>("kind")? {
+        "reduce" => {
+            let (line_id, quantity) = line(row)?;
+            Action::Reduce {
+                line_id,
+                quantity,
+                reason: reason(row)?,
+            }
+        }
+        "return" => {
+            let (line_id, quantity) = line(row)?;
+            Action::Return { line_id, quantity }
+        }
+        "add" => Action::Add {
+            quote: Box::new(quote::load(tx, id, revision, currency).await?),
+            replace: row
+                .try_get::<Option<&str>, _>("line_id")?
+                .map(|_| line(row))
+                .transpose()?,
+            reason: reason(row)?,
+        },
+        "cancel" => Action::Cancel(reason(row)?),
+        "complete" => Action::Complete,
+        #[cfg(feature = "payments")]
+        "request_refund" => {
+            let (Kind::Refund { capture_id }, attempt) =
+                baskrel_payments_postgres::load_payment_attempt(
+                    tx,
+                    id,
+                    revision,
+                    currency.code(),
+                    currency,
+                )
+                .await
+                .map_err(Error::Payment)?
+            else {
+                return Err(Error::Invalid);
+            };
+            Action::RequestRefund {
+                capture_id,
+                attempt,
+            }
+        }
+        #[cfg(feature = "payments")]
+        "resolve_refund" => {
+            let (Kind::Refund { capture_id }, result) =
+                baskrel_payments_postgres::load_payment_resolution(
+                    tx,
+                    id,
+                    revision,
+                    currency.code(),
+                    currency,
+                )
+                .await
+                .map_err(Error::Payment)?
+            else {
+                return Err(Error::Invalid);
+            };
+            Action::ResolveRefund { capture_id, result }
+        }
+        #[cfg(feature = "payments")]
+        "request_capture" => Action::RequestCapture(
+            baskrel_payments_postgres::load_attempt(tx, id, revision, currency.code(), currency)
+                .await
+                .map_err(Error::Payment)?,
+        ),
+        #[cfg(feature = "payments")]
+        "resolve_capture" => Action::ResolveCapture(
+            baskrel_payments_postgres::load_resolution(tx, id, revision, currency.code(), currency)
+                .await
+                .map_err(Error::Payment)?,
+        ),
+        #[cfg(feature = "payments")]
+        "payment" => Action::Payment(
+            baskrel_payments_postgres::load(tx, id, revision, currency.code(), currency)
+                .await
+                .map_err(Error::Payment)?,
+        ),
+        _ => return Err(Error::Invalid),
+    })
+}
+
+pub(super) async fn replay<C: Currency, U: Copy + Eq + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    order: &mut Order<C, U>,
+) -> Result<(), Error> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT revision FROM baskrel_orders.orders WHERE order_id=$1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let rows=sqlx::query("SELECT revision,actor,recorded_ms,kind,reason,line_id::text AS line_id,quantity,unit,net,tax,gross
+        FROM baskrel_orders.revisions WHERE order_id=$1 ORDER BY revision").bind(id).fetch_all(&mut **tx).await?;
+    if usize::try_from(count).ok() != Some(rows.len()) {
+        return Err(Error::Invalid);
+    }
+    for (expected, row) in rows.iter().enumerate() {
+        let revision: i64 = row.try_get("revision")?;
+        if revision != expected as i64 + 1 {
+            return Err(Error::Invalid);
+        }
+        let stamp = Stamp {
+            actor: row.try_get::<i64, _>("actor")? as u64,
+            at_ms: row.try_get("recorded_ms")?,
+        };
+        let change = action(tx, row, id, revision, currency).await?;
+        order.apply(expected, stamp, change)?;
+        let totals = order.totals();
+        if order.history().len() != expected + 1
+            || (totals.net.minor, totals.tax.minor, totals.gross.minor)
+                != (
+                    row.try_get("net")?,
+                    row.try_get("tax")?,
+                    row.try_get("gross")?,
+                )
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}
+
+async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    command: i64,
+    order: &Order<C, U>,
+) -> Result<i64, Error> {
+    let revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
+    let event = order.history().last().ok_or(Error::Invalid)?;
+    let (kind, reason, item) = match &event.action {
+        Action::Reduce {
+            line_id,
+            quantity,
+            reason,
+        } => ("reduce", Some(*reason), Some((*line_id, *quantity))),
+        Action::Return { line_id, quantity } => ("return", None, Some((*line_id, *quantity))),
+        Action::Cancel(reason) => ("cancel", Some(*reason), None),
+        Action::Complete => ("complete", None, None),
+        Action::Add {
+            quote,
+            replace,
+            reason,
+        } => {
+            quote::save(tx, id, revision, quote).await?;
+            ("add", Some(*reason), *replace)
+        }
+        #[cfg(feature = "payments")]
+        Action::RequestCapture(_) | Action::RequestRefund { .. } => {
+            let (kind, request) = event.action.payment_request().ok_or(Error::Invalid)?;
+            baskrel_payments_postgres::start_payment(
+                tx,
+                id,
+                revision,
+                event.totals.gross.currency.code(),
+                kind,
+                request,
+            )
+            .await
+            .map_err(Error::Payment)?;
+            let name = match kind {
+                Kind::Capture => "request_capture",
+                Kind::Refund { .. } => "request_refund",
+            };
+            (name, None, None)
+        }
+        #[cfg(feature = "payments")]
+        Action::ResolveCapture(_) | Action::ResolveRefund { .. } => {
+            let (kind, result) = event.action.payment_resolution().ok_or(Error::Invalid)?;
+            baskrel_payments_postgres::resolve_payment(
+                tx,
+                id,
+                revision,
+                event.totals.gross.currency.code(),
+                kind,
+                result,
+            )
+            .await
+            .map_err(Error::Payment)?;
+            let name = match kind {
+                Kind::Capture => "resolve_capture",
+                Kind::Refund { .. } => "resolve_refund",
+            };
+            (name, None, None)
+        }
+        #[cfg(feature = "payments")]
+        Action::Payment(payment) => {
+            baskrel_payments_postgres::record(
+                tx,
+                id,
+                revision,
+                event.totals.gross.currency.code(),
+                *payment,
+            )
+            .await
+            .map_err(Error::Payment)?;
+            ("payment", None, None)
+        }
+        #[cfg(not(feature = "payments"))]
+        Action::Payment(_)
+        | Action::RequestCapture(_)
+        | Action::ResolveCapture(_)
+        | Action::RequestRefund { .. }
+        | Action::ResolveRefund { .. } => {
+            return Err(Error::Invalid);
+        }
+    };
+    sqlx::query("INSERT INTO baskrel_orders.revisions
+        (order_id,revision,command_id,actor,recorded_ms,kind,reason,line_id,quantity,unit,net,tax,gross)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8::text::numeric,$9,$10,$11,$12,$13)")
+        .bind(id).bind(revision).bind(command)
+        .bind(i64::try_from(event.stamp.actor).map_err(|_|Error::Invalid)?)
+        .bind(event.stamp.at_ms).bind(kind).bind(reason.map(reason_name))
+        .bind(item.map(|(id,_)|id.to_string())).bind(item.map(|(_,q)|q.thousandths))
+        .bind(item.map(|(_,q)|Into::<i64>::into(q.unit)))
+        .bind(event.totals.net.minor).bind(event.totals.tax.minor).bind(event.totals.gross.minor)
+        .execute(&mut **tx).await?;
+    let changed = sqlx::query(
+        "UPDATE baskrel_orders.orders SET revision=$2 WHERE order_id=$1 AND revision=$3",
+    )
+    .bind(id)
+    .bind(revision)
+    .bind(revision - 1)
+    .execute(&mut **tx)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(Error::Stale);
+    }
+    Ok(revision)
+}
+
+/// Lock the header before checking idempotency. A replay returns the original
+/// revision even if other commands have committed in the meantime.
+pub async fn apply<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    command: Command<C, U>,
+) -> Result<Receipt, Error> {
+    let order = load(tx, id, currency).await?;
+    apply_locked(tx, id, order, command).await
+}
+
+/// Reconcile a verified provider fact against the latest locked order.
+/// Status lookups and callbacks may carry different transport command IDs.
+/// Repeated evidence returns its original receipt even after subsequent edits.
+#[cfg(feature = "payments")]
+pub async fn reconcile<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    command: i64,
+    stamp: Stamp,
+    result: baskrel_orders::payments::Resolution<C>,
+) -> Result<Receipt, Error> {
+    reconcile_payment::<C, U>(tx, id, command, stamp, Kind::Capture, result).await
+}
+
+/// Resolve only evidence explicitly linked to the requested capture.
+#[cfg(feature = "payments")]
+pub async fn reconcile_refund<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    command: i64,
+    stamp: Stamp,
+    capture_id: u64,
+    result: Resolution<C>,
+) -> Result<Receipt, Error> {
+    reconcile_payment::<C, U>(tx, id, command, stamp, Kind::Refund { capture_id }, result).await
+}
+
+#[cfg(feature = "payments")]
+async fn reconcile_payment<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    command: i64,
+    stamp: Stamp,
+    kind: Kind,
+    result: Resolution<C>,
+) -> Result<Receipt, Error> {
+    let order: Order<C, U> = load(tx, id, result.attempt.amount.currency).await?;
+    for (index, revision) in order.history().iter().enumerate() {
+        if let Some((prior_kind, saved)) = revision.action.payment_resolution()
+            && saved.attempt.id == result.attempt.id
+        {
+            if kind != prior_kind || *saved != result {
+                return Err(Error::Conflict);
+            }
+            return Ok(Receipt {
+                revision: index as i64 + 1,
+                replayed: true,
+            });
+        }
+    }
+    let expected = order.history().len();
+    apply_locked(
+        tx,
+        id,
+        order,
+        Command {
+            id: command,
+            expected,
+            stamp,
+            action: match kind {
+                Kind::Capture => Action::ResolveCapture(result),
+                Kind::Refund { capture_id } => Action::ResolveRefund { capture_id, result },
+            },
+        },
+    )
+    .await
+}
+
+pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    mut order: Order<C, U>,
+    command: Command<C, U>,
+) -> Result<Receipt, Error> {
+    let prior: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM baskrel_orders.revisions WHERE order_id=$1 AND command_id=$2",
+    )
+    .bind(id)
+    .bind(command.id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(revision) = prior {
+        let index = (revision - 1) as usize;
+        let saved = order.history().get(index).ok_or(Error::Invalid)?;
+        if command.expected != index
+            || saved.stamp.actor != command.stamp.actor
+            || saved.action != command.action
+        {
+            return Err(Error::Conflict);
+        }
+        return Ok(Receipt {
+            revision,
+            replayed: true,
+        });
+    }
+    if order.history().len() != command.expected {
+        return Err(Error::Stale);
+    }
+    order.apply(command.expected, command.stamp, command.action)?;
+    if order.history().len() == command.expected {
+        return Err(Error::Conflict);
+    }
+    let revision = append(tx, id, command.id, &order).await?;
+    Ok(Receipt {
+        revision,
+        replayed: false,
+    })
+}

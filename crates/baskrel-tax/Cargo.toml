@@ -1,0 +1,15 @@
+[package]
+name = "baskrel-tax"
+description = "Exact tax calculations and credits for selected rates"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-values = { path = "../baskrel-values" }
+num-bigint = "0.4"
+
+[dev-dependencies]
+baskrel-pricing = { path = "../baskrel-pricing" }
