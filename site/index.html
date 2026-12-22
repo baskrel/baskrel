@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Baskrel — Self-Hosted Rust Commerce. No /wp-admin. Passkeys Only.</title>
+  <meta name="description" content="Replace WooCommerce plugin chains, /wp-admin, and passwords with 40 MIT-licensed Rust commerce crates, pure MCP operations, WebAuthn passkeys, and AI-ready storefronts." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23125243'/%3E%3Cpath d='M10 15h16l-1.8 11H11.8L10 15zm4-4a4 4 0 0 1 8 0' fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M15 20.5l2.5 2 3.5-4' fill='none' stroke='%2334d399' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a href="#top" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M5 10h14l-1.5 9.5H6.5L5 10zm3.5-3.5a3.5 3.5 0 0 1 7 0" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M9.5 14.8l1.8 1.6 3.2-3.4" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span>Baskrel</span>
+        <span class="brand-badge">MIT · 40 Crates</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#mcp-live">No-Admin MCP</a>
+        <a href="#passkeys">Passkeys Only</a>
+        <a href="#translation">Woo → Baskrel</a>
+        <a href="#customize">AI Customizing</a>
+        <a href="#crates">40 Crates</a>
+        <a href="#quickstart">Quickstart</a>
+      </nav>
+
+      <div class="header-actions">
+        <a href="https://github.com/baskrel/baskrel" target="_blank" rel="noreferrer" class="btn btn-dark btn-sm">GitHub ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <!-- Hero -->
+  <section class="hero">
+    <div class="container">
+      <div class="hero-panel dot-panel">
+        <div>
+          <div class="eyebrow">Self-hosted Rust commerce for fed-up WooCommerce devs</div>
+          <h1>Drop <code>/wp-admin</code>. Drop passwords.<br /><span class="accent">Ship stores that compile.</span></h1>
+          <p class="hero-lead">
+            Trade WordPress plugin roulette, <code>/wp-login.php</code> brute force, and <code>woocommerce_product_get_price</code> hook chains for <strong>40 MIT-licensed Rust crates</strong>. Run your store over pure <strong>MCP</strong> with <strong>passkeys-only</strong> approvals, theme in plain HTML/CSS/SVG, and let AI agents customize the code—and safely shop the catalog.
+          </p>
+
+          <div class="hero-install">
+            <div class="hero-install-lines"><span class="prompt-sym">$</span>cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel
+<span class="prompt-sym">$</span>baskrel new my-store &amp;&amp; cd my-store &amp;&amp; baskrel dev</div>
+            <button class="copy-mini" data-copy="cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel&#10;baskrel new my-store && cd my-store && baskrel dev">Copy</button>
+          </div>
+
+          <div class="hero-ctas">
+            <a href="#quickstart" class="btn btn-emerald">Try with Woo's Sample CSV →</a>
+            <button class="btn btn-ghost-dark" id="heroCopyPrompt">Copy AI Agent Prompt</button>
+          </div>
+
+          <div class="hero-proof">
+            <span><i class="dot-green"></i> No <code>/wp-admin</code></span>
+            <span><i class="dot-green"></i> Passkeys Only</span>
+            <span><i class="dot-green"></i> MIT &amp; Self-Hosted</span>
+            <span><i class="dot-green"></i> 40 Rust Crates</span>
+            <span><i class="dot-green"></i> MCP 2026-07-28</span>
+          </div>
+        </div>
+
+        <!-- Interactive Woo vs Baskrel Code Diff -->
+        <div class="diff-widget" aria-label="Interactive WooCommerce versus Baskrel code comparison">
+          <div class="diff-tabs" role="tablist">
+            <button class="diff-tab active" data-scenario="stock" role="tab" aria-selected="true">1. Last-Unit Hold</button>
+            <button class="diff-tab" data-scenario="weight" role="tab" aria-selected="false">2. Weight + Tax</button>
+            <button class="diff-tab" data-scenario="b2b" role="tab" aria-selected="false">3. B2B Context</button>
+            <button class="diff-tab" data-scenario="mcp" role="tab" aria-selected="false">4. MCP + Passkey</button>
+          </div>
+          <div class="diff-mode-bar">
+            <div class="mode-switch">
+              <button class="mode-btn" id="modeWoo">WooCommerce PHP</button>
+              <button class="mode-btn active-baskrel" id="modeBaskrel">Baskrel Rust Crate</button>
+            </div>
+            <span class="diff-badge good" id="diffBadge">baskrel-catalog</span>
+          </div>
+          <pre class="diff-code" id="diffCode"></pre>
+          <div class="diff-footer">
+            <div class="diff-outcome" id="diffOutcome"></div>
+            <span class="diff-test-pill" id="diffTestPill">cargo test -p baskrel-catalog</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Signature Interactive Showcase: No /wp-admin, Pure MCP for Staff AND Shoppers -->
+  <section class="band" id="mcp-live">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow eyebrow-light">No /wp-admin · Pure MCP Store Operations</div>
+        <h2>Manage the store in conversation. Shop the store by agent.</h2>
+        <p>No WordPress-style CRUD dashboard to harden or teach clients. Day-to-day staff operations run over scoped MCP tools backed by minimal store-hosted browser pages for passkey sign-in, profile switching, preview viewing, and transaction confirmations. Shoppers use read-only quotes, 15-minute OAuth grants, and browser checkout handoffs. <em>(Illustrative store workflow built on Baskrel Core primitives.)</em></p>
+      </div>
+
+      <div class="mcp-showcase">
+        <div class="mcp-top-bar">
+          <div class="mcp-mode-tabs" role="tablist" aria-label="MCP mode">
+            <button class="mcp-mode-tab active" data-mcp-mode="staff" role="tab" aria-selected="true">Staff Ops (No Dashboard)</button>
+            <button class="mcp-mode-tab" data-mcp-mode="shopper" role="tab" aria-selected="false">AI Shopping Agent (Delegated)</button>
+          </div>
+          <span class="mcp-status-chip" id="mcpStatusChip">baskrel-mcp · MCP 2026-07-28</span>
+        </div>
+
+        <div class="mcp-workspace">
+          <div class="mcp-actions-col">
+            <span class="mcp-col-label" id="mcpColLabel">Pick a staff command</span>
+            <div id="mcpScenarioList" style="display:grid; gap:10px;"></div>
+          </div>
+
+          <div class="mcp-output-col">
+            <div class="mcp-prompt-bubble">
+              <span id="mcpPromptRole">STAFF ASSISTANT → BASKREL MCP</span>
+              <div id="mcpPromptText"></div>
+            </div>
+            <pre class="mcp-response-pre" id="mcpResponsePre"></pre>
+            <div id="mcpInteractiveArea"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Post-Password Auth Band -->
+  <section class="band band-dark dot-panel" id="passkeys">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow">Post-Password Authentication</div>
+        <h2>Kill <code>/wp-login.php</code>. Passkeys only for staff—zero passwords in Core.</h2>
+        <p>WordPress shops spend half their security budget patching password reuse, XML-RPC, and shared admin API keys. Baskrel Core ships zero password code: staff sign in and approve sensitive commands with WebAuthn passkeys, while your store application owns customer identity.</p>
+      </div>
+
+      <div class="pillars-grid">
+        <article class="pillar-card">
+          <span class="pillar-num">01 · ZERO PASSWORDS</span>
+          <h3>Account-first WebAuthn with strict origin checks</h3>
+          <p><code>baskrel-passkeys</code> enforces required user verification on a canonical HTTPS origin and RP ID, refusing cross-origin frames and returning uniform errors so your login page can hide account existence.</p>
+          <div class="pillar-code">Passkeys::new(store, "auth.shop.example",<br />  "https://auth.shop.example", clock)<br />// Cross-origin &amp; cleartext refused</div>
+        </article>
+
+        <article class="pillar-card">
+          <span class="pillar-num">02 · TRANSACTION-BOUND</span>
+          <h3>A login passkey cannot approve a refund</h3>
+          <p>Sensitive commands (<code>Protection::Confirm</code>) require a fresh server-reviewed challenge bound to the exact <code>Operation</code> value (including your store's order ID, amount, currency, and locked revision).</p>
+          <div class="pillar-code">access.review_for_approval(session, ...)<br />→ keys.start_approval(reviewed, expires_ms)<br />// Proof consumed once, even on failure</div>
+        </article>
+
+        <article class="pillar-card">
+          <span class="pillar-num">03 · MULTI-WORKER SAFE</span>
+          <h3>Single-use ceremonies across PostgreSQL</h3>
+          <p><code>baskrel-passkeys-postgres</code> claims each ceremony once before verification, maintains monotonic clock floors, and revokes pending ceremonies and staff sessions via <code>Account::revoke_key</code> inside <code>Site::run()</code> (invalidating session-bound staff OAuth tokens in <code>baskrel-oauth-postgres</code>).</p>
+          <div class="pillar-code">Site::claim() → commit deletion<br />Site::run(|.., acct| acct.revoke_key(..))<br />// Lost phone? Staff sessions die immediately</div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- WooCommerce -> Baskrel Architecture Map -->
+  <section class="band" id="translation">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow eyebrow-light">WooCommerce → Baskrel</div>
+        <h2>Keep self-hosted ownership. Drop the PHP maintenance tax.</h2>
+        <p>You keep your own server, PostgreSQL database, and MIT source code—without babysitting plugin updates, hook priorities, or admin dashboards.</p>
+      </div>
+
+      <div class="map-grid">
+        <article class="map-card">
+          <div class="map-title">
+            <span>Store Operations</span>
+            <span class="map-crate-tag">baskrel-mcp · baskrel-template-mcp</span>
+          </div>
+          <div class="map-row">
+            <div class="map-old">
+              <span class="map-label">WooCommerce</span>
+              Heavy <code>/wp-admin</code> dashboard, plugin upsell banners, and fragile screen-by-screen client training.
+            </div>
+            <div class="map-arrow">→</div>
+            <div class="map-new">
+              <span class="map-label">Baskrel</span>
+              No WordPress-style CRUD admin. Staff query stock, preview 80mm receipts, and propose changes over confidential MCP clients (verify client compatibility for the stateless JSON subset of MCP 2026-07-28).
+            </div>
+          </div>
+        </article>
+
+        <article class="map-card">
+          <div class="map-title">
+            <span>Authentication &amp; API Access</span>
+            <span class="map-crate-tag">baskrel-passkeys · baskrel-oauth</span>
+          </div>
+          <div class="map-row">
+            <div class="map-old">
+              <span class="map-label">WooCommerce</span>
+              <code>/wp-login.php</code> password brute force, bolted-on 2FA plugins, and long-lived REST consumer keys.
+            </div>
+            <div class="map-arrow">→</div>
+            <div class="map-new">
+              <span class="map-label">Baskrel</span>
+              Passkeys-only staff sign-in, transaction-bound WebAuthn approvals, and OAuth 2.0 + S256 PKCE (RFC 9700) with instant revocation.
+            </div>
+          </div>
+        </article>
+
+        <article class="map-card">
+          <div class="map-title">
+            <span>Business Rules &amp; Extensions</span>
+            <span class="map-crate-tag">Cargo.toml</span>
+          </div>
+          <div class="map-row">
+            <div class="map-old">
+              <span class="map-label">WooCommerce</span>
+              Plugins chaining <code>woocommerce_product_get_price</code> and <code>woocommerce_before_calculate_totals</code> with competing priorities.
+            </div>
+            <div class="map-arrow">→</div>
+            <div class="map-new">
+              <span class="map-label">Baskrel</span>
+              Select the exact MIT crates at build time, pin versions in <code>Cargo.lock</code>, and unit-test every rule in CI.
+            </div>
+          </div>
+        </article>
+
+        <article class="map-card">
+          <div class="map-title">
+            <span>Multi-Channel Stock &amp; Rollbacks</span>
+            <span class="map-crate-tag">baskrel-inventory-postgres</span>
+          </div>
+          <div class="map-row">
+            <div class="map-old">
+              <span class="map-label">WooCommerce</span>
+              External POS or ERP sync plugins can drift from checkout locks or leave partial stock changes after a failure.
+            </div>
+            <div class="map-arrow">→</div>
+            <div class="map-new">
+              <span class="map-label">Baskrel</span>
+              One PostgreSQL transaction contract across web, counter, and wholesale—enforcing channel blocks and clean rollback.
+            </div>
+          </div>
+        </article>
+
+        <article class="map-card">
+          <div class="map-title">
+            <span>Pricing, Weight &amp; Tax Math</span>
+            <span class="map-crate-tag">baskrel-values · baskrel-tax</span>
+          </div>
+          <div class="map-row">
+            <div class="map-old">
+              <span class="map-label">WooCommerce</span>
+              Combining measurement, coupon, and tax plugins creates penny rounding drift between carts and PDF invoices.
+            </div>
+            <div class="map-arrow">→</div>
+            <div class="map-new">
+              <span class="map-label">Baskrel</span>
+              Scaled-integer arithmetic built into Core. Price by piece, case, or thousandths of a kg with explicit rounding.
+            </div>
+          </div>
+        </article>
+
+        <article class="map-card">
+          <div class="map-title">
+            <span>Storefront &amp; Theming</span>
+            <span class="map-crate-tag">HTML/CSS/SVG or --headless</span>
+          </div>
+          <div class="map-row">
+            <div class="map-old">
+              <span class="map-label">WooCommerce</span>
+              WordPress theme hierarchy, child themes, and PHP template overrides on every request.
+            </div>
+            <div class="map-arrow">→</div>
+            <div class="map-new">
+              <span class="map-label">Baskrel</span>
+              Edit <code>templates/catalogue.html</code>, <code>assets/shop.css</code>, and SVG with live reload (cart preserved), or run <code>--headless</code>.
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Built for AI Coding Agents to Customize -->
+  <section class="band band-alt" id="customize">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow eyebrow-light">Built for AI Customization</div>
+        <h2>You don't need to know Rust. Your AI agent writes the rule; <code>cargo test</code> proves it.</h2>
+        <p>Every merchant has rules that break off-the-shelf plugins: a custom PC builder, cheese sold by the gram, or wholesale case approvals. Style your storefront in plain HTML/CSS/SVG and let Claude Code, Cursor, or Codex wire custom Rust rules onto Core's tested primitives.</p>
+      </div>
+
+      <div class="loop-grid">
+        <article class="loop-card">
+          <span class="loop-step">01 · THEME IN WEB FILES</span>
+          <h3>Plain HTML, CSS &amp; SVG with live reload</h3>
+          <p>Edit <code>templates/catalogue.html</code> or <code>assets/shop.css</code> and watch the browser reload while preserving your cart. Need a JSON API? Run <code>baskrel new api --headless</code>.</p>
+        </article>
+
+        <article class="loop-card">
+          <span class="loop-step">02 · AGENT + COMPILER</span>
+          <h3>Machine-readable guardrails for AI</h3>
+          <p><code>AGENTS.md</code> and <code>baskrel doctor --json --non-interactive</code> give coding agents catalog and checkout checks, while <code>cargo test</code> verifies custom rules before release.</p>
+        </article>
+
+        <article class="loop-card">
+          <span class="loop-step">03 · ONE RULE, EVERY SURFACE</span>
+          <h3>Storefront, receipts, and MCP stay in sync</h3>
+          <p>Write the pricing or compatibility rule once in Rust. Your HTML storefront, 80mm thermal receipts, and shopper/staff MCP tools all call the same function.</p>
+        </article>
+      </div>
+
+      <div class="scenario-box">
+        <div class="scenario-tabs" role="tablist" aria-label="Custom store examples">
+          <button class="scenario-tab active" data-sc="configurator" role="tab" aria-selected="true">Configurable Builder (PC Parts)</button>
+          <button class="scenario-tab" data-sc="weight" role="tab" aria-selected="false">Sold by Weight + Counter</button>
+          <button class="scenario-tab" data-sc="b2b" role="tab" aria-selected="false">B2B Wholesale Portal</button>
+          <button class="scenario-tab" data-sc="retail" role="tab" aria-selected="false">Multi-Channel Pickup</button>
+        </div>
+        <div class="scenario-body">
+          <div>
+            <span class="scenario-label">What you ask your AI coding agent</span>
+            <pre class="scenario-prompt" id="scPrompt"></pre>
+            <p class="scenario-contrast" id="scContrast"></p>
+          </div>
+          <div class="scenario-wires">
+            <span class="scenario-label" style="margin-bottom:0;">How it snaps into Baskrel Core</span>
+            <div id="scWires" style="display:grid; gap:10px;"></div>
+            <div class="crate-chips" id="scCrates"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Live PostgreSQL Transaction Simulator -->
+  <section class="band" id="transactions">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow eyebrow-light">Transactional Integrity · baskrel-inventory-postgres</div>
+        <h2>Channel blocks and all-or-none rollback in one Postgres transaction.</h2>
+        <p>When channel rules, stock adjustments, and payment capture span separate WordPress plugins, partial failures leave phantom reservations. Compare split hooks against <code>crates/baskrel-inventory-postgres/tests/stock.rs</code>:</p>
+      </div>
+
+      <div class="sim-box">
+        <div class="sim-header">
+          <div class="sim-stock-pill">
+            <span>Location: <code>71201</code> / <code>71202</code> · Variant: <code>8</code></span>
+            <span>·</span>
+            <span>On hand: <strong id="simStockCount">375 thousandths (0.375 kg)</strong></span>
+          </div>
+          <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="btn btn-primary" id="runBlockSimBtn">1. Test Channel Block at Capture</button>
+            <button class="btn btn-outline" id="runRollbackSimBtn">2. Test Outer Failure Rollback</button>
+            <button class="btn btn-outline" id="resetSimBtn">Reset</button>
+          </div>
+        </div>
+
+        <div class="sim-grid">
+          <div class="sim-lane woo-lane">
+            <h3>
+              <span>Split Plugin / Webhook Workflow</span>
+              <span style="font-size:0.74rem; color:#92400e; font-family:var(--font-mono);">Separate Hooks</span>
+            </h3>
+            <div class="sim-log" id="wooSimLog">Choose a scenario above to compare split plugin hooks against a single PostgreSQL transaction...</div>
+            <div class="sim-result idle" id="wooSimResult">Waiting for scenario...</div>
+          </div>
+
+          <div class="sim-lane baskrel-lane">
+            <h3>
+              <span>Baskrel Core + PostgreSQL</span>
+              <span style="font-size:0.74rem; color:var(--brand-pine); font-family:var(--font-mono);">tests/stock.rs</span>
+            </h3>
+            <div class="sim-log" id="baskrelSimLog">Choose a scenario above to trace real reserve(), transition(), and transaction() behavior...</div>
+            <div class="sim-result idle" id="baskrelSimResult">Waiting for transaction...</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive 40-Crate Explorer -->
+  <section class="band band-alt" id="crates">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow eyebrow-light">Baskrel Core · 40 MIT Crates</div>
+        <h2>Composable commerce primitives—not a monolithic plugin bundle.</h2>
+        <p>Pick the crates your store needs in <code>Cargo.toml</code>. Here are 16 highlights from the 40 crates in <a href="https://github.com/baskrel/baskrel/tree/main/crates" target="_blank" rel="noreferrer" style="color:var(--brand-pine); text-decoration:underline;"><code>baskrel/baskrel</code></a>:</p>
+      </div>
+
+      <div class="filter-bar" role="tablist" aria-label="Filter crates">
+        <button class="filter-btn active" data-cat="all">Featured (16 of 40)</button>
+        <button class="filter-btn" data-cat="ai">AI &amp; MCP</button>
+        <button class="filter-btn" data-cat="auth">Post-Password Auth</button>
+        <button class="filter-btn" data-cat="pricing">Pricing &amp; Tax</button>
+        <button class="filter-btn" data-cat="orders">Inventory &amp; Orders</button>
+        <button class="filter-btn" data-cat="b2b">B2B &amp; Docs</button>
+      </div>
+
+      <div class="crate-grid" id="crateGrid"></div>
+    </div>
+  </section>
+
+  <!-- Quickstart + Honest Scope -->
+  <section class="band" id="quickstart">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow eyebrow-light">60-Second Local Evaluation</div>
+        <h2>Spin up WooCommerce's official sample CSV locally.</h2>
+        <p>No account, no cloud signup, and no payment keys required. Pick your workflow:</p>
+      </div>
+
+      <div class="qs-grid">
+        <div class="qs-card">
+          <div class="qs-tabs" role="tablist">
+            <button class="qs-tab active" data-qs="cli" role="tab" aria-selected="true">Terminal CLI</button>
+            <button class="qs-tab" data-qs="agent" role="tab" aria-selected="false">AI Coding Agent Prompt</button>
+            <button class="qs-tab" data-qs="csv" role="tab" aria-selected="false">Dry-Run Your Woo CSV</button>
+          </div>
+          <div class="qs-body">
+            <pre class="qs-pre" id="qsPre"></pre>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+              <span style="font-size:0.82rem; color:var(--text-on-dark-muted);" id="qsHint"></span>
+              <button class="btn btn-emerald btn-sm" id="qsCopyBtn">Copy snippet</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="honesty-card">
+          <h3>Modular by design — no black boxes</h3>
+          <p class="sub">The exact boundary between Baskrel Core, Baskrel Storefront, and your production store:</p>
+          <ul class="honesty-list">
+            <li><span class="check-ic">✓</span><span><strong>Included in Baskrel Core (40 crates):</strong> Scaled-integer commerce &amp; PostgreSQL crates, PDF/thermal receipt renderers, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), and the stateless JSON subset of MCP 2026-07-28.</span></li>
+            <li><span class="check-ic">✓</span><span><strong>Included in Baskrel Storefront CLI:</strong> Live-reload HTML/CSS/SVG storefront (cart preserved), <code>--headless</code> API mode, and WooCommerce CSV dry-run importer.</span></li>
+            <li><span class="plug-ic">→</span><span><strong>You wire up for production:</strong> Trusted browser pages (passkey sign-in, profile switch, preview viewer, approvals, OAuth consent), payment provider adapter, shipping rates, tax rules, TLS/hosting, and migration of custom plugins or historical orders.</span></li>
+          </ul>
+          <a href="https://github.com/baskrel/baskrel/blob/main/docs/getting-started.md" target="_blank" rel="noreferrer" class="btn btn-outline" style="width:100%;">Read getting-started.md ↗</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="container footer-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M5 10h14l-1.5 9.5H6.5L5 10zm3.5-3.5a3.5 3.5 0 0 1 7 0" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M9.5 14.8l1.8 1.6 3.2-3.4" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span>baskrel.com</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/baskrel/baskrel" target="_blank" rel="noreferrer">Baskrel Core (GitHub) ↗</a>
+        <a href="https://github.com/baskrel/baskrel-storefront" target="_blank" rel="noreferrer">Baskrel Storefront ↗</a>
+        <a href="https://github.com/baskrel/baskrel/blob/main/docs/getting-started.md" target="_blank" rel="noreferrer">Getting Started ↗</a>
+        <a href="https://github.com/baskrel/baskrel/blob/main/LICENSE" target="_blank" rel="noreferrer">MIT License ↗</a>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

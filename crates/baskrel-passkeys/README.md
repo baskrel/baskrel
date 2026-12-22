@@ -1,5 +1,7 @@
 # Staff passkeys
 
+Eliminate `/wp-login.php` passwords, bolted-on 2FA plugins, and shared staff credentials. `baskrel-passkeys` enforces WebAuthn user verification for both staff sign-in and transaction-bound approvals.
+
 Use a passkey to sign in a staff member or to approve a specific command under the [staff access policy](../../docs/decisions/0007-staff-access.md). See the [ceremony tests](tests/ceremonies.rs) for both workflows.
 
 This optional adapter uses [webauthn-rs](https://docs.rs/webauthn-rs/0.6.3/webauthn_rs/struct.Webauthn.html) for account-first WebAuthn with required user verification. Use a dedicated, canonical HTTPS origin and its exact hostname as the RP ID. Cross-origin frames are refused. By default the credential registry and clock floor live in one process. Clones share both. The optional `persistence` feature lets a trusted storage adapter transfer state between workers.

@@ -1,5 +1,7 @@
 # baskrel-mcp
 
+Replace a WordPress-style `/wp-admin` dashboard and raw REST API keys with a closed, permission-checked MCP tool surface. Staff query stock, inspect orders, and prepare proposals in conversation while protected actions block until an authorized human confirms on a store-hosted browser page outside the model.
+
 Use `baskrel-mcp` to expose [staff tools](../../docs/decisions/0008-staff-integration.md) through the [2026-07-28 MCP tools specification](https://modelcontextprotocol.io/specification/2026-07-28/server/tools). The [executable examples](tests/tools.rs) show how to authorize an order lookup and request independent approval for a refund. The application supplies the connection, credentials, storage and signing keys.
 
 ## Store contract

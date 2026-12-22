@@ -1,10 +1,25 @@
 # Baskrel Core
 
-Rust libraries for building a store with its own buying rules. Choose the crates you need at build time. Start with a stock decision, add a quote, then persist reservations and orders when you have concurrent buyers.
+**Self-hosted Rust commerce. No `/wp-admin`. No passwords. Built for AI agents to customize, operate, and shop.**
 
-## Try a Rust replacement for your WooCommerce storefront
+> [baskrel.com](https://baskrel.com) · [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) · [Getting Started](docs/getting-started.md) · MIT License
 
-Give your coding agent the [setup instructions](https://github.com/baskrel/baskrel-storefront/blob/main/AGENTS.md) or run the commands below with Git and [stable Rust via rustup](https://rustup.rs/). Install the CLI once, then create a project outside this workspace.
+Baskrel replaces WordPress plugin chains, `/wp-login.php` password risk, and PHP hook roulette with **40 MIT-licensed Rust crates** and optional PostgreSQL adapters. Choose the crates you need at build time, theme in plain HTML/CSS/SVG, and let your AI coding agent write custom rules verified by `cargo test`.
+
+## Why WooCommerce developers switch
+
+| Pain in WooCommerce | How Baskrel solves it | Where to inspect |
+| --- | --- | --- |
+| Heavy `/wp-admin` dashboard & screen training | No WordPress-style CRUD admin. Staff query stock, preview 80mm receipts, and propose actions over MCP. | [baskrel-mcp](crates/baskrel-mcp), [baskrel-template-mcp](crates/baskrel-template-mcp) |
+| `/wp-login.php` brute force & shared REST keys | Zero password code in Core. Staff use passkeys only (WebAuthn) with transaction-bound confirmation. | [baskrel-passkeys](crates/baskrel-passkeys), [baskrel-access](crates/baskrel-access) |
+| `woocommerce_product_get_price` hook priority roulette | Pinned crates in `Cargo.toml` and unit-tested Rust rules verified before deploy. | [Cargo.toml](Cargo.toml), [baskrel-pricing](crates/baskrel-pricing) |
+| Floating-point & tax rounding drift across plugins | Scaled-integer money, weight, and tax arithmetic built into Core. | [baskrel-values](crates/baskrel-values), [baskrel-tax](crates/baskrel-tax) |
+| Split POS / ERP stock hooks & partial failures | One PostgreSQL transaction contract enforcing channel blocks and all-or-none rollback. | [baskrel-inventory-postgres](crates/baskrel-inventory-postgres) |
+| Rigid PHP theme hierarchy | Live-reload `templates/catalogue.html`, `assets/shop.css`, and SVG—or `--headless`. | [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) |
+
+## Try it in 60 seconds with WooCommerce's official sample CSV
+
+Give your coding agent the [setup instructions](https://github.com/baskrel/baskrel-storefront/blob/main/AGENTS.md) or run the commands below with Git and [stable Rust via rustup](https://rustup.rs/). No store credentials, cloud signup, or payment account are required.
 
 ```sh
 cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel
@@ -14,15 +29,35 @@ baskrel doctor --json
 baskrel dev
 ```
 
-Wait for your server to print its URL. A fresh [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) imports 18 pickup items from the official WooCommerce sample CSV, including seven variations. Expect three beanies on hand, two online and one held for walk-ins. [Verify live stock and try the read-only MCP tool](docs/getting-started.md#create-a-local-storefront-with-your-coding-agent). No store credentials or payment account are required.
+A fresh [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) imports **18 pickup items** from the official WooCommerce sample CSV, including seven variations. Expect three beanies on hand, two online and one held for walk-ins. [Verify live stock and try the read-only MCP tool](docs/getting-started.md#create-a-local-storefront-with-your-coding-agent).
 
-Edit `templates/catalogue.html` or `assets/shop.css` in the generated project to see changes in the browser. Change the pickup rules in `src/shop.rs` and restart the server to try them.
+To preview your own WooCommerce export without modifying anything, run:
 
-Core includes optional PostgreSQL adapters and tools for exposing specific operations to an AI assistant. For a live store, your application supplies the product data, business policies, storefront and payment provider.
+```sh
+baskrel import woocommerce PATH --dry-run --json
+```
 
-## Run your first stock decision
+## Four pillars
 
-Install Git and [rustup](https://rustup.rs/). Clone the repository, or skip the first two lines if you’re already in the workspace root. Allow access to crates.io on the first run. You need no database, store account or AI subscription.
+### 1. No `/wp-admin` — pure MCP store operations
+
+Staff connect compatible confidential MCP clients (verify client support for the stateless JSON subset of [MCP 2026-07-28](crates/baskrel-mcp/README.md) + pre-registered OAuth with S256 PKCE) under a scoped profile. Read-only lookups check live stock and walk-in holds; layout edits stay in sandboxed previews ([`baskrel-template-mcp`](crates/baskrel-template-mcp)); and protected mutations only create a pending proposal until an authorized reviewer signs on a minimal store-hosted confirmation page. See [staff integration](docs/decisions/0008-staff-integration.md) and [`baskrel-mcp-http`](crates/baskrel-mcp-http/README.md).
+
+### 2. Post-password auth — WebAuthn passkeys only for staff
+
+Baskrel Core ships zero password code. [`baskrel-passkeys`](crates/baskrel-passkeys/README.md) enforces account-first WebAuthn with required user verification on a canonical HTTPS origin for staff, while your store application owns customer identity. A login assertion cannot approve a refund or directory change: [`baskrel-access`](crates/baskrel-access) ([Decision 007](docs/decisions/0007-staff-access.md)) binds each confirmation to the exact `Operation` value (including your store's order ID, amount, currency, and locked revision), and [`baskrel-passkeys-postgres`](crates/baskrel-passkeys-postgres/README.md) keeps ceremonies single-use across workers ([Decision 009](docs/decisions/0009-durable-passkeys.md)).
+
+### 3. Built for AI coding agents to customize
+
+You do not need to write Rust by hand to style or extend a store. Edit `templates/catalogue.html` or `assets/shop.css` with live reload (cart preserved), and let Claude Code, Cursor, or Codex use `AGENTS.md` and `baskrel doctor --json --non-interactive` to write custom pricing, compatibility, or fulfillment rules against Core's typed crates. Every rule compiles and runs under `cargo test` before release.
+
+### 4. Built for AI shopping agents — safely
+
+Expose read-only product search, compatibility checks, and deterministic quotes over MCP so a buyer's assistant can assemble a bundle without hallucinating totals. For private account or B2B company terms, [`baskrel-oauth`](crates/baskrel-oauth/README.md) and [`baskrel-customer-postgres`](crates/baskrel-customer-postgres) issue 15-minute, S256 PKCE grants with no refresh tokens and instant row-locked revocation ([Decision 011](docs/decisions/0011-customer-delegation.md)). Checkout hands off to a short-lived browser link so payment details never enter the chat.
+
+## Run a stock decision without a database
+
+Install Git and [rustup](https://rustup.rs/). Clone the repository, or skip the first two lines if you are already in the workspace root.
 
 ```sh
 git clone https://github.com/baskrel/baskrel.git
@@ -31,9 +66,7 @@ rustup toolchain install stable --profile minimal
 cargo +stable run --locked -p baskrel-catalog --example channel_availability
 ```
 
-A shop keeps its last travel mug for walk-ins. With one mug left, the online offer shows `OutOfStock` and the register shows `InStock`. Sell it and both channels show `OutOfStock`. Restock two and both show `InStock`.
-
-The [example](crates/baskrel-catalog/examples/channel_availability.rs) keeps the original observation and a staff explanation separate from the shopper’s answer. This display rule reserves nothing. Recheck and reserve physical stock when accepting an order.
+A shop keeps its last travel mug for walk-ins. With one mug left, the online offer shows `OutOfStock` and the register shows `InStock`. Sell it and both channels show `OutOfStock`. Restock two and both show `InStock`. The [example](crates/baskrel-catalog/examples/channel_availability.rs) keeps the original observation and staff explanation separate from the shopper's answer.
 
 **[Build a small application](docs/getting-started.md)** · [Explore example workflows](docs/guide/public/overview.md) · [Run the checks](#verify-changes) · [Contribute](CONTRIBUTING.md)
 
@@ -45,16 +78,15 @@ The [example](crates/baskrel-catalog/examples/channel_availability.rs) keeps the
 | Public page metadata | [Storefront SEO](crates/baskrel-seo) | Stable URLs, approved copy, guest prices and visibility |
 | Quotes | [Values](crates/baskrel-values), [pricing](crates/baskrel-pricing), [tax](crates/baskrel-tax), [cart](crates/baskrel-cart) | Eligible offers, taxes, shipping and promotions |
 | Order acceptance and corrections | [Inventory](crates/baskrel-inventory), [orders](crates/baskrel-orders), [PostgreSQL adapters](docs/decisions/0002-postgres.md) | Transaction boundaries, payment provider and reconciliation |
-| Customer and staff access | [Company membership](crates/baskrel-companies), [passkeys](crates/baskrel-passkeys), [MCP](crates/baskrel-mcp) | Identity verification, grants, tools and browser flows |
+| Customer and staff access | [Company membership](crates/baskrel-companies), [passkeys](crates/baskrel-passkeys), [oauth](crates/baskrel-oauth), [MCP](crates/baskrel-mcp) | Identity verification, grants, tools and browser flows |
 | Documents and reporting | [Invoices](crates/baskrel-invoices), [receipts](crates/baskrel-receipts), [email](crates/baskrel-emails), [reports](crates/baskrel-reports) | Templates, delivery, datasets and close procedures |
 
-The [workspace manifest](Cargo.toml) and [lockfile](Cargo.lock) identify this source version. Registry publishing is disabled. For a Git dependency, use the repository you have reviewed, pin every selected crate to the same full revision and commit your application’s lockfile. The [local path example](docs/getting-started.md) works without a remote or release tag.
+The [workspace manifest](Cargo.toml) and [lockfile](Cargo.lock) identify this source version. Registry publishing is disabled. For a Git dependency, use the repository you have reviewed, pin every selected crate to the same full revision and commit your application's lockfile. The [local path example](docs/getting-started.md) works without a remote or release tag.
 
-## Where AI fits
+## Honest scope
 
-A staff member needs a compatible AI subscription, the store’s MCP connector and a staff profile. Check custom connector support and allowed actions for your plan, region and workspace with [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp), [ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) or [Gemini Enterprise](https://docs.cloud.google.com/gemini-enterprise/client/enterprise/admin/custom-mcp-server).
-
-Start with a read-only question such as “Why is the last mug unavailable online?” Verify identity and permissions at the store for each call. See [staff integration](docs/decisions/0008-staff-integration.md) before exposing changes. The separate [guide server](tools/guide-mcp/README.md) only searches documentation.
+- **Included in Baskrel Core:** 40 MIT-licensed domain and PostgreSQL crates, scaled-integer arithmetic, B2B company partitioning, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), PDF/thermal receipt renderers, and the stateless JSON subset of MCP 2026-07-28.
+- **Supplied by your store application:** Trusted browser pages (passkey sign-in, profile switch, preview viewer, transaction approvals, customer OAuth consent), payment provider integration, shipping carrier rates, tax jurisdiction rules, TLS/hosting, and migration of custom plugins or order history.
 
 ## Verify changes
 

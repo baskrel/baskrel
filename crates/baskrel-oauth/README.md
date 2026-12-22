@@ -1,5 +1,7 @@
 # OAuth HTTP boundary
 
+Replace static WooCommerce consumer keys with confidential OAuth 2.0 + S256 PKCE (RFC 9700) grants for staff MCP connectors and revocable customer shopping assistants (`baskrel-customer-postgres` enforces the 15-minute customer grant ceiling).
+
 For [staff tools](../../docs/decisions/0010-staff-oauth.md), register a confidential MCP client before accepting requests. This optional crate validates HTTP requests and builds responses. The application runs the HTTPS service, handles passkey authentication and consent, and persists grants and revocations. No public clients, dynamic registration, client metadata fetches or browser-held client secrets are supported.
 
 ## Customer shopping
