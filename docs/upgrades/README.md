@@ -20,7 +20,13 @@ All keys are required and no others are allowed. Text must not be blank; write "
 | `rollback` | `safe_after_migration` (true or false) and `limits` |
 | `actions` | Ordered steps for the store |
 
-Several pull requests can prepare one version. Each adds to the same file and keeps earlier entries.
+Several pull requests can prepare one version. Each adds to the same file.
+
+## Shared notes
+
+Once a note is on the base branch or in the latest tag, every change is checked against it, including a change to documents only. The note cannot be removed, renamed or moved. Its `from` stays, a `released` status stays, and it keeps its migrations in order, its changed and removed API entries, each behaviour marked as changed and an unsafe rollback. Wording and new entries are welcome. To retract a wrong warning, explain it in the review text and leave the warning in place.
+
+A canonical note is never a `candidate`, a symlink or newer than the workspace version, and a new one is only for the workspace version. Its migrations must exist. Two files in one crate cannot share a SQLx version, so `2_a.sql` and `0002_b.sql` collide. One `.up.sql` and one `.down.sql` may share it.
 
 ## Limits of the check
 
@@ -32,4 +38,7 @@ The check finds changed files. It does not read Rust or SQL.
 - It ignores `Cargo.lock`. Stores resolve their own dependencies, and a new dependency release can change their build without any change here.
 - A change outside `crates/` and the root manifest that reaches stores is not detected.
 - CI reports a failure; only branch protection can block a merge on it. A change to the check or workflow can weaken it.
+- It does not compare `added` entries, `actions` or review wording with earlier ones. Older tags than the latest are not read.
+- It reads migrations only from each crate's `migrations` directory, where `sqlx::migrate!()` looks by default.
+- One push that bumps the version twice fails. Submit each version separately.
 - It does not create tags or verify what a tag contains beyond changes made after it.

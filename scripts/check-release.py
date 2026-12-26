@@ -58,8 +58,8 @@ def shipped(name):
 
 
 def migration(name):
-    """Return (crate, file, number) for a migration path."""
-    match = re.fullmatch(r"crates/([^/]+)/migrations/((\d+)_[^/]+\.sql)", name)
+    """Return (crate, file, number) for a path that SQLx reads as a migration."""
+    match = re.fullmatch(r"crates/([^/]+)/migrations/(([+-]?[0-9]+)_[^/]*\.sql)", name)
     return match and (match[1], match[2], int(match[3]))
 
 
@@ -79,6 +79,23 @@ def added_migrations(ref):
                 raise SystemExit(f"{name}: number it after the migrations at {ref[:12]}.")
             added.add((crate, file))
     return added
+
+
+def check_migration_files():
+    """SQLx records one applied migration per number, however the file spells it."""
+    seen = {}
+    for path in sorted(Path("crates").glob("*/migrations/*")):
+        found = migration(path.as_posix())
+        if not found:
+            continue
+        if path.is_symlink() or path.parent.is_symlink():
+            raise SystemExit(f"{path}: a migration cannot be a symlink")
+        crate, file, number = found
+        # A reversible migration has one up file and one down file.
+        key = (crate, number, file.endswith(".down.sql"))
+        if key in seen:
+            raise SystemExit(f"{path} and {seen[key]} share version {number}")
+        seen[key] = path
 
 
 def require(condition, message):
@@ -149,6 +166,8 @@ def validate(note):
 
 
 def read_note(path):
+    if path.is_symlink():
+        raise SystemExit(f"{path}: a note cannot be a symlink")
     try:
         note = json.loads(path.read_text())
         validate(note)
@@ -157,6 +176,62 @@ def read_note(path):
     except ValueError as error:
         raise SystemExit(f"{path}: {error}")
     return note
+
+
+def listed(note):
+    return [(row["crate"], row["file"]) for row in note["migrations"]]
+
+
+def check_canonical(path, note, version):
+    """Rules for every docs/upgrades/X.Y.Z.json, whether or not this change edits it."""
+    if note["status"] == "candidate":
+        raise SystemExit(f"{path}: a candidate note describes work outside this branch")
+    if parse(note["version"]) > parse(version):
+        raise SystemExit(f"{path}: newer than the workspace version {version}")
+    last, seen = {}, set()
+    for crate, file in listed(note):
+        name = f"crates/{crate}/migrations/{file}"
+        found = migration(name)
+        if not found:
+            raise SystemExit(f"{path}: {name} is not a migration")
+        if not Path(name).is_file():
+            raise SystemExit(f"{path}: {crate}/{file} does not exist")
+        if (crate, file) in seen:
+            raise SystemExit(f"{path}: {crate}/{file} is listed twice")
+        if found[2] < last.get(crate, found[2]):
+            raise SystemExit(f"{path}: list {crate} migrations in apply order")
+        seen.add((crate, file))
+        last[crate] = found[2]
+
+
+def check_kept(ref, notes):
+    """A note that ref has can gain entries and clearer wording, but not lose warnings."""
+    for name in git("ls-tree", "--name-only", "-z", ref, "--", f"{NOTES}/").split("\0")[:-1]:
+        path = Path(name)
+        if path.suffix != ".json":
+            continue
+        if path not in notes:
+            raise SystemExit(f"{path}: a shared note cannot be removed or renamed")
+        old, new = json.loads(show(ref, path)), notes[path]
+        if new["from"] != old["from"]:
+            raise SystemExit(f'{path}: "from" cannot change')
+        if old["status"] == "released" and new["status"] != "released":
+            raise SystemExit(f"{path}: status cannot go back from released")
+        remaining = iter(listed(new))
+        for crate, file in listed(old):
+            if (crate, file) not in remaining:
+                raise SystemExit(f"{path}: list {crate}/{file} under migrations; "
+                                 "earlier entries stay, in apply order")
+        for kind in ("changed", "removed"):
+            kept = {(row["crate"], row["item"]) for row in new["api"][kind]}
+            for row in old["api"][kind]:
+                if (row["crate"], row["item"]) not in kept:
+                    raise SystemExit(f"{path}: keep api.{kind} entry {row['crate']} {row['item']}")
+        for area in AREAS:
+            if old["behavior"][area]["changed"] and not new["behavior"][area]["changed"]:
+                raise SystemExit(f"{path}: behavior.{area} was already declared changed")
+        if not old["rollback"]["safe_after_migration"] and new["rollback"]["safe_after_migration"]:
+            raise SystemExit(f"{path}: rollback.safe_after_migration was already false")
 
 
 def main():
@@ -183,39 +258,41 @@ def main():
     if parse(version) < parse(newest):
         raise SystemExit(f"The workspace version is older than {newest}")
 
+    check_migration_files()
     added = added_migrations(base)
     if latest:
         added_migrations(f"refs/tags/{latest}")
+    # Note integrity applies to every change, including one that only edits documents.
+    canonical = {path: note for path, note in notes.items() if path.parent == NOTES}
+    for path, note in canonical.items():
+        check_canonical(path, note, version)
+    check_kept(base, canonical)
+    if latest:
+        check_kept(f"refs/tags/{latest}", canonical)
     tag = f"v{version}"
     if tag in tags and any(map(shipped, changes(f"refs/tags/{tag}"))):
         raise SystemExit(f"{tag} is already tagged. Choose a new version for these changes.")
 
     changed = changes(base)
-    if version == before and not any(map(shipped, changed)):
-        return print("No source, manifest, migration or version change. Note formats are valid.")
+    current = NOTES / f"{version}.json"
+    for path, note in canonical.items():
+        if path != current and show(base, path) is None:
+            raise SystemExit(f"{path}: add a note only for the workspace version {version}")
+    needed = version != before or any(map(shipped, changed))
+    if needed and (str(current) not in changed or current not in notes):
+        raise SystemExit(f"Add or update {current} for this change. See {NOTES}/README.md.")
 
-    path = NOTES / f"{version}.json"
-    if str(path) not in changed or path not in notes:
-        raise SystemExit(f"Add or update {path} for this change. See {NOTES}/README.md.")
-    note = notes[path]
-    if note["status"] == "candidate":
-        raise SystemExit(f"{path}: a candidate note describes work outside this branch")
+    if str(current) in changed and current in notes:
+        earlier = show(base, current)
+        source = before if version != before else json.loads(earlier)["from"] if earlier else version
+        if notes[current]["from"] != source:
+            raise SystemExit(f'{current}: "from" must be {source}')
+    for crate, file in sorted(added - set(listed(notes[current])) if needed else []):
+        raise SystemExit(f"{current}: list {crate}/{file} under migrations, in the order to apply it")
 
-    earlier = show(base, path)
-    earlier = json.loads(earlier) if earlier else None
-    source = before if version != before else earlier["from"] if earlier else version
-    if note["from"] != source:
-        raise SystemExit(f'{path}: "from" must be {source}')
-
-    listed = {(row["crate"], row["file"]) for row in note["migrations"]}
-    for crate, file in listed:
-        if not Path("crates", crate, "migrations", file).is_file():
-            raise SystemExit(f"{path}: {crate}/{file} does not exist")
-    if earlier:
-        added |= {(row["crate"], row["file"]) for row in earlier["migrations"]}
-    for crate, file in sorted(added - listed):
-        raise SystemExit(f"{path}: list {crate}/{file} under migrations, in the order to apply it")
-    print(f"{path} accompanies this change. A reviewer still has to check what it says.")
+    if not needed:
+        return print("No source, manifest, migration or version change. Upgrade notes are intact.")
+    print(f"{current} accompanies this change. A reviewer still has to check what it says.")
 
 
 if __name__ == "__main__":

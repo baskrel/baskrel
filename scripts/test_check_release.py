@@ -224,6 +224,136 @@ class CheckRelease(unittest.TestCase):
         self.git("clone", "-q", "--depth", "1", f"file://{self.repo}", str(shallow))
         self.fails("Shallow", repo=shallow, base="HEAD")
 
+    def share(self, value):
+        """Commit a version with its note and migration, then use that as the base."""
+        self.version("0.44.0")
+        self.write(NEXT, "SELECT 2;")
+        self.note(value)
+        self.commit()
+        self.base = self.git("rev-parse", "HEAD")
+
+    def shared(self, **changes):
+        return note("0.44.0", **{"migrations": MIGRATION, **changes})
+
+    def test_docs_only_change_cannot_delete_or_move_a_shared_note(self):
+        self.share(self.shared())
+        path = self.repo / "docs/upgrades/0.44.0.json"
+        for target in (None, "docs/upgrades/examples/0.44.0.json", "docs/upgrades/0.44.0.json.bak"):
+            with self.subTest(target=target):
+                if target:
+                    self.write(target, path.read_text())
+                path.unlink()
+                self.fails("0.44.0.json: a shared note cannot be removed")
+                self.git("reset", "-q", "--hard")
+                self.git("clean", "-qfd")
+        path.unlink()
+        self.commit()
+        self.fails("cannot be removed")
+
+    def test_tagged_note_is_kept_even_if_the_base_lost_it(self):
+        self.share(self.shared())
+        self.git("tag", "v0.44.0")
+        (self.repo / "docs/upgrades/0.44.0.json").unlink()
+        self.commit()
+        self.base = self.git("rev-parse", "HEAD")
+        self.fails("cannot be removed")
+
+    def test_docs_only_change_cannot_weaken_a_shared_note(self):
+        second = {"crate": "baskrel-demo", "file": "0003_more.sql", "effect": "Adds."}
+        self.write("crates/baskrel-demo/migrations/0003_more.sql", "SELECT 3;")
+        original = self.shared(
+            migrations=MIGRATION + [second], status="released",
+            api={**CHANGED, "removed": removed("0.43.0")["removed"]},
+            behavior={**note()["behavior"], "tax": {"changed": True, "review": "Differs."}},
+            rollback={"safe_after_migration": False, "limits": "Restore."})
+        self.share(original)
+        for text, change in (
+            ("list baskrel-demo/0002_next.sql", {"migrations": []}),
+            ("list baskrel-demo/0003_more.sql", {"migrations": MIGRATION}),
+            ("apply order", {"migrations": [second] + MIGRATION}),
+            ("candidate", {"status": "candidate"}),
+            ("status cannot go back", {"status": "unreleased"}),
+            ('"from" cannot change', {"from": "0.42.0"}),
+            ("keep api.changed", {"api": {**original["api"], "changed": []}}),
+            ("keep api.removed", {"api": {**original["api"], "removed": []}}),
+            ("behavior.tax", {"behavior": note()["behavior"]}),
+            ("safe_after_migration", {"rollback": {"safe_after_migration": True, "limits": "None."}}),
+        ):
+            with self.subTest(change=change):
+                self.note({**original, **change})
+                self.fails(text)
+        self.note({**original, "summary": "Clearer words."})
+        self.passes()
+
+    def test_new_note_in_a_docs_only_change_is_held_to_the_same_rules(self):
+        for text, value in (
+            ("candidate", note(status="candidate")),
+            ("newer than the workspace", note("0.44.0")),
+            ("only for the workspace version", note("0.42.0", "0.42.0")),
+            ('"from" must be 0.43.0', note(source="0.42.0")),
+        ):
+            with self.subTest(text=text):
+                self.note(value)
+                self.fails(text)
+                (self.repo / f"docs/upgrades/{value['version']}.json").unlink()
+        self.note(note())
+        self.passes()
+
+    def test_note_migrations_are_real_unique_and_in_order(self):
+        self.version("0.44.0")
+        self.write(NEXT, "SELECT 2;")
+        first = {"crate": "baskrel-demo", "file": "0001_demo.sql", "effect": "First."}
+        for text, rows in (
+            ("listed twice", MIGRATION * 2),
+            ("apply order", MIGRATION + [first]),
+            ("is not a migration", [{**first, "file": "../src/lib.rs"}]),
+        ):
+            with self.subTest(text=text):
+                self.note(note("0.44.0", migrations=rows))
+                self.fails(text)
+
+    def test_two_migrations_cannot_share_a_sqlx_version(self):
+        self.version("0.44.0")
+        directory = "crates/baskrel-demo/migrations"
+        for names in (
+            ("0002_a.sql", "0002_b.sql"),
+            ("0002_a.sql", "2_b.sql"),
+            ("2_a.sql", "+0002_a.up.sql"),
+            ("0002_a.up.sql", "0002_b.up.sql"),
+            ("0002_a.down.sql", "02_b.down.sql"),
+            ("1_again.sql",),
+        ):
+            with self.subTest(names=names):
+                for name in names:
+                    self.write(f"{directory}/{name}", "SELECT 2;")
+                self.fails("share version")
+                self.git("clean", "-qfd", directory)
+
+    def test_duplicates_already_shared_fail_a_docs_only_change(self):
+        self.write("crates/baskrel-demo/migrations/1_again.sql", "SELECT 1;")
+        self.commit()
+        self.fails("share version")
+
+    def test_reversible_pairs_and_other_crates_may_reuse_a_number(self):
+        self.version("0.44.0")
+        rows = []
+        for crate, file in (("baskrel-demo", "0002_a.up.sql"), ("baskrel-demo", "0002_a.down.sql"),
+                            ("baskrel-other", "0002_a.sql")):
+            self.write(f"crates/{crate}/migrations/{file}", "SELECT 2;")
+            rows.append({"crate": crate, "file": file, "effect": "Adds."})
+        self.note(note("0.44.0", migrations=rows))
+        self.passes()
+
+    def test_symlinked_notes_and_migrations_are_rejected(self):
+        self.write("elsewhere", json.dumps(note()))
+        for name in ("docs/upgrades/0.43.0.json", "crates/baskrel-demo/migrations/0002_link.sql"):
+            with self.subTest(name=name):
+                link = self.repo / name
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(self.repo / "elsewhere")
+                self.fails("symlink")
+                link.unlink()
+
     def test_published_example_follows_the_format(self):
         example = ROOT / "docs/upgrades/examples/0.43.0-to-0.44.0.json"
         value = json.loads(example.read_text())
