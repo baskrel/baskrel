@@ -18,13 +18,9 @@ done < <(compgen -e)
 export LC_ALL=C TMPDIR=/tmp RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-cluster="" work="" reported=""
+work="" reported=""
 cleanup() {
     status=$?
-    if [[ -n $cluster && -f $cluster/data/postmaster.pid ]]; then
-        isolated pg_ctl -D "$cluster/data" -m fast -w stop >&2 || echo "Stop PostgreSQL in $cluster by hand." >&2
-    fi
-    [[ -z $cluster ]] || rm -rf -- "$cluster"
     [[ -z $work ]] || rm -rf -- "$work"
     if [[ -z $reported && $status != 0 ]]; then
         echo '{"schema":1,"ok":false,"error":"could not check, see stderr"}'
@@ -32,11 +28,6 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-# PostgreSQL and the probes get an empty environment and an empty home, without
-# password, service or startup files.
-isolated() {
-    /usr/bin/env -i PATH="$PATH" HOME="$cluster" LC_ALL=C "$@"
-}
 fail() {
     echo "Could not check: $*" >&2
     exit 2
@@ -135,26 +126,20 @@ done
 cargo build --quiet --locked --manifest-path "$root/Cargo.toml" \
     --target-dir "$root/target/store-check/compare" -p baskrel-store-check --bin baskrel-store-compare >&2
 
-# Private socket and fresh data directory. Never connect to an existing server.
-cluster=$(mktemp -d /tmp/baskrel-check.XXXXXXXX)
-isolated initdb -D "$cluster/data" -U postgres --no-locale -E UTF8 --auth-local=trust --auth-host=reject >/dev/null
-isolated pg_ctl -D "$cluster/data" -l "$cluster/server.log" -o "-k $cluster -h '' -p 5432" -w start >&2
-for database in upgrade fresh; do
-    isolated "${probes[0]}" init "$cluster" "$database" >/dev/null || fail "cannot create $database"
-done
-
-probe() { # side mode database output
-    isolated "${probes[$1]}" "$2" "$cluster" "$3" "${case_files[@]}" >"$work/$4.json" ||
-        fail "the probe for ${versions[$1]} failed ($2 on $3)"
+# Each probe makes, owns and removes its own PostgreSQL cluster. Only the dump
+# of the old store passes between them; no connection setting does. The probes
+# get an empty environment and home, without password or startup files.
+probe() { # side mode
+    /usr/bin/env -i PATH="$PATH" HOME="$work" LC_ALL=C \
+        "${probes[$1]}" "$2" "$work/store.dump" "${case_files[@]}" >"$work/$2.json" ||
+        fail "the probe for ${versions[$1]} failed"
 }
-probe 0 seed upgrade old-new
-probe 0 read upgrade old-existing
-probe 1 read upgrade new-existing # migrates the old store's data in place
-probe 1 seed fresh new-new
+probe 0 old
+probe 1 new # migrates a restored copy of the old store
 
 arguments=(
-    --old "$work/old-new.json,$work/old-existing.json"
-    --new "$work/new-new.json,$work/new-existing.json"
+    --old "$work/old.json"
+    --new "$work/new.json"
     --old-revision "${shas[0]}" --old-version "${versions[0]}"
     --new-revision "${shas[1]}" --new-version "${versions[1]}"
     --new-tree "$work/1"

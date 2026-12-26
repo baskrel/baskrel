@@ -1,6 +1,6 @@
 //! Used by scripts/check-store.sh. JSON report on stdout, plain words on stderr.
 //! Exit 0 when nothing unexpected changed, 1 when something did, 2 otherwise.
-use baskrel_store_check::{Expected, Observations, Versions, compare, read_note};
+use baskrel_store_check::{Expected, Versions, compare, read_note};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, process::ExitCode};
 
@@ -9,18 +9,6 @@ fn read<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Result<T, Str
     let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let text = std::fs::read(path).map_err(|e| fail(&e))?;
     serde_json::from_slice(&text).map_err(|e| fail(&e))
-}
-
-fn merge(paths: &str) -> Result<Observations, String> {
-    let mut all = Observations::new();
-    for path in paths.split(',') {
-        for (key, value) in read::<Observations>(path)? {
-            if all.insert(key.clone(), value).is_some() {
-                return Err(format!("observation {key} recorded twice"));
-            }
-        }
-    }
-    Ok(all)
 }
 
 fn run(args: &BTreeMap<String, String>) -> Result<(Value, Vec<String>), String> {
@@ -43,8 +31,8 @@ fn run(args: &BTreeMap<String, String>) -> Result<(Value, Vec<String>), String> 
         None => None,
     };
     let (mut report, words) = compare(
-        &merge(arg("old")?)?,
-        &merge(arg("new")?)?,
+        &read(arg("old")?)?,
+        &read(arg("new")?)?,
         expected.as_ref().map(|(e, n)| (e, n)),
         versions,
     )?;

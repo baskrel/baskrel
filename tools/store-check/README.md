@@ -28,7 +28,7 @@ A comparison also reports `schema: 1`, `compared` and `old` and `new`, each with
 ## What it observes
 
 - `new-data/…`: each revision runs every case on an empty database. Quoted prices with quantity tiers, spend discount, shipping and tax; order acceptance and its replay; reservations, overselling, cancellation and their replays; stock corrections; units and money sold. A corrected count is not a sale.
-- `existing-data/…`: the old revision fills a database, including a table of its own with a foreign key to Core's orders. The new revision migrates it in place, reads it and sends every accept, reservation, capture and cancellation again.
+- `existing-data/…`: the old revision fills a database, including a table of its own with a foreign key to Core's orders. The new revision restores a dump of it, migrates that copy, reads it and sends every accept, reservation, capture and cancellation again.
 - `…/replayed/…`: stored orders, reservations, stock and sales observed again after those replays, so a duplicated effect shows even when the replay claims success. In `NEW_REVISION` they must equal the observations from before the replays. A change there fails even if both revisions share it, and cannot be expected.
 
 A replay also retries a refused command. If your case has an order refused for lack of stock that a later correction would allow, the retry succeeds and the check fails. Give the case enough stock or remove the correction.
@@ -74,8 +74,9 @@ The flag alone excuses nothing: each entry matches one observation with exactly 
 ## Trust and limits
 
 - **This is not a sandbox.** It compiles and runs both revisions, including their build scripts, as you. Compare only revisions you trust. Your Cargo configuration in `HOME` applies, and Cargo may download locked dependencies.
-- The script always clears its environment except `PATH`, `HOME` and the Cargo and rustup locations. PostgreSQL and the probes get an empty home. The database is a new cluster on a private Unix socket with TCP off, and no libpq client is used.
-- A probe writes only after proof that the database is disposable, however it is started. It refuses `PG*` variables; a socket directory not named `/tmp/baskrel-check.*`, open to other users, or holding a link in place of the socket or data directory; a server that listens on TCP or keeps its data elsewhere; and a cluster with any other role, any table in `postgres` or any database that its own `init` did not mark. Seeding also needs an empty database. A cluster built by hand to pass all of this holds nothing to lose.
+- The script always clears its environment except `PATH`, `HOME` and the Cargo and rustup locations. PostgreSQL and the probes get an empty home.
+- No probe takes a socket, address, data directory or connection string, and it refuses `PG*` variables. Each run creates a new mode `0700` directory `/tmp/baskrel-check.*`, initializes a cluster in it, starts `postgres` there as its own child with TCP off, and connects only to that. So it cannot write to a database it did not make, whether run by the script or by hand. A dump given to `probe new` is only read; hand it only a dump you trust.
+- The probe stops its server and removes the directory when it finishes or fails. If it is killed, a directory or server may remain in `/tmp`; it holds only made-up data.
 - This covers the store check only. Core's ignored PostgreSQL tests connect to whatever `BASKREL_TEST_DATABASE_URL` names; run them through `scripts/check-postgres.sh`.
 - A pass covers only the cases and observations above. It does not cover payments, refunds, returns, invoices, receipts, access control, your own code or your real data and reports. Rehearse on a copy of your database too.
 - Corrections before and after `correct` exists are different code, so its history rows and replay receipts are not compared.

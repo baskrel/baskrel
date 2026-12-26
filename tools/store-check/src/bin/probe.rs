@@ -1,9 +1,12 @@
 //! Identical store code, built against each compared revision. It uses only
 //! interfaces of 0.43.0, except where `cfg(baskrel_counts)` says otherwise.
-//! Arguments: `init|seed|read SOCKET_DIR DATABASE CASE_FILE...`. Prints one
-//! JSON object of observations. `init` creates the database. `seed` runs the
-//! cases on it. `read` migrates it with this revision, observes what is stored,
-//! sends every command again and observes it once more.
+//! Arguments: `old|new DUMP CASE_FILE...`. Prints one JSON object of
+//! observations. No argument or setting names a database: each run makes its
+//! own PostgreSQL cluster, starts its server as a child and removes both.
+//! `old` seeds a store, reads it back and writes it to the new file `DUMP`.
+//! `new` restores `DUMP` into its own cluster, migrates and reads that copy,
+//! and seeds a second, empty store. Reading observes what is stored, sends
+//! every command again and observes it once more.
 use baskrel_cart::{Kind, Line, Promotion, Quote, SpendBasis, quote};
 use baskrel_inventory::Action;
 use baskrel_inventory_postgres::{self as stock, Key};
@@ -18,7 +21,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use std::collections::BTreeSet;
-use std::time::{Duration, UNIX_EPOCH};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cad;
@@ -717,94 +723,190 @@ async fn observe_store_table(db: &mut PgConnection, seen: &mut Seen) -> Outcome<
     Ok(())
 }
 
-/// Refuse to even connect unless the socket is a real socket in a private
-/// directory named like the check script's, and no `PG*` variable could
-/// redirect or reconfigure the connection.
-fn guard(socket: &str) -> Outcome<()> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-    if std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("PG")) {
-        return Err("PG* variables are set; run scripts/check-store.sh".into());
+/// A cluster this process made and whose server is its own child. Nothing else
+/// is ever connected to, so ownership does not rest on what a server says.
+struct Cluster {
+    directory: PathBuf,
+    server: Option<Child>,
+}
+
+/// PostgreSQL tools get no inherited setting and an empty home.
+fn tool(name: &str, home: &Path) -> Process {
+    let mut command = Process::new(name);
+    command.env_clear().env("HOME", home).env("LC_ALL", "C");
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
     }
-    let ours = socket
-        .strip_prefix("/tmp/baskrel-check.")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()));
-    let refused = || "not a socket directory made by scripts/check-store.sh".to_owned();
-    if !ours {
-        return Err(refused());
-    }
-    // None of these may be a link, which could lead to another server or data.
-    let found = |path: String| std::fs::symlink_metadata(path).map_err(|_| refused());
-    let directory = found(socket.to_owned())?;
-    if !directory.is_dir()
-        || directory.permissions().mode() & 0o077 != 0
-        || !found(format!("{socket}/data"))?.is_dir()
-        || !found(format!("{socket}/.s.PGSQL.5432"))?
-            .file_type()
-            .is_socket()
-    {
-        return Err(refused());
+    command
+}
+
+/// Run a tool to completion. Standard output is left for observations.
+fn complete(command: &mut Process) -> Outcome<()> {
+    let output = command.output().map_err(|e| format!("{command:?}: {e}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{:?}: {said}", command.get_program()));
     }
     Ok(())
 }
 
-/// `init` leaves this on each database it creates. It names the cluster.
-fn marker(socket: &str) -> String {
-    format!("baskrel-store-check {socket}")
-}
-
-/// A disposable cluster holds nothing but what this check put there: no other
-/// role, no database without the marker and nothing in `postgres`.
-async fn disposable(db: &mut PgConnection, socket: &str) -> Outcome<bool> {
-    sqlx::query_scalar(
-        "SELECT NOT EXISTS(
-                SELECT FROM pg_roles WHERE rolname<>'postgres' AND NOT starts_with(rolname,'pg_'))
-            AND NOT EXISTS(
-                SELECT FROM pg_database
-                WHERE datname NOT IN ('postgres','template0','template1')
-                AND shobj_description(oid,'pg_database') IS DISTINCT FROM $1)",
-    )
-    .bind(marker(socket))
-    .fetch_one(db)
-    .await
-    .map_err(text)
-}
-
-async fn empty(db: &mut PgConnection) -> Outcome<bool> {
-    sqlx::query_scalar(
-        "SELECT NOT EXISTS(
-            SELECT FROM pg_namespace n
-            WHERE NOT starts_with(n.nspname,'pg_')
-            AND n.nspname NOT IN ('information_schema','public'))
-         AND NOT EXISTS(
-            SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname='public')",
-    )
-    .fetch_one(db)
-    .await
-    .map_err(text)
-}
-
-/// Refuse anything but the private cluster the check script just made.
-async fn connect(socket: &str, database: &str) -> Outcome<PgConnection> {
-    guard(socket)?;
-    let options = PgConnectOptions::new_without_pgpass()
-        .socket(socket)
-        .port(5432)
-        .username("postgres")
-        .database(database);
-    let mut db = PgConnection::connect_with(&options).await.map_err(text)?;
-    let private: bool = sqlx::query_scalar(
-        "SELECT inet_server_addr() IS NULL AND current_setting('listen_addresses')=''
-             AND current_setting('data_directory')=$1",
-    )
-    .bind(format!("{socket}/data"))
-    .fetch_one(&mut db)
-    .await
-    .map_err(text)?;
-    if !private || !disposable(&mut db, socket).await? {
-        return Err("not the disposable private cluster".into());
+impl Cluster {
+    async fn start() -> Outcome<Self> {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(text)?
+            .as_nanos();
+        // `/tmp` keeps the socket path short. Creating fails if anything, even
+        // a link, is already there, so what follows is inside our directory.
+        let directory = PathBuf::from(format!(
+            "/tmp/baskrel-check.{}.{unique}",
+            std::process::id()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(text)?;
+        let mut cluster = Self {
+            directory,
+            server: None,
+        };
+        let data = cluster.directory.join("data");
+        complete(
+            tool("initdb", &cluster.directory)
+                .arg("-D")
+                .arg(&data)
+                .args(["-U", "postgres", "--no-locale", "-E", "UTF8"])
+                .args(["--auth-local=trust", "--auth-host=reject"]),
+        )?;
+        let log = cluster.directory.join("server.log");
+        let out = std::fs::File::create(&log).map_err(text)?;
+        let server = tool("postgres", &cluster.directory)
+            .arg("-D")
+            .arg(&data)
+            .arg("-k")
+            .arg(&cluster.directory)
+            .args(["-h", "", "-p", "5432"])
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().map_err(text)?)
+            .stderr(out)
+            .spawn()
+            .map_err(|e| format!("postgres: {e}"))?;
+        let server = cluster.server.insert(server);
+        for _ in 0..600 {
+            // The eighth line of the lock file, written by our child, says ready.
+            let lock = std::fs::read_to_string(data.join("postmaster.pid")).unwrap_or_default();
+            let lines: Vec<_> = lock.lines().map(str::trim).collect();
+            if lines.first() == Some(&server.id().to_string().as_str())
+                && lines.get(7) == Some(&"ready")
+            {
+                return Ok(cluster);
+            }
+            if server.try_wait().map_err(text)?.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let said = std::fs::read_to_string(log).unwrap_or_default();
+        Err(format!("our PostgreSQL server did not start: {said}"))
     }
-    Ok(db)
+
+    fn client(&self, name: &str) -> Process {
+        let mut command = tool(name, &self.directory);
+        command.arg("-h").arg(&self.directory).args([
+            "-p",
+            "5432",
+            "-U",
+            "postgres",
+            "--no-password",
+        ]);
+        command
+    }
+
+    /// Only this cluster's own socket, port and user can be named here.
+    async fn connect(&self, database: &str) -> Outcome<PgConnection> {
+        let options = PgConnectOptions::new_without_pgpass()
+            .socket(&self.directory)
+            .port(5432)
+            .username("postgres")
+            .database(database);
+        PgConnection::connect_with(&options).await.map_err(text)
+    }
+
+    /// Create one of our databases and bring it to this revision's schema.
+    async fn database(&self, create: &'static str, name: &str) -> Outcome<PgConnection> {
+        let mut admin = self.connect("postgres").await?;
+        sqlx::raw_sql(create)
+            .execute(&mut admin)
+            .await
+            .map_err(text)?;
+        self.connect(name).await
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if let Some(mut server) = self.server.take() {
+            // Only ever our own child: never a process named by a file alone.
+            if matches!(server.try_wait(), Ok(None)) {
+                let stopped = complete(
+                    tool("pg_ctl", &self.directory)
+                        .arg("-D")
+                        .arg(self.directory.join("data"))
+                        .args(["-m", "immediate", "-w", "stop"]),
+                );
+                if stopped.is_err() {
+                    let _ = server.kill();
+                }
+                let _ = server.wait();
+            }
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.directory) {
+            eprintln!(
+                "probe: remove {} by hand: {error}",
+                self.directory.display()
+            );
+        }
+    }
+}
+
+async fn migrate(db: &mut PgConnection) -> Outcome<()> {
+    stock::migrate(&mut *db).await.map_err(text)?;
+    baskrel_orders_postgres::migrate(db).await.map_err(text)
+}
+
+fn shops(cases: &[Case]) -> impl Iterator<Item = Shop<'_>> {
+    (1..)
+        .zip(cases)
+        .map(|(location, case)| Shop { case, location })
+}
+
+fn under(prefix: &str, seen: Seen) -> impl Iterator<Item = (String, Value)> {
+    seen.into_iter()
+        .map(move |(key, value)| (format!("{prefix}/{key}"), value))
+}
+
+/// Run every case on an empty store.
+async fn seed(db: &mut PgConnection, cases: &[Case]) -> Outcome<Seen> {
+    migrate(db).await?;
+    let mut seen = Seen::new();
+    for shop in shops(cases) {
+        run_case(db, &shop, &mut seen).await?;
+        check(db, &shop, &mut seen).await?;
+    }
+    add_store_table(db).await?;
+    observe_store_table(db, &mut seen).await?;
+    Ok(under("new-data", seen).collect())
+}
+
+/// Migrate a populated store with this revision and observe it.
+async fn read(db: &mut PgConnection, cases: &[Case]) -> Outcome<Seen> {
+    migrate(db).await?;
+    let mut seen = Seen::new();
+    for shop in shops(cases) {
+        check(db, &shop, &mut seen).await?;
+    }
+    observe_store_table(db, &mut seen).await?;
+    Ok(under("existing-data", seen).collect())
 }
 
 fn cases(files: &[String]) -> Outcome<Vec<Case>> {
@@ -834,77 +936,58 @@ fn cases(files: &[String]) -> Outcome<Vec<Case>> {
 }
 
 async fn run(args: &[String]) -> Outcome<Seen> {
-    let [mode, socket, database, files @ ..] = args else {
-        return Err("usage: probe init|seed|read SOCKET_DIR DATABASE CASE_FILE...".into());
+    let usage = "usage: probe old|new DUMP CASE_FILE...";
+    let [mode, dump, files @ ..] = args else {
+        return Err(usage.into());
     };
-    // Settle every argument before anything connects or writes.
-    if !["init", "seed", "read"].contains(&mode.as_str()) {
-        return Err("the mode is init, seed or read".into());
+    // Settle every argument before anything is made or run.
+    if !["old", "new"].contains(&mode.as_str()) {
+        return Err(usage.into());
     }
-    if !["upgrade", "fresh"].contains(&database.as_str()) {
-        return Err("the database is upgrade or fresh".into());
-    }
-    if mode == "init" {
-        let mut db = connect(socket, "postgres").await?;
-        if !empty(&mut db).await? {
-            return Err("not the disposable private cluster".into());
-        }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-            .execute(&mut db)
-            .await
-            .map_err(text)?;
-        // The guard allows no quote or other surprise into the socket path.
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "COMMENT ON DATABASE {database} IS '{}'",
-            marker(socket)
-        )))
-        .execute(&mut db)
-        .await
-        .map_err(text)?;
-        return Ok(Seen::new());
+    // These could reconfigure how the client talks to our own server.
+    if std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("PG")) {
+        return Err("PG* variables are set; run scripts/check-store.sh".into());
     }
     let cases = cases(files)?;
     if cases.is_empty() {
         return Err("no cases".into());
     }
-    // The marker on this database was checked with the rest of the cluster.
-    let mut db = connect(socket, database).await?;
-    if mode == "seed" && !empty(&mut db).await? {
-        return Err("seed needs an empty database".into());
+    // `old` never overwrites a file, and `new` only reads one.
+    let file = if mode == "old" {
+        std::fs::File::create_new(dump)
+    } else {
+        std::fs::File::open(dump)
     }
-    stock::migrate(&mut db).await.map_err(text)?;
-    baskrel_orders_postgres::migrate(&mut db)
-        .await
-        .map_err(text)?;
-    let shops = || {
-        (1..)
-            .zip(&cases)
-            .map(|(location, case)| Shop { case, location })
-    };
-    let mut seen = Seen::new();
-    let prefix = match mode.as_str() {
-        "seed" => {
-            for shop in shops() {
-                run_case(&mut db, &shop, &mut seen).await?;
-                check(&mut db, &shop, &mut seen).await?;
-            }
-            add_store_table(&mut db).await?;
-            observe_store_table(&mut db, &mut seen).await?;
-            "new-data"
+    .map_err(|e| format!("{dump}: {e}"))?;
+    if !file.metadata().map_err(text)?.is_file() {
+        return Err(format!("{dump} is not a file"));
+    }
+    let cluster = Cluster::start().await?;
+    let mut db = cluster
+        .database("CREATE DATABASE upgrade", "upgrade")
+        .await?;
+    let mut seen;
+    if mode == "old" {
+        seen = seed(&mut db, &cases).await?;
+        seen.extend(read(&mut db, &cases).await?);
+        let mut command = cluster.client("pg_dump");
+        command.args(["-Fc", "upgrade"]).stdout(file);
+        let status = command.status().map_err(|e| format!("pg_dump: {e}"))?;
+        if !status.success() {
+            return Err("pg_dump could not save the store".into());
         }
-        "read" => {
-            for shop in shops() {
-                check(&mut db, &shop, &mut seen).await?;
-            }
-            observe_store_table(&mut db, &mut seen).await?;
-            "existing-data"
-        }
-        _ => return Err("the mode is seed or read".into()),
-    };
-    Ok(seen
-        .into_iter()
-        .map(|(key, value)| (format!("{prefix}/{key}"), value))
-        .collect())
+    } else {
+        // Standard input, so the path is never taken for an option or a server.
+        let mut command = cluster.client("pg_restore");
+        command
+            .args(["--exit-on-error", "--dbname=upgrade"])
+            .stdin(file);
+        complete(&mut command)?;
+        seen = read(&mut db, &cases).await?;
+        let mut fresh = cluster.database("CREATE DATABASE fresh", "fresh").await?;
+        seen.extend(seed(&mut fresh, &cases).await?);
+    }
+    Ok(seen)
 }
 
 #[tokio::main(flavor = "current_thread")]

@@ -26,7 +26,7 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Stand-ins which record the environment each helper would have received.
 fn helpers(directory: &Path) {
-    for name in ["git", "initdb", "pg_ctl", "pg_config"] {
+    for name in ["git", "initdb", "postgres", "pg_ctl", "pg_config"] {
         let path = directory.join(name);
         let script = format!(
             "#!/bin/sh\n/usr/bin/env >>'{}'\nexit 1\n",
@@ -68,68 +68,58 @@ fn no_argument_skips_the_environment_scrub() {
     }
 }
 
+fn probe(arguments: &[&std::ffi::OsStr], settings: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_baskrel-store-probe"));
+    command.env_clear().args(arguments);
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command.envs(settings.iter().copied()).output().unwrap()
+}
+
+fn case_file() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/counter-shop.json")
+}
+
 #[test]
-fn a_probe_run_directly_never_contacts_another_database() {
-    // Short enough for a socket path, and a server a careless probe could reach.
-    let live = PathBuf::from(format!("/tmp/bk-live.{}", std::process::id()));
-    let private = PathBuf::from(format!("/tmp/baskrel-check.test{}", std::process::id()));
-    // A private directory whose socket is a link to the other server, and one
-    // which others can enter.
-    let linked = PathBuf::from(format!("/tmp/baskrel-check.link{}", std::process::id()));
-    let open = PathBuf::from(format!("/tmp/baskrel-check.open{}", std::process::id()));
-    for (directory, mode) in [
-        (&live, 0o700),
-        (&private, 0o700),
-        (&linked, 0o700),
-        (&open, 0o755),
-    ] {
-        std::fs::create_dir_all(directory.join("data")).unwrap();
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
-    }
-    std::os::unix::fs::symlink(live.join(".s.PGSQL.5432"), linked.join(".s.PGSQL.5432")).unwrap();
-    let listeners = [&live, &private, &open].map(|directory| {
-        let listener = UnixListener::bind(directory.join(".s.PGSQL.5432")).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        listener
-    });
-    let probe = |socket: &Path, setting: Option<&str>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_baskrel-store-probe"));
-        let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/counter-shop.json");
-        command
-            .env_clear()
-            .arg("seed")
-            .arg(socket)
-            .arg("upgrade")
-            .arg(case);
-        if let Some(name) = setting {
-            command.env(name, "/nowhere/live");
-        }
-        let mut child = command.spawn().unwrap();
-        // A probe which did connect would wait for an answer for ever.
-        for _ in 0..100 {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let status = child.try_wait().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
-        status.and_then(|s| s.code())
-    };
+fn no_probe_argument_names_a_server() {
+    // A server a careless probe could reach, named every way an older one took.
+    let live = PathBuf::from(format!("/tmp/baskrel-check.live{}", std::process::id()));
+    std::fs::create_dir_all(&live).unwrap();
+    let listener = UnixListener::bind(live.join(".s.PGSQL.5432")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let kept = live.join("kept");
+    std::fs::write(&kept, "user data").unwrap();
+    let case = case_file();
+    let url = format!(
+        "postgresql://postgres@localhost/postgres?host={}",
+        live.display()
+    );
     let refused = [
-        probe(&live, None),
-        probe(&private, Some("PGHOSTADDR")),
-        probe(&private, Some("PGOPTIONS")),
-        probe(&linked, None),
-        probe(&open, None),
-    ];
-    let contacted = listeners.map(|listener| listener.accept().is_ok());
-    for directory in [live, private, linked, open] {
-        std::fs::remove_dir_all(directory).unwrap();
-    }
+        vec![
+            "seed".as_ref(),
+            live.as_os_str(),
+            "upgrade".as_ref(),
+            case.as_os_str(),
+        ],
+        vec![
+            "read".as_ref(),
+            live.as_os_str(),
+            "upgrade".as_ref(),
+            case.as_os_str(),
+        ],
+        vec!["new".as_ref(), live.as_os_str(), case.as_os_str()],
+        vec!["new".as_ref(), url.as_ref(), case.as_os_str()],
+        // `old` writes its dump only to a file which does not exist yet.
+        vec!["old".as_ref(), kept.as_os_str(), case.as_os_str()],
+    ]
+    .map(|arguments| probe(&arguments, &[]).status.code());
+    let contacted = listener.accept().is_ok();
+    let left = std::fs::read_to_string(&kept).unwrap();
+    std::fs::remove_dir_all(&live).unwrap();
     assert_eq!(refused, [Some(2); 5]);
-    assert_eq!(contacted, [false; 3]);
+    assert!(!contacted);
+    assert_eq!(left, "user data");
 }
 
 fn succeeds(command: &mut Command) {
@@ -187,14 +177,15 @@ fn expectations_are_refused_when_the_release_rules_are_broken() {
     assert!(stderr.contains("break the release rules"), "{stderr}");
 }
 
-/// A real server which looks right from outside but holds someone's things.
+/// The case which outward signs cannot settle: a private local server, in a
+/// directory named like ours, holding someone's data.
 #[test]
 #[ignore = "needs PostgreSQL server tools; run through scripts/check-postgres.sh"]
-fn a_probe_writes_only_to_a_cluster_holding_nothing_but_its_own() {
-    let cluster = PathBuf::from(format!("/tmp/baskrel-check.real{}", std::process::id()));
-    std::fs::create_dir(&cluster).unwrap();
-    std::fs::set_permissions(&cluster, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let data = cluster.join("data");
+fn a_probe_leaves_an_existing_private_cluster_untouched() {
+    let theirs = PathBuf::from(format!("/tmp/baskrel-check.theirs{}", std::process::id()));
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = theirs.join("data");
     succeeds(
         Command::new("initdb")
             .args([
@@ -215,8 +206,11 @@ fn a_probe_writes_only_to_a_cluster_holding_nothing_but_its_own() {
         command.stdout(Stdio::null()).stderr(Stdio::null());
         command.status().unwrap().success()
     };
-    let options = format!("-k {} -h '' -p 5432", cluster.display());
-    let log = cluster.join("server.log");
+    let options = format!(
+        "-k {} -h '' -p 5432 -c log_connections=on",
+        theirs.display()
+    );
+    let log = theirs.join("server.log");
     assert!(control(&[
         "-l",
         log.to_str().unwrap(),
@@ -224,62 +218,55 @@ fn a_probe_writes_only_to_a_cluster_holding_nothing_but_its_own() {
         &options,
         "start"
     ]));
-    let sql = |database: &str, statement: &str| {
-        succeeds(
-            Command::new("psql")
-                .args([
-                    "-X",
-                    "-v",
-                    "ON_ERROR_STOP=1",
-                    "-U",
-                    "postgres",
-                    "-p",
-                    "5432",
-                ])
-                .arg("-h")
-                .arg(&cluster)
-                .args(["-d", database, "-c", statement]),
-        );
-    };
-    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/counter-shop.json");
-    let probe = |mode: &str, database: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_baskrel-store-probe"))
-            .env_clear()
-            .args([mode.as_ref(), cluster.as_os_str(), database.as_ref()])
-            .arg(&case)
+    let sql = |statement: &str| {
+        let output = Command::new("psql")
+            .args(["-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", "postgres"])
+            .args(["-p", "5432", "-d", "postgres", "-c", statement, "-h"])
+            .arg(&theirs)
             .output()
             .unwrap();
-        output.status.code()
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
     };
-    let mut results = Vec::new();
-    for (make, undo) in [
-        ("CREATE DATABASE theirs", "DROP DATABASE theirs"),
-        ("CREATE ROLE theirs", "DROP ROLE theirs"),
-        ("CREATE TABLE theirs(id int)", "DROP TABLE theirs"),
-    ] {
-        sql("postgres", make);
-        results.push(probe("init", "upgrade"));
-        sql("postgres", undo);
-    }
-    // An existing database which `init` did not create.
-    sql("postgres", "CREATE DATABASE upgrade");
-    results.push(probe("seed", "upgrade"));
-    results.push(probe("read", "upgrade"));
-    sql("postgres", "DROP DATABASE upgrade");
-    results.push(probe("init", "upgrade"));
-    sql("upgrade", "CREATE TABLE theirs(id int)");
-    results.push(probe("seed", "upgrade"));
-    sql("upgrade", "DROP TABLE theirs");
-    results.push(probe("seed", "upgrade"));
-    results.push(probe("read", "upgrade"));
+    sql("CREATE TABLE receipts(total int); INSERT INTO receipts VALUES (1173)");
+    let state = "SELECT total, (SELECT count(*) FROM pg_database),
+        (SELECT count(*) FROM pg_namespace) FROM receipts";
+    let before = sql(state);
+    let connections = || {
+        let log = std::fs::read_to_string(&log).unwrap();
+        log.matches("connection received").count()
+    };
+    let connected = connections();
+    // Every setting which could aim a PostgreSQL client at that server.
+    let url = PathBuf::from(format!(
+        "postgresql://postgres@localhost/postgres?host={}",
+        theirs.display()
+    ));
+    let settings = [
+        ("HOME", theirs.as_path()),
+        ("DATABASE_URL", url.as_path()),
+        ("BASKREL_TEST_DATABASE_URL", url.as_path()),
+    ];
+    let scratch = scratch("theirs");
+    let dump = scratch.join("store.dump");
+    let case = case_file();
+    let run = |mode: &str, extra: Option<(&str, &Path)>| {
+        let mut all = settings.to_vec();
+        all.extend(extra);
+        probe(&[mode.as_ref(), dump.as_os_str(), case.as_os_str()], &all)
+    };
+    let pg: Vec<_> = ["PGHOST", "PGHOSTADDR", "PGDATA", "PGSERVICE", "PGOPTIONS"]
+        .map(|name| run("old", Some((name, &theirs))).status.code())
+        .into();
+    let runs = [run("old", None), run("new", None)];
+    let untouched = (sql(state), connections());
     let stopped = control(&["-m", "fast", "stop"]);
-    std::fs::remove_dir_all(&cluster).unwrap();
+    std::fs::remove_dir_all(&theirs).unwrap();
     assert!(stopped);
-    let (refused, ran) = (Some(2), Some(0));
-    assert_eq!(
-        results,
-        [
-            refused, refused, refused, refused, refused, ran, refused, ran, ran
-        ]
-    );
+    assert_eq!(pg, [Some(2); 5]);
+    for output in &runs {
+        assert!(output.status.success(), "{output:?}");
+    }
+    // Only the two `sql(state)` calls since the count was taken connected.
+    assert_eq!(untouched, (before, connected + 1));
 }

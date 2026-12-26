@@ -116,6 +116,17 @@ differs existing-data/replayed/counter-shop/product/2/stock
 grep -q 'existing-data/counter-shop/product/2/stock: old' "$scratch/stderr" &&
     { echo "FAILED: stock should only differ after the replay" >&2; exit 1; }
 
+run 1 HEAD HEAD
+python3 -I - "$scratch/report.json" <<'PY' || { echo "FAILED: a shared replay effect passed" >&2; exit 1; }
+import json, sys
+report = json.load(open(sys.argv[1]))
+effects = [e["observation"] for e in report["replay_effects"]]
+# Both sides seed an empty store alike, so only the replay check can object there.
+same = not any(d["observation"].startswith("new-data/") for d in report["differences"])
+sys.exit(not same or "new-data/replayed/counter-shop/product/2/stock" not in effects)
+PY
+grep -m1 'sending the orders again' "$scratch/stderr" | cut -c1-200
+
 echo "a reviewed change passes only with its exact values and upgrade note"
 mutate reviewed crates/baskrel-tax/src/lib.rs \
     'let threshold = SCALE / 2 + i128::from(self.mode == Mode::Inclusive);' 'let threshold = SCALE;'
@@ -124,17 +135,27 @@ from=$(git -C "$clone" show "$old:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\
 note=docs/upgrades/$version.json
 write_note() { # status
     mkdir -p "$clone/docs/upgrades"
-    python3 -I - "$clone/$note" "$from" "$version" "$1" <<'PY'
+    added=$(git -C "$clone" diff --name-only --diff-filter=A "$old" -- 'crates/*/migrations/*')
+    python3 -I - "$clone/$note" "$from" "$version" "$1" "$added" <<'PY'
 import json, sys
-path, source, version, status = sys.argv[1:]
+path, source, version, status, added = sys.argv[1:]
+migrations = [{"crate": p.split("/")[1], "file": p.split("/")[3], "effect": "Proof."}
+              for p in added.split()]
 areas = ("prices", "tax", "stock", "orders", "reports")
-json.dump({"schema": 1, "version": version, "from": source, "status": status,
-           "summary": "Proof only: tax truncates.",
-           "api": {"added": [], "changed": [], "removed": []},
-           "behavior": {a: {"changed": a in ("tax", "orders", "reports"), "review": "Proof."} for a in areas},
-           "config": "None.", "migrations": [],
-           "rollback": {"safe_after_migration": False, "limits": "Restore a backup."},
-           "actions": ["Do not ship this."]}, open(path, "w"))
+try:
+    # Keep what the candidate already declares, as the release rules require.
+    note = json.load(open(path))
+except FileNotFoundError:
+    note = {"schema": 1, "version": version, "from": source,
+            "api": {"added": [], "changed": [], "removed": []},
+            "behavior": {a: {"changed": False, "review": "Proof."} for a in areas},
+            "config": "None.", "migrations": migrations,
+            "rollback": {"safe_after_migration": False, "limits": "Restore a backup."},
+            "actions": ["Do not ship this."]}
+note["status"], note["summary"] = status, "Proof only: tax truncates."
+for area in ("tax", "orders", "reports"):
+    note["behavior"][area]["changed"] = True
+json.dump(note, open(path, "w"))
 PY
     commit "note $1"
 }
