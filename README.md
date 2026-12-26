@@ -81,7 +81,7 @@ A shop keeps its last travel mug for walk-ins. With one mug left, the online off
 | Customer and staff access | [Company membership](crates/baskrel-companies), [passkeys](crates/baskrel-passkeys), [oauth](crates/baskrel-oauth), [MCP](crates/baskrel-mcp) | Identity verification, grants, tools and browser flows |
 | Documents and reporting | [Invoices](crates/baskrel-invoices), [receipts](crates/baskrel-receipts), [email](crates/baskrel-emails), [reports](crates/baskrel-reports) | Templates, delivery, datasets and close procedures |
 
-The [workspace manifest](Cargo.toml) and [lockfile](Cargo.lock) identify this source version. Registry publishing is disabled. For a Git dependency, use the repository you have reviewed, pin every selected crate to the same full revision and commit your application's lockfile. The [local path example](docs/getting-started.md) works without a remote or release tag.
+The [workspace manifest](Cargo.toml) and [lockfile](Cargo.lock) identify this source version. Registry publishing is disabled. For a Git dependency, use the repository you have reviewed, pin every selected crate to the same full revision and commit your application's lockfile. The [local path example](docs/getting-started.md) works without a remote or release tag. Before updating, read [Update Baskrel](docs/guide/public/update-baskrel.md).
 
 ## Honest scope
 
@@ -94,6 +94,8 @@ For catalogue work, run `cargo +stable test --locked -p baskrel-catalog --all-ta
 
 ```sh
 rustup component add --toolchain stable clippy rustfmt
+python3 -I -B scripts/test_check_release.py
+python3 -I -B scripts/check-release.py --base origin/main
 python3 -I -B tools/guide-mcp/test_guide.py
 python3 -I -B tools/guide-mcp/guide.py --export-public > /dev/null
 python3 -I -B tools/guide-mcp/guide.py --internal < /dev/null
