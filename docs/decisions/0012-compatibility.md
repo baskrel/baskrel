@@ -12,7 +12,7 @@ A store should learn what an update changes before it deploys, from the compiler
 
 - During 0.x, a new minor version may break a store. A patch may not: it removes or changes no public API and adds no migration, because older code rejects a database with a migration it does not know.
 - A patch may still fix behaviour. Its notes review behaviour like any other release.
-- A public API is deprecated for at least one full minor before removal. Deprecated in 0.44.0, it can go in 0.45.0. Deprecated in 0.44.1, it can go in 0.46.0. Mark it `#[deprecated]` and name the replacement.
+- A public API is deprecated for at least one full minor before removal. Deprecated in 0.44.0, it can go in 0.45.0. Deprecated in 0.44.1, it can go in 0.46.0. Mark it `#[deprecated]` and name the replacement. The version a removal updates `from` must already carry the deprecation.
 - A shared migration never changes. This covers migrations in a tag and on the base branch, since stores may pin a revision before a tag exists. Add a higher-numbered migration.
 - A tagged version is closed. Further source changes need a new version.
 

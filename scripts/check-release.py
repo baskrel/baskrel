@@ -128,7 +128,7 @@ def rows(value, names, where):
 def validate(note):
     fields(note, "schema version from status summary api behavior config migrations rollback actions",
            "The note")
-    require(note["schema"] == 1, "schema must be 1")
+    require(type(note["schema"]) is int and note["schema"] == 1, "schema must be 1")
     version, source = parse(note["version"]), parse(note["from"])
     require(source <= version, '"from" is newer than "version"')
     require(note["status"] in ("unreleased", "released", "candidate"),
@@ -168,6 +168,8 @@ def validate(note):
         major, minor, patch = parse(item["deprecated_in"])
         require(version[:2] >= (major, minor + (1 if patch == 0 else 2)),
                 f"{item['item']} must stay deprecated for one full minor before removal")
+        require((major, minor, patch) <= source,
+                f'{item["item"]} has a deprecated_in newer than "from"')
 
 
 def read_note(path):

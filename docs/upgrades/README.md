@@ -13,7 +13,7 @@ All keys are required and no others are allowed. Text must not be blank; write "
 | `from` | The previous version. Equals `version` for compatible changes to a version that is still in preparation and has no earlier note |
 | `status` | `"unreleased"` while in preparation, `"released"` in the commit to be tagged, `"candidate"` only for examples of work outside the branch |
 | `summary` | What changed |
-| `api` | `added`: list of text. `changed`: list of `{crate, item, replacement}`. `removed`: list of `{crate, item, replacement, deprecated_in}` |
+| `api` | `added`: list of text. `changed`: list of `{crate, item, replacement}`. `removed`: list of `{crate, item, replacement, deprecated_in}`, where `deprecated_in` is no newer than `from` |
 | `behavior` | `prices`, `tax`, `stock`, `orders`, `reports`, each `{changed, review}`. `changed` is true or false. `review` says what was compared or what a store must check, including changed database views that custom reports read |
 | `config` | New or changed settings, environment variables, features and dependencies |
 | `migrations` | In the order to apply them: `{crate, file, effect}`. `[]` if none. State any order between crates in `effect` |
