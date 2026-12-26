@@ -107,6 +107,8 @@ RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh --workspace --all-features
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-orders-postgres --no-default-features
 ```
 
+Before upgrading a store, compare your current revision with the new one: `scripts/check-store.sh OLD NEW`. See the [store check](tools/store-check/README.md).
+
 ## License
 
 Baskrel Core is available under the [MIT License](https://github.com/baskrel/baskrel/blob/main/LICENSE). Dependencies retain their own licenses.
