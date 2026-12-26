@@ -197,6 +197,21 @@ class CheckRelease(unittest.TestCase):
                 self.note(note(version, api=removed(deprecated)))
                 self.passes() if allowed else self.fails("full minor")
 
+    def test_removal_was_deprecated_by_the_version_it_updates_from(self):
+        self.version("0.45.0")
+        for deprecated, allowed in (("0.43.0", True), ("0.43.1", False), ("0.44.0", False)):
+            with self.subTest(deprecated=deprecated):
+                self.note(note("0.45.0", api=removed(deprecated)))
+                self.passes() if allowed else self.fails('newer than "from"')
+
+    def test_schema_must_be_the_integer_one(self):
+        for schema in (True, 1.0, "1", 2):
+            with self.subTest(schema=schema):
+                self.note(note(schema=schema))
+                self.fails("schema must be 1")
+        self.note(note())
+        self.passes()
+
     def test_note_format_is_fixed(self):
         missing = note()
         del missing["behavior"]["tax"]
@@ -276,7 +291,7 @@ class CheckRelease(unittest.TestCase):
             ("apply order", {"migrations": [second] + MIGRATION}),
             ("candidate", {"status": "candidate"}),
             ("status cannot go back", {"status": "unreleased"}),
-            ('"from" cannot change', {"from": "0.42.0"}),
+            ('"from" cannot change', {"from": "0.43.1"}),
             ("keep api.changed", {"api": {**original["api"], "changed": []}}),
             ("keep api.removed", {"api": {**original["api"], "removed": []}}),
             ("behavior.tax", {"behavior": note()["behavior"]}),
