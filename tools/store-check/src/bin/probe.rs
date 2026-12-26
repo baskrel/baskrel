@@ -524,6 +524,27 @@ async fn observe(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Out
             }),
         );
     }
+    // Every reservation and order of this shop, so that an extra one shows.
+    let reservations: Vec<(String, String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT r.request_key,r.channel,r.state,l.variant_id,l.quantity,l.remaining
+         FROM baskrel_inventory.reservations r
+         JOIN baskrel_inventory.claim_lines l USING(request_key)
+         WHERE l.location_id=$1 ORDER BY r.request_key,l.variant_id",
+    )
+    .bind(shop.location)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(text)?;
+    seen.insert(format!("{name}/reservations"), json!(reservations));
+    let order_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT order_id FROM baskrel_orders.orders
+         WHERE order_id/1000000=$1 ORDER BY order_id",
+    )
+    .bind(shop.location)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(text)?;
+    seen.insert(format!("{name}/order_ids"), json!(order_ids));
     // A sale is a capture less restocks. A corrected count is neither.
     let rows: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT request_key,variant_id,delta FROM baskrel_inventory.stock_history
@@ -696,19 +717,71 @@ async fn observe_store_table(db: &mut PgConnection, seen: &mut Seen) -> Outcome<
     Ok(())
 }
 
-/// Refuse to even connect unless the socket looks like one the check script
-/// made and no `PG*` variable could redirect or reconfigure the connection.
+/// Refuse to even connect unless the socket is a real socket in a private
+/// directory named like the check script's, and no `PG*` variable could
+/// redirect or reconfigure the connection.
 fn guard(socket: &str) -> Outcome<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     if std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("PG")) {
         return Err("PG* variables are set; run scripts/check-store.sh".into());
     }
     let ours = socket
         .strip_prefix("/tmp/baskrel-check.")
-        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
-    if !ours || !std::fs::symlink_metadata(socket).map_err(text)?.is_dir() {
-        return Err("not a socket directory made by scripts/check-store.sh".into());
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let refused = || "not a socket directory made by scripts/check-store.sh".to_owned();
+    if !ours {
+        return Err(refused());
+    }
+    // None of these may be a link, which could lead to another server or data.
+    let found = |path: String| std::fs::symlink_metadata(path).map_err(|_| refused());
+    let directory = found(socket.to_owned())?;
+    if !directory.is_dir()
+        || directory.permissions().mode() & 0o077 != 0
+        || !found(format!("{socket}/data"))?.is_dir()
+        || !found(format!("{socket}/.s.PGSQL.5432"))?
+            .file_type()
+            .is_socket()
+    {
+        return Err(refused());
     }
     Ok(())
+}
+
+/// `init` leaves this on each database it creates. It names the cluster.
+fn marker(socket: &str) -> String {
+    format!("baskrel-store-check {socket}")
+}
+
+/// A disposable cluster holds nothing but what this check put there: no other
+/// role, no database without the marker and nothing in `postgres`.
+async fn disposable(db: &mut PgConnection, socket: &str) -> Outcome<bool> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(
+                SELECT FROM pg_roles WHERE rolname<>'postgres' AND NOT starts_with(rolname,'pg_'))
+            AND NOT EXISTS(
+                SELECT FROM pg_database
+                WHERE datname NOT IN ('postgres','template0','template1')
+                AND shobj_description(oid,'pg_database') IS DISTINCT FROM $1)",
+    )
+    .bind(marker(socket))
+    .fetch_one(db)
+    .await
+    .map_err(text)
+}
+
+async fn empty(db: &mut PgConnection) -> Outcome<bool> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(
+            SELECT FROM pg_namespace n
+            WHERE NOT starts_with(n.nspname,'pg_')
+            AND n.nspname NOT IN ('information_schema','public'))
+         AND NOT EXISTS(
+            SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname='public')",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(text)
 }
 
 /// Refuse anything but the private cluster the check script just made.
@@ -728,7 +801,7 @@ async fn connect(socket: &str, database: &str) -> Outcome<PgConnection> {
     .fetch_one(&mut db)
     .await
     .map_err(text)?;
-    if !private {
+    if !private || !disposable(&mut db, socket).await? {
         return Err("not the disposable private cluster".into());
     }
     Ok(db)
@@ -764,21 +837,41 @@ async fn run(args: &[String]) -> Outcome<Seen> {
     let [mode, socket, database, files @ ..] = args else {
         return Err("usage: probe init|seed|read SOCKET_DIR DATABASE CASE_FILE...".into());
     };
-    let create = match database.as_str() {
-        "upgrade" => "CREATE DATABASE upgrade",
-        "fresh" => "CREATE DATABASE fresh",
-        _ => return Err("the database is upgrade or fresh".into()),
-    };
+    // Settle every argument before anything connects or writes.
+    if !["init", "seed", "read"].contains(&mode.as_str()) {
+        return Err("the mode is init, seed or read".into());
+    }
+    if !["upgrade", "fresh"].contains(&database.as_str()) {
+        return Err("the database is upgrade or fresh".into());
+    }
     if mode == "init" {
         let mut db = connect(socket, "postgres").await?;
-        sqlx::raw_sql(create).execute(&mut db).await.map_err(text)?;
+        if !empty(&mut db).await? {
+            return Err("not the disposable private cluster".into());
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+            .execute(&mut db)
+            .await
+            .map_err(text)?;
+        // The guard allows no quote or other surprise into the socket path.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "COMMENT ON DATABASE {database} IS '{}'",
+            marker(socket)
+        )))
+        .execute(&mut db)
+        .await
+        .map_err(text)?;
         return Ok(Seen::new());
     }
     let cases = cases(files)?;
     if cases.is_empty() {
         return Err("no cases".into());
     }
+    // The marker on this database was checked with the rest of the cluster.
     let mut db = connect(socket, database).await?;
+    if mode == "seed" && !empty(&mut db).await? {
+        return Err("seed needs an empty database".into());
+    }
     stock::migrate(&mut db).await.map_err(text)?;
     baskrel_orders_postgres::migrate(&mut db)
         .await

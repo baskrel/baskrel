@@ -42,6 +42,8 @@ fn areas(observation: &str) -> &'static [&'static str] {
     match parts[..] {
         ["store-table", _] => &["orders"],
         [_, "sales"] => &["reports"],
+        [_, "reservations"] => &["stock"],
+        [_, "order_ids"] => &["orders"],
         [_, "product", _, _] => &["stock"],
         [_, "order", _, what] => match what {
             "quote" => &["prices", "tax"],
@@ -281,6 +283,25 @@ pub fn compare(
         }
         differences.push(difference);
     }
+    // Sending commands again must leave the new revision as it was. Both
+    // revisions doing the same wrong thing is not a pass, and no expectation
+    // or upgrade note excuses it.
+    let mut effects = Vec::new();
+    for (key, after) in new {
+        if !key.contains("/replayed/") {
+            continue;
+        }
+        let before = new.get(&key.replacen("/replayed/", "/", 1));
+        if before == Some(after) {
+            continue;
+        }
+        ok = false;
+        let before = before.cloned().unwrap_or_default();
+        words.push(format!(
+            "UNEXPECTED {key}: sending the orders again changed it from {before} to {after}"
+        ));
+        effects.push(json!({"observation": key, "before": before, "after": after}));
+    }
     let unused: Vec<_> = reviewed.into_keys().collect();
     for key in &unused {
         ok = false;
@@ -296,6 +317,7 @@ pub fn compare(
         "compared": keys.len(),
         "differences": differences,
         "unused_expectations": unused,
+        "replay_effects": effects,
     });
     Ok((report, words))
 }
@@ -418,6 +440,27 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_effect_fails_even_when_both_revisions_share_it() {
+        for key in ["product/1/stock", "reservations", "order/1/stored", "sales"] {
+            let seen = json!({
+                format!("new-data/shop/{key}"): 1,
+                format!("new-data/replayed/shop/{key}"): 2,
+            });
+            let (report, words) = run(seen.clone(), seen, None).unwrap();
+            assert_eq!(report["ok"], false, "{key}");
+            assert_eq!(report["replay_effects"][0]["before"], 1);
+            assert!(words[0].contains("sending the orders again changed it from 1 to 2"));
+        }
+        let same = json!({"new-data/shop/sales": 1, "new-data/replayed/shop/sales": 1});
+        assert_eq!(run(same.clone(), same, None).unwrap().0["ok"], true);
+        // A new revision which fixes an old replay effect is only a difference.
+        let old = json!({"new-data/shop/sales": 1, "new-data/replayed/shop/sales": 2});
+        let new = json!({"new-data/shop/sales": 1, "new-data/replayed/shop/sales": 1});
+        let (report, _) = run(old, new, None).unwrap();
+        assert_eq!(report["replay_effects"], json!([]));
+    }
+
+    #[test]
     fn an_area_must_apply_to_the_observation() {
         for (key, area) in [
             ("new-data/shop/order/1/quote", "reports"),
@@ -435,13 +478,21 @@ mod tests {
         }
         for (key, area) in [
             ("existing-data/replayed/shop/sales", "reports"),
+            ("new-data/shop/reservations", "stock"),
+            ("new-data/shop/order_ids", "orders"),
             ("new-data/shop/product/1/stock", "stock"),
             ("existing-data/replayed/shop/order/1/stored", "orders"),
         ] {
             let mut note = note();
             note["behavior"][area]["changed"] = json!(true);
             let changes = json!([{"observation": key, "area": area, "old": 1, "new": 2}]);
-            let (report, _) = run(json!({key: 1}), json!({key: 2}), Some((changes, note))).unwrap();
+            let (mut old, mut new) = (json!({key: 1}), json!({key: 2}));
+            if key.contains("/replayed/") {
+                // What was stored before the replays, matching what came after.
+                let first = key.replace("/replayed/", "/");
+                (old[&first], new[&first]) = (json!(2), json!(2));
+            }
+            let (report, _) = run(old, new, Some((changes, note))).unwrap();
             assert_eq!(report["ok"], true, "{key} refused {area}");
         }
     }

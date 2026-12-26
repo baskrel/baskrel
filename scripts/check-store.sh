@@ -89,9 +89,25 @@ pins() {
 }
 
 shas=() versions=() probes=()
+for revision in "${revisions[@]}"; do
+    sha=$(git -C "$repo" rev-parse --verify --end-of-options "$revision^{commit}") ||
+        fail "unknown revision $revision"
+    shas+=("$sha")
+done
+
+# Accepting a change relies on the new revision's upgrade notes, so they must
+# first pass the release rules of this checkout, as they would in CI.
+if [[ -n $expected ]]; then
+    git -C "$repo" merge-base --is-ancestor "${shas[0]}" "${shas[1]}" ||
+        fail "--expected needs OLD_REVISION to be an ancestor of NEW_REVISION"
+    git clone --quiet --shared --no-checkout "$repo" "$work/rules" >&2
+    git -C "$work/rules" checkout --quiet --detach "${shas[1]}" >&2
+    (cd "$work/rules" && python3 -I -B "$root/scripts/check-release.py" --base "${shas[0]}") >&2 ||
+        fail "the upgrade notes of ${shas[1]} break the release rules"
+fi
+
 for side in 0 1; do
-    sha=$(git -C "$repo" rev-parse --verify --end-of-options "${revisions[$side]}^{commit}") ||
-        fail "unknown revision ${revisions[$side]}"
+    sha=${shas[$side]}
     tree=$work/$side
     mkdir -p "$tree/probe/store-check"
     git -C "$repo" archive "$sha" Cargo.toml Cargo.lock crates docs | tar -x -C "$tree"
@@ -113,7 +129,7 @@ for side in 0 1; do
         sed '/^"baskrel-store-check" /d')
     [[ -z $drift ]] || fail "the probe needs packages missing from the lockfile of $sha: $drift"
     cp "$target/debug/baskrel-store-probe" "$work/probe-$side"
-    shas+=("$sha") versions+=("$version") probes+=("$work/probe-$side")
+    versions+=("$version") probes+=("$work/probe-$side")
 done
 
 cargo build --quiet --locked --manifest-path "$root/Cargo.toml" \

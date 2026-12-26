@@ -3,7 +3,7 @@
 #![cfg(unix)]
 use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const AMBIENT: [&str; 8] = [
     "PGHOSTADDR",
@@ -73,10 +73,21 @@ fn a_probe_run_directly_never_contacts_another_database() {
     // Short enough for a socket path, and a server a careless probe could reach.
     let live = PathBuf::from(format!("/tmp/bk-live.{}", std::process::id()));
     let private = PathBuf::from(format!("/tmp/baskrel-check.test{}", std::process::id()));
-    for directory in [&live, &private] {
-        std::fs::create_dir_all(directory).unwrap();
+    // A private directory whose socket is a link to the other server, and one
+    // which others can enter.
+    let linked = PathBuf::from(format!("/tmp/baskrel-check.link{}", std::process::id()));
+    let open = PathBuf::from(format!("/tmp/baskrel-check.open{}", std::process::id()));
+    for (directory, mode) in [
+        (&live, 0o700),
+        (&private, 0o700),
+        (&linked, 0o700),
+        (&open, 0o755),
+    ] {
+        std::fs::create_dir_all(directory.join("data")).unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
     }
-    let listeners = [&live, &private].map(|directory| {
+    std::os::unix::fs::symlink(live.join(".s.PGSQL.5432"), linked.join(".s.PGSQL.5432")).unwrap();
+    let listeners = [&live, &private, &open].map(|directory| {
         let listener = UnixListener::bind(directory.join(".s.PGSQL.5432")).unwrap();
         listener.set_nonblocking(true).unwrap();
         listener
@@ -110,11 +121,165 @@ fn a_probe_run_directly_never_contacts_another_database() {
         probe(&live, None),
         probe(&private, Some("PGHOSTADDR")),
         probe(&private, Some("PGOPTIONS")),
+        probe(&linked, None),
+        probe(&open, None),
     ];
     let contacted = listeners.map(|listener| listener.accept().is_ok());
-    for directory in [live, private] {
+    for directory in [live, private, linked, open] {
         std::fs::remove_dir_all(directory).unwrap();
     }
-    assert_eq!(refused, [Some(2); 3]);
-    assert_eq!(contacted, [false, false]);
+    assert_eq!(refused, [Some(2); 5]);
+    assert_eq!(contacted, [false; 3]);
+}
+
+fn succeeds(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{command:?}: {output:?}");
+}
+
+#[test]
+fn expectations_are_refused_when_the_release_rules_are_broken() {
+    let directory = scratch("rules");
+    // Only found, never run: the notes are refused before a cluster is needed.
+    helpers(&directory);
+    std::fs::remove_file(directory.join("git")).unwrap();
+    let repo = directory.join("repo");
+    let migrations = repo.join("crates/demo/migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    let git = |arguments: &[&str]| {
+        succeeds(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@baskrel.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(arguments),
+        );
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(repo.join("Cargo.toml"), "version = \"0.1.0\"\n").unwrap();
+    for sql in ["SELECT 1;", "SELECT 2;"] {
+        std::fs::write(migrations.join("0001_a.sql"), sql).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "--quiet", "-m", "test: step"]);
+    }
+    let expected = directory.join("expected.json");
+    std::fs::write(&expected, "{}").unwrap();
+    let output = check_store(
+        &directory,
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "--expected",
+            expected.to_str().unwrap(),
+            "HEAD~1",
+            "HEAD",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("already shared"), "{stderr}");
+    assert!(stderr.contains("break the release rules"), "{stderr}");
+}
+
+/// A real server which looks right from outside but holds someone's things.
+#[test]
+#[ignore = "needs PostgreSQL server tools; run through scripts/check-postgres.sh"]
+fn a_probe_writes_only_to_a_cluster_holding_nothing_but_its_own() {
+    let cluster = PathBuf::from(format!("/tmp/baskrel-check.real{}", std::process::id()));
+    std::fs::create_dir(&cluster).unwrap();
+    std::fs::set_permissions(&cluster, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = cluster.join("data");
+    succeeds(
+        Command::new("initdb")
+            .args([
+                "-U",
+                "postgres",
+                "--no-locale",
+                "-E",
+                "UTF8",
+                "--auth=trust",
+                "-D",
+            ])
+            .arg(&data),
+    );
+    let control = |arguments: &[&str]| {
+        let mut command = Command::new("pg_ctl");
+        command.arg("-D").arg(&data).arg("-w").args(arguments);
+        // The server keeps these open, so they must not be pipes to this test.
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        command.status().unwrap().success()
+    };
+    let options = format!("-k {} -h '' -p 5432", cluster.display());
+    let log = cluster.join("server.log");
+    assert!(control(&[
+        "-l",
+        log.to_str().unwrap(),
+        "-o",
+        &options,
+        "start"
+    ]));
+    let sql = |database: &str, statement: &str| {
+        succeeds(
+            Command::new("psql")
+                .args([
+                    "-X",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-U",
+                    "postgres",
+                    "-p",
+                    "5432",
+                ])
+                .arg("-h")
+                .arg(&cluster)
+                .args(["-d", database, "-c", statement]),
+        );
+    };
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/counter-shop.json");
+    let probe = |mode: &str, database: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_baskrel-store-probe"))
+            .env_clear()
+            .args([mode.as_ref(), cluster.as_os_str(), database.as_ref()])
+            .arg(&case)
+            .output()
+            .unwrap();
+        output.status.code()
+    };
+    let mut results = Vec::new();
+    for (make, undo) in [
+        ("CREATE DATABASE theirs", "DROP DATABASE theirs"),
+        ("CREATE ROLE theirs", "DROP ROLE theirs"),
+        ("CREATE TABLE theirs(id int)", "DROP TABLE theirs"),
+    ] {
+        sql("postgres", make);
+        results.push(probe("init", "upgrade"));
+        sql("postgres", undo);
+    }
+    // An existing database which `init` did not create.
+    sql("postgres", "CREATE DATABASE upgrade");
+    results.push(probe("seed", "upgrade"));
+    results.push(probe("read", "upgrade"));
+    sql("postgres", "DROP DATABASE upgrade");
+    results.push(probe("init", "upgrade"));
+    sql("upgrade", "CREATE TABLE theirs(id int)");
+    results.push(probe("seed", "upgrade"));
+    sql("upgrade", "DROP TABLE theirs");
+    results.push(probe("seed", "upgrade"));
+    results.push(probe("read", "upgrade"));
+    let stopped = control(&["-m", "fast", "stop"]);
+    std::fs::remove_dir_all(&cluster).unwrap();
+    assert!(stopped);
+    let (refused, ran) = (Some(2), Some(0));
+    assert_eq!(
+        results,
+        [
+            refused, refused, refused, refused, refused, ran, refused, ran, ran
+        ]
+    );
 }

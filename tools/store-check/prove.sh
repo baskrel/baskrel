@@ -157,5 +157,5 @@ sed 's/"area": "reports"/"area": "stock"/' "$scratch/expected.json" >"$scratch/w
 run 2 --expected "$scratch/wrong-area.json" "$old" HEAD
 write_note candidate
 run 2 --expected "$scratch/expected.json" "$old" HEAD
-grep 'status must be' "$scratch/stderr"
+grep 'candidate note' "$scratch/stderr"
 echo "All defects were caught."

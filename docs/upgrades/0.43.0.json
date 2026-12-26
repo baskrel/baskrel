@@ -19,5 +19,5 @@
   "config": "None for stores. The root manifest gains one workspace member for the tool, and the lockfile records it. No Core crate gains a dependency.",
   "migrations": [],
   "rollback": {"safe_after_migration": true, "limits": "Nothing to migrate. Remove the tool to revert."},
-  "actions": ["No action is required to keep running. Run the check before a later upgrade if you want to compare revisions."]
+  "actions": ["No action is required to keep running. Run the check before a later upgrade if you want to compare revisions. It needs PostgreSQL 15+ server tools, and Python 3.9+ to accept reviewed changes."]
 }
