@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "version": "0.43.0",
+  "from": "0.43.0",
+  "status": "unreleased",
+  "summary": "Adds a store check, a development tool that compares two Core revisions before an upgrade. No crate under crates/ changed.",
+  "api": {
+    "added": ["scripts/check-store.sh, with the unpublished baskrel-store-check tool in tools/store-check"],
+    "changed": [],
+    "removed": []
+  },
+  "behavior": {
+    "prices": {"changed": false, "review": "No crate source changed."},
+    "tax": {"changed": false, "review": "No crate source changed."},
+    "stock": {"changed": false, "review": "No crate source changed."},
+    "orders": {"changed": false, "review": "No crate source changed."},
+    "reports": {"changed": false, "review": "No crate source changed."}
+  },
+  "config": "None for stores. The root manifest gains one workspace member for the tool, and the lockfile records it. No Core crate gains a dependency.",
+  "migrations": [],
+  "rollback": {"safe_after_migration": true, "limits": "Nothing to migrate. Remove the tool to revert."},
+  "actions": ["No action is required to keep running. Run the check before a later upgrade if you want to compare revisions. It needs PostgreSQL 15+ server tools, and Python 3.9+ to accept reviewed changes."]
+}

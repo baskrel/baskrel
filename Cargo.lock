@@ -544,6 +544,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-store-check"
+version = "0.0.0"
+dependencies = [
+ "baskrel-cart",
+ "baskrel-inventory",
+ "baskrel-inventory-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
+ "baskrel-postgres",
+ "baskrel-pricing",
+ "baskrel-reports",
+ "baskrel-shipping",
+ "baskrel-tax",
+ "baskrel-values",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-tax"
 version = "0.43.0"
 dependencies = [

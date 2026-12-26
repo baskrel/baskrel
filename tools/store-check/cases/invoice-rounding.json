@@ -1,0 +1,9 @@
+{
+  "name": "invoice-rounding",
+  "round_at_subtotal": true,
+  "products": [
+    {"id": 1, "on_hand": 9, "tax_ppm": [50000, 99750], "prices": [{"min": 1, "price": 2999}]},
+    {"id": 2, "on_hand": 9, "tax_ppm": [50000, 99750], "prices": [{"min": 1, "price": 117}]}
+  ],
+  "orders": [{"id": 1, "lines": [[1, 1], [2, 3]], "finish": "sold"}]
+}
