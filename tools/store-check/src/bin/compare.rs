@@ -1,6 +1,6 @@
 //! Used by scripts/check-store.sh. JSON report on stdout, plain words on stderr.
 //! Exit 0 when nothing unexpected changed, 1 when something did, 2 otherwise.
-use baskrel_store_check::{Expected, Observations, Versions, compare};
+use baskrel_store_check::{Expected, Observations, Versions, compare, read_note};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, process::ExitCode};
 
@@ -36,14 +36,8 @@ fn run(args: &BTreeMap<String, String>) -> Result<(Value, Vec<String>), String> 
     let expected = match args.get("expected") {
         Some(path) => {
             let expected: Expected = read(path)?;
-            let note = Path::new(&expected.note);
-            if !note
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err("the note must be a path inside the new revision".into());
-            }
-            let note: Value = read(Path::new(arg("new-tree")?).join(note))?;
+            let tree = Path::new(arg("new-tree")?);
+            let note = read_note(tree, &expected.note, versions.new)?;
             Some((expected, note))
         }
         None => None,

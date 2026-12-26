@@ -3,6 +3,8 @@
 # committed to a throwaway clone of CANDIDATE and compared with OLD.
 # Usage: tools/store-check/prove.sh OLD_REVISION CANDIDATE_REVISION
 set -euo pipefail
+# GIT_DIR and friends would aim the commits below at another repository.
+while read -r name; do unset "$name"; done < <(compgen -e GIT_)
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 old=${1:?OLD_REVISION} candidate=${2:?CANDIDATE_REVISION}
 old=$(git -C "$root" rev-parse --verify "$old^{commit}")
@@ -68,7 +70,9 @@ PY
 }
 
 git -C "$clone" checkout --quiet "$candidate"
-run 0 "$old" "$candidate"
+# Hostile settings must not reach the check. check-store.sh drops them.
+PGHOSTADDR=203.0.113.1 PGOPTIONS='-c nonsense=1' DATABASE_URL=postgres://nowhere \
+    run 0 "$old" "$candidate"
 grep -q added-by-store "$scratch/stderr" && { echo "FAILED: unexpected difference" >&2; exit 1; }
 echo "control: the unchanged candidate passes"
 
@@ -95,23 +99,63 @@ run 1 "$old" HEAD
 differs new-data/counter-shop/sales
 grep -q '/stock: old' "$scratch/stderr" && { echo "FAILED: stock itself should not differ" >&2; exit 1; }
 
+echo "replayed capture takes stock again, without saying so"
+mutate replay-effect crates/baskrel-inventory-postgres/src/lib.rs \
+    '        set_state(tx, key, next.state).await?;
+    }
+    Ok(next.state)' \
+    '        set_state(tx, key, next.state).await?;
+    }
+    if claim.lease.state == State::Captured && next.state == State::Captured {
+        sqlx::query("UPDATE baskrel_inventory.balances b SET on_hand=b.on_hand-1000 FROM baskrel_inventory.claim_lines l WHERE l.request_key=$1 AND b.location_id=l.location_id AND b.variant_id=l.variant_id")
+            .bind(key).execute(&mut **tx).await?;
+    }
+    Ok(next.state)'
+run 1 "$old" HEAD
+differs existing-data/replayed/counter-shop/product/2/stock
+grep -q 'existing-data/counter-shop/product/2/stock: old' "$scratch/stderr" &&
+    { echo "FAILED: stock should only differ after the replay" >&2; exit 1; }
+
 echo "a reviewed change passes only with its exact values and upgrade note"
 mutate reviewed crates/baskrel-tax/src/lib.rs \
     'let threshold = SCALE / 2 + i128::from(self.mode == Mode::Inclusive);' 'let threshold = SCALE;'
-mkdir -p "$clone/docs/upgrades"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$clone/Cargo.toml")
 from=$(git -C "$clone" show "$old:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p')
-printf '{"from":"%s","version":"%s","behavior":{"tax":{"changed":true}}}\n' "$from" "$version" \
-    >"$clone/docs/upgrades/$version.json"
-commit note
+note=docs/upgrades/$version.json
+write_note() { # status
+    mkdir -p "$clone/docs/upgrades"
+    python3 -I - "$clone/$note" "$from" "$version" "$1" <<'PY'
+import json, sys
+path, source, version, status = sys.argv[1:]
+areas = ("prices", "tax", "stock", "orders", "reports")
+json.dump({"schema": 1, "version": version, "from": source, "status": status,
+           "summary": "Proof only: tax truncates.",
+           "api": {"added": [], "changed": [], "removed": []},
+           "behavior": {a: {"changed": a in ("tax", "orders", "reports"), "review": "Proof."} for a in areas},
+           "config": "None.", "migrations": [],
+           "rollback": {"safe_after_migration": False, "limits": "Restore a backup."},
+           "actions": ["Do not ship this."]}, open(path, "w"))
+PY
+    commit "note $1"
+}
+write_note unreleased
 run 1 "$old" HEAD
-python3 -I - "$scratch/report.json" "docs/upgrades/$version.json" >"$scratch/expected.json" <<'PY'
+python3 -I - "$scratch/report.json" "$note" >"$scratch/expected.json" <<'PY'
 import json, sys
 report = json.load(open(sys.argv[1]))
-changes = [{"observation": d["observation"], "area": "tax", "old": d["old"], "new": d["new"]}
+def area(key):
+    if key.endswith("/sales"):
+        return "reports"
+    return "tax" if key.endswith(("/quote", "/stored")) else "orders"
+changes = [{"observation": d["observation"], "area": area(d["observation"]), "old": d["old"], "new": d["new"]}
            for d in report["differences"]]
 print(json.dumps({"schema": 1, "note": sys.argv[2], "changes": changes}))
 PY
 run 0 --expected "$scratch/expected.json" "$old" HEAD
-tail -n 4 "$scratch/stderr" | grep Compared
+grep Compared "$scratch/stderr"
+sed 's/"area": "reports"/"area": "stock"/' "$scratch/expected.json" >"$scratch/wrong-area.json"
+run 2 --expected "$scratch/wrong-area.json" "$old" HEAD
+write_note candidate
+run 2 --expected "$scratch/expected.json" "$old" HEAD
+grep 'status must be' "$scratch/stderr"
 echo "All defects were caught."

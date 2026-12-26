@@ -28,7 +28,10 @@ A comparison also reports `schema: 1`, `compared` and `old` and `new`, each with
 ## What it observes
 
 - `new-data/…`: each revision runs every case on an empty database. Quoted prices with quantity tiers, spend discount, shipping and tax; order acceptance and its replay; reservations, overselling, cancellation and their replays; stock corrections; units and money sold. A corrected count is not a sale.
-- `existing-data/…`: the old revision fills a database, including a table of its own with a foreign key to Core's orders. The new revision migrates it in place, reads it and replays the orders.
+- `existing-data/…`: the old revision fills a database, including a table of its own with a foreign key to Core's orders. The new revision migrates it in place, reads it and sends every accept, reservation, capture and cancellation again.
+- `…/replayed/…`: stored orders, stock and sales observed again after those replays, so a duplicated effect shows even when the replay claims success.
+
+A correction is replayed only where `correct` recorded the first one.
 
 Revisions without `correct` have their balance edited directly, as a store had to. Later revisions call `correct`, and only the resulting counts and sales are compared.
 
@@ -50,12 +53,26 @@ Copy the `old` and `new` values from the report into a file of your own:
 }
 ```
 
-`note` is an upgrade note inside `NEW_REVISION`. Its `from` and `version` must be the two compared versions and `behavior.<area>.changed` must be true. The flag alone excuses nothing: each entry matches one observation with exactly those values. An entry that no longer happens also fails.
+`note` must be `docs/upgrades/<new version>.json` inside `NEW_REVISION`: a regular file, not a link, complete in the [Decision 012](https://github.com/baskrel/baskrel/pull/1) format and not a `candidate`. Its `from` and `version` must be the two compared versions, so a change skipping several releases cannot be accepted in one run.
+
+The area must suit the observation and be marked `changed` in the note:
+
+| Observation ending | Areas |
+| --- | --- |
+| `quote` | `prices`, `tax` |
+| `stored` | `prices`, `tax`, `stock`, `orders` |
+| `accept`, `accept_replay`, `replay`, `copies`, `store-table/…` | `orders` |
+| `reserve…`, `product/…` | `stock` |
+| `finish…` | `stock`, `orders` |
+| `sales` | `reports` |
+
+The flag alone excuses nothing: each entry matches one observation with exactly those values. An entry that no longer happens also fails.
 
 ## Trust and limits
 
 - **This is not a sandbox.** It compiles and runs both revisions, including their build scripts, as you. Compare only revisions you trust. Your Cargo configuration in `HOME` applies, and Cargo may download locked dependencies.
-- It starts from a nearly empty environment, so database URLs and `PG*` settings never reach it. The database is a new cluster on a private Unix socket with TCP off, which the probe verifies before writing. Both are removed on exit.
+- The script always clears its environment except `PATH`, `HOME` and the Cargo and rustup locations. PostgreSQL and the probes get an empty home. The database is a new cluster on a private Unix socket with TCP off, and no libpq client is used.
+- A probe run by hand refuses `PG*` variables and any socket outside `/tmp/baskrel-check.*`, and verifies the cluster before writing. This guards against mistakes, not against someone who builds a look-alike.
 - A pass covers only the cases and observations above. It does not cover payments, refunds, returns, invoices, receipts, access control, your own code or your real data and reports. Rehearse on a copy of your database too.
 - Corrections before and after `correct` exists are different code, so its history rows and replay receipts are not compared.
 - One probe must build against both revisions. A breaking change to an interface it uses stops the check with exit `2`.
@@ -69,4 +86,4 @@ cargo test --locked -p baskrel-store-check
 tools/store-check/prove.sh OLD_REVISION CANDIDATE_REVISION
 ```
 
-The second command commits wrong tax rounding, tax charged before the discount and a correction recorded as a sale to a throwaway clone, and requires the check to catch each. It builds every variant, so it takes several minutes and CI does not run it.
+The second command commits wrong tax rounding, tax charged before the discount, a correction recorded as a sale and a capture replay that takes stock twice to a throwaway clone, and requires the check to catch each. It builds every variant, so it takes several minutes and CI does not run it.

@@ -5,23 +5,24 @@ set -euo pipefail
 
 usage="usage: scripts/check-store.sh [--repo DIR] [--cases DIR]... [--expected FILE] OLD_REVISION NEW_REVISION"
 
-# Start over with nothing from the caller's environment, so that no database
-# URL, PG* setting or build override reaches this script or its subprocesses.
-if [[ ${1:-} != --clean-env ]]; then
-    exec /usr/bin/env -i PATH="$PATH" HOME="$HOME" LC_ALL=C \
-        TMPDIR=/tmp RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}" \
-        ${CARGO_HOME:+CARGO_HOME="$CARGO_HOME"} \
-        ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} \
-        "$BASH" "${BASH_SOURCE[0]}" --clean-env "$@"
-fi
-shift
+# Before anything else, drop the caller's environment, so that no database URL,
+# PG* setting, Git redirection or build override reaches a subprocess. This is
+# unconditional: no argument or variable skips it.
+while read -r _ _ name; do unset -f "$name"; done < <(declare -F)
+while read -r name; do
+    case $name in
+        PATH | HOME | CARGO_HOME | RUSTUP_HOME | RUSTUP_TOOLCHAIN) ;;
+        *) unset "$name" 2>/dev/null || true ;;
+    esac
+done < <(compgen -e)
+export LC_ALL=C TMPDIR=/tmp RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 cluster="" work="" reported=""
 cleanup() {
     status=$?
     if [[ -n $cluster && -f $cluster/data/postmaster.pid ]]; then
-        pg_ctl -D "$cluster/data" -m fast -w stop >&2 || echo "Stop PostgreSQL in $cluster by hand." >&2
+        isolated pg_ctl -D "$cluster/data" -m fast -w stop >&2 || echo "Stop PostgreSQL in $cluster by hand." >&2
     fi
     [[ -z $cluster ]] || rm -rf -- "$cluster"
     [[ -z $work ]] || rm -rf -- "$work"
@@ -31,6 +32,11 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+# PostgreSQL and the probes get an empty environment and an empty home, without
+# password, service or startup files.
+isolated() {
+    /usr/bin/env -i PATH="$PATH" HOME="$cluster" LC_ALL=C "$@"
+}
 fail() {
     echo "Could not check: $*" >&2
     exit 2
@@ -89,6 +95,9 @@ for side in 0 1; do
     tree=$work/$side
     mkdir -p "$tree/probe/store-check"
     git -C "$repo" archive "$sha" Cargo.toml Cargo.lock crates docs | tar -x -C "$tree"
+    # Archives carry the commit time, which Cargo could take for an older, cached
+    # build. Make it rebuild the path crates; dependencies stay cached.
+    find "$tree" -type f -exec touch {} +
     version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$tree/Cargo.toml")
     [[ -n $version ]] || fail "no workspace version in $sha"
     # The same store code, from this checkout, inside each revision's tree.
@@ -112,14 +121,14 @@ cargo build --quiet --locked --manifest-path "$root/Cargo.toml" \
 
 # Private socket and fresh data directory. Never connect to an existing server.
 cluster=$(mktemp -d /tmp/baskrel-check.XXXXXXXX)
-initdb -D "$cluster/data" -U postgres --no-locale -E UTF8 --auth-local=trust --auth-host=reject >/dev/null
-pg_ctl -D "$cluster/data" -l "$cluster/server.log" -o "-k $cluster -h '' -p 5432" -w start >&2
+isolated initdb -D "$cluster/data" -U postgres --no-locale -E UTF8 --auth-local=trust --auth-host=reject >/dev/null
+isolated pg_ctl -D "$cluster/data" -l "$cluster/server.log" -o "-k $cluster -h '' -p 5432" -w start >&2
 for database in upgrade fresh; do
-    createdb -h "$cluster" -p 5432 -U postgres "$database"
+    isolated "${probes[0]}" init "$cluster" "$database" >/dev/null || fail "cannot create $database"
 done
 
 probe() { # side mode database output
-    "${probes[$1]}" "$2" "$cluster" "$3" "${case_files[@]}" >"$work/$4.json" ||
+    isolated "${probes[$1]}" "$2" "$cluster" "$3" "${case_files[@]}" >"$work/$4.json" ||
         fail "the probe for ${versions[$1]} failed ($2 on $3)"
 }
 probe 0 seed upgrade old-new
