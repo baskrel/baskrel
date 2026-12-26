@@ -33,7 +33,9 @@ mkdir "$scratch/cases"
 cat >"$scratch/cases/store.json" <<'JSON'
 {"name": "added-by-store",
  "products": [{"id": 1, "on_hand": 3, "tax_ppm": [130000], "prices": [{"min": 1, "price": 1999}]}],
- "orders": [{"id": 1, "lines": [[1, 1]], "finish": "sold"}]}
+ "orders": [{"id": 1, "lines": [[1, 1]], "finish": "sold"}],
+ "corrections": [{"product": 1, "on_hand": 7, "reason": "shelf"},
+                 {"product": 1, "on_hand": 6, "reason": "shelf"}]}
 JSON
 
 run() { # expected-exit, then check arguments
@@ -148,6 +150,27 @@ effects = [e["observation"] for e in report["replay_effects"]]
 sys.exit("new-data/replayed/counter-shop/product/2/stock" not in effects)
 PY
 grep -m1 'new-data/replayed/counter-shop/product/2/stock: sending' "$scratch/stderr" | cut -c1-200
+
+echo "correction retries set old counts again, ending where they began"
+mutate correction-retry crates/baskrel-inventory-postgres/src/counts.rs \
+    '    Ok(Receipt {
+        value: after - count.expected_on_hand,' \
+    '    if replayed {
+        set_stock(tx, count.on_hand).await?;
+    }
+    Ok(Receipt {
+        value: after - count.expected_on_hand,'
+run 1 HEAD HEAD
+python3 -I - "$scratch/report.json" <<'PY' || { cat "$scratch/stderr" >&2; echo "FAILED: a restored retry effect passed" >&2; exit 1; }
+import json, sys
+report = json.load(open(sys.argv[1]))
+effects = {e["observation"] for e in report["replay_effects"]}
+shop = "new-data/replayed/added-by-store/"
+caught = {shop + f"product/1/correction_{n}_again_state" for n in (1, 2)}
+# The final stock is right, so only the comparison around each retry can object.
+sys.exit(not caught <= effects or shop + "product/1/stock" in effects)
+PY
+grep -m1 'correction_1_again_state: sending' "$scratch/stderr" | cut -c1-200
 
 echo "a reviewed change passes only with its exact values and upgrade note"
 mutate reviewed crates/baskrel-tax/src/lib.rs \

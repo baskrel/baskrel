@@ -31,6 +31,8 @@ A comparison also reports `schema: 1`, `compared` and `old` and `new`, each with
 - `existing-data/…`: the old revision fills a database, including a table of its own with a foreign key to Core's orders. The new revision restores a dump of it, migrates that copy, reads it and sends every accept, reservation, capture and cancellation again.
 - `…/replayed/…`: stored orders, reservations, stock and sales observed again after those replays, so a duplicated effect shows even when the replay claims success. Every case is observed, then every case is replayed, then every case is observed again, so a replay that reaches into another case shows too. In `NEW_REVISION` the two observations must be equal. A change there fails even if both revisions share it, and cannot be expected.
 
+What Core stores, for every case, is also compared just before and after each retry, immediate or later. A change fails even if a later retry puts it back. It is reported under `…/replayed/…_state` with the changed tables and cannot be expected.
+
 A replay also retries a refused command. If your case has an order refused for lack of stock that a later correction would allow, the retry succeeds and the check fails. Give the case enough stock or remove the correction.
 
 A correction is replayed only where `correct` recorded the first one.
@@ -92,4 +94,4 @@ scripts/check-postgres.sh -p baskrel-store-check
 tools/store-check/prove.sh OLD_REVISION CANDIDATE_REVISION
 ```
 
-The second command commits wrong tax rounding, tax charged before the discount, a correction recorded as a sale and a capture replay that takes stock twice to a throwaway clone, and requires the check to catch each. It builds every variant, so it takes several minutes and CI does not run it.
+The third command commits wrong tax rounding, tax charged before the discount, a correction recorded as a sale, a capture replay that takes stock twice and a correction retry that sets an old count again to a throwaway clone, and requires the check to catch each. `OLD_REVISION` must be an ancestor of `CANDIDATE_REVISION`, which must be correction-capable: it has `correct` and the `0005_counts.sql` migration, which some of these defects edit. It builds every variant, so it takes several minutes and CI does not run it.
