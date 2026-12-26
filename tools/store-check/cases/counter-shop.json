@@ -1,0 +1,26 @@
+{
+  "name": "counter-shop",
+  "discount_tiers": [[0, 0], [5000, 1000], [20000, 1500]],
+  "shipping": {"fee": 450, "free_from": 10000, "tax_ppm": [50000]},
+  "products": [
+    {
+      "id": 1,
+      "on_hand": 40,
+      "tax_ppm": [50000, 99750],
+      "prices": [
+        {"min": 1, "max": 4, "price": 900},
+        {"min": 5, "max": 9, "price": 800},
+        {"min": 10, "price": 750}
+      ]
+    },
+    {"id": 2, "on_hand": 20, "tax_ppm": [50000], "prices": [{"min": 1, "price": 1173}]},
+    {"id": 3, "on_hand": 8, "prices": [{"min": 1, "price": 399}]}
+  ],
+  "orders": [
+    {"id": 1, "lines": [[1, 5], [2, 1]], "finish": "sold"},
+    {"id": 2, "lines": [[1, 2]], "finish": "cancelled"},
+    {"id": 3, "lines": [[1, 10], [2, 3], [3, 1]], "finish": "sold"},
+    {"id": 4, "lines": [[2, 2]], "finish": "held"}
+  ],
+  "corrections": [{"product": 1, "on_hand": 22, "reason": "shelf count"}]
+}

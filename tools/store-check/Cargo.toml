@@ -1,0 +1,33 @@
+# Built twice by scripts/check-store.sh, once inside each compared revision, so
+# it names every dependency itself instead of inheriting from the workspace.
+[package]
+name = "baskrel-store-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+baskrel-cart = { path = "../../crates/baskrel-cart" }
+baskrel-inventory = { path = "../../crates/baskrel-inventory" }
+baskrel-inventory-postgres = { path = "../../crates/baskrel-inventory-postgres" }
+baskrel-orders = { path = "../../crates/baskrel-orders" }
+baskrel-orders-postgres = { path = "../../crates/baskrel-orders-postgres", features = ["inventory"] }
+baskrel-postgres = { path = "../../crates/baskrel-postgres" }
+baskrel-pricing = { path = "../../crates/baskrel-pricing" }
+baskrel-reports = { path = "../../crates/baskrel-reports" }
+baskrel-shipping = { path = "../../crates/baskrel-shipping" }
+baskrel-tax = { path = "../../crates/baskrel-tax" }
+baskrel-values = { path = "../../crates/baskrel-values" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "macros"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[[bin]]
+name = "baskrel-store-compare"
+path = "src/bin/compare.rs"
+
+[[bin]]
+name = "baskrel-store-probe"
+path = "src/bin/probe.rs"

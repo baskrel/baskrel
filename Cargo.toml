@@ -26,6 +26,7 @@ members = [
     "crates/baskrel-order-workflow",
     "crates/baskrel-postgres",
     "crates/baskrel-*-postgres",
+    "tools/store-check",
 ]
 resolver = "3"
 
