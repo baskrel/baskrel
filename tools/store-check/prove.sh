@@ -127,6 +127,28 @@ sys.exit(not same or "new-data/replayed/counter-shop/product/2/stock" not in eff
 PY
 grep -m1 'sending the orders again' "$scratch/stderr" | cut -c1-200
 
+echo "a later shop's replay takes stock from an earlier shop"
+mutate cross-shop crates/baskrel-inventory-postgres/src/lib.rs \
+    '        set_state(tx, key, next.state).await?;
+    }
+    Ok(next.state)' \
+    '        set_state(tx, key, next.state).await?;
+    }
+    if claim.lease.state == State::Captured && next.state == State::Captured {
+        sqlx::query("UPDATE baskrel_inventory.balances SET on_hand=on_hand-1000 WHERE on_hand>=1000 AND location_id<(SELECT min(location_id) FROM baskrel_inventory.claim_lines WHERE request_key=$1)")
+            .bind(key).execute(&mut **tx).await?;
+    }
+    Ok(next.state)'
+# Nothing comes before the first shop, so only a later one can change it.
+run 1 HEAD HEAD
+python3 -I - "$scratch/report.json" <<'PY' || { cat "$scratch/stderr" >&2; echo "FAILED: a cross-shop replay effect passed" >&2; exit 1; }
+import json, sys
+report = json.load(open(sys.argv[1]))
+effects = [e["observation"] for e in report["replay_effects"]]
+sys.exit("new-data/replayed/counter-shop/product/2/stock" not in effects)
+PY
+grep -m1 'new-data/replayed/counter-shop/product/2/stock: sending' "$scratch/stderr" | cut -c1-200
+
 echo "a reviewed change passes only with its exact values and upgrade note"
 mutate reviewed crates/baskrel-tax/src/lib.rs \
     'let threshold = SCALE / 2 + i128::from(self.mode == Mode::Inclusive);' 'let threshold = SCALE;'

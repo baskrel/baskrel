@@ -7,6 +7,20 @@ use std::path::Path;
 
 pub type Observations = Map<String, Value>;
 
+/// Add one observation. A second one under the same name would hide the first,
+/// so it stops the run instead.
+pub fn record(seen: &mut Observations, key: String, value: Value) -> Result<(), String> {
+    match seen.entry(key) {
+        serde_json::map::Entry::Vacant(entry) => {
+            entry.insert(value);
+            Ok(())
+        }
+        serde_json::map::Entry::Occupied(entry) => {
+            Err(format!("observation {} recorded twice", entry.key()))
+        }
+    }
+}
+
 /// A store's reviewed differences, tied to the upgrade note that explains them.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,8 +63,8 @@ fn areas(observation: &str) -> &'static [&'static str] {
             "quote" => &["prices", "tax"],
             "stored" => &["prices", "tax", "stock", "orders"],
             "accept" | "accept_replay" | "replay" | "copies" => &["orders"],
-            "reserve" | "reserve_replay" => &["stock"],
-            "finish" | "finish_replay" => &["stock", "orders"],
+            "reserve" | "reserve_replay" | "reserve_again" => &["stock"],
+            "finish" | "finish_replay" | "finish_again" => &["stock", "orders"],
             _ => &[],
         },
         _ => &[],
@@ -440,6 +454,15 @@ mod tests {
             json!(["new-data/shop/order/1/quote"])
         );
         assert_eq!(words.len(), 1);
+    }
+
+    #[test]
+    fn a_second_observation_under_one_name_is_refused_not_overwritten() {
+        let mut seen = Observations::new();
+        record(&mut seen, "a".into(), json!(1)).unwrap();
+        let refused = record(&mut seen, "a".into(), json!(2)).unwrap_err();
+        assert_eq!(refused, "observation a recorded twice");
+        assert_eq!(seen["a"], 1);
     }
 
     #[test]

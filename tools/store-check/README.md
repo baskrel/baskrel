@@ -29,7 +29,7 @@ A comparison also reports `schema: 1`, `compared` and `old` and `new`, each with
 
 - `new-data/…`: each revision runs every case on an empty database. Quoted prices with quantity tiers, spend discount, shipping and tax; order acceptance and its replay; reservations, overselling, cancellation and their replays; stock corrections; units and money sold. A corrected count is not a sale.
 - `existing-data/…`: the old revision fills a database, including a table of its own with a foreign key to Core's orders. The new revision restores a dump of it, migrates that copy, reads it and sends every accept, reservation, capture and cancellation again.
-- `…/replayed/…`: stored orders, reservations, stock and sales observed again after those replays, so a duplicated effect shows even when the replay claims success. In `NEW_REVISION` they must equal the observations from before the replays. A change there fails even if both revisions share it, and cannot be expected.
+- `…/replayed/…`: stored orders, reservations, stock and sales observed again after those replays, so a duplicated effect shows even when the replay claims success. Every case is observed, then every case is replayed, then every case is observed again, so a replay that reaches into another case shows too. In `NEW_REVISION` the two observations must be equal. A change there fails even if both revisions share it, and cannot be expected.
 
 A replay also retries a refused command. If your case has an order refused for lack of stock that a later correction would allow, the retry succeeds and the check fails. Give the case enough stock or remove the correction.
 

@@ -15,6 +15,7 @@ use baskrel_orders_postgres::{Command, Currency, accept, cancel, load};
 use baskrel_postgres::transaction;
 use baskrel_pricing::{QuantitySchedule, QuantityTier, SellingUnit, Tier};
 use baskrel_reports::{Cell, Column, Definition, Fact, Kind as ColumnKind, Schema};
+use baskrel_store_check::record;
 use baskrel_tax::{Rate, RoundAt, Treatment};
 use baskrel_values::{Money, Quantity, Rounding};
 use serde::Deserialize;
@@ -309,6 +310,11 @@ impl Shop<'_> {
         format!("{}-order-{}", self.case.name, purchase.id)
     }
 
+    #[cfg(baskrel_counts)]
+    fn count(&self, number: u32, count: &Count) -> String {
+        format!("{}-count-{}-{number}", self.case.name, count.product)
+    }
+
     fn key(&self, product: i64) -> Key {
         Key {
             location: self.location,
@@ -392,22 +398,26 @@ async fn run_case(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Ou
         let order = match order(shop.case, purchase) {
             Ok(order) => order,
             Err(error) => {
-                seen.insert(format!("{prefix}/quote"), json!({"refused": error}));
+                record(seen, format!("{prefix}/quote"), json!({"refused": error}))?;
                 continue;
             }
         };
-        seen.insert(format!("{prefix}/quote"), shown(order.original()));
+        record(seen, format!("{prefix}/quote"), shown(order.original()))?;
         for suffix in ["", "_replay"] {
             for (what, value) in submit(db, shop, purchase, &order).await {
-                seen.insert(format!("{prefix}/{what}{suffix}"), value);
+                record(seen, format!("{prefix}/{what}{suffix}"), value)?;
             }
         }
     }
-    for count in &shop.case.corrections {
-        let key = shop.key(count.product);
-        for attempt in ["correction", "correction_replay"] {
-            let value = correct(db, shop, count).await;
-            seen.insert(format!("{name}/product/{}/{attempt}", key.variant), value);
+    // Numbered, since a case may count one product more than once.
+    for (number, count) in (1..).zip(&shop.case.corrections) {
+        for suffix in ["", "_replay"] {
+            let value = correct(db, shop, number, count).await;
+            let key = format!(
+                "{name}/product/{}/correction_{number}{suffix}",
+                count.product
+            );
+            record(seen, key, value)?;
         }
     }
     Ok(())
@@ -426,12 +436,14 @@ async fn on_hand(db: &mut PgConnection, key: Key) -> Outcome<i64> {
 
 /// Core's correction where it exists. Before that a store edited the balance.
 /// The observation is the count afterwards, which both must agree on.
-async fn correct(db: &mut PgConnection, shop: &Shop<'_>, count: &Count) -> Value {
+async fn correct(db: &mut PgConnection, shop: &Shop<'_>, number: u32, count: &Count) -> Value {
     let key = shop.key(count.product);
     let target = units(count.on_hand);
+    #[cfg(not(baskrel_counts))]
+    let _ = number;
     #[cfg(baskrel_counts)]
     let result: Outcome<()> = {
-        let request = format!("{}-count-{}", shop.case.name, count.product);
+        let request = shop.count(number, count);
         // An exact retry repeats the count the first attempt expected.
         let expected: Outcome<i64> = sqlx::query_scalar(
             "SELECT COALESCE(
@@ -516,19 +528,20 @@ async fn observe(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Out
             }
             Err(error) => json!({"refused": text(error)}),
         };
-        seen.insert(format!("{name}/order/{}/stored", purchase.id), stored);
+        record(seen, format!("{name}/order/{}/stored", purchase.id), stored)?;
     }
     let keys: Vec<_> = shop.case.products.iter().map(|p| shop.key(p.id)).collect();
     let positions = stock::availability(db, "web", &keys).await.map_err(text)?;
     for (key, position) in &positions {
-        seen.insert(
+        record(
+            seen,
             format!("{name}/product/{}/stock", key.variant),
             json!({
                 "on_hand": position.on_hand.thousandths,
                 "held": position.held.thousandths,
                 "available": position.available.thousandths,
             }),
-        );
+        )?;
     }
     // Every reservation and order of this shop, so that an extra one shows.
     let reservations: Vec<(String, String, String, i64, i64, i64)> = sqlx::query_as(
@@ -541,7 +554,7 @@ async fn observe(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Out
     .fetch_all(&mut *db)
     .await
     .map_err(text)?;
-    seen.insert(format!("{name}/reservations"), json!(reservations));
+    record(seen, format!("{name}/reservations"), json!(reservations))?;
     let order_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT order_id FROM baskrel_orders.orders
          WHERE order_id/1000000=$1 ORDER BY order_id",
@@ -550,7 +563,7 @@ async fn observe(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Out
     .fetch_all(&mut *db)
     .await
     .map_err(text)?;
-    seen.insert(format!("{name}/order_ids"), json!(order_ids));
+    record(seen, format!("{name}/order_ids"), json!(order_ids))?;
     // A sale is a capture less restocks. A corrected count is neither.
     let rows: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT request_key,variant_id,delta FROM baskrel_inventory.stock_history
@@ -584,7 +597,8 @@ async fn observe(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Out
             cells: vec![Cell::Text(product.to_string()), Cell::Number(-delta)],
         });
     let table = schema.run(&definition, |_| true, facts).map_err(text)?;
-    seen.insert(
+    record(
+        seen,
         format!("{name}/sales"),
         json!({
             "orders": sold_orders,
@@ -592,8 +606,7 @@ async fn observe(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Out
             "units_by_product": table.rows,
             "totals": table.totals,
         }),
-    );
-    Ok(())
+    )
 }
 
 /// Send every stored command again. Nothing may be duplicated, so the caller
@@ -605,16 +618,17 @@ async fn replay(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Outc
         match order(shop.case, purchase) {
             Ok(order) => {
                 for (what, value) in submit(db, shop, purchase, &order).await {
+                    // Named apart from the immediate retries of `run_case`.
                     let what = if what == "accept" {
                         "replay".into()
                     } else {
-                        format!("{what}_replay")
+                        format!("{what}_again")
                     };
-                    seen.insert(format!("{prefix}/{what}"), value);
+                    record(seen, format!("{prefix}/{what}"), value)?;
                 }
             }
             Err(error) => {
-                seen.insert(format!("{prefix}/replay"), json!({"refused": error}));
+                record(seen, format!("{prefix}/replay"), json!({"refused": error}))?;
             }
         }
         let copies: i64 =
@@ -623,25 +637,26 @@ async fn replay(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Outc
                 .fetch_one(&mut *db)
                 .await
                 .map_err(text)?;
-        seen.insert(format!("{prefix}/copies"), json!(copies));
+        record(seen, format!("{prefix}/copies"), json!(copies))?;
     }
     // A correction can only be retried where `correct` recorded it.
     #[cfg(baskrel_counts)]
-    for count in &shop.case.corrections {
+    for (number, count) in (1..).zip(&shop.case.corrections) {
         let recorded: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM baskrel_inventory.counts
-             WHERE location_id=$1 AND variant_id=$2 AND kind='correction')",
+             WHERE location_id=$1 AND variant_id=$2 AND kind='correction' AND request_key=$3)",
         )
         .bind(shop.location)
         .bind(count.product)
+        .bind(shop.count(number, count))
         .fetch_one(&mut *db)
         .await
         .map_err(text)?;
         if recorded {
-            let value = correct(db, shop, count).await;
+            let value = correct(db, shop, number, count).await;
             if value.get("refused").is_some() {
-                let key = format!("{name}/product/{}/correction_replay", count.product);
-                seen.insert(key, value);
+                let key = format!("{name}/product/{}/correction_{number}_again", count.product);
+                record(seen, key, value)?;
             }
         }
     }
@@ -659,26 +674,49 @@ async fn oversell(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Ou
         let request = format!("{name}-too-many-{}", key.variant);
         let result = stock::reserve(&mut tx, &request, "web", i64::MAX, &[too_many]).await;
         tx.rollback().await.map_err(text)?;
-        seen.insert(
-            format!("{name}/product/{}/oversell", key.variant),
-            outcome(result),
-        );
+        let observation = format!("{name}/product/{}/oversell", key.variant);
+        record(seen, observation, outcome(result))?;
     }
     Ok(())
 }
 
-/// Observe, replay, then observe the same things again.
-async fn check(db: &mut PgConnection, shop: &Shop<'_>, seen: &mut Seen) -> Outcome<()> {
-    observe(db, shop, seen).await?;
-    replay(db, shop, seen).await?;
+/// Observe every shop, send every shop's commands again, then observe every
+/// shop again, so that a replay which reaches into another shop still shows.
+/// `after_replay` lets a test stand in for such a defect.
+async fn check(
+    db: &mut PgConnection,
+    cases: &[Case],
+    seen: &mut Seen,
+    after_replay: impl AsyncFn(&mut PgConnection, &Shop<'_>) -> Outcome<()>,
+) -> Outcome<()> {
+    let mut first = Seen::new();
+    for shop in shops(cases) {
+        observe(db, &shop, &mut first).await?;
+    }
+    for shop in shops(cases) {
+        replay(db, &shop, seen).await?;
+        after_replay(db, &shop).await?;
+    }
     let mut again = Seen::new();
-    observe(db, shop, &mut again).await?;
-    seen.extend(
-        again
-            .into_iter()
-            .map(|(key, value)| (format!("replayed/{key}"), value)),
-    );
-    oversell(db, shop, seen).await
+    for shop in shops(cases) {
+        observe(db, &shop, &mut again).await?;
+    }
+    // Something which a replay made disappear is a change too.
+    for key in first.keys() {
+        if !again.contains_key(key) {
+            record(&mut again, key.clone(), Value::Null)?;
+        }
+    }
+    record_all(seen, "", first)?;
+    record_all(seen, "replayed/", again)?;
+    for shop in shops(cases) {
+        oversell(db, &shop, seen).await?;
+    }
+    Ok(())
+}
+
+async fn nothing(_: &mut PgConnection, _: &Shop<'_>) -> Outcome<()> {
+    Ok(())
 }
 
 /// A store's own populated table, tied to Core by a foreign key.
@@ -717,10 +755,10 @@ async fn observe_store_table(db: &mut PgConnection, seen: &mut Seen) -> Outcome<
     let orphan = sqlx::query("INSERT INTO store_check.tickets VALUES (-1, 'orphan')")
         .execute(db)
         .await;
-    seen.insert("store-table/rows".into(), json!(rows));
-    seen.insert("store-table/foreign_key".into(), json!(constraint));
-    seen.insert("store-table/refuses_orphan".into(), json!(orphan.is_err()));
-    Ok(())
+    record(seen, "store-table/rows".into(), json!(rows))?;
+    record(seen, "store-table/foreign_key".into(), json!(constraint))?;
+    let refused = json!(orphan.is_err());
+    record(seen, "store-table/refuses_orphan".into(), refused)
 }
 
 /// A cluster this process made and whose server is its own child. Nothing else
@@ -880,9 +918,11 @@ fn shops(cases: &[Case]) -> impl Iterator<Item = Shop<'_>> {
         .map(|(location, case)| Shop { case, location })
 }
 
-fn under(prefix: &str, seen: Seen) -> impl Iterator<Item = (String, Value)> {
-    seen.into_iter()
-        .map(move |(key, value)| (format!("{prefix}/{key}"), value))
+fn record_all(seen: &mut Seen, prefix: &str, from: Seen) -> Outcome<()> {
+    for (key, value) in from {
+        record(seen, format!("{prefix}{key}"), value)?;
+    }
+    Ok(())
 }
 
 /// Run every case on an empty store.
@@ -891,22 +931,27 @@ async fn seed(db: &mut PgConnection, cases: &[Case]) -> Outcome<Seen> {
     let mut seen = Seen::new();
     for shop in shops(cases) {
         run_case(db, &shop, &mut seen).await?;
-        check(db, &shop, &mut seen).await?;
     }
+    check(db, cases, &mut seen, nothing).await?;
     add_store_table(db).await?;
     observe_store_table(db, &mut seen).await?;
-    Ok(under("new-data", seen).collect())
+    let mut named = Seen::new();
+    record_all(&mut named, "new-data/", seen)?;
+    Ok(named)
 }
 
 /// Migrate a populated store with this revision and observe it.
 async fn read(db: &mut PgConnection, cases: &[Case]) -> Outcome<Seen> {
     migrate(db).await?;
     let mut seen = Seen::new();
-    for shop in shops(cases) {
-        check(db, &shop, &mut seen).await?;
-    }
     observe_store_table(db, &mut seen).await?;
-    Ok(under("existing-data", seen).collect())
+    check(db, cases, &mut seen, nothing).await?;
+    let mut again = Seen::new();
+    observe_store_table(db, &mut again).await?;
+    record_all(&mut seen, "replayed/", again)?;
+    let mut named = Seen::new();
+    record_all(&mut named, "existing-data/", seen)?;
+    Ok(named)
 }
 
 fn cases(files: &[String]) -> Outcome<Vec<Case>> {
@@ -969,7 +1014,7 @@ async fn run(args: &[String]) -> Outcome<Seen> {
     let mut seen;
     if mode == "old" {
         seen = seed(&mut db, &cases).await?;
-        seen.extend(read(&mut db, &cases).await?);
+        record_all(&mut seen, "", read(&mut db, &cases).await?)?;
         let mut command = cluster.client("pg_dump");
         command.args(["-Fc", "upgrade"]).stdout(file);
         let status = command.status().map_err(|e| format!("pg_dump: {e}"))?;
@@ -985,7 +1030,7 @@ async fn run(args: &[String]) -> Outcome<Seen> {
         complete(&mut command)?;
         seen = read(&mut db, &cases).await?;
         let mut fresh = cluster.database("CREATE DATABASE fresh", "fresh").await?;
-        seen.extend(seed(&mut fresh, &cases).await?);
+        record_all(&mut seen, "", seed(&mut fresh, &cases).await?)?;
     }
     Ok(seen)
 }
@@ -999,5 +1044,85 @@ async fn main() {
             eprintln!("probe: {error}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two shops, so that the second can reach into the first. The first is
+    /// counted twice.
+    fn two_shops() -> Vec<Case> {
+        let case = |name: &str, corrections: Value| {
+            serde_json::from_value(json!({
+                "name": name,
+                "products": [{"id": 1, "on_hand": 9, "prices": [{"min": 1, "price": 100}]}],
+                "orders": [{"id": 1, "lines": [[1, 1]], "finish": "sold"}],
+                "corrections": corrections,
+            }))
+            .unwrap()
+        };
+        let count = |on_hand| json!({"product": 1, "on_hand": on_hand, "reason": "shelf"});
+        vec![
+            case("first", json!([count(7), count(6)])),
+            case("second", json!([])),
+        ]
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL server tools; run through scripts/check-postgres.sh"]
+    async fn every_attempt_is_kept_and_a_replay_reaching_another_shop_shows() {
+        let cases = two_shops();
+        let cluster = Cluster::start().await.unwrap();
+        let mut db = cluster
+            .database("CREATE DATABASE upgrade", "upgrade")
+            .await
+            .unwrap();
+        // `record` refuses a second value, so reaching the end means that no
+        // observation overwrote another.
+        let seen = seed(&mut db, &cases).await.unwrap();
+        for what in [
+            "order/1/accept",
+            "order/1/accept_replay",
+            "order/1/replay",
+            "order/1/reserve",
+            "order/1/reserve_replay",
+            "order/1/reserve_again",
+            "order/1/finish",
+            "order/1/finish_replay",
+            "order/1/finish_again",
+            "product/1/correction_1",
+            "product/1/correction_1_replay",
+            "product/1/correction_2",
+            "product/1/correction_2_replay",
+        ] {
+            let key = format!("new-data/first/{what}");
+            assert!(seen.contains_key(&key), "{key}");
+        }
+        assert_eq!(seen["new-data/first/product/1/correction_1"], 7000);
+        assert_eq!(seen["new-data/first/product/1/correction_2"], 6000);
+
+        // Replaying the second shop takes stock from the first.
+        let mut seen = Seen::new();
+        check(&mut db, &cases, &mut seen, async |db, shop| {
+            if shop.location == 2 {
+                sqlx::query(
+                    "UPDATE baskrel_inventory.balances SET on_hand=on_hand-1000
+                     WHERE location_id=1",
+                )
+                .execute(db)
+                .await
+                .map_err(text)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let on_hand = |key: &str| seen[key]["on_hand"].as_i64().unwrap();
+        assert_eq!(
+            on_hand("first/product/1/stock") - on_hand("replayed/first/product/1/stock"),
+            1000
+        );
     }
 }
