@@ -1,5 +1,8 @@
 """Exercise the release check in a disposable repository."""
+import importlib.util
+import itertools
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -326,13 +329,41 @@ class CheckRelease(unittest.TestCase):
             with self.subTest(names=names):
                 for name in names:
                     self.write(f"{directory}/{name}", "SELECT 2;")
-                self.fails("share version")
+                self.fails("needs one simple file")
                 self.git("clean", "-qfd", directory)
 
     def test_duplicates_already_shared_fail_a_docs_only_change(self):
         self.write("crates/baskrel-demo/migrations/1_again.sql", "SELECT 1;")
         self.commit()
-        self.fails("share version")
+        self.fails("needs one simple file")
+
+    def test_a_version_is_one_simple_file_or_one_up_and_down_pair(self):
+        """Every sequence of up to four types, in filename order and with mixed padding."""
+        spec = importlib.util.spec_from_file_location("check_release", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        suffixes = {"simple": ".sql", "up": ".up.sql", "down": ".down.sql"}
+        directory = self.repo / "crates/baskrel-demo/migrations"
+        for size in range(1, 5):
+            for kinds in itertools.product(suffixes, repeat=size):
+                for numbers in (("2",) * 4, ("0002", "2", "+02", "02")):
+                    names = [f"{number}_{letter}{suffixes[kind]}"
+                             for number, letter, kind in zip(numbers, "abcd", kinds)]
+                    with self.subTest(names=names):
+                        for name in names:
+                            (directory / name).write_text("SELECT 2;")
+                        if sorted(kinds) in (["simple"], ["down", "up"]):
+                            module.check_migration_files()
+                        else:
+                            with self.assertRaisesRegex(SystemExit, "version 2 needs one simple file"):
+                                module.check_migration_files()
+                        for name in names:
+                            (directory / name).unlink()
+        # SQLx skips directories, whatever their names.
+        (directory / "1_folder.sql").mkdir()
+        module.check_migration_files()
 
     def test_reversible_pairs_and_other_crates_may_reuse_a_number(self):
         self.version("0.44.0")

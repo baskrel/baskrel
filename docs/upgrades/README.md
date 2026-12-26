@@ -26,7 +26,7 @@ Several pull requests can prepare one version. Each adds to the same file.
 
 Once a note is on the base branch or in the latest tag, every change is checked against it, including a change to documents only. The note cannot be removed, renamed or moved. Its `from` stays, a `released` status stays, and it keeps its migrations in order, its changed and removed API entries, each behaviour marked as changed and an unsafe rollback. Wording and new entries are welcome. To retract a wrong warning, explain it in the review text and leave the warning in place.
 
-A canonical note is never a `candidate`, a symlink or newer than the workspace version, and a new one is only for the workspace version. Its migrations must exist. Two files in one crate cannot share a SQLx version, so `2_a.sql` and `0002_b.sql` collide. One `.up.sql` and one `.down.sql` may share it.
+A canonical note is never a `candidate`, a symlink or newer than the workspace version, and a new one is only for the workspace version. Its migrations must exist. In each crate, a SQLx version is either one plain `.sql` file or one `.up.sql` with one `.down.sql`. Padding does not make a new version: `2_a.sql` and `0002_b.sql` collide. List both files of a pair under `migrations`, and say in `effect` that the down file is not applied on upgrade.
 
 ## Limits of the check
 

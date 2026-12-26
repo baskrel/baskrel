@@ -82,20 +82,25 @@ def added_migrations(ref):
 
 
 def check_migration_files():
-    """SQLx records one applied migration per number, however the file spells it."""
-    seen = {}
+    """Each SQLx version in a crate is one simple file or one up and down pair."""
+    versions = {}
     for path in sorted(Path("crates").glob("*/migrations/*")):
         found = migration(path.as_posix())
         if not found:
             continue
         if path.is_symlink() or path.parent.is_symlink():
             raise SystemExit(f"{path}: a migration cannot be a symlink")
+        if not path.is_file():  # SQLx skips directories.
+            continue
         crate, file, number = found
-        # A reversible migration has one up file and one down file.
-        key = (crate, number, file.endswith(".down.sql"))
-        if key in seen:
-            raise SystemExit(f"{path} and {seen[key]} share version {number}")
-        seen[key] = path
+        # The same suffixes SQLx uses to choose a migration type.
+        kind = "up" if file.endswith(".up.sql") else "down" if file.endswith(".down.sql") else "simple"
+        versions.setdefault((crate, number), []).append((kind, file))
+    for (crate, number), files in versions.items():
+        if sorted(kind for kind, _ in files) not in (["simple"], ["down", "up"]):
+            names = ", ".join(file for _, file in files)
+            raise SystemExit(f"crates/{crate}/migrations: version {number} needs one simple file "
+                             f"or one .up.sql and .down.sql pair, found {names}")
 
 
 def require(condition, message):
