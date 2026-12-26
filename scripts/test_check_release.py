@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("check-release.py").resolve()
 ROOT = SCRIPT.parents[1]
@@ -47,6 +48,9 @@ class CheckRelease(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        # Git must not inherit GIT_DIR and friends, which name other repositories.
+        self.environment = {"PATH": os.environ["PATH"], "HOME": str(self.root),
+                            "GIT_CONFIG_NOSYSTEM": "1"}
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.git("init", "-q")
@@ -70,7 +74,7 @@ class CheckRelease(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(
             ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
-            cwd=self.repo, text=True).strip()
+            cwd=self.repo, env=self.environment, text=True).strip()
 
     def commit(self):
         self.git("add", "-A")
@@ -78,7 +82,8 @@ class CheckRelease(unittest.TestCase):
 
     def check(self, repo=None, base=None):
         return subprocess.run([sys.executable, "-I", "-B", SCRIPT, "--base", base or self.base],
-                              cwd=repo or self.repo, text=True, capture_output=True)
+                              cwd=repo or self.repo, env=self.environment,
+                              text=True, capture_output=True)
 
     def passes(self):
         result = self.check()
@@ -88,6 +93,12 @@ class CheckRelease(unittest.TestCase):
         result = self.check(**kwargs)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(text, result.stderr)
+
+    def test_inherited_git_settings_reach_no_other_repository(self):
+        elsewhere = str(self.root / "elsewhere")
+        with patch.dict(os.environ, GIT_DIR=elsewhere, GIT_WORK_TREE=elsewhere):
+            self.assertEqual(self.git("rev-parse", "--git-dir"), ".git")
+            self.passes()
 
     def test_source_change_needs_a_new_or_updated_note_without_any_tag(self):
         self.passes()

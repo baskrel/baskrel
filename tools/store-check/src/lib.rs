@@ -351,6 +351,9 @@ fn check(expected: &Expected, note: &Value, versions: &Versions<'_>) -> Result<(
 }
 
 #[cfg(test)]
+mod scratch;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -535,9 +538,7 @@ mod tests {
 
     #[test]
     fn only_the_canonical_regular_note_of_the_new_version_is_read() {
-        let tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../target/note-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tree);
+        let tree = crate::scratch::Scratch::new(std::env::temp_dir(), "note");
         let notes = tree.join("docs/upgrades");
         std::fs::create_dir_all(notes.join("examples")).unwrap();
         let name = "docs/upgrades/0.44.0.json";
@@ -601,7 +602,6 @@ mod tests {
             write(name, &bad);
             assert!(read(name).is_err(), "{why}");
         }
-        std::fs::remove_dir_all(&tree).unwrap();
     }
 
     #[test]
