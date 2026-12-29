@@ -3,7 +3,7 @@
   "version": "0.44.0",
   "from": "0.43.0",
   "status": "unreleased",
-  "summary": "Adds inventory opening stock loads, physical stock corrections, channel blocking, channel-scoped backorder obligations with FIFO restock allocation, and audited counter shortfalls; adds Copy Kind::Custom, LineCapabilities, and Promotion::PerLine/Applied::PerLine to baskrel-cart; adds custom merchandise capability checks and append-only order notes to baskrel-orders and baskrel-orders-postgres along with line metadata and multi-component stock links; adds baskrel-sequences-postgres for transactional sequential document numbering; marks extensible public error and kind enums #[non_exhaustive] across workspace crates; and sets workspace MSRV to Rust 1.101.",
+  "summary": "Adds inventory opening stock loads, physical stock corrections, channel blocking, channel-scoped backorder obligations with FIFO restock allocation, audited counter shortfalls, and explicit return dispositions (restock, discard, quarantine); adds Copy Kind::Custom, LineCapabilities, and Promotion::PerLine/Applied::PerLine to baskrel-cart; adds custom merchandise capability checks, append-only order notes, standalone shipping/fee credits (Action::CreditCharge), line metadata, multi-component stock links, atomic return-to-inventory recording, and authorization-linked capture requests to baskrel-orders and baskrel-orders-postgres; adds baskrel-payments (SQLx-free authorization domain and gateway contracts), durable authorizations and reconciliation workers in baskrel-payments-postgres, sans-IO Canadian Moneris XML and Hosted Tokenization in baskrel-payments-moneris, baskrel-tax-postgres for effective-dated multi-jurisdiction tax schedules, and baskrel-sequences-postgres for transactional sequential document numbering; marks extensible public error and kind enums #[non_exhaustive] across workspace crates; and sets workspace MSRV to Rust 1.101.",
   "api": {
     "added": [
       "baskrel-inventory: OversellPolicy",
@@ -48,7 +48,72 @@
       "baskrel-sequences-postgres: format_number",
       "baskrel-sequences-postgres: migrate",
       "baskrel-sequences-postgres: initialize",
-      "baskrel-sequences-postgres: allocate"
+      "baskrel-sequences-postgres: allocate",
+      "baskrel-payments: Authorization",
+      "baskrel-payments: AuthorizationStatus",
+      "baskrel-payments: Error",
+      "baskrel-payments: OverCapturePolicy",
+      "baskrel-payments: ProviderReference",
+      "baskrel-payments: gateway::AuthorizeRequest",
+      "baskrel-payments: gateway::CaptureRequest",
+      "baskrel-payments: gateway::GatewayError",
+      "baskrel-payments: gateway::GatewayOperation",
+      "baskrel-payments: gateway::GatewayOutcome",
+      "baskrel-payments: gateway::PaymentGateway",
+      "baskrel-payments: gateway::RefundRequest",
+      "baskrel-payments: gateway::StatusInquiryRequest",
+      "baskrel-payments: gateway::StatusResult",
+      "baskrel-payments: gateway::VoidRequest",
+      "baskrel-payments-postgres: AuthorizationOpKind",
+      "baskrel-payments-postgres: AuthorizationOperation",
+      "baskrel-payments-postgres: Error::Conflict",
+      "baskrel-payments-postgres: Error::OverCaptureLimit",
+      "baskrel-payments-postgres: Error::InvalidState",
+      "baskrel-payments-postgres: start_authorize",
+      "baskrel-payments-postgres: resolve_authorize",
+      "baskrel-payments-postgres: load_authorization",
+      "baskrel-payments-postgres: authorization_for_payment",
+      "baskrel-payments-postgres: start_capture_from_authorization",
+      "baskrel-payments-postgres: start_void_authorization",
+      "baskrel-payments-postgres: resolve_void_authorization",
+      "baskrel-payments-postgres: expiring_authorizations",
+      "baskrel-payments-postgres: mark_expired_authorizations",
+      "baskrel-payments-postgres: worker::PendingAttempt",
+      "baskrel-payments-postgres: worker::ReconcileCandidate",
+      "baskrel-payments-postgres: worker::ReconcileReport",
+      "baskrel-payments-postgres: worker::poll_pending_attempts",
+      "baskrel-payments-postgres: worker::reconcile_pending_authorization_ops",
+      "baskrel-payments-moneris: Credentials",
+      "baskrel-payments-moneris: Environment",
+      "baskrel-payments-moneris: Error",
+      "baskrel-payments-moneris: ExpectedReceipt",
+      "baskrel-payments-moneris: HostedTokenizationConfig",
+      "baskrel-payments-moneris: HttpExchange",
+      "baskrel-payments-moneris: MonerisCodec",
+      "baskrel-payments-moneris: MonerisGateway",
+      "baskrel-payments-moneris: TemporaryToken",
+      "baskrel-payments-moneris: hosted_tokenization_url",
+      "baskrel-payments-moneris: parse_tokenization_message",
+      "baskrel-inventory: ReturnDisposition",
+      "baskrel-inventory: Reservation::adjust_return",
+      "baskrel-inventory-postgres: ReturnEdit",
+      "baskrel-inventory-postgres: record_return",
+      "baskrel-orders: Action::CreditCharge",
+      "baskrel-orders: Order::remaining_charge",
+      "baskrel-orders: Order::net_captured",
+      "baskrel-orders-postgres: ReturnReceipt",
+      "baskrel-orders-postgres: return_line",
+      "baskrel-orders-postgres: request_capture_from_authorization",
+      "baskrel-tax-postgres: Error",
+      "baskrel-tax-postgres: Jurisdiction",
+      "baskrel-tax-postgres: RateInput",
+      "baskrel-tax-postgres: ResolvedTax",
+      "baskrel-tax-postgres: RuleKind",
+      "baskrel-tax-postgres: ScheduleInput",
+      "baskrel-tax-postgres: migrate",
+      "baskrel-tax-postgres: define_schedule",
+      "baskrel-tax-postgres: retire_schedule",
+      "baskrel-tax-postgres: resolve"
     ],
     "changed": [
       {
@@ -173,6 +238,11 @@
       },
       {
         "crate": "baskrel-orders",
+        "item": "Action",
+        "replacement": "Adds variant Action::CreditCharge { line_id, amount, reason } for crediting positive net amounts against non-quantity shipping or fee lines. Handle Action::CreditCharge in exhaustive matches."
+      },
+      {
+        "crate": "baskrel-orders",
         "item": "Error",
         "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
       },
@@ -194,7 +264,7 @@
       {
         "crate": "baskrel-payments-postgres",
         "item": "Error",
-        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+        "replacement": "Same enum, now #[non_exhaustive] and adds Conflict, OverCaptureLimit and InvalidState. Add a fallback arm that fails closed to each match outside its crate."
       },
       {
         "crate": "baskrel-previews-postgres",
@@ -291,22 +361,22 @@
     },
     "tax": {
       "changed": false,
-      "review": "No tax calculation changed. baskrel-tax only marks its error enum #[non_exhaustive], and Kind::Custom and Promotion::PerLine feed into the existing exact or allocated tax assessment pipeline."
+      "review": "No existing tax calculation changed. baskrel-tax only marks its error enum #[non_exhaustive], and Kind::Custom and Promotion::PerLine feed into the existing exact or allocated tax assessment pipeline. New optional crate baskrel-tax-postgres resolves effective-dated multi-jurisdiction schedules into baskrel_tax::Treatment values only when adopted and queried by the store."
     },
     "stock": {
       "changed": true,
-      "review": "Existing balances and strict reservation behavior are preserved. New functions add opening stock loads, physical stock corrections with a reason, channel blocking, opt-in channel-scoped backorder obligations with strict insertion-order (seq) FIFO restock allocation backed by physical stock coverage, obligation capture (capture_fulfilled_obligation), and audited counter shortfall captures that protect active holds. Uncaptured fulfilled obligation units count as committed stock in reservations, corrections and availability projections so allocated restock cannot be double-sold. Balances created before the upgrade get no opening row, so their history does not add up to the count on hand. Entries from baskrel_inventory.counts (kind 'opening' and 'correction') and baskrel_inventory.shortfall_counts (kind 'shortfall_found') in baskrel_inventory.stock_history do not count as sales."
+      "review": "Existing balances and strict reservation behavior are preserved. New functions add opening stock loads, physical stock corrections with a reason, channel blocking, opt-in channel-scoped backorder obligations with strict insertion-order (seq) FIFO restock allocation backed by physical stock coverage, obligation capture (capture_fulfilled_obligation), audited counter shortfall captures that protect active holds, and explicit return dispositions (ReturnDisposition::{Restock, Discard, Quarantine}) via Reservation::adjust_return and baskrel_inventory_postgres::record_return. Uncaptured fulfilled obligation units count as committed stock in reservations, corrections and availability projections so allocated restock cannot be double-sold. Discard and Quarantine returns set blocks_reversal = true on baskrel_inventory.adjustments; Quarantine increases both on_hand and quarantined while leaving available unchanged. Legacy adjust calls leave disposition NULL and preserve prior behavior. Balances created before the upgrade get no opening row, so their history does not add up to the count on hand. Entries from baskrel_inventory.counts (kind 'opening' and 'correction'), baskrel_inventory.shortfall_counts (kind 'shortfall_found'), and quarantined returns (kind 'return_quarantine') in baskrel_inventory.stock_history do not count as sales."
     },
     "orders": {
       "changed": true,
-      "review": "Existing Product, Shipping and Fee orders behave identically, verified by store-check against 0.43.0. Order::apply preserves Error::Line for Action::Return on non-quantity-bearing Shipping and Fee lines, rejects returns on non-returnable Kind::Custom lines with Error::State, and supports Kind::Custom in remaining, reduce, cancel and short_pick. Order::line_kind exposes the line kind for capability checks, and baskrel-orders-postgres enforces stock_bearing checks in substitute, increase and save_stock_components while persisting Kind::Custom lines, reconciled Applied::PerLine quotes (validating exact line-reduction sums on save and load), optional line_metadata, multi-component line_stock_components and append-only order notes."
+      "review": "Existing Product, Shipping and Fee orders behave identically, verified by store-check against 0.43.0. Order::apply preserves Error::Line for Action::Return on non-quantity-bearing Shipping and Fee lines, rejects returns on non-returnable Kind::Custom lines with Error::State, supports Kind::Custom in remaining, reduce, cancel and short_pick, and adds Action::CreditCharge to credit positive net amounts against non-quantity shipping or fee lines (rejecting quantity-bearing lines and over-credits). Order::line_kind exposes the line kind for capability checks, Order::remaining_charge exposes the uncredited net charge on a shipping or fee line, and Order::net_captured exposes net settled payments. baskrel-orders-postgres enforces stock_bearing checks in substitute, increase, save_stock_components and return_line; persists Kind::Custom lines, reconciled Applied::PerLine quotes (validating exact line-reduction sums on save and load), optional line_metadata, multi-component line_stock_components, append-only order notes, and durable return links (baskrel_orders.returns) atomically with inventory disposition edits; and (with feature payments) adds request_capture_from_authorization to enforce OverCapturePolicy and link capture attempts to open authorizations. baskrel_payments_postgres::resolve_payment now transitions linked open authorizations to 'captured' upon capture confirmation and fails if the authorization row does not match order_id, account, currency and open status."
     },
     "reports": {
       "changed": true,
-      "review": "baskrel_inventory.stock_history now also returns kind 'opening' (delta is the opening quantity), kind 'correction' (delta is new count minus previous count, and can be zero), kind 'shortfall_found' (delta is found shelf stock added before a counter capture), and kind 'capture' rows from captured backorder obligations (using the obligation request_key and negative delta), all with a null command. A custom sales report that sums or counts every row will include stock that was never sold or returned. Select the kinds the report means, such as 'capture' and 'restock', and check which release, missing, return and increase rows it already counts. Opening loads share request_key 'opening' and counter shortfalls emit both a 'shortfall_found' row and a 'capture' row under the same request_key, so do not treat request_key alone as an order."
+      "review": "baskrel_inventory.stock_history now also returns kind 'opening' (delta is the opening quantity), kind 'correction' (delta is new count minus previous count, and can be zero), kind 'shortfall_found' (delta is found shelf stock added before a counter capture), kind 'capture' rows from captured backorder obligations (using the obligation request_key and negative delta) all with a null command, and kind 'return_quarantine' for return adjustments with disposition = 'quarantine' (positive delta for physically returned units held out of sellable stock). A custom sales report that sums or counts every row will include stock that was never sold or returned, and a query filtering strictly on kind = 'return' will exclude quarantined returns. Select the kinds the report means, such as 'capture' and 'restock', and check which release, missing, return, return_quarantine and increase rows it already counts. Opening loads share request_key 'opening' and counter shortfalls emit both a 'shortfall_found' row and a 'capture' row under the same request_key, so do not treat request_key alone as an order."
     }
   },
-  "config": "Workspace MSRV is set to Rust 1.101 via rust-version = \"1.101\" in [workspace.package]. Adds optional workspace crate baskrel-sequences-postgres (PostgreSQL schema baskrel_sequences, migration ledger _baskrel_sequences_migrations). No new runtime setting, environment variable or mandatory feature flag.",
+  "config": "Workspace MSRV is set to Rust 1.101 via rust-version = \"1.101\" in [workspace.package]. Adds optional workspace crates baskrel-payments (SQLx-free authorization domain and gateway contracts), baskrel-payments-moneris (sans-IO Canadian Moneris XML and Hosted Tokenization adapter adding http, serde, serde_json and url dependencies), baskrel-tax-postgres (PostgreSQL schema baskrel_tax, migration ledger _baskrel_tax_migrations), and baskrel-sequences-postgres (PostgreSQL schema baskrel_sequences, migration ledger _baskrel_sequences_migrations). baskrel-payments-postgres now depends on baskrel-payments and baskrel-postgres (moved from dev-dependencies). No new mandatory runtime setting, environment variable or feature flag.",
   "migrations": [
     {
       "crate": "baskrel-inventory-postgres",
@@ -319,28 +389,50 @@
       "effect": "Applies after 0005_counts.sql. Adds tables baskrel_inventory.backorder_channels, obligations (with insertion seq, captured tracking and open-obligation FIFO index), restock_allocations, obligation_events, counter_shortfalls and shortfall_counts, and replaces view baskrel_inventory.stock_history to also include kind 'shortfall_found' and obligation 'capture' rows. Changes no existing balance."
     },
     {
+      "crate": "baskrel-inventory-postgres",
+      "file": "0007_return_dispositions.sql",
+      "effect": "Applies after 0006_backorders_and_shortfalls.sql. Adds nullable disposition check column to baskrel_inventory.adjustments (NULL preserves legacy return rows) and replaces view baskrel_inventory.stock_history to emit kind 'return_quarantine' when kind = 'return' and disposition = 'quarantine'. Changes no existing balance."
+    },
+    {
       "crate": "baskrel-orders-postgres",
       "file": "0009_custom_lines_metadata_and_notes.sql",
       "effect": "Independent of inventory migrations. Adds per_line_scaled and per_line_settled to baskrel_orders.quotes and returnable to baskrel_orders.quote_lines, widens check constraints for Kind::Custom and Applied::PerLine, and adds tables baskrel_orders.line_metadata, line_stock_components and notes. Changes no existing order rows."
     },
     {
+      "crate": "baskrel-orders-postgres",
+      "file": "0010_charge_credits_and_returns.sql",
+      "effect": "Applies after 0009_custom_lines_metadata_and_notes.sql. Independent of inventory and payment schemas at DDL time (orders-only databases do not need baskrel_inventory), though calling return_line requires baskrel-inventory-postgres migrated through 0007_return_dispositions.sql and calling request_capture_from_authorization (feature payments) requires baskrel-payments-postgres migrated through 0004_authorizations.sql. Adds amount_minor to baskrel_orders.revisions, widens check constraints for kind 'credit_charge', and adds table baskrel_orders.returns. Changes no existing order rows."
+    },
+    {
+      "crate": "baskrel-payments-postgres",
+      "file": "0004_authorizations.sql",
+      "effect": "Applies after existing baskrel-payments-postgres migrations 0001 through 0003. Independent of inventory, orders and tax schemas at DDL time. Adds tables baskrel_payments.authorizations, authorization_captures and authorization_operations with expiry and pending-operation indexes. Changes no existing payment rows."
+    },
+    {
       "crate": "baskrel-sequences-postgres",
       "file": "0001_sequences.sql",
       "effect": "Optional crate migration, independent of other crates. Creates schema baskrel_sequences with tables counters and allocations for store-scoped sequential document numbering."
+    },
+    {
+      "crate": "baskrel-tax-postgres",
+      "file": "0001_tax_schedules.sql",
+      "effect": "Optional crate migration, independent of other crates. Creates schema baskrel_tax with tables schedules and schedule_rates for effective-dated multi-jurisdiction tax resolution."
     }
   ],
   "rollback": {
     "safe_after_migration": false,
-    "limits": "After 0005_counts.sql, 0006_backorders_and_shortfalls.sql or 0009_custom_lines_metadata_and_notes.sql are applied, 0.43.0 migrators fail because the applied migrations are missing from their sources, 0.43.0 quote decoders reject persisted 'custom' lines, and a 0.43.0 reader silently interprets persisted Applied::PerLine promotions on product-only orders as Applied::None because 0.43.0 ignores per_line_scaled and per_line_settled. Upgrade all readers to 0.44.0 before writing Applied::PerLine quotes. There are no down migrations, and baskrel-sequences-postgres 0001_sequences.sql creates a new schema. Back up before upgrading. To go back, restore that backup with the previous revision and lockfile; writes made after the backup are lost unless you account for them separately. Enum fallback arms can be left in place on rollback but then warn as unreachable."
+    "limits": "After 0005_counts.sql, 0006_backorders_and_shortfalls.sql, 0007_return_dispositions.sql, 0009_custom_lines_metadata_and_notes.sql, 0010_charge_credits_and_returns.sql or 0004_authorizations.sql are applied, 0.43.0 migrators fail because the applied migrations are missing from their sources, 0.43.0 quote decoders reject persisted 'custom' lines, 0.43.0 order readers reject persisted 'credit_charge' revisions in baskrel_orders.revisions, and a 0.43.0 reader silently interprets persisted Applied::PerLine promotions on product-only orders as Applied::None because 0.43.0 ignores per_line_scaled and per_line_settled. 0007_return_dispositions.sql replaces baskrel_inventory.stock_history to emit 'return_quarantine' and 0.43.0 adjust replay does not check disposition. Upgrade all readers to 0.44.0 before writing Applied::PerLine quotes or 'credit_charge' revisions. There are no down migrations; baskrel-sequences-postgres 0001_sequences.sql and baskrel-tax-postgres 0001_tax_schedules.sql each create a new schema. Back up before upgrading. To go back, restore that backup with the previous revision and lockfile; writes made after the backup are lost unless you account for them separately. Enum fallback arms can be left in place on rollback but then warn as unreachable."
   },
   "actions": [
     "Back up the database and rehearse on a disposable copy with existing orders and your own reports.",
     "Ensure Rust 1.101 or newer is installed, set every baskrel dependency to the 0.44.0 commit, update the lockfile and commit both.",
-    "Build, then update exhaustive matches on baskrel_cart::{Kind, Promotion, Applied} and add a fail-closed fallback arm to each listed #[non_exhaustive] enum. Never approve, charge or release stock from an unknown variant.",
-    "Filter custom queries on baskrel_inventory.stock_history by kind before migrating live data so opening, correction and shortfall_found rows are not counted as sales.",
-    "Run migrate() for each PostgreSQL adapter you use: baskrel-inventory-postgres applies 0005_counts.sql then 0006_backorders_and_shortfalls.sql; baskrel-orders-postgres applies 0009_custom_lines_metadata_and_notes.sql; and if adopted, baskrel-sequences-postgres applies 0001_sequences.sql.",
-    "Upgrade all order readers to 0.44.0 before writing Applied::PerLine quotes, because a 0.43.0 reader silently interprets Applied::PerLine on product-only orders as Applied::None.",
+    "Build, then update exhaustive matches on baskrel_cart::{Kind, Promotion, Applied} and baskrel_orders::Action (for Action::CreditCharge), and add a fail-closed fallback arm to each listed #[non_exhaustive] enum (including baskrel_payments_postgres::Error, which also adds Conflict, OverCaptureLimit and InvalidState). Never approve, charge or release stock from an unknown variant.",
+    "Filter custom queries on baskrel_inventory.stock_history by kind before migrating live data so opening, correction and shortfall_found rows are not counted as sales, and decide whether quarantined returns ('return_quarantine') should be included alongside 'return'.",
+    "Run migrate() for each PostgreSQL adapter you use: baskrel-inventory-postgres applies 0005_counts.sql, 0006_backorders_and_shortfalls.sql and 0007_return_dispositions.sql; baskrel-orders-postgres applies 0009_custom_lines_metadata_and_notes.sql and 0010_charge_credits_and_returns.sql; baskrel-payments-postgres applies 0004_authorizations.sql; if adopted, baskrel-sequences-postgres applies 0001_sequences.sql; and if adopted, baskrel-tax-postgres applies 0001_tax_schedules.sql.",
+    "Upgrade all order readers to 0.44.0 before writing Applied::PerLine quotes or Action::CreditCharge revisions, because a 0.43.0 reader silently interprets Applied::PerLine on product-only orders as Applied::None and rejects 'credit_charge' revisions.",
     "If adopting baskrel-sequences-postgres, call baskrel_sequences_postgres::initialize with your store's starting high-water mark for each document sequence before calling allocate.",
+    "If adopting baskrel-payments-postgres durable authorizations, schedule expiring_authorizations / mark_expired_authorizations and the worker reconciliation functions (poll_pending_attempts, reconcile_pending_authorization_ops) against your gateway adapter outside database transactions.",
+    "If adopting baskrel-tax-postgres, define effective-dated tax schedules with define_schedule before calling resolve.",
     "Run scripts/check-store.sh against your previous revision and compare prices, tax, stock, existing orders and report totals before and after."
   ]
 }
