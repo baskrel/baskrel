@@ -445,6 +445,7 @@ name = "baskrel-payments-postgres"
 version = "0.44.0"
 dependencies = [
  "baskrel-orders",
+ "baskrel-payments",
  "baskrel-postgres",
  "baskrel-values",
  "sqlx",

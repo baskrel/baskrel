@@ -5,7 +5,15 @@
 use baskrel_orders::payments::{Kind, Payment};
 use baskrel_values::Money;
 use sqlx::{PgConnection, Postgres, Transaction};
+mod authorizations;
 mod recovery;
+pub mod worker;
+pub use authorizations::{
+    AuthorizationOpKind, AuthorizationOperation, authorization_for_payment,
+    expiring_authorizations, load_authorization, mark_expired_authorizations, resolve_authorize,
+    resolve_void_authorization, start_authorize, start_capture_from_authorization,
+    start_void_authorization,
+};
 pub use recovery::{
     load_attempt, load_payment_attempt, load_payment_resolution, load_resolution, resolve,
     resolve_payment, start, start_payment, unresolved,
@@ -25,11 +33,24 @@ fn kind(capture: Option<String>) -> Result<Kind, Error> {
 pub enum Error {
     Database(sqlx::Error),
     Invalid,
+    Conflict,
+    OverCaptureLimit,
+    InvalidState,
 }
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error)
+    }
+}
+
+impl From<baskrel_payments::Error> for Error {
+    fn from(error: baskrel_payments::Error) -> Self {
+        match error {
+            baskrel_payments::Error::InvalidState => Self::InvalidState,
+            baskrel_payments::Error::OverCaptureLimit => Self::OverCaptureLimit,
+            _ => Self::Invalid,
+        }
     }
 }
 

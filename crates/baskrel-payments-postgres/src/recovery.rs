@@ -141,6 +141,28 @@ pub async fn resolve_payment<C: Copy + Eq>(
     }
     if reference.is_some() {
         insert(tx, order, revision, code, a.payment(kind)).await?;
+        if kind == Kind::Capture
+            && let Some(authorization_id) =
+                super::authorizations::authorization_for_payment(tx, a.id).await?
+        {
+            let auth_changed = sqlx::query(
+                "UPDATE baskrel_payments.authorizations
+                 SET status='captured', captured_payment_id=$1::text::numeric, captured_minor=$2
+                 WHERE authorization_id=$3::text::numeric AND status='open'
+                   AND order_id=$4 AND account=$5 AND currency=$6",
+            )
+            .bind(a.id.to_string())
+            .bind(a.amount.minor)
+            .bind(authorization_id.to_string())
+            .bind(order)
+            .bind(&a.account)
+            .bind(code)
+            .execute(&mut **tx)
+            .await?;
+            if auth_changed.rows_affected() != 1 {
+                return Err(Error::Invalid);
+            }
+        }
     }
     Ok(())
 }
