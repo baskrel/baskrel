@@ -5,6 +5,12 @@ use super::{Error, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+mod reconcile;
+pub use reconcile::{
+    DailyCompletionSummary, ReconciliationDataset, ReconciliationStatus, RegisterCloseSummary,
+    TenderBucketTotal, TenderReconciliationRow, reconcile_day,
+};
+
 #[derive(Clone, Copy, Serialize)]
 pub struct Period<'a> {
     pub store: u64,
