@@ -3,7 +3,7 @@
   "version": "0.44.0",
   "from": "0.43.0",
   "status": "unreleased",
-  "summary": "Adds inventory opening stock loads, physical stock corrections, channel blocking, channel-scoped backorder obligations with FIFO restock allocation, audited counter shortfalls, and explicit return dispositions (restock, discard, quarantine); adds Copy Kind::Custom, LineCapabilities, and Promotion::PerLine/Applied::PerLine to baskrel-cart; adds custom merchandise capability checks, append-only order notes, standalone shipping/fee credits (Action::CreditCharge), line metadata, multi-component stock links, atomic return-to-inventory recording, and authorization-linked capture requests to baskrel-orders and baskrel-orders-postgres; adds baskrel-payments (SQLx-free authorization domain and gateway contracts), durable authorizations and reconciliation workers in baskrel-payments-postgres, sans-IO Canadian Moneris XML and Hosted Tokenization in baskrel-payments-moneris, baskrel-tax-postgres for effective-dated multi-jurisdiction tax schedules, and baskrel-sequences-postgres for transactional sequential document numbering; marks extensible public error and kind enums #[non_exhaustive] across workspace crates; and sets workspace MSRV to Rust 1.101.",
+  "summary": "Adds inventory opening stock loads, physical stock corrections, channel blocking, channel-scoped backorder obligations with FIFO restock allocation, audited counter shortfalls, and explicit return dispositions (restock, discard, quarantine); adds Copy Kind::Custom, LineCapabilities, and Promotion::PerLine/Applied::PerLine to baskrel-cart; adds custom merchandise capability checks, append-only order notes, standalone shipping/fee credits (Action::CreditCharge), line metadata, multi-component stock links, atomic return-to-inventory recording, and authorization-linked capture requests to baskrel-orders and baskrel-orders-postgres; adds baskrel-payments (SQLx-free authorization domain and gateway contracts), durable authorizations and reconciliation workers in baskrel-payments-postgres, sans-IO Canadian Moneris XML and Hosted Tokenization in baskrel-payments-moneris, baskrel-tax-postgres for effective-dated multi-jurisdiction tax schedules, and baskrel-sequences-postgres for transactional sequential document numbering; adds packing slip PDF rendering, PaymentSummary validation, and optional ShippingPhone/PaymentSummary/InvoiceNote snapshot fields to baskrel-invoices; adds baskrel-mail (SQLx-free mail transport, consent, attachment, claim-link, and policy contracts) and baskrel-mail-postgres (transactional mail outbox, invoice dispatch triggers, delivery audit log, and lease-fenced worker with terminal redaction scrubbing); adds deterministic period digest rendering to baskrel-reports and digest schedule/run persistence with optional mail outbox integration (feature mail) to baskrel-reports-postgres; marks extensible public error and kind enums #[non_exhaustive] across workspace crates; and sets workspace MSRV to Rust 1.101.",
   "api": {
     "added": [
       "baskrel-inventory: OversellPolicy",
@@ -115,7 +115,66 @@
       "baskrel-tax-postgres: migrate",
       "baskrel-tax-postgres: define_schedule",
       "baskrel-tax-postgres: retire_schedule",
-      "baskrel-tax-postgres: resolve"
+      "baskrel-tax-postgres: resolve",
+      "baskrel-invoices: PaymentSummary",
+      "baskrel-invoices: packing_slip::PackingSlipField",
+      "baskrel-invoices: packing_slip::PackingSlipColumn",
+      "baskrel-invoices: packing_slip::PackingSlipLine",
+      "baskrel-invoices: packing_slip::PackingSlipSnapshot",
+      "baskrel-invoices: packing_slip::PackingSlipTemplate",
+      "baskrel-invoices: packing_slip::PackingSlipPolicy",
+      "baskrel-invoices: packing_slip::Error",
+      "baskrel-invoices: packing_slip::render",
+      "baskrel-mail: Error",
+      "baskrel-mail: MailCategory",
+      "baskrel-mail: Sensitivity",
+      "baskrel-mail: ClaimTokenLink",
+      "baskrel-mail: MailAttachment",
+      "baskrel-mail: OutboundMessage",
+      "baskrel-mail: DispatchMessage",
+      "baskrel-mail: OrderNotificationLine",
+      "baskrel-mail: OrderNotificationContext",
+      "baskrel-mail: RetryPolicy",
+      "baskrel-mail: InvoiceDispatchTrigger",
+      "baskrel-mail: AuditOutcome",
+      "baskrel-mail: DeliveryAuditSummary",
+      "baskrel-mail: DeliveryReceipt",
+      "baskrel-mail: TransportError",
+      "baskrel-mail: MailTransport",
+      "baskrel-mail: ConsentDecision",
+      "baskrel-mail: ConsentError",
+      "baskrel-mail: ConsentChecker",
+      "baskrel-mail: DenyAllMarketingConsent",
+      "baskrel-mail-postgres: Error",
+      "baskrel-mail-postgres: migrate",
+      "baskrel-mail-postgres: OutboxStatus",
+      "baskrel-mail-postgres: EnqueueReceipt",
+      "baskrel-mail-postgres: OutboxRecord",
+      "baskrel-mail-postgres: DeliveryAuditEntry",
+      "baskrel-mail-postgres: enqueue",
+      "baskrel-mail-postgres: load_outbox_item",
+      "baskrel-mail-postgres: list_delivery_audit",
+      "baskrel-mail-postgres: requeue_dead_letter",
+      "baskrel-mail-postgres: set_invoice_trigger",
+      "baskrel-mail-postgres: load_invoice_trigger",
+      "baskrel-mail-postgres: enqueue_invoice_on_status",
+      "baskrel-mail-postgres: DeliveryReport",
+      "baskrel-mail-postgres: worker::process_outbox",
+      "baskrel-reports: digest::DigestCadence",
+      "baskrel-reports: digest::DigestPeriod",
+      "baskrel-reports: digest::DigestCsvAttachment",
+      "baskrel-reports: digest::RenderedDigest",
+      "baskrel-reports: digest::render_digest",
+      "baskrel-reports-postgres: Error::Mail",
+      "baskrel-reports-postgres: digests::DigestScheduleInput",
+      "baskrel-reports-postgres: digests::DigestSchedule",
+      "baskrel-reports-postgres: digests::DigestRunReceipt",
+      "baskrel-reports-postgres: digests::DigestEnqueueReceipt",
+      "baskrel-reports-postgres: digests::upsert_schedule",
+      "baskrel-reports-postgres: digests::load_schedule",
+      "baskrel-reports-postgres: digests::list_schedules",
+      "baskrel-reports-postgres: digests::record_digest_run",
+      "baskrel-reports-postgres: digests::enqueue_digest_emails"
     ],
     "changed": [
       {
@@ -206,7 +265,12 @@
       {
         "crate": "baskrel-invoices",
         "item": "Field",
-        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+        "replacement": "Same enum, now #[non_exhaustive] and adds ShippingPhone, PaymentSummary and InvoiceNote (rendered by render and render_trade; rejected when empty if marked required in Policy). Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-invoices",
+        "item": "Snapshot",
+        "replacement": "Adds #[serde(default)] String fields shipping_phone, payment_summary and invoice_note. Existing JSON snapshots deserialize with empty strings; Rust struct literals outside the crate must supply all three fields. Snapshot validation rejects PAN-like digit runs in payment_summary (7+ consecutive digits or 10+ digits separated by spaces/hyphens)."
       },
       {
         "crate": "baskrel-invoices",
@@ -301,7 +365,7 @@
       {
         "crate": "baskrel-reports-postgres",
         "item": "Error",
-        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+        "replacement": "Same enum, now #[non_exhaustive], and adds #[cfg(feature = \"mail\")] Mail(baskrel_mail_postgres::Error). Add a fallback arm that fails closed to each match outside its crate."
       },
       {
         "crate": "baskrel-reports",
@@ -375,10 +439,10 @@
     },
     "reports": {
       "changed": true,
-      "review": "baskrel_inventory.stock_history now also returns kind 'opening' (delta is the opening quantity), kind 'correction' (delta is new count minus previous count, and can be zero), kind 'shortfall_found' (delta is found shelf stock added before a counter capture), kind 'capture' rows from captured backorder obligations (using the obligation request_key and negative delta) all with a null command, and kind 'return_quarantine' for return adjustments with disposition = 'quarantine' (positive delta for physically returned units held out of sellable stock). A custom sales report that sums or counts every row will include stock that was never sold or returned, and a query filtering strictly on kind = 'return' will exclude quarantined returns. Select the kinds the report means, such as 'capture' and 'restock', and check which release, missing, return, return_quarantine and increase rows it already counts. Opening loads share request_key 'opening' and counter shortfalls emit both a 'shortfall_found' row and a 'capture' row under the same request_key, so do not treat request_key alone as an order."
+      "review": "baskrel_inventory.stock_history now also returns kind 'opening' (delta is the opening quantity), kind 'correction' (delta is new count minus previous count, and can be zero), kind 'shortfall_found' (delta is found shelf stock added before a counter capture), kind 'capture' rows from captured backorder obligations (using the obligation request_key and negative delta) all with a null command, and kind 'return_quarantine' for return adjustments with disposition = 'quarantine' (positive delta for physically returned units held out of sellable stock). A custom sales report that sums or counts every row will include stock that was never sold or returned, and a query filtering strictly on kind = 'return' will exclude quarantined returns. Select the kinds the report means, such as 'capture' and 'restock', and check which release, missing, return, return_quarantine and increase rows it already counts. Opening loads share request_key 'opening' and counter shortfalls emit both a 'shortfall_found' row and a 'capture' row under the same request_key, so do not treat request_key alone as an order. Existing baskrel-reports schemas, calculations, and saved revisions are unchanged. New opt-in digest APIs add deterministic daily/weekly/monthly period rendering with content_sha256 integrity checks (baskrel_reports::digest), schedule/run persistence in baskrel_reports.digest_schedules and baskrel_reports.digest_runs (rejecting premature, disabled, mismatched, or drifted replays), and optional atomic mail outbox enqueue via baskrel_reports_postgres::digests::enqueue_digest_emails (feature mail), locking digest_schedules -> digest_runs -> baskrel_mail.outbox."
     }
   },
-  "config": "Workspace MSRV is set to Rust 1.101 via rust-version = \"1.101\" in [workspace.package]. Adds optional workspace crates baskrel-payments (SQLx-free authorization domain and gateway contracts), baskrel-payments-moneris (sans-IO Canadian Moneris XML and Hosted Tokenization adapter adding http, serde, serde_json and url dependencies), baskrel-tax-postgres (PostgreSQL schema baskrel_tax, migration ledger _baskrel_tax_migrations), and baskrel-sequences-postgres (PostgreSQL schema baskrel_sequences, migration ledger _baskrel_sequences_migrations). baskrel-payments-postgres now depends on baskrel-payments and baskrel-postgres (moved from dev-dependencies). No new mandatory runtime setting, environment variable or feature flag.",
+  "config": "Workspace MSRV is set to Rust 1.101 via rust-version = \"1.101\" in [workspace.package]. Adds optional workspace crates baskrel-payments (SQLx-free authorization domain and gateway contracts), baskrel-payments-moneris (sans-IO Canadian Moneris XML and Hosted Tokenization adapter adding http, serde, serde_json and url dependencies), baskrel-tax-postgres (PostgreSQL schema baskrel_tax, migration ledger _baskrel_tax_migrations), baskrel-sequences-postgres (PostgreSQL schema baskrel_sequences, migration ledger _baskrel_sequences_migrations), baskrel-mail (SQLx-free mail transport, consent, attachment, claim-link, and policy contracts depending on baskrel-emails, serde, sha2 and url), and baskrel-mail-postgres (PostgreSQL schema baskrel_mail, migration ledger _baskrel_mail_migrations, depending on baskrel-mail, baskrel-postgres, serde, serde_json, sha2 and sqlx). Adds optional Cargo feature mail on baskrel-reports-postgres (default off) enabling optional dependencies baskrel-mail and baskrel-mail-postgres. baskrel-payments-postgres now depends on baskrel-payments and baskrel-postgres (moved from dev-dependencies). No new mandatory runtime setting, environment variable or feature flag.",
   "migrations": [
     {
       "crate": "baskrel-inventory-postgres",
@@ -419,22 +483,33 @@
       "crate": "baskrel-tax-postgres",
       "file": "0001_tax_schedules.sql",
       "effect": "Optional crate migration, independent of other crates. Creates schema baskrel_tax with tables schedules and schedule_rates for effective-dated multi-jurisdiction tax resolution."
+    },
+    {
+      "crate": "baskrel-mail-postgres",
+      "file": "0001_mail_outbox.sql",
+      "effect": "Optional crate migration, independent of other crates. Creates schema baskrel_mail with tables outbox, attachments, delivery_audit and triggers (enforcing redacted_audit scrubbing on terminal states, marketing consent_subject presence, lease-expiry parity, and payload retention checks)."
+    },
+    {
+      "crate": "baskrel-reports-postgres",
+      "file": "0002_digests.sql",
+      "effect": "Applies after existing baskrel-reports-postgres migration 0001_reports.sql. Independent of other crates at DDL time (calling digests::enqueue_digest_emails with feature mail requires baskrel-mail-postgres migrated through 0001_mail_outbox.sql). Adds tables baskrel_reports.digest_schedules and baskrel_reports.digest_runs. Changes no existing report revision rows."
     }
   ],
   "rollback": {
     "safe_after_migration": false,
-    "limits": "After 0005_counts.sql, 0006_backorders_and_shortfalls.sql, 0007_return_dispositions.sql, 0009_custom_lines_metadata_and_notes.sql, 0010_charge_credits_and_returns.sql or 0004_authorizations.sql are applied, 0.43.0 migrators fail because the applied migrations are missing from their sources, 0.43.0 quote decoders reject persisted 'custom' lines, 0.43.0 order readers reject persisted 'credit_charge' revisions in baskrel_orders.revisions, and a 0.43.0 reader silently interprets persisted Applied::PerLine promotions on product-only orders as Applied::None because 0.43.0 ignores per_line_scaled and per_line_settled. 0007_return_dispositions.sql replaces baskrel_inventory.stock_history to emit 'return_quarantine' and 0.43.0 adjust replay does not check disposition. Mixed-version payment writers are unsafe: older payment writers and reconciliation handlers do not enforce authorization expiry, over-capture gross-revision checks, composite linked capture references, or durable inquiry claims. Stop and drain older payment writers and reconciliation handlers before migrating, apply migrations, deploy compatible readers and writers, enable authorization-linked dispatch, and only then resume recovery workers. Upgrade all readers to 0.44.0 before writing Applied::PerLine quotes or 'credit_charge' revisions. There are no down migrations; baskrel-sequences-postgres 0001_sequences.sql and baskrel-tax-postgres 0001_tax_schedules.sql each create a new schema. Back up before upgrading. To go back, restore that backup with the previous revision and lockfile; writes made after the backup are lost unless you account for them separately. Enum fallback arms can be left in place on rollback but then warn as unreachable."
+    "limits": "After 0005_counts.sql, 0006_backorders_and_shortfalls.sql, 0007_return_dispositions.sql, 0009_custom_lines_metadata_and_notes.sql, 0010_charge_credits_and_returns.sql, 0004_authorizations.sql or 0002_digests.sql are applied, 0.43.0 migrators fail because the applied migrations are missing from their sources, 0.43.0 quote decoders reject persisted 'custom' lines, 0.43.0 order readers reject persisted 'credit_charge' revisions in baskrel_orders.revisions, and a 0.43.0 reader silently interprets persisted Applied::PerLine promotions on product-only orders as Applied::None because 0.43.0 ignores per_line_scaled and per_line_settled. 0007_return_dispositions.sql replaces baskrel_inventory.stock_history to emit 'return_quarantine' and 0.43.0 adjust replay does not check disposition. Mixed-version payment writers are unsafe: older payment writers and reconciliation handlers do not enforce authorization expiry, over-capture gross-revision checks, composite linked capture references, or durable inquiry claims. Stop and drain older payment writers and reconciliation handlers before migrating, apply migrations, deploy compatible readers and writers, enable authorization-linked dispatch, and only then resume recovery workers. Upgrade all readers to 0.44.0 before writing Applied::PerLine quotes or 'credit_charge' revisions. There are no down migrations; baskrel-sequences-postgres 0001_sequences.sql, baskrel-tax-postgres 0001_tax_schedules.sql and baskrel-mail-postgres 0001_mail_outbox.sql each create a new schema. Back up before upgrading. To go back, restore that backup with the previous revision and lockfile; writes made after the backup are lost unless you account for them separately. Enum fallback arms can be left in place on rollback but then warn as unreachable."
   },
   "actions": [
     "Back up the database and rehearse on a disposable copy with existing orders and your own reports.",
     "Ensure Rust 1.101 or newer is installed, set every baskrel dependency to the 0.44.0 commit, update the lockfile and commit both.",
-    "Build, then update exhaustive matches on baskrel_cart::{Kind, Promotion, Applied} and baskrel_orders::Action (for Action::CreditCharge), and add a fail-closed fallback arm to each listed #[non_exhaustive] enum (including baskrel_payments_postgres::Error, which also adds Conflict, OverCaptureLimit and InvalidState). Never approve, charge or release stock from an unknown variant.",
+    "Build, then update exhaustive matches on baskrel_cart::{Kind, Promotion, Applied} and baskrel_orders::Action (for Action::CreditCharge), populate the new shipping_phone, payment_summary and invoice_note fields in any baskrel_invoices::Snapshot struct literals (using PaymentSummary::new(...).format_display() for card brand/last4 summaries), and add a fail-closed fallback arm to each listed #[non_exhaustive] enum (including baskrel_payments_postgres::Error, which also adds Conflict, OverCaptureLimit and InvalidState, baskrel_invoices::Field, which also adds ShippingPhone, PaymentSummary and InvoiceNote, and baskrel_reports_postgres::Error, which adds Mail under feature mail). Never approve, charge or release stock from an unknown variant.",
     "Filter custom queries on baskrel_inventory.stock_history by kind before migrating live data so opening, correction and shortfall_found rows are not counted as sales, and decide whether quarantined returns ('return_quarantine') should be included alongside 'return'.",
-    "Run migrate() for each PostgreSQL adapter you use: baskrel-inventory-postgres applies 0005_counts.sql, 0006_backorders_and_shortfalls.sql and 0007_return_dispositions.sql; baskrel-orders-postgres applies 0009_custom_lines_metadata_and_notes.sql and 0010_charge_credits_and_returns.sql; baskrel-payments-postgres applies 0004_authorizations.sql; if adopted, baskrel-sequences-postgres applies 0001_sequences.sql; and if adopted, baskrel-tax-postgres applies 0001_tax_schedules.sql.",
+    "Run migrate() for each PostgreSQL adapter you use: baskrel-inventory-postgres applies 0005_counts.sql, 0006_backorders_and_shortfalls.sql and 0007_return_dispositions.sql; baskrel-orders-postgres applies 0009_custom_lines_metadata_and_notes.sql and 0010_charge_credits_and_returns.sql; baskrel-payments-postgres applies 0004_authorizations.sql; baskrel-reports-postgres applies 0002_digests.sql; if adopted, baskrel-sequences-postgres applies 0001_sequences.sql; if adopted, baskrel-tax-postgres applies 0001_tax_schedules.sql; and if adopted (or when enabling feature mail on baskrel-reports-postgres), baskrel-mail-postgres applies 0001_mail_outbox.sql.",
     "Upgrade all order readers to 0.44.0 before writing Applied::PerLine quotes or Action::CreditCharge revisions, because a 0.43.0 reader silently interprets Applied::PerLine on product-only orders as Applied::None and rejects 'credit_charge' revisions.",
     "If adopting baskrel-sequences-postgres, call baskrel_sequences_postgres::initialize with your store's starting high-water mark for each document sequence before calling allocate.",
     "If adopting baskrel-payments-postgres durable authorizations, perform a strict cutover: (1) stop and drain older payment writers and reconciliation handlers, (2) apply migrations, (3) deploy compatible readers and writers, (4) enable authorization-linked dispatch (persisting canonical composite ProviderReference strings for linked captures while leaving unlinked captures compatible with plain references), and (5) resume recovery workers (expiring_authorizations / mark_expired_authorizations, poll_pending_attempts and reconcile_pending_authorization_ops with PaymentInquiryPolicy and an ephemeral caller-owned token_for_operation lookup) strictly outside database transactions.",
     "If adopting baskrel-tax-postgres, define effective-dated tax schedules with define_schedule before calling resolve.",
+    "If adopting baskrel-mail-postgres (and optionally baskrel-reports-postgres with feature mail), run baskrel_mail_postgres::worker::process_outbox strictly outside database transactions, configure a fresh ConsentChecker before enabling marketing mail (DenyAllMarketingConsent fails closed), leave InvoiceDispatchTrigger at ManualOnly until invoice PDFs are wired, and verify rendered digests with digest::render_digest and RenderedDigest::verify_integrity before enqueueing.",
     "Run scripts/check-store.sh against your previous revision and compare prices, tax, stock, existing orders and report totals before and after."
   ]
 }
