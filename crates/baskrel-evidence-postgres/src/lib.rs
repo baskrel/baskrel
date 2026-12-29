@@ -4,6 +4,8 @@
 //! on this table, since a database administrator can also replace a checksum.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -30,6 +32,20 @@ pub enum Key<'a> {
         store: u64,
         invoice: &'a str,
         revision: u64,
+    },
+    /// One approved register Z-close result per register, report, and session.
+    RegisterClose {
+        store: u64,
+        register: u64,
+        report: &'a str,
+        session: u64,
+    },
+    /// One immutable variance event per register, session, and variance id.
+    RegisterVariance {
+        store: u64,
+        register: u64,
+        session: u64,
+        variance: u64,
     },
 }
 
@@ -86,23 +102,20 @@ fn valid_day(s: &str) -> bool {
 struct Scope<'a> {
     store: i64,
     kind: &'static str,
-    subject: &'a str,
+    subject: Cow<'a, str>,
     event: String,
 }
 impl<'a> Key<'a> {
     fn scope(self) -> Result<Scope<'a>, Error> {
         let report_char =
             |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c);
+        let valid_report = |s: &str| (1..=80).contains(&s.len()) && s.bytes().all(report_char);
         match self {
-            Self::Close { store, report, day }
-                if (1..=80).contains(&report.len())
-                    && report.bytes().all(report_char)
-                    && valid_day(day) =>
-            {
+            Self::Close { store, report, day } if valid_report(report) && valid_day(day) => {
                 Ok(Scope {
                     store: positive(store)?,
                     kind: "close",
-                    subject: report,
+                    subject: Cow::Borrowed(report),
                     event: day.into(),
                 })
             }
@@ -118,8 +131,37 @@ impl<'a> Key<'a> {
                 Ok(Scope {
                     store: positive(store)?,
                     kind: "credit",
-                    subject: invoice,
+                    subject: Cow::Borrowed(invoice),
                     event: positive(revision)?.to_string(),
+                })
+            }
+            Self::RegisterClose {
+                store,
+                register,
+                report,
+                session,
+            } if valid_report(report) => {
+                let register = positive(register)?;
+                Ok(Scope {
+                    store: positive(store)?,
+                    kind: "register_close",
+                    subject: Cow::Owned(format!("{register}:{report}")),
+                    event: positive(session)?.to_string(),
+                })
+            }
+            Self::RegisterVariance {
+                store,
+                register,
+                session,
+                variance,
+            } => {
+                let register = positive(register)?;
+                let session = positive(session)?;
+                Ok(Scope {
+                    store: positive(store)?,
+                    kind: "register_variance",
+                    subject: Cow::Owned(format!("{register}:{session}")),
+                    event: positive(variance)?.to_string(),
                 })
             }
             _ => Err(Error::Invalid),
@@ -168,7 +210,7 @@ pub async fn insert(tx: &mut Tx<'_>, key: Key<'_>, record: &Record) -> Result<()
     )
     .bind(scope.store)
     .bind(scope.kind)
-    .bind(scope.subject)
+    .bind(scope.subject.as_ref())
     .bind(&scope.event)
     .bind(actor)
     .bind(record.at_ms)
@@ -194,7 +236,7 @@ pub async fn load(tx: &mut Tx<'_>, key: Key<'_>) -> Result<Option<Record>, Error
     )
     .bind(scope.store)
     .bind(scope.kind)
-    .bind(scope.subject)
+    .bind(scope.subject.as_ref())
     .bind(&scope.event)
     .fetch_optional(&mut **tx)
     .await?;
