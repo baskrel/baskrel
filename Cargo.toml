@@ -24,6 +24,7 @@ members = [
     "crates/baskrel-inventory",
     "crates/baskrel-orders",
     "crates/baskrel-order-workflow",
+    "crates/baskrel-payments",
     "crates/baskrel-postgres",
     "crates/baskrel-*-postgres",
     "tools/store-check",

@@ -434,6 +434,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-payments"
+version = "0.44.0"
+dependencies = [
+ "baskrel-values",
+]
+
+[[package]]
 name = "baskrel-payments-postgres"
 version = "0.44.0"
 dependencies = [
