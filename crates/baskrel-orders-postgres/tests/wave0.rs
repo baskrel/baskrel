@@ -157,8 +157,44 @@ async fn custom_only_order_per_line_and_line_metadata_round_trip() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn multi_component_stock_links_replay_and_conflict() {
     let mut db = connect().await;
+    let rates = [Rate {
+        revision_id: 7,
+        ppm: 50_000,
+        compound: false,
+    }];
+    let bundle_quote = quote(
+        &[
+            Line {
+                id: 10,
+                kind: Kind::Product {
+                    unit_price: cad(2_500).per(1i64),
+                    quantity: Quantity::from_thousandths(1_000, 1i64),
+                    eligible: true,
+                },
+                treatment: Treatment::Taxable(&rates),
+            },
+            Line {
+                id: 15,
+                kind: Kind::Custom {
+                    unit_price: cad(500).per(1i64),
+                    quantity: Quantity::from_thousandths(1_000, 1i64),
+                    discountable: false,
+                    returnable: false,
+                },
+                treatment: Treatment::Taxable(&rates),
+            },
+            Line {
+                id: 20,
+                kind: Kind::Shipping(cad(895)),
+                treatment: Treatment::Exempt,
+            },
+        ],
+        Promotion::None,
+        RoundAt::Line,
+    )
+    .unwrap();
     let order = Order::new(
-        custom_order_quote(),
+        bundle_quote,
         Stamp {
             actor: 7,
             at_ms: 1_700_000_100,
@@ -189,6 +225,20 @@ async fn multi_component_stock_links_replay_and_conflict() {
 
     transaction(&mut db, async |tx| {
         assert!(accept(tx, 90002, &order).await?);
+
+        // Non-stock-bearing lines (Custom, Shipping) and unknown line IDs are rejected as Invalid.
+        for bad_line_id in [15, 20, 999] {
+            let bad = vec![StockComponent {
+                line_id: bad_line_id,
+                location_id: 1,
+                variant_id: 101,
+                quantity_thousandths: 1_000,
+            }];
+            assert!(matches!(
+                save_stock_components(tx, 90002, 0, &bad).await,
+                Err(Error::Invalid)
+            ));
+        }
 
         // Saving empty components before any rows exist is a valid no-op.
         save_stock_components(tx, 90002, 0, &[]).await?;

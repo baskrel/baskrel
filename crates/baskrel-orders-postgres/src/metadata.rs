@@ -1,7 +1,7 @@
 //! Line-level metadata and multi-component stock links scoped to a persisted quote revision.
 use crate::{Error, Tx, lock_order};
 use sqlx::{Row, postgres::PgRow};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineMetadata {
@@ -147,6 +147,25 @@ pub async fn save_stock_components(
 
     lock_order(tx, order_id).await?;
     ensure_quote_exists(tx, order_id, revision).await?;
+
+    for line_id in canonical
+        .iter()
+        .map(|item| item.line_id)
+        .collect::<BTreeSet<_>>()
+    {
+        let kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM baskrel_orders.quote_lines
+             WHERE order_id=$1 AND revision=$2 AND line_id=$3::text::numeric",
+        )
+        .bind(order_id)
+        .bind(revision)
+        .bind(line_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+        if kind.as_deref() != Some("product") {
+            return Err(Error::Invalid);
+        }
+    }
 
     let existing = load_stock_components(tx, order_id, revision).await?;
     if !existing.is_empty() {

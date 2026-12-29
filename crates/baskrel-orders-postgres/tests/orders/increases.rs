@@ -253,3 +253,72 @@ async fn an_increase_and_a_new_basket_cannot_both_claim_the_last_unit() {
         other => panic!("expected one accepted request and one shortage, got {other:?}"),
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn custom_line_cannot_satisfy_stock_bearing_check_for_increase() {
+    let id = 440005;
+    let key = "custom-no-increase";
+    let mut db = connect().await;
+    orders::migrate(&mut db).await.unwrap();
+    stock::migrate(&mut db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.balances(location_id,variant_id,on_hand)
+         VALUES ($1,31,2000)",
+    )
+    .bind(id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let custom_only = quote(
+        &[Line {
+            id: 1,
+            kind: Kind::Custom {
+                unit_price: Money::from_minor(400, Cash).per(31),
+                quantity: Quantity::from_thousandths(1000, 31),
+                discountable: false,
+                returnable: false,
+            },
+            treatment: Treatment::ZeroRated,
+        }],
+        Promotion::None,
+        RoundAt::Line,
+    )
+    .unwrap();
+    let order = Order::new(
+        custom_only.clone(),
+        Stamp {
+            actor: 1,
+            at_ms: 10,
+        },
+    )
+    .unwrap();
+    let q = Quantity::from_thousandths(1000, mapping(id)(1, 31));
+    transaction(&mut db, async |tx| {
+        orders::accept(tx, id, &order).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &[q]).await
+    })
+    .await
+    .unwrap();
+
+    let rejected = transaction(&mut db, async |tx| {
+        orders::increase(tx, id, Cash, key, 0, add(31, 650), mapping(id)).await
+    })
+    .await;
+    assert!(matches!(rejected, Err(Error::Invalid)));
+
+    let loaded: Order<Cash, i64> =
+        transaction(&mut db, async |tx| orders::load(tx, id, Cash).await)
+            .await
+            .unwrap();
+    assert_eq!(loaded.original(), &custom_only);
+    assert!(loaded.history().is_empty());
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT variant_id,quantity,remaining FROM baskrel_inventory.claim_lines WHERE request_key=$1",
+    )
+    .bind(key)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(rows, [(31, 1000, 1000)]);
+}

@@ -49,9 +49,12 @@ fn stock_change<C: Copy + Eq, U: Copy + Eq>(
             });
         let mut lines = order.original().lines.iter().chain(additions.flatten());
         let held = lines.any(|line| {
-            order.remaining(line.id).is_ok_and(|old| {
-                old.thousandths > 0 && old.unit == quantity.unit && map(line.id, old.unit) == key
-            })
+            line.kind.capabilities().stock_bearing
+                && order.remaining(line.id).is_ok_and(|old| {
+                    old.thousandths > 0
+                        && old.unit == quantity.unit
+                        && map(line.id, old.unit) == key
+                })
         });
         if !held {
             return Err(Error::Invalid);

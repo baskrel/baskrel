@@ -225,6 +225,9 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
     fn line(&self, id: u64) -> Result<&QuotedLine<C, U>, Error> {
         self.lines().find(|l| l.id == id).ok_or(Error::Line)
     }
+    pub fn line_kind(&self, id: u64) -> Result<Kind<C, U>, Error> {
+        Ok(self.line(id)?.kind)
+    }
     pub fn remaining(&self, id: u64) -> Result<Quantity<U>, Error> {
         let mut quantity = line_quantity(self.line(id)?.kind).ok_or(Error::Line)?;
         for credit in self
@@ -481,7 +484,11 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
                 (Status::Completed(stamp), vec![])
             }
             (Status::Completed(_), Action::Return { line_id, quantity }) => {
-                if !self.line(*line_id)?.kind.capabilities().returnable {
+                let caps = self.line(*line_id)?.kind.capabilities();
+                if !caps.quantity_bearing {
+                    return Err(Error::Line);
+                }
+                if !caps.returnable {
                     return Err(Error::State);
                 }
                 (current, vec![self.reduce(*line_id, *quantity)?])

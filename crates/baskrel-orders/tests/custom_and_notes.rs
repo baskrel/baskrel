@@ -194,12 +194,33 @@ fn return_enforces_returnable_capability_and_computes_exact_pro_rata_credit() {
                 },
                 treatment: Treatment::Taxable(&rates),
             },
+            Line {
+                id: 4,
+                kind: Kind::Shipping(cash(500)),
+                treatment: Treatment::Taxable(&rates),
+            },
+            Line {
+                id: 5,
+                kind: Kind::Fee(cash(200)),
+                treatment: Treatment::Taxable(&rates),
+            },
         ],
         Promotion::None,
         RoundAt::Line,
     )
     .unwrap();
     let mut order = Order::new(accepted, at(1)).unwrap();
+    assert!(matches!(order.line_kind(1), Ok(Kind::Product { .. })));
+    assert!(matches!(
+        order.line_kind(2),
+        Ok(Kind::Custom {
+            returnable: false,
+            ..
+        })
+    ));
+    assert!(matches!(order.line_kind(4), Ok(Kind::Shipping(_))));
+    assert!(matches!(order.line_kind(5), Ok(Kind::Fee(_))));
+    assert_eq!(order.line_kind(999), Err(Error::Line));
     let initial_gross = order.totals().gross;
     order
         .apply(
@@ -213,6 +234,21 @@ fn return_enforces_returnable_capability_and_computes_exact_pro_rata_credit() {
         )
         .unwrap();
     order.apply(1, at(3), Action::Complete).unwrap();
+
+    // Non-quantity-bearing charges (Shipping and Fee) preserve Err(Error::Line) on Return.
+    for charge_id in [4, 5] {
+        assert_eq!(
+            order.apply(
+                2,
+                at(4),
+                Action::Return {
+                    line_id: charge_id,
+                    quantity: qty(500),
+                },
+            ),
+            Err(Error::Line)
+        );
+    }
 
     // Non-returnable custom line is rejected with Error::State and appends no revision.
     assert_eq!(

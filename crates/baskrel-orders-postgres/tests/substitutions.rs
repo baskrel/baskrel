@@ -622,5 +622,111 @@ async fn cancelling_a_substituted_order_cannot_release_a_different_reservation()
     assert_eq!(state, baskrel_inventory::State::Captured);
 }
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn substituting_a_custom_source_line_fails_and_leaves_product_reservation_untouched() {
+    let id = 200006;
+    let key = "custom-source-swap";
+    let mut db = connect().await;
+    orders::migrate(&mut db).await.unwrap();
+    stock::migrate(&mut db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.balances(location_id,variant_id,on_hand)
+                 VALUES ($1,31,1000),($1,32,1000)",
+    )
+    .bind(id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let mixed = quote(
+        &[
+            Line {
+                id: 1,
+                kind: Kind::Product {
+                    unit_price: Money::from_minor(400, Cash).per(31),
+                    quantity: Quantity::from_thousandths(1000, 31),
+                    eligible: false,
+                },
+                treatment: Treatment::ZeroRated,
+            },
+            Line {
+                id: 10,
+                kind: Kind::Custom {
+                    unit_price: Money::from_minor(500, Cash).per(31),
+                    quantity: Quantity::from_thousandths(1000, 31),
+                    discountable: false,
+                    returnable: false,
+                },
+                treatment: Treatment::ZeroRated,
+            },
+        ],
+        Promotion::None,
+        RoundAt::Line,
+    )
+    .unwrap();
+    let order = Order::new(
+        mixed.clone(),
+        Stamp {
+            actor: 1,
+            at_ms: 10,
+        },
+    )
+    .unwrap();
+    let q = Quantity::from_thousandths(
+        1000,
+        Key {
+            location: id,
+            variant: 31,
+        },
+    );
+    transaction(&mut db, async |tx| {
+        orders::accept(tx, id, &order).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &[q]).await
+    })
+    .await
+    .unwrap();
+
+    // Attempting to substitute the non-stock-bearing Custom line (id 10) must fail
+    // and must NOT release or touch the existing reservation on product variant 31.
+    let cmd = Command {
+        id: 7,
+        expected: 0,
+        stamp: Stamp {
+            actor: 2,
+            at_ms: 20,
+        },
+        action: Action::Add {
+            quote: Box::new(product(2, 32, 650)),
+            replace: Some((10, Quantity::from_thousandths(1000, 31))),
+            reason: Reason::CustomerRequest,
+        },
+    };
+    let rejected = transaction(&mut db, async |tx| {
+        orders::substitute(tx, id, Cash, key, 0, cmd, |_, variant| Key {
+            location: id,
+            variant,
+        })
+        .await
+    })
+    .await;
+    assert!(matches!(rejected, Err(Error::Invalid)));
+
+    let loaded: Order<Cash, i64> =
+        transaction(&mut db, async |tx| orders::load(tx, id, Cash).await)
+            .await
+            .unwrap();
+    assert_eq!(loaded.original(), &mixed);
+    assert!(loaded.history().is_empty());
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT variant_id,remaining,quarantined
+         FROM baskrel_inventory.claim_lines WHERE request_key=$1 ORDER BY variant_id",
+    )
+    .bind(key)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(rows, [(31, 1000, 0)]);
+}
+
 #[path = "orders/increases.rs"]
 mod increases;
