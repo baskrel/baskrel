@@ -24,6 +24,7 @@ pub struct Published<T> {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Database(sqlx::Error),
     Invalid,

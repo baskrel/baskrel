@@ -14,6 +14,7 @@ pub use handoff::Handoff;
 type Tx<'a> = Transaction<'a, Postgres>;
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Invalid,
     Storage(sqlx::Error),

@@ -3,6 +3,7 @@ name = "baskrel-tax"
 description = "Exact tax calculations and credits for selected rates"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

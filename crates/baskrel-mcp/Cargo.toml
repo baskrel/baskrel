@@ -3,6 +3,7 @@ name = "baskrel-mcp"
 description = "Authorization and data boundaries for staff MCP tools"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

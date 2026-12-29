@@ -3,6 +3,7 @@ name = "baskrel-orders"
 description = "Accepted order revisions and reconciliation of settled amounts"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

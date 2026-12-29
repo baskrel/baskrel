@@ -4,6 +4,7 @@ use baskrel_values::Quantity;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Empty,
     Quantity,

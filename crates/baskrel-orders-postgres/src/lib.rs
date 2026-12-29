@@ -23,6 +23,7 @@ pub use revisions::{reconcile, reconcile_refund};
 pub use substitution::{SubstitutionReceipt, substitute};
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Database(sqlx::Error),
     Invalid,

@@ -9,6 +9,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use std::time::Duration;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Invalid,
     Conflict,

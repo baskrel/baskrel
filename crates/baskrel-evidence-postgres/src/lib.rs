@@ -17,6 +17,7 @@ pub async fn migrate(db: &mut PgConnection) -> Result<(), sqlx::migrate::Migrate
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Key<'a> {
     /// One approved result per business day and stable report identifier.
     Close {
@@ -41,6 +42,7 @@ pub struct Record {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Invalid,
     Conflict,

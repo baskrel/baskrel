@@ -2,6 +2,7 @@
 //! All amounts are signed. Listing and stock policies belong to the application.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ArithmeticError {
     CurrencyMismatch,
     UnitMismatch,

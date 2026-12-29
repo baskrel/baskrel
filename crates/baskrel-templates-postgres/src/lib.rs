@@ -9,6 +9,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     Invoice,
     Email,
@@ -40,6 +41,7 @@ pub struct Published<T> {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Database(sqlx::Error),
     Invalid,

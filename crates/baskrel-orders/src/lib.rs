@@ -97,6 +97,7 @@ impl<C, U> Action<C, U> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Stale,
     Audit,

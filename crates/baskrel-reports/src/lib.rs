@@ -11,6 +11,7 @@ use plan::Plan;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Kind {
     Text,
     Integer,
@@ -35,6 +36,7 @@ impl Column {
 }
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Cell {
     Empty,
     Text(String),
@@ -81,6 +83,7 @@ pub struct Calculation {
 }
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Operation {
     Average,
     Percent,
@@ -88,6 +91,7 @@ pub enum Operation {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     Invalid,
     Duplicate,

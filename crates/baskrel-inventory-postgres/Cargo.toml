@@ -3,6 +3,7 @@ name = "baskrel-inventory-postgres"
 description = "PostgreSQL reservations, exact stock movements and partial inventory changes"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

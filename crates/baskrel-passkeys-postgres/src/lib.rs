@@ -9,6 +9,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Database(sqlx::Error),
     Invalid,

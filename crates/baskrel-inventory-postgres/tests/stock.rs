@@ -1,6 +1,7 @@
 use baskrel_inventory::{Action, Adjustment, State};
 use baskrel_inventory_postgres::{
-    Edit, Error, Key, adjust, migrate, release_for_cancellation, reserve, transition,
+    Edit, Error, Key, adjust, load_opening, migrate, release_for_cancellation, reserve,
+    set_channel_blocked, transition,
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Quantity;
@@ -14,15 +15,15 @@ async fn stocked(location: i64) -> (PgConnection, Quantity<Key>) {
         location,
         variant: 8,
     };
-    sqlx::query(
-        "INSERT INTO baskrel_inventory.balances (location_id,variant_id,on_hand,blocked_channels)
-                 VALUES ($1,8,375,ARRAY['mail','counter'])",
-    )
-    .bind(location)
-    .execute(&mut db)
+    let opening = Quantity::from_thousandths(375, unit);
+    transaction(&mut db, async |tx| {
+        load_opening(tx, &[opening]).await?;
+        set_channel_blocked(tx, unit, "mail", true).await?;
+        set_channel_blocked(tx, unit, "counter", true).await
+    })
     .await
     .unwrap();
-    (db, Quantity::from_thousandths(375, unit))
+    (db, opening)
 }
 
 #[tokio::test]
@@ -275,14 +276,11 @@ async fn replacement(db: &mut PgConnection, original: Quantity<Key>) -> Quantity
         variant: 9,
         ..original.unit
     };
-    sqlx::query(
-        "INSERT INTO baskrel_inventory.balances(location_id,variant_id,on_hand) VALUES ($1,9,500)",
-    )
-    .bind(unit.location)
-    .execute(db)
-    .await
-    .unwrap();
-    Quantity::from_thousandths(500, unit)
+    let opening = Quantity::from_thousandths(500, unit);
+    transaction(db, async |tx| load_opening(tx, &[opening]).await)
+        .await
+        .unwrap();
+    opening
 }
 
 #[tokio::test]
@@ -829,20 +827,18 @@ async fn increasing_rechecks_channel_and_expiry_without_extending_the_hold() {
     })
     .await
     .unwrap();
-    sqlx::query(
-        "UPDATE baskrel_inventory.balances SET blocked_channels=ARRAY['web'] WHERE location_id=71312",
-    )
-    .execute(&mut db)
+    transaction(&mut db, async |tx| {
+        set_channel_blocked(tx, q.unit, "web", true).await
+    })
     .await
     .unwrap();
     assert!(matches!(
         transaction(&mut db, async |tx| increase(tx, key, change).await).await,
         Err(Error::ChannelBlocked)
     ));
-    sqlx::query(
-        "UPDATE baskrel_inventory.balances SET blocked_channels='{}' WHERE location_id=71312",
-    )
-    .execute(&mut db)
+    transaction(&mut db, async |tx| {
+        set_channel_blocked(tx, q.unit, "web", false).await
+    })
     .await
     .unwrap();
     sqlx::query(

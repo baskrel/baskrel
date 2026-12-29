@@ -6,6 +6,7 @@ use baskrel_values::{ExactAmount, Money};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     Invalid,
     Unavailable,

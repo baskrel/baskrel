@@ -3,6 +3,7 @@ name = "baskrel-staff-postgres"
 description = "Staff MCP requests, passkey consent and OAuth on shared PostgreSQL"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

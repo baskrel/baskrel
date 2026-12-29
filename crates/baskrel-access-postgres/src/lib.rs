@@ -31,6 +31,7 @@ pub trait StoredOperation: Operation + Sized {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Database(sqlx::Error),
     Denied(Denied),

@@ -22,6 +22,7 @@ impl Tier {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PricingError {
     InvalidSchedule,
     CurrencyMismatch,

@@ -3,6 +3,7 @@ name = "baskrel-values"
 description = "Exact signed money and unit-aware commercial quantities"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

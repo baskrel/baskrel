@@ -21,6 +21,7 @@ fn kind(capture: Option<String>) -> Result<Kind, Error> {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Database(sqlx::Error),
     Invalid,

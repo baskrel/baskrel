@@ -3,6 +3,7 @@ name = "baskrel-invoices"
 description = "Offline PDF rendering of issued invoice snapshots and typed layouts"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

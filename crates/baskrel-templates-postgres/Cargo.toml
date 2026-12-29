@@ -3,6 +3,7 @@ name = "baskrel-templates-postgres"
 description = "Transactional history for typed invoice, receipt and email templates"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

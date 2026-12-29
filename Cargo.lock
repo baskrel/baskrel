@@ -192,11 +192,11 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "baskrel-access"
-version = "0.43.0"
+version = "0.44.0"
 
 [[package]]
 name = "baskrel-access-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-access",
  "baskrel-mcp",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-cart"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-pricing",
  "baskrel-tax",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-carts-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "sqlx",
  "tokio",
@@ -226,11 +226,11 @@ dependencies = [
 
 [[package]]
 name = "baskrel-catalog"
-version = "0.43.0"
+version = "0.44.0"
 
 [[package]]
 name = "baskrel-checkout-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "sha2 0.11.3",
  "sqlx",
@@ -239,11 +239,11 @@ dependencies = [
 
 [[package]]
 name = "baskrel-companies"
-version = "0.43.0"
+version = "0.44.0"
 
 [[package]]
 name = "baskrel-coupons"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-pricing",
  "baskrel-tax",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-customer-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "base64 0.22.1",
  "baskrel-oauth",
@@ -266,11 +266,11 @@ dependencies = [
 
 [[package]]
 name = "baskrel-decision"
-version = "0.43.0"
+version = "0.44.0"
 
 [[package]]
 name = "baskrel-emails"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "serde",
  "url",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-evidence-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "sha2 0.11.3",
  "sqlx",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-gift-cards-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-coupons",
  "baskrel-values",
@@ -297,14 +297,14 @@ dependencies = [
 
 [[package]]
 name = "baskrel-inventory"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-values",
 ]
 
 [[package]]
 name = "baskrel-inventory-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-inventory",
  "baskrel-postgres",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-invoices"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "pdf-writer",
  "serde",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-mcp"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-access",
  "getrandom",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-mcp-http"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "base64 0.22.1",
  "baskrel-mcp",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-oauth"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "base64 0.22.1",
  "http",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-oauth-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "base64 0.22.1",
  "baskrel-access",
@@ -374,14 +374,14 @@ dependencies = [
 
 [[package]]
 name = "baskrel-order-workflow"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-orders",
 ]
 
 [[package]]
 name = "baskrel-orders"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-cart",
  "baskrel-tax",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-orders-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-cart",
  "baskrel-inventory",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-passkeys"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-access",
  "serde",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-passkeys-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-access",
  "baskrel-access-postgres",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-payments-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-orders",
  "baskrel-postgres",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "sqlx",
  "tokio",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-previews"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-access",
  "getrandom",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-previews-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-access",
  "baskrel-access-postgres",
@@ -474,14 +474,14 @@ dependencies = [
 
 [[package]]
 name = "baskrel-pricing"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-values",
 ]
 
 [[package]]
 name = "baskrel-receipts"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-reports"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-reports-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-seo"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "serde_json",
  "url",
@@ -516,14 +516,14 @@ dependencies = [
 
 [[package]]
 name = "baskrel-shipping"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-values",
 ]
 
 [[package]]
 name = "baskrel-staff-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "base64 0.22.1",
  "baskrel-access",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-tax"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-pricing",
  "baskrel-values",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-template-mcp"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-access",
  "baskrel-mcp",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-templates-postgres"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "baskrel-emails",
  "baskrel-invoices",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "baskrel-values"
-version = "0.43.0"
+version = "0.44.0"
 
 [[package]]
 name = "bitflags"

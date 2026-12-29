@@ -26,6 +26,7 @@ pub const HEADERS: &[(&str, &str)] = &[
     ("x-robots-tag", "noindex, nofollow, noarchive"),
 ];
 
+#[non_exhaustive]
 pub enum Document {
     Html(String),
     Pdf(Vec<u8>),
@@ -57,6 +58,7 @@ impl Document {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Capacity,
     Clock,

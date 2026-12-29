@@ -36,6 +36,7 @@ pub struct Balance {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Invalid,
     Conflict,

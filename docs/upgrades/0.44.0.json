@@ -1,0 +1,275 @@
+{
+  "schema": 1,
+  "version": "0.44.0",
+  "from": "0.43.0",
+  "status": "unreleased",
+  "summary": "Adds inventory opening stock loads, physical stock corrections, and channel blocking in baskrel-inventory-postgres, marks extensible public error and kind enums #[non_exhaustive] across workspace crates, and sets workspace MSRV to Rust 1.101.",
+  "api": {
+    "added": [
+      "baskrel-inventory-postgres: load_opening",
+      "baskrel-inventory-postgres: correct",
+      "baskrel-inventory-postgres: Correction",
+      "baskrel-inventory-postgres: set_channel_blocked"
+    ],
+    "changed": [
+      {
+        "crate": "baskrel-access-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-cart",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-carts-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-catalog",
+        "item": "gallery::Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-checkout-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-coupons",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-customer-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-emails",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-evidence-postgres",
+        "item": "Key",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-evidence-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-gift-cards-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-inventory-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-inventory",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-invoices",
+        "item": "credit::Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-invoices",
+        "item": "Field",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-invoices",
+        "item": "Column",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-invoices",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-mcp",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-oauth",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-order-workflow",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-orders-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-orders",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-orders",
+        "item": "payments::PaymentError",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-passkeys-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-passkeys",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-payments-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-previews-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-previews",
+        "item": "Document",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-previews",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-pricing",
+        "item": "PricingError",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-pricing",
+        "item": "QuantityError",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-receipts",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-reports-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-reports",
+        "item": "Kind",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-reports",
+        "item": "Cell",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-reports",
+        "item": "Operation",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-reports",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-seo",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-shipping",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-tax",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-templates-postgres",
+        "item": "Kind",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-templates-postgres",
+        "item": "Error",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      },
+      {
+        "crate": "baskrel-values",
+        "item": "ArithmeticError",
+        "replacement": "Same enum, now #[non_exhaustive]. Add a fallback arm that fails closed to each match outside its crate."
+      }
+    ],
+    "removed": []
+  },
+  "behavior": {
+    "prices": {
+      "changed": false,
+      "review": "No price calculation changed. Pricing, cart and coupon sources only mark error enums as #[non_exhaustive]."
+    },
+    "tax": {
+      "changed": false,
+      "review": "No tax calculation changed. The tax crate only marks its error enum as #[non_exhaustive]."
+    },
+    "stock": {
+      "changed": true,
+      "review": "Existing balances are kept. New functions create opening balances, correct counts with a reason and block or unblock a sales channel. Balances created before the upgrade get no opening row, so their history does not add up to the count on hand. Entries from baskrel_inventory.counts in baskrel_inventory.stock_history (kind 'opening' and 'correction') do not count as sales."
+    },
+    "orders": {
+      "changed": false,
+      "review": "No order calculation or transition changed. Order sources only mark error enums as #[non_exhaustive]."
+    },
+    "reports": {
+      "changed": true,
+      "review": "baskrel_inventory.stock_history now also returns kind 'opening' (delta is the opening quantity) and kind 'correction' (delta is new count minus previous count, and can be zero), both with a null command. A custom sales report that sums or counts every row will include stock that was never sold or returned. Select the kinds the report means, such as 'capture' and 'restock', and check which release, missing, return and increase rows it already counts. Every balance loaded together has request_key 'opening', so do not treat request_key alone as an order."
+    }
+  },
+  "config": "Workspace MSRV is set to Rust 1.101 via rust-version = \"1.101\" in [workspace.package]. No new runtime setting, environment variable, feature or dependency requirement.",
+  "migrations": [
+    {
+      "crate": "baskrel-inventory-postgres",
+      "file": "0005_counts.sql",
+      "effect": "Adds the table baskrel_inventory.counts and replaces the view baskrel_inventory.stock_history to include it. Changes no existing balance."
+    }
+  ],
+  "rollback": {
+    "safe_after_migration": false,
+    "limits": "After 0005 is applied, baskrel_inventory_postgres::migrate from 0.43.0 fails because the applied migration is missing from its source. There is no down migration. Back up before upgrading. To go back, restore that backup with the previous revision and lockfile; writes made after the backup are lost unless you account for them separately. Enum fallback arms can be left in place but then warn as unreachable."
+  },
+  "actions": [
+    "Back up the database and rehearse on a disposable copy with existing orders and your own reports.",
+    "Ensure Rust 1.101 or newer is installed, set every baskrel dependency to the 0.44.0 commit, update the lockfile and commit both.",
+    "Build, then handle each listed #[non_exhaustive] enum with a fallback arm that fails closed (refuses the operation or reports failure). Never approve, charge or release stock from it.",
+    "Filter custom queries on stock_history by kind before the migration reaches live data so opening and correction rows are not counted as sales.",
+    "If you use baskrel-inventory-postgres, run its migrate function, which applies 0005_counts.sql after 0004.",
+    "Compare prices, tax, stock, existing orders and report totals before and after."
+  ]
+}

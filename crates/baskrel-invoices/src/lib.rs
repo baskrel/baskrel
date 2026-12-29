@@ -10,6 +10,7 @@ pub use pdf::trade::{LineDetail, Logo, TradeDetails, render_trade};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Field {
     Number,
     Issued,
@@ -32,6 +33,7 @@ pub enum Field {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Column {
     Description,
     Sku,
@@ -152,6 +154,7 @@ pub struct Snapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     DuplicateField,
     MissingField(Field),

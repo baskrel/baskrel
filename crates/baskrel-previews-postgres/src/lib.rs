@@ -16,6 +16,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Database,
     Capacity,
@@ -158,6 +159,8 @@ pub async fn issue_for<P: StoredPermission>(
         Document::Html(_) => "html",
         Document::Report(_) => "report",
         Document::Pdf(_) => "pdf",
+        // The table and `read` accept only the kinds above.
+        _ => return Err(Error::Invalid),
     };
     let inserted = sqlx::query(
         "INSERT INTO baskrel_previews.documents

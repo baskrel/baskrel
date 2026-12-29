@@ -50,6 +50,7 @@ pub struct Rendered {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     InvalidField,
     Placeholder,

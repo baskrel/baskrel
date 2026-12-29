@@ -15,6 +15,7 @@ pub enum Benefit<C> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     InvalidRule,
     InvalidEvidence,

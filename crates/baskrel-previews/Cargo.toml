@@ -3,6 +3,7 @@ name = "baskrel-previews"
 description = "Short-lived session-bound browser previews for staff tools"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

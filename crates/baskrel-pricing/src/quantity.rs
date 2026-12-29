@@ -1,6 +1,7 @@
 use baskrel_values::{ArithmeticError, Money, Quantity, Rounding};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QuantityError {
     InvalidUnit,
     InvalidSchedule,

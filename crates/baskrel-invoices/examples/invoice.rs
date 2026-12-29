@@ -47,6 +47,14 @@ fn main() -> io::Result<()> {
         required_fields: vec![Field::Number, Field::Issued, Field::Seller],
         required_columns: vec![Column::Description, Column::Quantity],
     };
-    let pdf = render(&snapshot, &template, &policy).expect("valid example");
+    let details = TradeDetails {
+        items: snapshot
+            .lines
+            .iter()
+            .map(|_| LineDetail::default())
+            .collect(),
+        ..TradeDetails::default()
+    };
+    let pdf = render_trade(&snapshot, &template, &policy, &details).expect("valid example");
     io::stdout().write_all(&pdf)
 }

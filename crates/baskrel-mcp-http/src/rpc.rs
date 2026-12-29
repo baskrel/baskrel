@@ -256,9 +256,8 @@ impl Rpc {
                 "content":[{"type":"text","text":"Check the tool arguments against the current schema."}]
             })),
             Error::Denied(_) => error(Some(&self.id), 403, -32000, "Access denied"),
-            Error::InvalidDefinition | Error::Unavailable => {
-                error(Some(&self.id), 503, -32603, "Service unavailable")
-            }
+            // InvalidDefinition, Unavailable and any later error reveal nothing.
+            _ => error(Some(&self.id), 503, -32603, "Service unavailable"),
         }
     }
 }

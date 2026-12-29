@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use url::{Origin, Url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Url,
     Origin,

@@ -3,6 +3,7 @@ name = "baskrel-cart"
 description = "Explainable cart quotes with measured merchandise, discounts, fees and shipping"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

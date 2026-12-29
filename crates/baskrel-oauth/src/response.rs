@@ -3,6 +3,7 @@ use http::Response;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     InvalidRequest,
     InvalidScope,

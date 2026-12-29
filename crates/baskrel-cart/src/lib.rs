@@ -83,6 +83,7 @@ pub struct Quote<C, U> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Empty,
     DuplicateLine(u64),

@@ -4,4 +4,5 @@ checkout
 company-buying
 staff-and-shopping-agents
 invoices-and-email
+stable-interfaces
 update-baskrel

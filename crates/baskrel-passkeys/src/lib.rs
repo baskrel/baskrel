@@ -17,6 +17,7 @@ use webauthn_rs::prelude::{
 };
 
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Origin,
     Invalid,

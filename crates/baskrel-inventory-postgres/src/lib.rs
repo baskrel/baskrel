@@ -22,6 +22,7 @@ pub async fn migrate(db: &mut PgConnection) -> Result<(), sqlx::migrate::Migrate
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Inventory(baskrel_inventory::Error),
     Database(sqlx::Error),
@@ -317,6 +318,8 @@ pub async fn reserve(
     })
 }
 
+mod counts;
+pub use counts::{Correction, correct, load_opening, set_channel_blocked};
 mod substitution;
 pub use substitution::{Substitution, substitute};
 mod edits;

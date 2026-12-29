@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Invalid,
     Conflict,
