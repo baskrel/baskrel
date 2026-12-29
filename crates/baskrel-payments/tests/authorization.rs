@@ -479,3 +479,39 @@ fn gateway_trait_compiles_with_fake_implementation() {
     assert!(!domain_err.to_string().is_empty());
     let _: &dyn std::error::Error = &domain_err;
 }
+
+#[test]
+fn gateway_requests_redact_token_in_debug() {
+    let auth_req = AuthorizeRequest {
+        account: "acct".into(),
+        provider_order_id: "ord-1".into(),
+        amount: cad(5_000),
+        token: "ot-secret-123".into(),
+    };
+    let auth_debug = format!("{auth_req:?}");
+    assert!(!auth_debug.contains("ot-secret-123"));
+    assert!(auth_debug.contains("<redacted>"));
+
+    let status_with_token = StatusInquiryRequest {
+        account: "acct".into(),
+        operation: GatewayOperation::Authorize,
+        provider_order_id: "ord-1".into(),
+        parent_txn_number: None,
+        amount: Some(cad(5_000)),
+        token: Some("ot-secret-456".into()),
+    };
+    let status_some_debug = format!("{status_with_token:?}");
+    assert!(!status_some_debug.contains("ot-secret-456"));
+    assert!(status_some_debug.contains("Some(\"<redacted>\")"));
+
+    let status_without_token = StatusInquiryRequest {
+        account: "acct".into(),
+        operation: GatewayOperation::Capture,
+        provider_order_id: "ord-1".into(),
+        parent_txn_number: Some("auth-1".into()),
+        amount: Some(cad(5_000)),
+        token: None,
+    };
+    let status_none_debug = format!("{status_without_token:?}");
+    assert!(status_none_debug.contains("token: None"));
+}

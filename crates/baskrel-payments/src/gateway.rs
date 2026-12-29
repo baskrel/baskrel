@@ -16,12 +16,23 @@ pub enum GatewayOperation {
 }
 
 /// Request to place an authorization hold against a single-use payment token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthorizeRequest<C> {
     pub account: String,
     pub provider_order_id: String,
     pub amount: Money<C>,
     pub token: String,
+}
+
+impl<C: fmt::Debug> fmt::Debug for AuthorizeRequest<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizeRequest")
+            .field("account", &self.account)
+            .field("provider_order_id", &self.provider_order_id)
+            .field("amount", &self.amount)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Request to capture funds against an open authorization.
@@ -48,7 +59,7 @@ pub struct RefundRequest<C> {
 }
 
 /// Request to verify the final outcome of an uncertain gateway operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StatusInquiryRequest<C> {
     pub account: String,
     pub operation: GatewayOperation,
@@ -56,6 +67,19 @@ pub struct StatusInquiryRequest<C> {
     pub parent_txn_number: Option<String>,
     pub amount: Option<Money<C>>,
     pub token: Option<String>,
+}
+
+impl<C: fmt::Debug> fmt::Debug for StatusInquiryRequest<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatusInquiryRequest")
+            .field("account", &self.account)
+            .field("operation", &self.operation)
+            .field("provider_order_id", &self.provider_order_id)
+            .field("parent_txn_number", &self.parent_txn_number)
+            .field("amount", &self.amount)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Outcome returned by a payment gateway operation.
