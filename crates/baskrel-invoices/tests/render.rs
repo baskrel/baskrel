@@ -412,4 +412,80 @@ fn invoice_rejects_pan_like_payment_summary() {
     s.payment_summary = "Visa \u{2022}\u{2022}\u{2022}\u{2022} 4242, Gift Card \u{2022}\u{2022}\u{2022}\u{2022} 9012".into();
     assert!(render(&s, &t, &policy()).is_ok());
     assert!(render_trade(&s, &t, &policy(), &details).is_ok());
+
+    for bad in [
+        "4111\u{a0}1111\u{a0}1111\u{a0}1111",
+        "4111\u{202f}1111\u{202f}1111\u{202f}1111",
+        "4111\u{2013}1111\u{2013}1111\u{2013}1111",
+        "4111\u{2014}1111\u{2014}1111\u{2014}1111",
+        "4111\u{2212}1111\u{2212}1111\u{2212}1111",
+        "4111\n1111\n1111\n1111",
+        "4111.1111.1111.1111",
+        "4111_1111_1111_1111",
+    ] {
+        let mut s = sample();
+        s.payment_summary = bad.into();
+        assert_eq!(
+            render(&s, &t, &policy()),
+            Err(Error::InvalidText),
+            "bad={bad:?}"
+        );
+        assert_eq!(
+            render_trade(&s, &t, &policy(), &details),
+            Err(Error::InvalidText),
+            "bad={bad:?}"
+        );
+        // Hidden field must still be rejected.
+        let hidden = Template::default();
+        assert_eq!(
+            render(&s, &hidden, &policy()),
+            Err(Error::InvalidText),
+            "hidden bad={bad:?}"
+        );
+        assert_eq!(
+            render_trade(&s, &hidden, &policy(), &details),
+            Err(Error::InvalidText),
+            "hidden bad={bad:?}"
+        );
+    }
+
+    // Brand containing >= 6 ASCII digits combined with last4 must be rejected.
+    for bad_brand in ["4111 1111 1", "4a1b1c1d1e1", "123456"] {
+        assert_eq!(
+            PaymentSummary::new(bad_brand, "1111"),
+            Err(Error::InvalidText),
+            "brand={bad_brand:?}"
+        );
+    }
+    assert!(PaymentSummary::new("Card 12345", "4242").is_ok());
+}
+
+#[test]
+fn snapshot_omits_empty_wave_2_optional_fields_from_json() {
+    let empty_json = serde_json::to_value(sample()).unwrap();
+    let empty_obj = empty_json.as_object().unwrap();
+    assert!(!empty_obj.contains_key("shipping_phone"));
+    assert!(!empty_obj.contains_key("payment_summary"));
+    assert!(!empty_obj.contains_key("invoice_note"));
+
+    let mut populated = sample();
+    populated.shipping_phone = "514-555-0199".into();
+    populated.payment_summary = PaymentSummary::new("Visa", "4242")
+        .unwrap()
+        .format_display();
+    populated.invoice_note = "Pre-issuance note".into();
+    let pop_json = serde_json::to_value(&populated).unwrap();
+    let pop_obj = pop_json.as_object().unwrap();
+    assert_eq!(
+        pop_obj.get("shipping_phone").and_then(|v| v.as_str()),
+        Some("514-555-0199")
+    );
+    assert_eq!(
+        pop_obj.get("payment_summary").and_then(|v| v.as_str()),
+        Some("Visa \u{2022}\u{2022}\u{2022}\u{2022} 4242")
+    );
+    assert_eq!(
+        pop_obj.get("invoice_note").and_then(|v| v.as_str()),
+        Some("Pre-issuance note")
+    );
 }

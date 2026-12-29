@@ -155,6 +155,9 @@ impl PaymentSummary {
             return Err(Error::InvalidText);
         }
         pdf::encode(&brand)?;
+        if brand.bytes().filter(u8::is_ascii_digit).count() >= 6 {
+            return Err(Error::InvalidText);
+        }
         validate_payment_summary(&brand)?;
         if last4.len() != 4 || !last4.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Error::InvalidText);
@@ -180,14 +183,14 @@ pub struct Snapshot {
     pub billing_email: String,
     pub billing_phone: String,
     pub ship_to: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub shipping_phone: String,
     pub order_reference: String,
     pub payment_method: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub payment_summary: String,
     pub notes: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub invoice_note: String,
     pub lines: Vec<Line>,
     pub subtotal_minor: i64,
@@ -253,8 +256,8 @@ impl Template {
 fn validate_payment_summary(text: &str) -> Result<(), Error> {
     let mut digit_run = 0usize;
     let mut pan_run_digits = 0usize;
-    for byte in text.bytes() {
-        if byte.is_ascii_digit() {
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
             digit_run += 1;
             pan_run_digits += 1;
             if digit_run >= 7 || pan_run_digits >= 10 {
@@ -262,7 +265,9 @@ fn validate_payment_summary(text: &str) -> Result<(), Error> {
             }
         } else {
             digit_run = 0;
-            if byte != b' ' && byte != b'-' {
+            let is_separator = ch.is_whitespace()
+                || matches!(ch, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '_' | '.');
+            if !is_separator {
                 pan_run_digits = 0;
             }
         }

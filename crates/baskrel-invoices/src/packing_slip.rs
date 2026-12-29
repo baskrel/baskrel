@@ -251,6 +251,13 @@ impl PackingSlipSnapshot {
         if self.lines.len() > 5000 {
             return Err(Error::LimitExceeded);
         }
+        if self
+            .lines
+            .iter()
+            .any(|line| line.quantity.trim().is_empty())
+        {
+            return Err(Error::MissingColumn(PackingSlipColumn::Quantity));
+        }
         for &field in &policy.required_fields {
             if self
                 .value(field)

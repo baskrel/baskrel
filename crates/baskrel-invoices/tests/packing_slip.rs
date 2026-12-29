@@ -166,3 +166,20 @@ fn packing_slip_paginates_with_repeated_headers() {
         assert_eq!(raw.matches(&format!("PACK{index:03}")).count(), 1);
     }
 }
+
+#[test]
+fn packing_slip_rejects_blank_quantity_under_default_policy() {
+    for bad_qty in ["", "   ", "\t\n"] {
+        let mut slip = sample_slip();
+        slip.lines[0].quantity = bad_qty.into();
+        assert_eq!(
+            render(
+                &slip,
+                &PackingSlipTemplate::default(),
+                &PackingSlipPolicy::default()
+            ),
+            Err(Error::MissingColumn(PackingSlipColumn::Quantity)),
+            "qty={bad_qty:?}"
+        );
+    }
+}
