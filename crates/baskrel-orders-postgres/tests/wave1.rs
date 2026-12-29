@@ -283,7 +283,7 @@ async fn credit_charge_persists_on_completed_order() {
     assert_eq!(reloaded.remaining_charge(2), Ok(cad(700)));
 }
 
-#[cfg(feature = "inventory")]
+#[cfg(all(feature = "inventory", feature = "payments"))]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn return_line_orchestrates_order_and_inventory_atomically() {
@@ -293,7 +293,6 @@ async fn return_line_orchestrates_order_and_inventory_atomically() {
 
     let mut db = connect().await;
     stock::migrate(&mut db).await.unwrap();
-    #[cfg(feature = "payments")]
     baskrel_payments_postgres::migrate(&mut db).await.unwrap();
 
     let id = 94101;
@@ -345,9 +344,7 @@ async fn return_line_orchestrates_order_and_inventory_atomically() {
     .await
     .unwrap();
 
-    // Settle and complete order (when payments feature is enabled, use Payment + Complete;
-    // otherwise test return_line directly with payments feature enabled).
-    #[cfg(feature = "payments")]
+    // Settle and complete order, then verify return_line orchestration end-to-end.
     {
         use baskrel_orders::payments::{Kind as Tender, Payment};
         let gross = order.totals().gross;
