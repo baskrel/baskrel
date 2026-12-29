@@ -394,7 +394,7 @@ git commit -m "feat(tax-postgres): add effective-dated multi-jurisdiction tax sc
 
 Run from `<worktree-path>`:
 ```bash
-export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/opt/postgresql@18/bin:/opt/homebrew/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$PATH"
 python3 -I -B scripts/test_check_release.py
 python3 -I -B scripts/check-release.py --base origin/main
 python3 -I -B tools/guide-mcp/test_guide.py
@@ -410,7 +410,7 @@ cargo +stable test --locked -p baskrel-mcp --all-features
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh --workspace --all-features
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-orders-postgres --no-default-features
 RUSTUP_TOOLCHAIN=stable scripts/check-store.sh origin/main HEAD
-RUSTUP_TOOLCHAIN=stable tools/store-check/prove.sh
+RUSTUP_TOOLCHAIN=stable tools/store-check/prove.sh origin/main HEAD
 ```
 Also run a diff hygiene scan against `origin/main..HEAD` verifying zero merchant names, private repo links, credentials, or developer local paths, and measure warm test runtime (must remain `< 3 minutes`).
 
