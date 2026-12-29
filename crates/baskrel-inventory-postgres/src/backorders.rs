@@ -184,7 +184,7 @@ pub async fn allocate_restock_to_obligations(
         return Err(Error::InvalidRecord);
     }
     let unit = restock.unit;
-    lock_balance(tx, unit).await?;
+    let (on_hand, _) = lock_balance(tx, unit).await?;
 
     let recorded_restock: Option<i64> = sqlx::query_scalar(
         "SELECT restock FROM baskrel_inventory.restock_allocations
@@ -207,7 +207,7 @@ pub async fn allocate_restock_to_obligations(
               AND o.location_id=e.location_id
               AND o.variant_id=e.variant_id
              WHERE e.kind='allocate' AND e.event_key=$1 AND e.location_id=$2 AND e.variant_id=$3
-             ORDER BY o.created_ms,o.request_key",
+             ORDER BY o.seq ASC",
         )
         .bind(request_key)
         .bind(unit.location)
@@ -227,8 +227,8 @@ pub async fn allocate_restock_to_obligations(
     let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT request_key,requested,fulfilled,cancelled
          FROM baskrel_inventory.obligations
-         WHERE location_id=$1 AND variant_id=$2
-         ORDER BY created_ms,request_key
+         WHERE location_id=$1 AND variant_id=$2 AND fulfilled + cancelled < requested
+         ORDER BY seq ASC
          FOR UPDATE",
     )
     .bind(unit.location)
@@ -243,7 +243,22 @@ pub async fn allocate_restock_to_obligations(
     }
 
     let steps = allocate_restock_fifo(restock, &obligations)?;
+    let mut total_allocated = 0i64;
+    for step in &steps {
+        total_allocated = total_allocated
+            .checked_add(step.allocated.thousandths)
+            .ok_or(baskrel_inventory::Error::Overflow)?;
+    }
     let now = now_ms(tx).await?;
+    if total_allocated > 0 {
+        let committed = committed_quantity(tx, "", unit, now).await?;
+        let available = on_hand
+            .checked_sub(committed.thousandths)
+            .ok_or(baskrel_inventory::Error::Overflow)?;
+        if available < total_allocated {
+            return Err(baskrel_inventory::Error::Shortage.into());
+        }
+    }
     sqlx::query(
         "INSERT INTO baskrel_inventory.restock_allocations
          (request_key,location_id,variant_id,restock,recorded_ms)
@@ -375,6 +390,111 @@ pub async fn cancel_obligation(
 
     Ok(Receipt {
         value: next,
+        replayed: false,
+    })
+}
+
+/// Capture allocated (fulfilled but uncaptured) backorder obligation units,
+/// decrementing physical `on_hand` and recording a `capture` row in `stock_history`.
+/// Exact retries with the same `command_key` replay idempotently.
+pub async fn capture_fulfilled_obligation(
+    tx: &mut Transaction<'_, Postgres>,
+    obligation_request_key: &str,
+    command_key: &str,
+    key: Key,
+    quantity: Quantity<Key>,
+) -> Result<Receipt<Obligation<Key>>, Error> {
+    if quantity.unit != key {
+        return Err(baskrel_inventory::Error::UnitMismatch.into());
+    }
+    if quantity.thousandths <= 0 {
+        return Err(baskrel_inventory::Error::Quantity.into());
+    }
+    if !obligation_request_key.chars().any(|c| !c.is_whitespace())
+        || !command_key.chars().any(|c| !c.is_whitespace())
+    {
+        return Err(Error::InvalidRecord);
+    }
+    let (on_hand, _) = lock_balance(tx, key).await?;
+
+    let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT requested,fulfilled,captured,cancelled FROM baskrel_inventory.obligations
+         WHERE request_key=$1 AND location_id=$2 AND variant_id=$3 FOR UPDATE",
+    )
+    .bind(obligation_request_key)
+    .bind(key.location)
+    .bind(key.variant)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((requested, fulfilled, captured, cancelled)) = row else {
+        return Err(Error::InvalidRecord);
+    };
+    let current = obligation_from_row(key, requested, fulfilled, cancelled);
+
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT quantity FROM baskrel_inventory.obligation_events
+         WHERE kind='capture' AND event_key=$1 AND location_id=$2 AND variant_id=$3
+           AND obligation_request_key=$4",
+    )
+    .bind(command_key)
+    .bind(key.location)
+    .bind(key.variant)
+    .bind(obligation_request_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(recorded) = existing {
+        if recorded != quantity.thousandths {
+            return Err(Error::KeyConflict);
+        }
+        return Ok(Receipt {
+            value: current,
+            replayed: true,
+        });
+    }
+
+    let uncaptured = fulfilled
+        .checked_sub(captured)
+        .ok_or(Error::InvalidRecord)?;
+    if quantity.thousandths > uncaptured {
+        return Err(baskrel_inventory::Error::Conflict.into());
+    }
+    let next_on_hand = on_hand
+        .checked_sub(quantity.thousandths)
+        .ok_or(baskrel_inventory::Error::Overflow)?;
+    if next_on_hand < 0 {
+        return Err(baskrel_inventory::Error::Shortage.into());
+    }
+    let next_captured = captured
+        .checked_add(quantity.thousandths)
+        .ok_or(baskrel_inventory::Error::Overflow)?;
+    let now = now_ms(tx).await?;
+    sqlx::query(
+        "UPDATE baskrel_inventory.obligations SET captured=$4
+         WHERE request_key=$1 AND location_id=$2 AND variant_id=$3",
+    )
+    .bind(obligation_request_key)
+    .bind(key.location)
+    .bind(key.variant)
+    .bind(next_captured)
+    .execute(&mut **tx)
+    .await?;
+    set_stock(tx, Quantity::from_thousandths(next_on_hand, key)).await?;
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.obligation_events
+         (event_key,location_id,variant_id,obligation_request_key,kind,quantity,recorded_ms)
+         VALUES ($1,$2,$3,$4,'capture',$5,$6)",
+    )
+    .bind(command_key)
+    .bind(key.location)
+    .bind(key.variant)
+    .bind(obligation_request_key)
+    .bind(quantity.thousandths)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(Receipt {
+        value: current,
         replayed: false,
     })
 }

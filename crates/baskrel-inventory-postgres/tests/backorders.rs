@@ -1,8 +1,9 @@
 use baskrel_inventory::{Action, Error as Domain, Obligation, OversellPolicy, State};
 use baskrel_inventory_postgres::{
-    Error, Key, Receipt, allocate_restock_to_obligations, availability, cancel_obligation,
-    capture_counter_shortfall, load_opening, migrate, oversell_policy, record_obligation, reserve,
-    set_backorder_allowed, set_channel_blocked, transition,
+    Correction, Error, Key, Receipt, allocate_restock_to_obligations, availability,
+    cancel_obligation, capture_counter_shortfall, capture_fulfilled_obligation, correct,
+    load_opening, migrate, oversell_policy, record_obligation, reserve, set_backorder_allowed,
+    set_channel_blocked, transition,
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Quantity;
@@ -179,8 +180,18 @@ async fn fifo_restock_allocation_and_partial_cancel_blocks_later_allocation() {
     .await
     .unwrap();
 
-    // Restock 4 allocates 4 to A.
+    // Restock 4 physically and allocate 4 to A atomically.
     let alloc1 = transaction(&mut db, async |tx| {
+        correct(
+            tx,
+            "phys-restock-1",
+            Correction {
+                expected_on_hand: 0,
+                on_hand: q(74102, 1, 4_000),
+                reason: "restock shipment 1",
+            },
+        )
+        .await?;
         allocate_restock_to_obligations(tx, "restock-1", q(74102, 1, 4_000)).await
     })
     .await
@@ -235,8 +246,18 @@ async fn fifo_restock_allocation_and_partial_cancel_blocks_later_allocation() {
         Err(Error::Inventory(Domain::Conflict))
     ));
 
-    // Restock 3 skips closed A and allocates 3 to B.
+    // Restock 3 physically and allocate 3 (skips closed A and allocates 3 to B).
     let alloc2 = transaction(&mut db, async |tx| {
+        correct(
+            tx,
+            "phys-restock-2",
+            Correction {
+                expected_on_hand: 4_000,
+                on_hand: q(74102, 1, 7_000),
+                reason: "restock shipment 2",
+            },
+        )
+        .await?;
         allocate_restock_to_obligations(tx, "restock-2", q(74102, 1, 3_000)).await
     })
     .await
@@ -482,6 +503,9 @@ async fn repeatable_read_isolation_is_rejected_on_all_backorder_entry_points() {
     check_isolation!(async |tx| {
         capture_counter_shortfall(tx, "iso-3", "pos", q(74104, 1, 1_000), "found").await
     });
+    check_isolation!(async |tx| {
+        capture_fulfilled_obligation(tx, "iso-1", "cap-iso", unit, q(74104, 1, 1_000)).await
+    });
 }
 
 #[tokio::test]
@@ -535,6 +559,16 @@ async fn restock_allocation_replay_guards_empty_allocations_and_mismatched_amoun
 
     // 2. Over-supply restock (5_000 against 3_000 obligation) rejects larger or smaller replay amounts.
     let over = transaction(&mut db, async |tx| {
+        correct(
+            tx,
+            "phys-over",
+            Correction {
+                expected_on_hand: 0,
+                on_hand: q(74105, 1, 5_000),
+                reason: "restock shipment",
+            },
+        )
+        .await?;
         allocate_restock_to_obligations(tx, "restock-over", q(74105, 1, 5_000)).await
     })
     .await
@@ -587,6 +621,16 @@ async fn allocation_event_keys_do_not_collide_with_cancel_commands() {
 
     // Allocate using request_key "cancel:1" and cancel using command = 1 on the same obligation.
     let alloc = transaction(&mut db, async |tx| {
+        correct(
+            tx,
+            "phys-cancel-1",
+            Correction {
+                expected_on_hand: 0,
+                on_hand: q(74106, 1, 2_000),
+                reason: "restock shipment",
+            },
+        )
+        .await?;
         allocate_restock_to_obligations(tx, "cancel:1", q(74106, 1, 2_000)).await
     })
     .await
@@ -691,4 +735,210 @@ async fn counter_shortfall_replay_handles_cross_api_zero_delta_reason_and_restoc
             replayed: true,
         }
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn same_ms_obligations_allocate_in_strict_seq_insertion_order() {
+    let mut db = db().await;
+    let unit = q(74108, 1, 0).unit;
+    load(&mut db, &[q(74108, 1, 3_000)]).await.unwrap();
+    transaction(&mut db, async |tx| {
+        set_backorder_allowed(tx, unit, "web", true).await?;
+        // Insert "ob-z" BEFORE "ob-a" so lexicographical order disagrees with insertion order.
+        record_obligation(tx, "ob-z", "web", q(74108, 1, 3_000)).await?;
+        record_obligation(tx, "ob-a", "web", q(74108, 1, 3_000)).await?;
+        // Force identical created_ms so only insertion sequence `seq` distinguishes order.
+        sqlx::query(
+            "UPDATE baskrel_inventory.obligations SET created_ms = 1700000000000
+             WHERE location_id = 74108 AND variant_id = 1",
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let alloc = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "same-ms-restock", q(74108, 1, 3_000)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        alloc,
+        Receipt {
+            value: vec![("ob-z".to_string(), q(74108, 1, 3_000))],
+            replayed: false,
+        }
+    );
+
+    // Replay returns the same seq-ordered allocation.
+    let replay = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "same-ms-restock", q(74108, 1, 3_000)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        replay,
+        Receipt {
+            value: alloc.value,
+            replayed: true,
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn restock_allocation_requires_physical_stock_protects_from_buyers_and_captures_atomically() {
+    let mut db = db().await;
+    let unit = q(74109, 1, 0).unit;
+    load(&mut db, &[q(74109, 1, 0)]).await.unwrap();
+    transaction(&mut db, async |tx| {
+        set_backorder_allowed(tx, unit, "web", true).await?;
+        record_obligation(tx, "ob-1", "web", q(74109, 1, 4_000)).await
+    })
+    .await
+    .unwrap();
+
+    // Allocating before physical restock is recorded fails with Shortage.
+    let unbacked = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "alloc-unbacked", q(74109, 1, 4_000)).await
+    })
+    .await;
+    assert!(matches!(unbacked, Err(Error::Inventory(Domain::Shortage))));
+
+    // Restock 5_000 physically and allocate 4_000 to ob-1 atomically in one transaction.
+    let alloc = transaction(&mut db, async |tx| {
+        correct(
+            tx,
+            "restock-in",
+            Correction {
+                expected_on_hand: 0,
+                on_hand: q(74109, 1, 5_000),
+                reason: "supplier delivery",
+            },
+        )
+        .await?;
+        allocate_restock_to_obligations(tx, "alloc-1", q(74109, 1, 4_000)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(alloc.value, vec![("ob-1".to_string(), q(74109, 1, 4_000))]);
+
+    // Availability reflects 4_000 held for backorder and only 1_000 free.
+    let proj = availability(&mut db, "web", &[unit]).await.unwrap()[&unit];
+    assert_eq!(proj.on_hand, q(74109, 1, 5_000));
+    assert_eq!(proj.held, q(74109, 1, 4_000));
+    assert_eq!(proj.available, q(74109, 1, 1_000));
+
+    // A competing buyer cannot reserve more than the 1_000 unallocated units.
+    let blocked_buyer = transaction(&mut db, async |tx| {
+        reserve(tx, "buyer-too-much", "web", i64::MAX, &[q(74109, 1, 1_001)]).await
+    })
+    .await;
+    assert!(matches!(
+        blocked_buyer,
+        Err(Error::Inventory(Domain::Shortage))
+    ));
+    transaction(&mut db, async |tx| {
+        reserve(tx, "buyer-fits", "web", i64::MAX, &[q(74109, 1, 1_000)]).await
+    })
+    .await
+    .unwrap();
+
+    // Physical correction cannot drop below the 5_000 committed (4_000 obligation + 1_000 reservation).
+    let low_count = transaction(&mut db, async |tx| {
+        correct(
+            tx,
+            "too-low",
+            Correction {
+                expected_on_hand: 5_000,
+                on_hand: q(74109, 1, 4_999),
+                reason: "bad count",
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(low_count, Err(Error::Inventory(Domain::Shortage))));
+
+    // Over-capturing beyond uncaptured fulfilled (4_000) fails with Conflict.
+    let over_cap = transaction(&mut db, async |tx| {
+        capture_fulfilled_obligation(tx, "ob-1", "cap-over", unit, q(74109, 1, 4_001)).await
+    })
+    .await;
+    assert!(matches!(over_cap, Err(Error::Inventory(Domain::Conflict))));
+
+    // Partial capture of 1_500 decrements on_hand and obligation hold, and records stock_history.
+    let cap1 = transaction(&mut db, async |tx| {
+        capture_fulfilled_obligation(tx, "ob-1", "cap-1", unit, q(74109, 1, 1_500)).await
+    })
+    .await
+    .unwrap();
+    assert!(!cap1.replayed);
+    assert_eq!(cap1.value.fulfilled, q(74109, 1, 4_000));
+    let proj_mid = availability(&mut db, "web", &[unit]).await.unwrap()[&unit];
+    assert_eq!(proj_mid.on_hand, q(74109, 1, 3_500));
+    // 2_500 remaining uncaptured obligation + 1_000 buyer-fits reservation = 3_500 held, 0 available.
+    assert_eq!(proj_mid.held, q(74109, 1, 3_500));
+    assert_eq!(proj_mid.available, q(74109, 1, 0));
+
+    // Exact replay returns replayed = true without decrementing on_hand again or duplicating history.
+    let cap1_replay = transaction(&mut db, async |tx| {
+        capture_fulfilled_obligation(tx, "ob-1", "cap-1", unit, q(74109, 1, 1_500)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        cap1_replay,
+        Receipt {
+            value: cap1.value,
+            replayed: true,
+        }
+    );
+    assert_eq!(on_hand(&mut db, unit).await, 3_500);
+
+    // Mismatched quantity on replay rejects with KeyConflict.
+    let cap1_conflict = transaction(&mut db, async |tx| {
+        capture_fulfilled_obligation(tx, "ob-1", "cap-1", unit, q(74109, 1, 1_000)).await
+    })
+    .await;
+    assert!(matches!(cap1_conflict, Err(Error::KeyConflict)));
+
+    // Capture remaining 2_500 and verify buyer-fits reservation still captures cleanly to 0 on_hand.
+    let cap2 = transaction(&mut db, async |tx| {
+        capture_fulfilled_obligation(tx, "ob-1", "cap-2", unit, q(74109, 1, 2_500)).await
+    })
+    .await
+    .unwrap();
+    assert!(!cap2.replayed);
+    assert_eq!(on_hand(&mut db, unit).await, 1_000);
+
+    // Any further capture fails with Conflict because all 4_000 fulfilled units are captured.
+    let extra_cap = transaction(&mut db, async |tx| {
+        capture_fulfilled_obligation(tx, "ob-1", "cap-3", unit, q(74109, 1, 1)).await
+    })
+    .await;
+    assert!(matches!(extra_cap, Err(Error::Inventory(Domain::Conflict))));
+
+    let buyer_state = transaction(&mut db, async |tx| {
+        transition(tx, "buyer-fits", Action::Capture).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(buyer_state, State::Captured);
+    assert_eq!(on_hand(&mut db, unit).await, 0);
+
+    // Verify stock_history contains the obligation captures alongside buyer capture and correction.
+    let hist = history(&mut db, 74109).await;
+    assert!(hist.contains(&("ob-1".into(), 1, "capture".into(), -1_500, None)));
+    assert!(hist.contains(&("ob-1".into(), 1, "capture".into(), -2_500, None)));
+    assert!(hist.contains(&("buyer-fits".into(), 1, "capture".into(), -1_000, None)));
+    assert!(hist.contains(&("restock-in".into(), 1, "correction".into(), 5_000, None)));
+    let ob_captures: Vec<_> = hist
+        .iter()
+        .filter(|(k, _, kind, _, _)| k == "ob-1" && kind == "capture")
+        .collect();
+    assert_eq!(ob_captures.len(), 2);
 }

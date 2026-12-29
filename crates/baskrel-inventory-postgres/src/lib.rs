@@ -175,6 +175,14 @@ async fn committed_quantity(
     )
     .bind(unit.location)
     .bind(unit.variant)
+    .fetch_all(&mut *db)
+    .await?;
+    let obligation_holds: Vec<i64> = sqlx::query_scalar(
+        "SELECT fulfilled - captured FROM baskrel_inventory.obligations
+         WHERE location_id=$1 AND variant_id=$2 AND fulfilled > captured",
+    )
+    .bind(unit.location)
+    .bind(unit.variant)
     .fetch_all(db)
     .await?;
     let add = |total: i64, amount| {
@@ -183,6 +191,7 @@ async fn committed_quantity(
             .ok_or(baskrel_inventory::Error::Overflow)
     };
     let mut committed = quarantines.into_iter().try_fold(0, add)?;
+    committed = obligation_holds.into_iter().try_fold(committed, add)?;
     for (request, created_ms, expires_ms, remaining) in claims {
         let lease = Reservation {
             created_ms,
@@ -320,8 +329,8 @@ pub async fn reserve(
 
 mod backorders;
 pub use backorders::{
-    allocate_restock_to_obligations, cancel_obligation, capture_counter_shortfall, oversell_policy,
-    record_obligation, set_backorder_allowed,
+    allocate_restock_to_obligations, cancel_obligation, capture_counter_shortfall,
+    capture_fulfilled_obligation, oversell_policy, record_obligation, set_backorder_allowed,
 };
 mod counts;
 pub use counts::{Correction, correct, load_opening, set_channel_blocked};

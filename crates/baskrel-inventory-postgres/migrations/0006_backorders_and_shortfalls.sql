@@ -9,12 +9,14 @@ CREATE TABLE baskrel_inventory.backorder_channels (
 );
 
 CREATE TABLE baskrel_inventory.obligations (
+    seq bigserial NOT NULL,
     request_key text CHECK (request_key ~ '[^[:space:]]'),
     location_id bigint,
     variant_id bigint,
     channel text NOT NULL CHECK (channel ~ '[^[:space:]]'),
     requested bigint NOT NULL CHECK (requested > 0),
     fulfilled bigint NOT NULL DEFAULT 0 CHECK (fulfilled >= 0),
+    captured bigint NOT NULL DEFAULT 0 CHECK (captured >= 0 AND captured <= fulfilled),
     cancelled bigint NOT NULL DEFAULT 0 CHECK (cancelled >= 0),
     created_ms bigint NOT NULL CHECK (created_ms >= 0),
     PRIMARY KEY (request_key, location_id, variant_id),
@@ -22,8 +24,13 @@ CREATE TABLE baskrel_inventory.obligations (
     CHECK (fulfilled + cancelled <= requested)
 );
 
-CREATE INDEX inventory_obligations_fifo
-    ON baskrel_inventory.obligations (location_id, variant_id, created_ms, request_key);
+CREATE INDEX inventory_obligations_open_fifo
+    ON baskrel_inventory.obligations (location_id, variant_id, seq)
+    WHERE fulfilled + cancelled < requested;
+
+CREATE INDEX inventory_obligations_uncaptured
+    ON baskrel_inventory.obligations (location_id, variant_id)
+    WHERE fulfilled > captured;
 
 CREATE TABLE baskrel_inventory.restock_allocations (
     request_key text CHECK (request_key ~ '[^[:space:]]'),
@@ -40,7 +47,7 @@ CREATE TABLE baskrel_inventory.obligation_events (
     location_id bigint,
     variant_id bigint,
     obligation_request_key text,
-    kind text NOT NULL CHECK (kind IN ('allocate', 'cancel')),
+    kind text NOT NULL CHECK (kind IN ('allocate', 'cancel', 'capture')),
     quantity bigint NOT NULL CHECK (quantity > 0),
     recorded_ms bigint NOT NULL CHECK (recorded_ms >= 0),
     PRIMARY KEY (kind, event_key, location_id, variant_id, obligation_request_key),
@@ -82,4 +89,8 @@ SELECT request_key,location_id,variant_id,kind,on_hand-expected AS delta,NULL::b
 FROM baskrel_inventory.counts
 UNION ALL
 SELECT request_key,location_id,variant_id,'shortfall_found'::text AS kind,on_hand-expected AS delta,NULL::bigint AS command
-FROM baskrel_inventory.shortfall_counts;
+FROM baskrel_inventory.shortfall_counts
+UNION ALL
+SELECT obligation_request_key AS request_key,location_id,variant_id,'capture'::text AS kind,-quantity AS delta,NULL::bigint AS command
+FROM baskrel_inventory.obligation_events
+WHERE kind = 'capture';

@@ -4,7 +4,7 @@ use super::{Error, Key, state_name};
 use baskrel_inventory::{Reservation, State};
 use baskrel_values::Quantity;
 use sqlx::PgConnection;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 /// One physical stock position and the amount visible to the supplied channel.
 /// All quantities are in thousandths. Any tighter store limits apply separately.
@@ -54,28 +54,33 @@ struct Row {
     blocked_channels: Vec<String>,
     observed_ms: i64,
     quarantined: i64,
+    obligation_held: i64,
     created_ms: Option<i64>,
     expires_ms: Option<i64>,
     remaining: Option<i64>,
 }
 
 impl Row {
-    fn position(&self, key: Key, channel: &str) -> Availability {
+    fn position(&self, key: Key, channel: &str) -> Result<Availability, Error> {
         let blocked = self.blocked_channels.iter().any(|c| c == channel);
+        let committed = self
+            .quarantined
+            .checked_add(self.obligation_held)
+            .ok_or(baskrel_inventory::Error::Overflow)?;
         let free = if blocked {
             0
         } else {
-            (self.on_hand - self.quarantined).max(0)
+            self.on_hand.saturating_sub(committed).max(0)
         };
-        Availability {
+        Ok(Availability {
             on_hand: Quantity::from_thousandths(self.on_hand, key),
-            held: Quantity::from_thousandths(0, key),
+            held: Quantity::from_thousandths(self.obligation_held, key),
             quarantined: Quantity::from_thousandths(self.quarantined, key),
             blocked,
             available: Quantity::from_thousandths(free, key),
             observed_ms: self.observed_ms,
             next_expiry_ms: None,
-        }
+        })
     }
 
     fn apply_hold(&self, position: &mut Availability) -> Result<(), Error> {
@@ -131,6 +136,11 @@ async fn read(
             FROM baskrel_inventory.adjustments
             JOIN selected USING(location_id,variant_id)
             WHERE quarantined>0 GROUP BY location_id,variant_id
+        ), obligation_holds AS (
+            SELECT location_id,variant_id,sum(fulfilled - captured)::bigint AS allocated
+            FROM baskrel_inventory.obligations
+            JOIN selected USING(location_id,variant_id)
+            WHERE fulfilled > captured GROUP BY location_id,variant_id
         ), holds AS (
             SELECT l.location_id,l.variant_id,l.remaining,r.created_ms,r.expires_ms
             FROM baskrel_inventory.reservations r
@@ -143,9 +153,12 @@ async fn read(
         )
         SELECT b.location_id,b.variant_id,b.on_hand,b.blocked_channels,
                floor(extract(epoch FROM statement_timestamp())*1000)::bigint AS observed_ms,
-               COALESCE(d.quarantined,0) AS quarantined,h.created_ms,h.expires_ms,h.remaining
+               COALESCE(d.quarantined,0) AS quarantined,
+               COALESCE(o.allocated,0) AS obligation_held,
+               h.created_ms,h.expires_ms,h.remaining
         FROM selected b
         LEFT JOIN discrepancies d USING(location_id,variant_id)
+        LEFT JOIN obligation_holds o USING(location_id,variant_id)
         LEFT JOIN holds h USING(location_id,variant_id)",
     )
     .bind(location)
@@ -160,9 +173,10 @@ async fn read(
             location: row.location_id,
             variant: row.variant_id,
         };
-        let position = positions
-            .entry(key)
-            .or_insert_with(|| row.position(key, channel));
+        let position = match positions.entry(key) {
+            Entry::Vacant(slot) => slot.insert(row.position(key, channel)?),
+            Entry::Occupied(slot) => slot.into_mut(),
+        };
         row.apply_hold(position)?;
     }
     Ok(positions)

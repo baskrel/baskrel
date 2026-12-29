@@ -389,26 +389,22 @@ async fn upgrade_keeps_existing_balances_history_and_holds() {
     let mut previous = Migrator::new(path).await.unwrap();
     previous.dangerous_set_table_name("_baskrel_inventory_migrations");
     previous.run_to(4, &mut db).await.unwrap();
-    sqlx::query(
+    sqlx::raw_sql(
         "INSERT INTO baskrel_inventory.balances (location_id,variant_id,on_hand,blocked_channels)
-         VALUES (1,1,1000,ARRAY['pos'])",
+         VALUES (1,1,800,ARRAY['pos']);
+         INSERT INTO baskrel_inventory.reservations (request_key,channel,state,created_ms,expires_ms)
+         VALUES ('sold','web','captured',1,9223372036854775807),
+                ('held','web','held',1,9223372036854775807);
+         INSERT INTO baskrel_inventory.lines (request_key,location_id,variant_id,quantity)
+         VALUES ('sold',1,1,300),('held',1,1,500);
+         INSERT INTO baskrel_inventory.movements (request_key,location_id,variant_id,kind,delta)
+         VALUES ('sold',1,1,'capture',-300);
+         INSERT INTO baskrel_inventory.adjustments
+             (request_key,revision,command,location_id,variant_id,prior_state,kind,quantity,
+              recorded_ms,remaining_after,quarantined,restock_delta,blocks_reversal)
+         VALUES ('sold',1,9,1,1,'captured','return',100,2,200,0,100,false);",
     )
     .execute(&mut db)
-    .await
-    .unwrap();
-    transaction(&mut db, async |tx| {
-        reserve(tx, "sold", "web", i64::MAX, &[q(1, 1, 300)]).await?;
-        transition(tx, "sold", Action::Capture).await?;
-        let returned = Edit {
-            command: 9,
-            expected: 0,
-            state: State::Captured,
-            kind: Adjustment::Return,
-            quantity: q(1, 1, 100),
-        };
-        adjust(tx, "sold", returned).await?;
-        reserve(tx, "held", "web", i64::MAX, &[q(1, 1, 500)]).await
-    })
     .await
     .unwrap();
     // A store's own view must not prevent the upgrade.
