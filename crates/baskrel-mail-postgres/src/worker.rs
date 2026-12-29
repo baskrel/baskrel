@@ -3,6 +3,7 @@
 use baskrel_mail::{
     AuditOutcome, ConsentChecker, ConsentDecision, ConsentError, DispatchMessage, MailAttachment,
     MailCategory, MailTransport, OutboundMessage, RetryPolicy, Sensitivity, TransportError,
+    safe_audit_code, safe_provider_message_id,
 };
 use baskrel_postgres::transaction;
 use sqlx::{Connection, FromRow, PgConnection};
@@ -11,7 +12,6 @@ use crate::outbox::{AuditInsert, OutboxStatus, REDACTED_SUBJECT, insert_delivery
 use crate::{Error, decode_sha256, non_negative_timestamp, parse_category, parse_sensitivity};
 
 const MAX_BATCH_LIMIT: u32 = 1000;
-const MAX_ERROR_CODE_LEN: usize = 128;
 
 /// Counts produced by a single `process_outbox` polling pass.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -84,7 +84,7 @@ struct ClaimedItem {
 
 enum OutcomeDecision {
     Sent {
-        provider_message_id: String,
+        provider_message_id: Option<String>,
     },
     Retried {
         next_available_at_ms: i64,
@@ -97,6 +97,11 @@ enum OutcomeDecision {
         audit_outcome: AuditOutcome,
         error_code: String,
     },
+}
+
+enum PreDispatch {
+    Ready(Box<DispatchMessage>),
+    Decided(OutcomeDecision),
 }
 
 impl OutcomeDecision {
@@ -134,40 +139,56 @@ impl OutcomeDecision {
 
 /// Claim and deliver up to `batch_limit` due or expired-lease outbox messages.
 ///
-/// Rejects callers with an active transaction on `db`, claims one row at a time
-/// in a short `READ COMMITTED` transaction, verifies integrity, marketing consent,
-/// and invokes `transport.send` strictly outside any database transaction, then
-/// commits the fenced outcome and scrubs `RedactedAudit` payloads atomically on
-/// terminal states.
+/// Rejects callers with an active transaction on `db` (including raw SQL `BEGIN`),
+/// claims one row at a time in a short `READ COMMITTED` transaction using a fresh
+/// timestamp from `now_ms`, verifies integrity and marketing consent, renews the
+/// lease before dispatching marketing mail, invokes `transport.send` strictly
+/// outside any database transaction, then commits the fenced outcome and scrubs
+/// `RedactedAudit` and `IntegrityFailed` payloads atomically on terminal states.
 pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
     db: &mut PgConnection,
-    now_ms: i64,
+    mut now_ms: impl FnMut() -> i64,
     batch_limit: u32,
     policy: &RetryPolicy,
     transport: &T,
     consent: &C,
 ) -> Result<DeliveryReport, Error> {
-    if db.is_in_transaction() {
-        return Err(Error::ActiveTransaction);
-    }
+    ensure_no_active_transaction(db).await?;
     policy.validate()?;
-    let now_ms = non_negative_timestamp(now_ms)?;
     if !(1..=MAX_BATCH_LIMIT).contains(&batch_limit) {
         return Err(Error::Invalid);
     }
-    let lease_expires_at_ms = now_ms
-        .checked_add(policy.lease_duration_ms)
-        .ok_or(Error::Invalid)?;
 
     let mut report = DeliveryReport::default();
     for _ in 0..batch_limit {
-        let Some(claimed) = claim_next(db, now_ms, lease_expires_at_ms).await? else {
+        let claim_now_ms = non_negative_timestamp(now_ms())?;
+        let lease_expires_at_ms = claim_now_ms
+            .checked_add(policy.lease_duration_ms)
+            .ok_or(Error::Invalid)?;
+        let Some(claimed) = claim_next(db, claim_now_ms, lease_expires_at_ms).await? else {
             break;
         };
         report.claimed += 1;
 
-        let decision = execute_claimed(&claimed, now_ms, policy, transport, consent).await;
-        if commit_outcome(db, &claimed, now_ms, &decision).await? {
+        let decision = match prepare_dispatch(&claimed, policy, consent, &mut now_ms).await? {
+            PreDispatch::Decided(outcome) => outcome,
+            PreDispatch::Ready(dispatch) => {
+                if claimed.category == MailCategory::Marketing {
+                    let renew_now_ms = non_negative_timestamp(now_ms())?;
+                    let renew_expires_at_ms = renew_now_ms
+                        .checked_add(policy.lease_duration_ms)
+                        .ok_or(Error::Invalid)?;
+                    if !renew_lease(db, &claimed, renew_now_ms, renew_expires_at_ms).await? {
+                        report.lease_lost += 1;
+                        continue;
+                    }
+                }
+                dispatch_with_transport(&claimed, &dispatch, policy, transport, &mut now_ms).await?
+            }
+        };
+
+        let commit_now_ms = non_negative_timestamp(now_ms())?;
+        if commit_outcome(db, &claimed, commit_now_ms, &decision).await? {
             decision.apply_to_report(&mut report);
         } else {
             report.lease_lost += 1;
@@ -175,6 +196,80 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
     }
 
     Ok(report)
+}
+
+async fn ensure_no_active_transaction(db: &mut PgConnection) -> Result<(), Error> {
+    if db.is_in_transaction() {
+        return Err(Error::ActiveTransaction);
+    }
+    match sqlx::raw_sql("SAVEPOINT _baskrel_mail_worker_tx_guard")
+        .execute(&mut *db)
+        .await
+    {
+        Ok(_) => {
+            sqlx::raw_sql("RELEASE SAVEPOINT _baskrel_mail_worker_tx_guard")
+                .execute(&mut *db)
+                .await?;
+            Err(Error::ActiveTransaction)
+        }
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("25P01") => Ok(()),
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("25P02") => {
+            Err(Error::ActiveTransaction)
+        }
+        Err(err) => Err(Error::Database(err)),
+    }
+}
+
+async fn renew_lease(
+    db: &mut PgConnection,
+    claimed: &ClaimedItem,
+    now_ms: i64,
+    lease_expires_at_ms: i64,
+) -> Result<bool, Error> {
+    transaction(db, async |tx| {
+        let updated = sqlx::query(
+            "UPDATE baskrel_mail.outbox
+             SET lease_expires_at_ms = $3,
+                 updated_at_ms = $4
+             WHERE id = $1
+               AND lease_token = $2
+               AND status = 'in_flight'
+               AND lease_expires_at_ms > $4",
+        )
+        .bind(claimed.id)
+        .bind(claimed.lease_token)
+        .bind(lease_expires_at_ms)
+        .bind(now_ms)
+        .execute(&mut **tx)
+        .await?;
+
+        if updated.rows_affected() != 1 {
+            insert_delivery_audit(
+                tx,
+                AuditInsert {
+                    store: claimed.store_id,
+                    outbox_id: claimed.id,
+                    attempt: claimed.attempt_i32,
+                    event_key: &claimed.event_key,
+                    category: claimed.category,
+                    sensitivity: claimed.sensitivity,
+                    outcome: AuditOutcome::LeaseLost,
+                    recipient: &claimed.to_email,
+                    subject_sha256: &claimed.subject_sha256,
+                    body_sha256: &claimed.body_sha256,
+                    subject_preview: Some(&claimed.subject),
+                    attachment_sha256s: &claimed.attachment_sha256s,
+                    provider_message_id: None,
+                    error_code: Some("lease_lost"),
+                    occurred_at_ms: now_ms,
+                },
+            )
+            .await?;
+            return Ok(false);
+        }
+        Ok(true)
+    })
+    .await
 }
 
 async fn claim_next(
@@ -303,32 +398,31 @@ fn verify_and_build_message(claimed: &ClaimedItem) -> Result<OutboundMessage, ()
     Ok(message)
 }
 
-async fn execute_claimed<T: MailTransport, C: ConsentChecker>(
+async fn prepare_dispatch<C: ConsentChecker>(
     claimed: &ClaimedItem,
-    now_ms: i64,
     policy: &RetryPolicy,
-    transport: &T,
     consent: &C,
-) -> OutcomeDecision {
+    now_ms: &mut impl FnMut() -> i64,
+) -> Result<PreDispatch, Error> {
     if claimed.attempt > policy.max_attempts {
-        return OutcomeDecision::DeadLetter {
+        return Ok(PreDispatch::Decided(OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::DeadLetter,
             error_code: "max_attempts_exceeded".to_owned(),
-        };
+        }));
     }
 
     let Ok(message) = verify_and_build_message(claimed) else {
-        return OutcomeDecision::DeadLetter {
+        return Ok(PreDispatch::Decided(OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::IntegrityFailed,
             error_code: "integrity_failed".to_owned(),
-        };
+        }));
     };
 
     if claimed.category == MailCategory::Marketing {
         let Some(consent_subject) = message.consent_subject.as_deref() else {
-            return OutcomeDecision::Suppressed {
+            return Ok(PreDispatch::Decided(OutcomeDecision::Suppressed {
                 error_code: "missing_consent_subject".to_owned(),
-            };
+            }));
         };
         match consent
             .check_marketing_consent(
@@ -341,64 +435,149 @@ async fn execute_claimed<T: MailTransport, C: ConsentChecker>(
         {
             Ok(ConsentDecision::Allowed) => {}
             Ok(ConsentDecision::Denied { reason }) => {
-                return OutcomeDecision::Suppressed {
-                    error_code: sanitize_code(&reason),
-                };
+                return Ok(PreDispatch::Decided(OutcomeDecision::Suppressed {
+                    error_code: outcome_error_code(
+                        claimed.sensitivity,
+                        AuditOutcome::Suppressed,
+                        &reason,
+                        "consent_denied",
+                    ),
+                }));
             }
             Err(err) => {
-                let code = match &err {
-                    ConsentError::Transient { code } | ConsentError::Unavailable { code } => {
-                        code.as_str()
-                    }
-                    _ => "consent_error",
+                let (raw_code, redacted_code) = match &err {
+                    ConsentError::Transient { code } => (code.as_str(), "consent_transient"),
+                    ConsentError::Unavailable { code } => (code.as_str(), "consent_unavailable"),
+                    _ => ("consent_error", "consent_error"),
                 };
-                return retry_or_dead_letter(policy, now_ms, claimed.attempt, None, code);
+                let failure_now_ms = non_negative_timestamp(now_ms())?;
+                return Ok(PreDispatch::Decided(retry_or_dead_letter(
+                    claimed.sensitivity,
+                    policy,
+                    failure_now_ms,
+                    claimed.attempt,
+                    None,
+                    raw_code,
+                    redacted_code,
+                )));
             }
         }
     }
 
-    let dispatch = DispatchMessage {
+    Ok(PreDispatch::Ready(Box::new(DispatchMessage {
         store: claimed.store,
         outbox_id: claimed.id,
         attempt: claimed.attempt,
         message,
-    };
+    })))
+}
 
-    match transport.send(&dispatch).await {
-        Ok(receipt) => OutcomeDecision::Sent {
-            provider_message_id: receipt.provider_message_id,
-        },
-        Err(TransportError::Permanent { code }) => OutcomeDecision::DeadLetter {
+async fn dispatch_with_transport<T: MailTransport>(
+    claimed: &ClaimedItem,
+    dispatch: &DispatchMessage,
+    policy: &RetryPolicy,
+    transport: &T,
+    now_ms: &mut impl FnMut() -> i64,
+) -> Result<OutcomeDecision, Error> {
+    match transport.send(dispatch).await {
+        Ok(receipt) => Ok(OutcomeDecision::Sent {
+            provider_message_id: safe_provider_message_id(
+                claimed.sensitivity,
+                Some(&receipt.provider_message_id),
+            ),
+        }),
+        Err(TransportError::Permanent { code }) => Ok(OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::DeadLetter,
-            error_code: sanitize_code(&code),
-        },
+            error_code: outcome_error_code(
+                claimed.sensitivity,
+                AuditOutcome::DeadLetter,
+                &code,
+                "transport_permanent",
+            ),
+        }),
         Err(TransportError::Transient {
             code,
             retry_after_ms,
-        }) => retry_or_dead_letter(policy, now_ms, claimed.attempt, retry_after_ms, &code),
-        Err(TransportError::Uncertain { code }) => {
-            retry_or_dead_letter(policy, now_ms, claimed.attempt, None, &code)
+        }) => {
+            let failure_now_ms = non_negative_timestamp(now_ms())?;
+            Ok(retry_or_dead_letter(
+                claimed.sensitivity,
+                policy,
+                failure_now_ms,
+                claimed.attempt,
+                retry_after_ms,
+                &code,
+                "transport_transient",
+            ))
         }
-        Err(_) => retry_or_dead_letter(policy, now_ms, claimed.attempt, None, "transport_error"),
+        Err(TransportError::Uncertain { code }) => {
+            let failure_now_ms = non_negative_timestamp(now_ms())?;
+            Ok(retry_or_dead_letter(
+                claimed.sensitivity,
+                policy,
+                failure_now_ms,
+                claimed.attempt,
+                None,
+                &code,
+                "transport_uncertain",
+            ))
+        }
+        Err(_) => {
+            let failure_now_ms = non_negative_timestamp(now_ms())?;
+            Ok(retry_or_dead_letter(
+                claimed.sensitivity,
+                policy,
+                failure_now_ms,
+                claimed.attempt,
+                None,
+                "transport_error",
+                "transport_error",
+            ))
+        }
     }
 }
 
+fn outcome_error_code(
+    sensitivity: Sensitivity,
+    outcome: AuditOutcome,
+    raw_code: &str,
+    redacted_code: &str,
+) -> String {
+    let selected = match sensitivity {
+        Sensitivity::Standard => raw_code,
+        Sensitivity::RedactedAudit => redacted_code,
+    };
+    safe_audit_code(sensitivity, outcome, Some(selected))
+        .unwrap_or_else(|| redacted_code.to_owned())
+}
+
 fn retry_or_dead_letter(
+    sensitivity: Sensitivity,
     policy: &RetryPolicy,
     now_ms: i64,
     attempt: u32,
     retry_after_ms: Option<i64>,
-    code: &str,
+    raw_code: &str,
+    redacted_code: &str,
 ) -> OutcomeDecision {
-    let error_code = sanitize_code(code);
     match policy.next_retry_ms(now_ms, attempt, retry_after_ms) {
         Some(next_available_at_ms) => OutcomeDecision::Retried {
             next_available_at_ms,
-            error_code,
+            error_code: outcome_error_code(
+                sensitivity,
+                AuditOutcome::Retried,
+                raw_code,
+                redacted_code,
+            ),
         },
         None => OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::DeadLetter,
-            error_code,
+            error_code: outcome_error_code(
+                sensitivity,
+                AuditOutcome::DeadLetter,
+                raw_code,
+                redacted_code,
+            ),
         },
     }
 }
@@ -409,7 +588,15 @@ async fn commit_outcome(
     now_ms: i64,
     decision: &OutcomeDecision,
 ) -> Result<bool, Error> {
-    let should_scrub = decision.is_terminal() && claimed.sensitivity == Sensitivity::RedactedAudit;
+    let is_integrity_failed = matches!(
+        decision,
+        OutcomeDecision::DeadLetter {
+            audit_outcome: AuditOutcome::IntegrityFailed,
+            ..
+        }
+    );
+    let should_scrub = is_integrity_failed
+        || (decision.is_terminal() && claimed.sensitivity == Sensitivity::RedactedAudit);
     let next_available_at_ms = match decision {
         OutcomeDecision::Retried {
             next_available_at_ms,
@@ -420,7 +607,7 @@ async fn commit_outcome(
     let provider_message_id = match decision {
         OutcomeDecision::Sent {
             provider_message_id,
-        } => Some(provider_message_id.as_str()),
+        } => provider_message_id.as_deref(),
         _ => None,
     };
     let error_code = match decision {
@@ -428,6 +615,11 @@ async fn commit_outcome(
         OutcomeDecision::Retried { error_code, .. }
         | OutcomeDecision::Suppressed { error_code }
         | OutcomeDecision::DeadLetter { error_code, .. } => Some(error_code.as_str()),
+    };
+    let subject_preview = if is_integrity_failed {
+        None
+    } else {
+        Some(claimed.subject.as_str())
     };
 
     transaction(db, async |tx| {
@@ -472,7 +664,7 @@ async fn commit_outcome(
                     recipient: &claimed.to_email,
                     subject_sha256: &claimed.subject_sha256,
                     body_sha256: &claimed.body_sha256,
-                    subject_preview: Some(&claimed.subject),
+                    subject_preview,
                     attachment_sha256s: &claimed.attachment_sha256s,
                     provider_message_id: None,
                     error_code: Some("lease_lost"),
@@ -486,8 +678,15 @@ async fn commit_outcome(
         if should_scrub {
             sqlx::query(
                 "UPDATE baskrel_mail.attachments
-                 SET content = NULL, scrubbed_at_ms = $2
-                 WHERE outbox_id = $1 AND content IS NOT NULL",
+                 SET content = NULL,
+                     filename = 'redacted-attachment-' || position::text,
+                     scrubbed_at_ms = $2
+                 WHERE outbox_id = $1
+                   AND (
+                       scrubbed_at_ms IS NULL
+                       OR content IS NOT NULL
+                       OR filename <> ('redacted-attachment-' || position::text)
+                   )",
             )
             .bind(claimed.id)
             .bind(now_ms)
@@ -508,7 +707,7 @@ async fn commit_outcome(
                 recipient: &claimed.to_email,
                 subject_sha256: &claimed.subject_sha256,
                 body_sha256: &claimed.body_sha256,
-                subject_preview: Some(&claimed.subject),
+                subject_preview,
                 attachment_sha256s: &claimed.attachment_sha256s,
                 provider_message_id,
                 error_code,
@@ -520,18 +719,4 @@ async fn commit_outcome(
         Ok(true)
     })
     .await
-}
-
-fn sanitize_code(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_ERROR_CODE_LEN)
-        .collect();
-    if cleaned.is_empty() {
-        "unknown_error".to_owned()
-    } else {
-        cleaned
-    }
 }

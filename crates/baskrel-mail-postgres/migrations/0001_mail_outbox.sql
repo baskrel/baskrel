@@ -53,7 +53,7 @@ CREATE TABLE baskrel_mail.outbox (
     CHECK (
         scrubbed_at_ms IS NULL
         OR (
-            sensitivity = 'redacted_audit'
+            (sensitivity = 'redacted_audit' OR status = 'dead_letter')
             AND status IN ('sent', 'suppressed', 'dead_letter')
             AND subject = '[redacted]'
             AND text_body IS NULL
@@ -92,8 +92,12 @@ CREATE TABLE baskrel_mail.attachments (
     scrubbed_at_ms bigint NULL,
     UNIQUE (outbox_id, position),
     CHECK (
-        (content IS NOT NULL AND scrubbed_at_ms IS NULL)
-        OR (content IS NULL AND scrubbed_at_ms IS NOT NULL)
+        (scrubbed_at_ms IS NULL AND content IS NOT NULL)
+        OR (
+            scrubbed_at_ms IS NOT NULL
+            AND content IS NULL
+            AND filename = ('redacted-attachment-' || position::text)
+        )
     )
 );
 

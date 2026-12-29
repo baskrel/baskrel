@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use baskrel_invoices::packing_slip::{
@@ -309,12 +309,12 @@ async fn worker_rejects_active_transaction_and_delivers_with_pdf_attachment() {
     let policy = default_policy();
 
     let mut tx = db.begin().await.unwrap();
-    let active = process_outbox(&mut tx, NOW_MS, 10, &policy, &transport, &consent).await;
+    let active = process_outbox(&mut tx, || NOW_MS, 10, &policy, &transport, &consent).await;
     assert!(matches!(active, Err(Error::ActiveTransaction)));
     assert!(transport.calls().is_empty());
     tx.rollback().await.unwrap();
 
-    let report = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &consent)
+    let report = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
         .await
         .unwrap();
     assert_eq!(report.claimed, 1);
@@ -339,7 +339,7 @@ async fn worker_rejects_active_transaction_and_delivers_with_pdf_attachment() {
     assert_eq!(record.status, OutboxStatus::Sent);
     assert_eq!(record.provider_message_id.as_deref(), Some("msg-pdf-001"));
 
-    let second = process_outbox(&mut db, NOW_MS + 1000, 10, &policy, &transport, &consent)
+    let second = process_outbox(&mut db, || NOW_MS + 1000, 10, &policy, &transport, &consent)
         .await
         .unwrap();
     assert_eq!(second.claimed, 0);
@@ -370,7 +370,7 @@ async fn redacted_audit_scrubs_sensitive_payloads_on_sent_suppressed_and_dead_le
         };
         msg.attachments.push(
             MailAttachment::new(
-                "secret.txt",
+                format!("secret-{sentinel}.txt"),
                 "text/plain",
                 format!("Attachment {sentinel}").into_bytes(),
             )
@@ -415,7 +415,7 @@ async fn redacted_audit_scrubs_sensitive_payloads_on_sent_suppressed_and_dead_le
         reason: "revoked".to_owned(),
     }));
 
-    let report = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &consent)
+    let report = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
         .await
         .unwrap();
     assert_eq!(
@@ -450,13 +450,15 @@ async fn redacted_audit_scrubs_sensitive_payloads_on_sent_suppressed_and_dead_le
         assert!(unsubscribe_url.is_none());
         assert!(scrubbed_at.is_some());
 
-        let (att_content, att_scrubbed): (Option<Vec<u8>>, Option<i64>) = sqlx::query_as(
-            "SELECT content, scrubbed_at_ms FROM baskrel_mail.attachments WHERE outbox_id = $1",
-        )
-        .bind(id)
-        .fetch_one(&mut db)
-        .await
-        .unwrap();
+        let (att_filename, att_content, att_scrubbed): (String, Option<Vec<u8>>, Option<i64>) =
+            sqlx::query_as(
+                "SELECT filename, content, scrubbed_at_ms FROM baskrel_mail.attachments WHERE outbox_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(att_filename, "redacted-attachment-0");
         assert!(att_content.is_none());
         assert!(att_scrubbed.is_some());
 
@@ -547,7 +549,7 @@ async fn marketing_fresh_consent_suppresses_revoked_and_fails_closed_on_checker_
     let denied = FixedConsent::new(Ok(ConsentDecision::Denied {
         reason: "unsubscribed".to_owned(),
     }));
-    let report = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &denied)
+    let report = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &denied)
         .await
         .unwrap();
     assert_eq!(report.suppressed, 1);
@@ -573,9 +575,16 @@ async fn marketing_fresh_consent_suppresses_revoked_and_fails_closed_on_checker_
     let transient_consent = FixedConsent::new(Err(ConsentError::Transient {
         code: "crm_timeout".to_owned(),
     }));
-    let err_report = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &transient_consent)
-        .await
-        .unwrap();
+    let err_report = process_outbox(
+        &mut db,
+        || NOW_MS,
+        10,
+        &policy,
+        &transport,
+        &transient_consent,
+    )
+    .await
+    .unwrap();
     assert_eq!(err_report.retried, 1);
     assert!(transport.calls().is_empty());
 
@@ -627,7 +636,7 @@ async fn transient_and_uncertain_errors_retry_with_backoff_until_dead_letter_and
     ]);
     let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
 
-    let r1 = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &consent)
+    let r1 = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
         .await
         .unwrap();
     assert_eq!(r1.retried, 1);
@@ -641,14 +650,28 @@ async fn transient_and_uncertain_errors_retry_with_backoff_until_dead_letter_and
     assert_eq!(after_1.available_at_ms, NOW_MS + 2_500);
 
     // Not yet due.
-    let early = process_outbox(&mut db, NOW_MS + 2_499, 10, &policy, &transport, &consent)
-        .await
-        .unwrap();
+    let early = process_outbox(
+        &mut db,
+        || NOW_MS + 2_499,
+        10,
+        &policy,
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
     assert_eq!(early.claimed, 0);
 
-    let r2 = process_outbox(&mut db, NOW_MS + 2_500, 10, &policy, &transport, &consent)
-        .await
-        .unwrap();
+    let r2 = process_outbox(
+        &mut db,
+        || NOW_MS + 2_500,
+        10,
+        &policy,
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
     assert_eq!(r2.retried, 1);
     let after_2 = transaction(&mut db, async |tx| {
         load_outbox_item(tx, store, outbox_id).await
@@ -659,9 +682,16 @@ async fn transient_and_uncertain_errors_retry_with_backoff_until_dead_letter_and
     assert_eq!(after_2.status, OutboxStatus::Pending);
     assert_eq!(after_2.available_at_ms, NOW_MS + 2_500 + 2_000);
 
-    let r3 = process_outbox(&mut db, NOW_MS + 4_500, 10, &policy, &transport, &consent)
-        .await
-        .unwrap();
+    let r3 = process_outbox(
+        &mut db,
+        || NOW_MS + 4_500,
+        10,
+        &policy,
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
     assert_eq!(r3.dead_lettered, 1);
     let after_3 = transaction(&mut db, async |tx| {
         load_outbox_item(tx, store, outbox_id).await
@@ -677,9 +707,16 @@ async fn transient_and_uncertain_errors_retry_with_backoff_until_dead_letter_and
     .await
     .unwrap();
 
-    let r4 = process_outbox(&mut db, NOW_MS + 5_000, 10, &policy, &transport, &consent)
-        .await
-        .unwrap();
+    let r4 = process_outbox(
+        &mut db,
+        || NOW_MS + 5_000,
+        10,
+        &policy,
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
     assert_eq!(r4.sent, 1);
     let after_4 = transaction(&mut db, async |tx| {
         load_outbox_item(tx, store, outbox_id).await
@@ -749,8 +786,8 @@ async fn concurrent_workers_claim_disjoint_rows_and_expired_lease_fencing_preven
         release2.notify_one();
     };
     let (r1, r2, ()) = tokio::join!(
-        process_outbox(&mut db1, NOW_MS, 1, &policy, &t1, &consent),
-        process_outbox(&mut db2, NOW_MS, 1, &policy, &t2, &consent),
+        process_outbox(&mut db1, || NOW_MS, 1, &policy, &t1, &consent),
+        process_outbox(&mut db2, || NOW_MS, 1, &policy, &t2, &consent),
         releaser,
     );
     let r1 = r1.unwrap();
@@ -790,7 +827,7 @@ async fn concurrent_workers_claim_disjoint_rows_and_expired_lease_fencing_preven
         stalled_started.notified().await;
         let winner_report = process_outbox(
             &mut db2,
-            NOW_MS + 5_000,
+            || NOW_MS + 5_000,
             10,
             &policy,
             &winner_transport,
@@ -803,7 +840,14 @@ async fn concurrent_workers_claim_disjoint_rows_and_expired_lease_fencing_preven
     };
 
     let (stalled_report, ()) = tokio::join!(
-        process_outbox(&mut db1, NOW_MS, 1, &policy, &stalled_transport, &consent),
+        process_outbox(
+            &mut db1,
+            || NOW_MS,
+            1,
+            &policy,
+            &stalled_transport,
+            &consent
+        ),
         reclaim_and_release,
     );
     let stalled_report = stalled_report.unwrap();
@@ -855,9 +899,16 @@ async fn tampered_attachment_fails_integrity_before_transport_call() {
 
     let transport = RecordingTransport::new([]);
     let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
-    let report = process_outbox(&mut db, NOW_MS, 10, &default_policy(), &transport, &consent)
-        .await
-        .unwrap();
+    let report = process_outbox(
+        &mut db,
+        || NOW_MS,
+        10,
+        &default_policy(),
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.dead_lettered, 1);
     assert!(transport.calls().is_empty());
 
@@ -1014,7 +1065,7 @@ async fn tampered_envelope_or_attachment_list_fails_payload_fingerprint_before_t
     .await
     .unwrap();
 
-    let report = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &consent)
+    let report = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
         .await
         .unwrap();
     assert_eq!(report.claimed, 3);
@@ -1088,7 +1139,7 @@ async fn expired_lease_reclaim_dead_letters_past_max_attempts_without_dispatch()
 
     let transport = RecordingTransport::new([]);
     let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
-    let report = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &consent)
+    let report = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
         .await
         .unwrap();
     assert_eq!(report.claimed, 2);
@@ -1128,4 +1179,584 @@ async fn expired_lease_reclaim_dead_letters_past_max_attempts_without_dispatch()
     assert!(redacted_row.html_body.is_none());
     assert!(redacted_row.unsubscribe_url.is_none());
     assert!(redacted_row.scrubbed_at_ms.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn redacted_audit_sanitizes_provider_ids_and_codes_and_standard_handles_nul_and_long_ids() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 311;
+    let policy = RetryPolicy {
+        max_attempts: 2,
+        base_delay_ms: 1_000,
+        max_delay_ms: 10_000,
+        lease_duration_ms: 30_000,
+    };
+
+    let sent_redacted = base_message("key-c2-sent", Sensitivity::RedactedAudit);
+    let retry_redacted = base_message("key-c2-retry", Sensitivity::RedactedAudit);
+    let unc_redacted = base_message("key-c2-unc", Sensitivity::RedactedAudit);
+    let dead_redacted = base_message("key-c2-dead", Sensitivity::RedactedAudit);
+    let supp_redacted = marketing_message("key-c2-supp", Sensitivity::RedactedAudit);
+    let std_nul_long = base_message("key-c2-std-long", Sensitivity::Standard);
+
+    let sent_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &sent_redacted).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    let retry_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &retry_redacted).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    let unc_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &unc_redacted).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    let dead_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &dead_redacted).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    let supp_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &supp_redacted).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    let std_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &std_nul_long).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+
+    let long_id = format!("id\0-{}", "x".repeat(500));
+    let transport = RecordingTransport::new([
+        Ok(DeliveryReceipt {
+            provider_message_id: "PROVIDER_RECEIPT_SECRET".to_owned(),
+            accepted_ms: NOW_MS + 1,
+        }),
+        Err(TransportError::Transient {
+            code: "SMTP_TRANSIENT_SECRET".to_owned(),
+            retry_after_ms: None,
+        }),
+        Err(TransportError::Uncertain {
+            code: "SMTP_UNCERTAIN_SECRET".to_owned(),
+        }),
+        Err(TransportError::Permanent {
+            code: "SMTP_PERM_SECRET".to_owned(),
+        }),
+        Ok(DeliveryReceipt {
+            provider_message_id: long_id,
+            accepted_ms: NOW_MS + 2,
+        }),
+    ]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Denied {
+        reason: "CONSENT_REASON_SECRET".to_owned(),
+    }));
+
+    let report = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            report.sent,
+            report.retried,
+            report.dead_lettered,
+            report.suppressed
+        ),
+        (2, 2, 1, 1)
+    );
+
+    let unc_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, unc_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        unc_row.last_error_code.as_deref(),
+        Some("transport_uncertain")
+    );
+
+    let sent_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, sent_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let hashed_id = sent_row.provider_message_id.as_deref().unwrap();
+    assert!(hashed_id.starts_with("sha256:"));
+    assert_eq!(hashed_id.len(), 7 + 64);
+
+    let retry_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, retry_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        retry_row.last_error_code.as_deref(),
+        Some("transport_transient")
+    );
+
+    let dead_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, dead_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        dead_row.last_error_code.as_deref(),
+        Some("transport_permanent")
+    );
+
+    let supp_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, supp_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(supp_row.last_error_code.as_deref(), Some("consent_denied"));
+
+    let std_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, std_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(std_row.status, OutboxStatus::Sent);
+    let cleaned_std_id = std_row.provider_message_id.as_deref().unwrap();
+    assert_eq!(cleaned_std_id.len(), 256);
+    assert!(!cleaned_std_id.contains('\0'));
+    assert!(cleaned_std_id.starts_with("id-xxx"));
+
+    // Verify metadata-only Debug on OutboxRecord and DeliveryAuditEntry.
+    let audits = transaction(&mut db, async |tx| {
+        list_delivery_audit(tx, store, std_id).await
+    })
+    .await
+    .unwrap();
+    let rec_dbg = format!("{std_row:?}");
+    let aud_dbg = format!("{:?}", audits[0]);
+    for leak in [
+        "buyer@example.test",
+        "orders@example.test",
+        "Invoice 1042",
+        "key-c2-std-long",
+    ] {
+        assert!(
+            !rec_dbg.contains(leak),
+            "OutboxRecord debug leaked {leak}: {rec_dbg}"
+        );
+        assert!(
+            !aud_dbg.contains(leak),
+            "DeliveryAuditEntry debug leaked {leak}: {aud_dbg}"
+        );
+    }
+
+    for secret in [
+        "PROVIDER_RECEIPT_SECRET",
+        "SMTP_TRANSIENT_SECRET",
+        "SMTP_UNCERTAIN_SECRET",
+        "SMTP_PERM_SECRET",
+        "CONSENT_REASON_SECRET",
+    ] {
+        let pattern = format!("%{secret}%");
+        let leaked_outbox: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM baskrel_mail.outbox WHERE store = $1 AND row_to_json(outbox)::text LIKE $2)",
+        )
+        .bind(store as i64)
+        .bind(&pattern)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        let leaked_audit: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM baskrel_mail.delivery_audit WHERE store = $1 AND row_to_json(delivery_audit)::text LIKE $2)",
+        )
+        .bind(store as i64)
+        .bind(&pattern)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert!(!leaked_outbox, "secret {secret} leaked in outbox");
+        assert!(!leaked_audit, "secret {secret} leaked in delivery_audit");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn corrupted_sensitivity_integrity_failure_scrubs_outbox_attachment_and_blocks_requeue() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 312;
+    let mut msg = base_message("key-c3-corrupt", Sensitivity::RedactedAudit);
+    msg.subject = "PRIVATE_SUBJECT_C3".to_owned();
+    msg.text_body = "PRIVATE_BODY_C3".to_owned();
+    msg.html_body = Some("<p>PRIVATE_HTML_C3</p>".to_owned());
+    msg.unsubscribe_url = Some("https://example.test/c3/PRIVATE_URL_C3".to_owned());
+    msg.attachments.push(
+        MailAttachment::new(
+            "PRIVATE_FILE_C3.txt",
+            "text/plain",
+            b"PRIVATE_ATT_C3".to_vec(),
+        )
+        .unwrap(),
+    );
+
+    let outbox_id = transaction(&mut db, async |tx| enqueue(tx, store, NOW_MS, &msg).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    // Flip sensitivity to 'standard' in SQL; payload_fingerprint check must fail and still scrub everything.
+    sqlx::query("UPDATE baskrel_mail.outbox SET sensitivity = 'standard' WHERE id = $1")
+        .bind(outbox_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    let transport = RecordingTransport::new([]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+    let report = process_outbox(
+        &mut db,
+        || NOW_MS,
+        10,
+        &default_policy(),
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.dead_lettered, 1);
+    assert!(transport.calls().is_empty());
+
+    let row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.subject, "[redacted]");
+    assert!(row.text_body.is_none());
+    assert!(row.html_body.is_none());
+    assert!(row.unsubscribe_url.is_none());
+    assert!(row.scrubbed_at_ms.is_some());
+    assert_eq!(row.last_error_code.as_deref(), Some("integrity_failed"));
+
+    let (filename, content, att_scrubbed): (String, Option<Vec<u8>>, Option<i64>) = sqlx::query_as(
+        "SELECT filename, content, scrubbed_at_ms FROM baskrel_mail.attachments WHERE outbox_id = $1",
+    )
+    .bind(outbox_id)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(filename, "redacted-attachment-0");
+    assert!(content.is_none());
+    assert!(att_scrubbed.is_some());
+
+    let previews: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT subject_preview FROM baskrel_mail.delivery_audit WHERE outbox_id = $1",
+    )
+    .bind(outbox_id)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert!(previews.into_iter().all(|p| p.is_none()));
+
+    let requeue = transaction(&mut db, async |tx| {
+        requeue_dead_letter(tx, store, outbox_id, NOW_MS + 1000).await
+    })
+    .await;
+    assert!(matches!(requeue, Err(Error::Invalid)));
+
+    // Unscrubbed standard dead_letter with last_error_code = 'integrity_failed' must also be rejected.
+    let std_msg = base_message("key-c3-std-unscrubbed", Sensitivity::Standard);
+    let std_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &std_msg).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    sqlx::query(
+        "UPDATE baskrel_mail.outbox SET status = 'dead_letter', last_error_code = 'integrity_failed' WHERE id = $1",
+    )
+    .bind(std_id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let requeue_std = transaction(&mut db, async |tx| {
+        requeue_dead_letter(tx, store, std_id, NOW_MS + 1000).await
+    })
+    .await;
+    assert!(matches!(requeue_std, Err(Error::Invalid)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn advancing_clock_gives_fresh_lease_and_failure_time_backoff() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 313;
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 2_000,
+        max_delay_ms: 10_000,
+        lease_duration_ms: 5_000,
+    };
+
+    let msg1 = base_message("key-clock-1", Sensitivity::Standard);
+    let msg2 = base_message("key-clock-2", Sensitivity::Standard);
+    let id1 = transaction(&mut db, async |tx| enqueue(tx, store, NOW_MS, &msg1).await)
+        .await
+        .unwrap()
+        .outbox_id;
+    let id2 = transaction(&mut db, async |tx| enqueue(tx, store, NOW_MS, &msg2).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    let clock = Arc::new(AtomicI64::new(NOW_MS));
+    struct AdvancingTransport {
+        clock: Arc<AtomicI64>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl MailTransport for AdvancingTransport {
+        async fn send(&self, message: &DispatchMessage) -> Result<DeliveryReceipt, TransportError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // First delivery exceeds initial 5s lease duration.
+                self.clock.fetch_add(12_000, Ordering::SeqCst);
+                Err(TransportError::Transient {
+                    code: "slow_fail".to_owned(),
+                    retry_after_ms: None,
+                })
+            } else {
+                Ok(DeliveryReceipt {
+                    provider_message_id: format!("adv-{}", message.outbox_id),
+                    accepted_ms: self.clock.load(Ordering::SeqCst),
+                })
+            }
+        }
+    }
+
+    let transport = AdvancingTransport {
+        clock: clock.clone(),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+    let report = process_outbox(
+        &mut db,
+        || clock.load(Ordering::SeqCst),
+        2,
+        &policy,
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.claimed, report.retried, report.sent), (2, 1, 1));
+
+    let row1 = transaction(&mut db, async |tx| load_outbox_item(tx, store, id1).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row1.available_at_ms, NOW_MS + 12_000 + 2_000);
+
+    let row2 = transaction(&mut db, async |tx| load_outbox_item(tx, store, id2).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row2.status, OutboxStatus::Sent);
+    assert_eq!(row2.updated_at_ms, NOW_MS + 12_000);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn marketing_consent_stall_past_lease_prevents_transport_send() {
+    let (_guard, mut db1) = isolated_connection().await;
+    let mut db2 = connection().await;
+    let store = 314;
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 1_000,
+        max_delay_ms: 10_000,
+        lease_duration_ms: 5_000,
+    };
+
+    let msg = marketing_message("key-i2-race", Sensitivity::Standard);
+    let outbox_id = transaction(&mut db1, async |tx| enqueue(tx, store, NOW_MS, &msg).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    struct StallingAllowedConsent {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl ConsentChecker for StallingAllowedConsent {
+        async fn check_marketing_consent(
+            &self,
+            _store: u64,
+            _consent_subject: &str,
+            _recipient_email: &str,
+            _event_key: &str,
+        ) -> Result<ConsentDecision, ConsentError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(ConsentDecision::Allowed)
+        }
+    }
+
+    let stalled_consent = StallingAllowedConsent {
+        entered: entered.clone(),
+        release: release.clone(),
+    };
+    let worker_a_clock = Arc::new(AtomicI64::new(NOW_MS));
+    let worker_a_transport = RecordingTransport::new([]);
+    let worker_b_transport = RecordingTransport::new([]);
+    let worker_b_consent = FixedConsent::new(Ok(ConsentDecision::Denied {
+        reason: "revoked_during_stall".to_owned(),
+    }));
+
+    let clock_for_reclaim = worker_a_clock.clone();
+    let reclaim = async {
+        entered.notified().await;
+        clock_for_reclaim.store(NOW_MS + 5_000, Ordering::SeqCst);
+        let b_report = process_outbox(
+            &mut db2,
+            || NOW_MS + 5_000,
+            10,
+            &policy,
+            &worker_b_transport,
+            &worker_b_consent,
+        )
+        .await
+        .unwrap();
+        assert_eq!(b_report.suppressed, 1);
+        release.notify_one();
+    };
+
+    let (a_report, ()) = tokio::join!(
+        process_outbox(
+            &mut db1,
+            || worker_a_clock.load(Ordering::SeqCst),
+            1,
+            &policy,
+            &worker_a_transport,
+            &stalled_consent,
+        ),
+        reclaim,
+    );
+    let a_report = a_report.unwrap();
+    assert_eq!(a_report.lease_lost, 1);
+    assert_eq!(a_report.sent, 0);
+    assert!(worker_a_transport.calls().is_empty());
+
+    let row = transaction(&mut db1, async |tx| {
+        load_outbox_item(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.status, OutboxStatus::Suppressed);
+    assert_eq!(row.last_error_code.as_deref(), Some("revoked_during_stall"));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn worker_detects_raw_sql_begin_transaction_without_disturbing_caller_writes() {
+    let (_guard, mut db) = isolated_connection().await;
+    let transport = RecordingTransport::new([]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+
+    sqlx::raw_sql(
+        "BEGIN; CREATE TEMP TABLE t_tx_guard (id integer); INSERT INTO t_tx_guard VALUES (42);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    let res = process_outbox(
+        &mut db,
+        || NOW_MS,
+        10,
+        &default_policy(),
+        &transport,
+        &consent,
+    )
+    .await;
+    assert!(matches!(res, Err(Error::ActiveTransaction)));
+
+    let value: i32 = sqlx::query_scalar("SELECT id FROM t_tx_guard")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(value, 42);
+
+    sqlx::raw_sql("ROLLBACK").execute(&mut db).await.unwrap();
+    let table_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('pg_temp.t_tx_guard') IS NOT NULL")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert!(!table_exists);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn mixed_case_pdf_mime_type_normalizes_on_enqueue_and_delivers_cleanly() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 315;
+    let trigger = InvoiceDispatchTrigger::OnOrderStatuses {
+        statuses: BTreeSet::from(["paid".to_owned()]),
+    };
+    transaction(&mut db, async |tx| {
+        set_invoice_trigger(tx, store, 99, NOW_MS, &trigger).await
+    })
+    .await
+    .unwrap();
+
+    let mut msg = base_message("key-i8-mixed-mime", Sensitivity::Standard);
+    let mut att = MailAttachment::pdf("invoice.pdf", sample_packing_slip_pdf()).unwrap();
+    att.content_type = "Application/PDF".to_owned();
+    msg.attachments.push(att);
+
+    let receipt = transaction(&mut db, async |tx| {
+        enqueue_invoice_on_status(tx, store, NOW_MS, "paid", &msg).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let stored_mime: String = sqlx::query_scalar(
+        "SELECT content_type FROM baskrel_mail.attachments WHERE outbox_id = $1",
+    )
+    .bind(receipt.outbox_id)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(stored_mime, "application/pdf");
+
+    let transport = RecordingTransport::new([]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+    let report = process_outbox(
+        &mut db,
+        || NOW_MS,
+        10,
+        &default_policy(),
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.sent, 1);
+    assert_eq!(report.dead_lettered, 0);
 }

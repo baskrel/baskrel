@@ -94,41 +94,24 @@ pub struct OutboxRecord {
 
 impl fmt::Debug for OutboxRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut ds = f.debug_struct("OutboxRecord");
-        ds.field("id", &self.id)
+        f.debug_struct("OutboxRecord")
+            .field("id", &self.id)
             .field("store", &self.store)
-            .field("idempotency_key", &self.idempotency_key)
-            .field("event_key", &self.event_key)
             .field("category", &self.category)
             .field("sensitivity", &self.sensitivity)
-            .field("from_email", &self.from_email)
-            .field("to_email", &self.to_email)
-            .field("reply_to", &self.reply_to)
-            .field("consent_subject", &self.consent_subject);
-        match self.sensitivity {
-            Sensitivity::Standard => {
-                ds.field("subject", &self.subject)
-                    .field("text_body", &self.text_body)
-                    .field("html_body", &self.html_body)
-                    .field("unsubscribe_url", &self.unsubscribe_url);
-            }
-            Sensitivity::RedactedAudit => {
-                ds.field("subject", &REDACTED_SUBJECT)
-                    .field("text_body", &self.text_body.as_ref().map(|_| "<redacted>"))
-                    .field("html_body", &self.html_body.as_ref().map(|_| "<redacted>"))
-                    .field(
-                        "unsubscribe_url",
-                        &self.unsubscribe_url.as_ref().map(|_| "<redacted>"),
-                    );
-            }
-        }
-        ds.field("status", &self.status)
+            .field("status", &self.status)
             .field("attempts", &self.attempts)
             .field("lease_token", &self.lease_token)
             .field("lease_expires_at_ms", &self.lease_expires_at_ms)
             .field("available_at_ms", &self.available_at_ms)
-            .field("provider_message_id", &self.provider_message_id)
-            .field("last_error_code", &self.last_error_code)
+            .field("text_body_len", &self.text_body.as_ref().map(String::len))
+            .field("html_body_len", &self.html_body.as_ref().map(String::len))
+            .field("has_unsubscribe_url", &self.unsubscribe_url.is_some())
+            .field(
+                "has_provider_message_id",
+                &self.provider_message_id.is_some(),
+            )
+            .field("has_last_error_code", &self.last_error_code.is_some())
             .field("scrubbed_at_ms", &self.scrubbed_at_ms)
             .field("created_at_ms", &self.created_at_ms)
             .field("updated_at_ms", &self.updated_at_ms)
@@ -137,7 +120,7 @@ impl fmt::Debug for OutboxRecord {
 }
 
 /// Append-only delivery audit entry returned by `list_delivery_audit`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct DeliveryAuditEntry {
     pub id: i64,
     pub store: u64,
@@ -156,6 +139,29 @@ pub struct DeliveryAuditEntry {
     pub provider_message_id: Option<String>,
     pub error_code: Option<String>,
     pub occurred_at_ms: i64,
+}
+
+impl fmt::Debug for DeliveryAuditEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliveryAuditEntry")
+            .field("id", &self.id)
+            .field("store", &self.store)
+            .field("outbox_id", &self.outbox_id)
+            .field("attempt", &self.attempt)
+            .field("event_key", &self.event_key)
+            .field("category", &self.category)
+            .field("sensitivity", &self.sensitivity)
+            .field("outcome", &self.outcome)
+            .field("has_subject_preview", &self.subject_preview.is_some())
+            .field("attachment_count", &self.attachment_count)
+            .field(
+                "has_provider_message_id",
+                &self.provider_message_id.is_some(),
+            )
+            .field("has_error_code", &self.error_code.is_some())
+            .field("occurred_at_ms", &self.occurred_at_ms)
+            .finish()
+    }
 }
 
 pub(crate) struct AuditInsert<'a> {
@@ -180,13 +186,15 @@ pub(crate) async fn insert_delivery_audit(
     tx: &mut Tx<'_>,
     entry: AuditInsert<'_>,
 ) -> Result<(), Error> {
-    let subject_preview = match entry.sensitivity {
-        Sensitivity::Standard => entry.subject_preview.map(|text| {
-            text.chars()
-                .take(MAX_SUBJECT_PREVIEW_CHARS)
-                .collect::<String>()
-        }),
-        Sensitivity::RedactedAudit => None,
+    let subject_preview = match (entry.sensitivity, entry.outcome) {
+        (Sensitivity::Standard, outcome) if outcome != AuditOutcome::IntegrityFailed => {
+            entry.subject_preview.map(|text| {
+                text.chars()
+                    .take(MAX_SUBJECT_PREVIEW_CHARS)
+                    .collect::<String>()
+            })
+        }
+        _ => None,
     };
     let attachment_count =
         i32::try_from(entry.attachment_sha256s.len()).map_err(|_| Error::Invalid)?;
@@ -422,6 +430,7 @@ pub async fn enqueue(
     for (idx, attachment) in message.attachments.iter().enumerate() {
         let position = i32::try_from(idx).map_err(|_| Error::Invalid)?;
         let size_bytes = i64::try_from(attachment.bytes.len()).map_err(|_| Error::Invalid)?;
+        let content_type = attachment.content_type.to_ascii_lowercase();
         sqlx::query(
             "INSERT INTO baskrel_mail.attachments (
                 outbox_id, position, filename, content_type, size_bytes, sha256, content
@@ -430,7 +439,7 @@ pub async fn enqueue(
         .bind(outbox_id)
         .bind(position)
         .bind(&attachment.filename)
-        .bind(&attachment.content_type)
+        .bind(content_type)
         .bind(size_bytes)
         .bind(attachment.sha256.as_slice())
         .bind(attachment.bytes.as_slice())
@@ -532,13 +541,14 @@ struct RequeueRow {
     subject_sha256: Vec<u8>,
     body_sha256: Vec<u8>,
     status: String,
+    last_error_code: Option<String>,
     scrubbed_at_ms: Option<i64>,
 }
 
 /// Requeue a `Standard` `DeadLetter` outbox item back to `Pending`.
 ///
-/// Rejects `RedactedAudit` and scrubbed items with `Err(Error::Invalid)` and
-/// non-`DeadLetter` items with `Err(Error::Conflict)`.
+/// Rejects `RedactedAudit`, `integrity_failed`, and scrubbed items with
+/// `Err(Error::Invalid)` and non-`DeadLetter` items with `Err(Error::Conflict)`.
 pub async fn requeue_dead_letter(
     tx: &mut Tx<'_>,
     store: u64,
@@ -553,7 +563,7 @@ pub async fn requeue_dead_letter(
 
     let row = sqlx::query_as::<_, RequeueRow>(
         "SELECT event_key, category, sensitivity, to_email, subject,
-                subject_sha256, body_sha256, status, scrubbed_at_ms
+                subject_sha256, body_sha256, status, last_error_code, scrubbed_at_ms
          FROM baskrel_mail.outbox
          WHERE store = $1 AND id = $2
          FOR UPDATE",
@@ -565,7 +575,10 @@ pub async fn requeue_dead_letter(
     .ok_or(Error::Invalid)?;
 
     let sensitivity = parse_sensitivity(&row.sensitivity)?;
-    if sensitivity != Sensitivity::Standard || row.scrubbed_at_ms.is_some() {
+    if sensitivity != Sensitivity::Standard
+        || row.scrubbed_at_ms.is_some()
+        || row.last_error_code.as_deref() == Some("integrity_failed")
+    {
         return Err(Error::Invalid);
     }
     if OutboxStatus::parse(&row.status)? != OutboxStatus::DeadLetter {
