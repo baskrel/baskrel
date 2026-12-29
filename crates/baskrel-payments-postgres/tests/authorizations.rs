@@ -892,4 +892,417 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
         candidates[1].pending.parent_txn_number.as_deref(),
         Some("cap-53031")
     );
+    assert!(attempt_report.escalated.is_empty());
+    assert!(auth_report.escalated.is_empty());
+    assert!(second_report.escalated.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn resolve_replay_conflict_and_competing_pending_authorize() {
+    let mut db = database().await;
+    let account = "auth-replay/shop";
+
+    // Competing start_authorize on same (order_id, account) conflicts without leaking op ID.
+    transaction(&mut db, async |tx| {
+        assert!(
+            start_authorize(
+                tx,
+                54001,
+                54001,
+                account,
+                "CAD",
+                cad(500),
+                "ord-54001",
+                100,
+                1_000,
+            )
+            .await?
+        );
+        assert!(matches!(
+            start_authorize(
+                tx,
+                54001,
+                54002,
+                account,
+                "CAD",
+                cad(500),
+                "ord-54001-b",
+                100,
+                1_000,
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        let leaked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM baskrel_payments.identities WHERE payment_id = $1::text::numeric)",
+        )
+        .bind("54002")
+        .fetch_one(&mut **tx)
+        .await?;
+        assert!(!leaked, "rejected start_authorize must not leak identity");
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Reusing 54002 on a different order succeeds.
+    transaction(&mut db, async |tx| {
+        assert!(
+            start_authorize(
+                tx,
+                54002,
+                54002,
+                account,
+                "CAD",
+                cad(600),
+                "ord-54002",
+                100,
+                1_000,
+            )
+            .await?
+        );
+        // occurred_ms >= expires_ms is rejected without resolving op.
+        let late = GatewayOutcome::Approved {
+            provider_ref: pref("ord-54001", "txn-54001"),
+            occurred_ms: 1_000,
+        };
+        assert!(matches!(
+            resolve_authorize(tx, 54001, "CAD", 1, &late).await,
+            Err(Error::Invalid)
+        ));
+        // Approved replay returns original auth; mismatches conflict.
+        let approved = GatewayOutcome::Approved {
+            provider_ref: pref("ord-54001", "txn-54001"),
+            occurred_ms: 150,
+        };
+        let auth = resolve_authorize(tx, 54001, "CAD", 1, &approved)
+            .await?
+            .unwrap();
+        let replayed = resolve_authorize(tx, 54001, "CAD", 1, &approved)
+            .await?
+            .unwrap();
+        assert_eq!(replayed, auth);
+        for mismatch in [
+            GatewayOutcome::Declined { code: None },
+            GatewayOutcome::Approved {
+                provider_ref: pref("ord-54001", "txn-other"),
+                occurred_ms: 150,
+            },
+            GatewayOutcome::Approved {
+                provider_ref: pref("ord-54001", "txn-54001"),
+                occurred_ms: 151,
+            },
+        ] {
+            assert!(matches!(
+                resolve_authorize(tx, 54001, "CAD", 1, &mismatch).await,
+                Err(Error::Conflict)
+            ));
+        }
+
+        // Declined replay returns None; flipping to Approved conflicts.
+        let declined = GatewayOutcome::Declined {
+            code: Some("no".into()),
+        };
+        assert_eq!(
+            resolve_authorize(tx, 54002, "CAD", 1, &declined).await?,
+            None
+        );
+        assert_eq!(
+            resolve_authorize(tx, 54002, "CAD", 1, &declined).await?,
+            None
+        );
+        assert!(matches!(
+            resolve_authorize(
+                tx,
+                54002,
+                "CAD",
+                1,
+                &GatewayOutcome::Approved {
+                    provider_ref: pref("ord-54002", "txn-54002"),
+                    occurred_ms: 150,
+                },
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+
+        // Void resolve replay and mismatch conflicts (declined then approved).
+        assert!(start_void_authorization(tx, 54001, 54003, "CAD", 200).await?);
+        assert!(!resolve_void_authorization(tx, 54003, &declined).await?);
+        assert!(!resolve_void_authorization(tx, 54003, &declined).await?);
+        let void_approved = GatewayOutcome::Approved {
+            provider_ref: pref("ord-54001", "void-54003"),
+            occurred_ms: 210,
+        };
+        assert!(matches!(
+            resolve_void_authorization(tx, 54003, &void_approved).await,
+            Err(Error::Conflict)
+        ));
+
+        assert!(start_void_authorization(tx, 54001, 54004, "CAD", 220).await?);
+        let void_ok = GatewayOutcome::Approved {
+            provider_ref: pref("ord-54001", "void-54004"),
+            occurred_ms: 230,
+        };
+        assert!(resolve_void_authorization(tx, 54004, &void_ok).await?);
+        assert!(resolve_void_authorization(tx, 54004, &void_ok).await?);
+        for mismatch in [
+            GatewayOutcome::Declined { code: None },
+            GatewayOutcome::Approved {
+                provider_ref: pref("ord-54001", "void-other"),
+                occurred_ms: 230,
+            },
+            GatewayOutcome::Approved {
+                provider_ref: pref("ord-54001", "void-54004"),
+                occurred_ms: 231,
+            },
+        ] {
+            assert!(matches!(
+                resolve_void_authorization(tx, 54004, &mismatch).await,
+                Err(Error::Conflict)
+            ));
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn rejected_void_does_not_poison_operation_id_and_declined_capture_allows_expiry() {
+    let mut db = database().await;
+    let account = "auth-void-retry/shop";
+    let policy = OverCapturePolicy::none();
+
+    create_open_auth(&mut db, 55001, account, 500, 1_000).await;
+    create_open_auth(&mut db, 55010, account, 500, 1_000).await;
+
+    let pending_cap = Attempt {
+        id: 55002,
+        account: account.into(),
+        amount: cad(500),
+    };
+    transaction(&mut db, async |tx| {
+        start_capture_from_authorization(
+            tx,
+            55001,
+            2,
+            "CAD",
+            55001,
+            &pending_cap,
+            cad(500),
+            cad(0),
+            policy,
+        )
+        .await?;
+        // Expire only the idle auth (55010); 55001 stays open because of pending capture.
+        let expired = mark_expired_authorizations(tx, account, 1_000).await?;
+        assert_eq!(expired, vec![55010]);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Handle errors INSIDE committed transactions to verify no orphan identity leak.
+    transaction(&mut db, async |tx| {
+        assert!(matches!(
+            start_void_authorization(tx, 55001, 55003, "CAD", 200).await,
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            start_void_authorization(tx, 55010, 55011, "CAD", 200).await,
+            Err(Error::InvalidState)
+        ));
+        for id in ["55003", "55011"] {
+            let leaked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM baskrel_payments.identities WHERE payment_id = $1::text::numeric)",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+            assert!(!leaked, "rejected void op {id} must not leak identity");
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Resolve capture as Declined, retry void with the SAME operation_id 55003, decline it,
+    // and verify mark_expired_authorizations now expires 55001.
+    transaction(&mut db, async |tx| {
+        resolve_payment(
+            tx,
+            55001,
+            3,
+            "CAD",
+            Kind::Capture,
+            &Resolution {
+                attempt: pending_cap,
+                occurred_ms: 210,
+                outcome: Outcome::Declined,
+            },
+        )
+        .await?;
+        assert!(start_void_authorization(tx, 55001, 55003, "CAD", 200).await?);
+        assert!(
+            !resolve_void_authorization(tx, 55003, &GatewayOutcome::Declined { code: None })
+                .await?
+        );
+        let expired = mark_expired_authorizations(tx, account, 1_000).await?;
+        assert_eq!(expired, vec![55001]);
+        assert_eq!(
+            load_authorization(tx, 55001, "CAD", 1).await?.status,
+            AuthorizationStatus::Expired
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn worker_validates_outcomes_and_escalates_corrupt_or_permanent_failures() {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = database().await;
+    let account = "auth-worker-escalate/shop";
+    let policy = OverCapturePolicy::none();
+
+    transaction(&mut db, async |tx| {
+        start_authorize(
+            tx,
+            56001,
+            56001,
+            account,
+            "CAD",
+            cad(500),
+            "ord-56001",
+            100,
+            1_000,
+        )
+        .await?;
+        start_authorize(
+            tx,
+            56002,
+            56002,
+            account,
+            "CAD",
+            cad(500),
+            "ord-56002",
+            100,
+            1_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    create_open_auth(&mut db, 56010, account, 800, 10_000).await;
+    let funded_cap = Attempt {
+        id: 56021,
+        account: account.into(),
+        amount: cad(400),
+    };
+    let pending_refund = Attempt {
+        id: 56022,
+        account: account.into(),
+        amount: cad(100),
+    };
+    transaction(&mut db, async |tx| {
+        let pending_cap = Attempt {
+            id: 56011,
+            account: account.into(),
+            amount: cad(800),
+        };
+        start_capture_from_authorization(
+            tx,
+            56010,
+            2,
+            "CAD",
+            56010,
+            &pending_cap,
+            cad(800),
+            cad(0),
+            policy,
+        )
+        .await?;
+        start_payment(tx, 56020, 1, "CAD", Kind::Capture, &funded_cap).await?;
+        resolve_payment(
+            tx,
+            56020,
+            2,
+            "CAD",
+            Kind::Capture,
+            &Resolution {
+                attempt: funded_cap,
+                occurred_ms: 150,
+                outcome: Outcome::Captured {
+                    reference: "not-a-ref".into(),
+                },
+            },
+        )
+        .await?;
+        start_payment(
+            tx,
+            56020,
+            3,
+            "CAD",
+            Kind::Refund { capture_id: 56021 },
+            &pending_refund,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let mut responses = HashMap::new();
+    responses.insert(
+        (op_key(GatewayOperation::Authorize), "ord-56001".into()),
+        Ok(StatusResult::Final(GatewayOutcome::Uncertain)),
+    );
+    responses.insert(
+        (op_key(GatewayOperation::Authorize), "ord-56002".into()),
+        Ok(StatusResult::Final(GatewayOutcome::Approved {
+            provider_ref: pref("ord-56002", "txn-56002"),
+            occurred_ms: 1_000,
+        })),
+    );
+    responses.insert(
+        (op_key(GatewayOperation::Capture), "ord-56010".into()),
+        Ok(StatusResult::Final(GatewayOutcome::Approved {
+            provider_ref: pref("wrong-order", "cap-56011"),
+            occurred_ms: 250,
+        })),
+    );
+
+    let gateway = MockGateway {
+        db_url: url,
+        lock_check_auth_op_ids: vec![56001, 56002],
+        lock_check_attempt_ids: vec![56011, 56022],
+        responses: Mutex::new(responses),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let auth_report = reconcile_pending_authorization_ops(&mut db, &gateway, account, "CAD", 1)
+        .await
+        .unwrap();
+    assert_eq!(auth_report.approved, 0);
+    assert_eq!(auth_report.declined, 0);
+    assert_eq!(auth_report.still_pending, 1);
+    assert_eq!(auth_report.errors, 1);
+    assert_eq!(auth_report.escalated, vec![56002]);
+
+    let (candidates, attempt_report) = poll_pending_attempts(&mut db, &gateway, account, "CAD", 1)
+        .await
+        .unwrap();
+    assert!(candidates.is_empty());
+    assert_eq!(attempt_report.approved, 0);
+    assert_eq!(attempt_report.declined, 0);
+    assert_eq!(attempt_report.still_pending, 0);
+    assert_eq!(attempt_report.errors, 2);
+    assert_eq!(attempt_report.escalated, vec![56011, 56022]);
 }

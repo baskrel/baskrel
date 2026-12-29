@@ -139,7 +139,10 @@ async fn lock_authorization_row(
     .ok_or(Error::Invalid)
 }
 
-async fn lock_operation_row(tx: &mut Tx<'_>, operation_id: u64) -> Result<OperationRow, Error> {
+async fn lock_operation_if_present(
+    tx: &mut Tx<'_>,
+    operation_id: u64,
+) -> Result<Option<OperationRow>, Error> {
     sqlx::query_as::<_, OperationRow>(
         "SELECT kind, order_id, authorization_id::text, account, currency, amount_minor,
                 provider_order_id, requested_ms, expires_ms, status, occurred_ms, provider_txn_number
@@ -149,8 +152,36 @@ async fn lock_operation_row(tx: &mut Tx<'_>, operation_id: u64) -> Result<Operat
     )
     .bind(operation_id.to_string())
     .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(Error::Conflict)
+    .await
+    .map_err(Into::into)
+}
+
+async fn lock_operation_row(tx: &mut Tx<'_>, operation_id: u64) -> Result<OperationRow, Error> {
+    lock_operation_if_present(tx, operation_id)
+        .await?
+        .ok_or(Error::Conflict)
+}
+
+async fn has_pending_authorize(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    account: &str,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM baskrel_payments.authorization_operations
+             WHERE order_id = $1
+               AND account = $2
+               AND kind = 'authorize'
+               AND status = 'pending'
+         )",
+    )
+    .bind(order_id)
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(Into::into)
 }
 
 // Always execute in a separate statement after locking `authorizations FOR UPDATE`
@@ -210,7 +241,7 @@ fn outcome_matches_recorded(op: &OperationRow, outcome: &GatewayOutcome) -> Resu
     }
 }
 
-fn validate_approved_outcome(
+pub(super) fn validate_approved_outcome(
     op_provider_order_id: &str,
     provider_ref: &ProviderReference,
     occurred_ms: i64,
@@ -225,7 +256,51 @@ fn validate_approved_outcome(
     Ok(validated)
 }
 
+struct AuthorizeRequestParams<'a> {
+    order_id: i64,
+    account: &'a str,
+    currency_code: &'a str,
+    amount_minor: i64,
+    provider_order_id: &'a str,
+    requested_ms: i64,
+    expires_ms: i64,
+}
+
+fn authorize_op_matches(op: &OperationRow, req: &AuthorizeRequestParams<'_>) -> bool {
+    op.kind == "authorize"
+        && op.order_id == req.order_id
+        && op.authorization_id.is_none()
+        && op.account == req.account
+        && op.currency == req.currency_code
+        && op.amount_minor == req.amount_minor
+        && op.provider_order_id == req.provider_order_id
+        && op.requested_ms == req.requested_ms
+        && op.expires_ms == Some(req.expires_ms)
+}
+
+fn void_op_matches(
+    op: &OperationRow,
+    row: &AuthorizationRow,
+    auth_id_str: &str,
+    currency_code: &str,
+    requested_ms: i64,
+) -> bool {
+    op.kind == "void"
+        && op.order_id == row.order_id
+        && op.authorization_id.as_deref() == Some(auth_id_str)
+        && op.account == row.account
+        && op.currency == currency_code
+        && op.amount_minor == row.authorized_minor
+        && op.provider_order_id == row.provider_order_id
+        && op.requested_ms == requested_ms
+        && op.expires_ms.is_none()
+}
+
 /// Record a pending `authorize` operation before calling the payment gateway.
+///
+/// Callers must set `expires_ms` above the gateway's `occurred_ms` with enough
+/// headroom for network latency and reconciliation clock skew, because
+/// [`resolve_authorize`] rejects approved outcomes where `occurred_ms >= expires_ms`.
 ///
 /// Returns `Ok(true)` when newly inserted, `Ok(false)` on an identical replay
 /// for `operation_id`, and `Err(Error::Conflict)` on any mismatch or competing
@@ -254,18 +329,31 @@ pub async fn start_authorize<C: Copy + Eq>(
     }
     validate_component(provider_order_id)?;
 
+    let req = AuthorizeRequestParams {
+        order_id,
+        account,
+        currency_code,
+        amount_minor: amount.minor,
+        provider_order_id,
+        requested_ms,
+        expires_ms,
+    };
+
+    if let Some(op) = lock_operation_if_present(tx, operation_id).await? {
+        return if authorize_op_matches(&op, &req) {
+            Ok(false)
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+
+    if has_pending_authorize(tx, order_id, account).await? {
+        return Err(Error::Conflict);
+    }
+
     if !reserve_if_free(tx, operation_id).await? {
         let op = lock_operation_row(tx, operation_id).await?;
-        let matches = op.kind == "authorize"
-            && op.order_id == order_id
-            && op.authorization_id.is_none()
-            && op.account == account
-            && op.currency == currency_code
-            && op.amount_minor == amount.minor
-            && op.provider_order_id == provider_order_id
-            && op.requested_ms == requested_ms
-            && op.expires_ms == Some(expires_ms);
-        return if matches {
+        return if authorize_op_matches(&op, &req) {
             Ok(false)
         } else {
             Err(Error::Conflict)
@@ -531,18 +619,10 @@ pub async fn start_void_authorization(
         return Err(Error::Invalid);
     }
 
-    if !reserve_if_free(tx, operation_id).await? {
-        let op = lock_operation_row(tx, operation_id).await?;
-        let matches = op.kind == "void"
-            && op.order_id == row.order_id
-            && op.authorization_id.as_deref() == Some(auth_id_str.as_str())
-            && op.account == row.account
-            && op.currency == currency_code
-            && op.amount_minor == row.authorized_minor
-            && op.provider_order_id == row.provider_order_id
-            && op.requested_ms == requested_ms
-            && op.expires_ms.is_none();
-        return if matches {
+    // Check replay before state/exclusivity guards and before reserving `identities`
+    // so rejected requests inside a continuing transaction never leak orphan IDs.
+    if let Some(op) = lock_operation_if_present(tx, operation_id).await? {
+        return if void_op_matches(&op, &row, &auth_id_str, currency_code, requested_ms) {
             Ok(false)
         } else {
             Err(Error::Conflict)
@@ -556,6 +636,15 @@ pub async fn start_void_authorization(
         || has_pending_void(tx, authorization_id).await?
     {
         return Err(Error::Conflict);
+    }
+
+    if !reserve_if_free(tx, operation_id).await? {
+        let op = lock_operation_row(tx, operation_id).await?;
+        return if void_op_matches(&op, &row, &auth_id_str, currency_code, requested_ms) {
+            Ok(false)
+        } else {
+            Err(Error::Conflict)
+        };
     }
 
     sqlx::query(
