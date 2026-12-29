@@ -332,7 +332,13 @@ fn xml_request_golden_formats_and_escaping() {
     let void_req = codec.build_void(&auth_ref, false).unwrap();
     assert_eq!(
         std::str::from_utf8(void_req.body()).unwrap(),
-        "<request><store_id>store5</store_id><api_token>synthetic-token-value</api_token><status_check>false</status_check><purchasecorrection><order_id>ord-1001</order_id><txn_number>1001-0_1</txn_number><crypt_type>7</crypt_type></purchasecorrection></request>"
+        "<request><store_id>store5</store_id><api_token>synthetic-token-value</api_token><status_check>false</status_check><completion><order_id>ord-1001</order_id><comp_amount>0.00</comp_amount><txn_number>1001-0_1</txn_number><crypt_type>7</crypt_type></completion></request>"
+    );
+
+    let correction_req = codec.build_purchase_correction(&auth_ref, true).unwrap();
+    assert_eq!(
+        std::str::from_utf8(correction_req.body()).unwrap(),
+        "<request><store_id>store5</store_id><api_token>synthetic-token-value</api_token><status_check>true</status_check><purchasecorrection><order_id>ord-1001</order_id><txn_number>1001-0_1</txn_number><crypt_type>7</crypt_type></purchasecorrection></request>"
     );
 
     let capture_ref = ProviderReference::new("ord-1001", "1002-0_2").unwrap();
@@ -430,7 +436,8 @@ fn xml_response_approved_declined_and_adversarial_rejection() {
         })
     );
 
-    // Verified issuer declines.
+    // Verified issuer declines include parsed TransDate/TransTime occurred_ms.
+    let decline_ms = (19_782_i64 * 86_400 + 17 * 3_600 + 30 * 60 + 45) * 1_000;
     for code in ["050", "051", "055", "056", "057", "058", "059"] {
         let resp = receipt_response(
             StatusCode::OK,
@@ -444,7 +451,30 @@ fn xml_response_approved_declined_and_adversarial_rejection() {
             codec.parse_response(&expected_preauth, &resp),
             Ok(GatewayOutcome::Declined {
                 code: Some(code.to_string()),
+                occurred_ms: decline_ms,
             })
+        );
+    }
+
+    // Decline with missing or unparseable TransDate/TransTime => Uncertain (never fabricated).
+    for (date, time) in [
+        ("null", "12:30:45"),
+        ("2024-02-29", "null"),
+        ("2025-02-29", "12:30:45"),
+    ] {
+        let resp = receipt_response(
+            StatusCode::OK,
+            ReceiptFixture {
+                response_code: "050",
+                date,
+                time,
+                ..ReceiptFixture::new("ord-1001", "01", "12.50", "null")
+            }
+            .to_xml(),
+        );
+        assert_eq!(
+            codec.parse_response(&expected_preauth, &resp),
+            Ok(GatewayOutcome::Uncertain)
         );
     }
 
@@ -611,6 +641,96 @@ fn xml_response_approved_declined_and_adversarial_rejection() {
         Err(Error::InvalidResponse)
     );
 
+    // Echoed parent TransID on a 050 decline must also fail closed (never Declined).
+    let echoed_parent_decline = receipt_response(
+        StatusCode::OK,
+        ReceiptFixture {
+            response_code: "050",
+            ..ReceiptFixture::new("ord-1001", "02", "12.50", "2001-0_1")
+        }
+        .to_xml(),
+    );
+    assert_eq!(
+        codec.parse_response(&expected_completion, &echoed_parent_decline),
+        Err(Error::InvalidResponse)
+    );
+
+    // Strict XML declaration validation.
+    for valid_decl in [
+        "<?xml version='1.0'?>",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+        "<?xml version=\"1.0\" encoding='UTF-8' standalone=\"no\"?>",
+        "<?xml version=\"1.0\" standalone='yes' ?>",
+    ] {
+        let xml = format!(
+            "{valid_decl}{}",
+            ReceiptFixture::new("ord-1001", "01", "12.50", "2001-0_3").to_xml()
+        );
+        assert!(
+            matches!(
+                codec.parse_response(&expected_preauth, &receipt_response(StatusCode::OK, xml)),
+                Ok(GatewayOutcome::Approved { .. })
+            ),
+            "expected valid declaration: {valid_decl}"
+        );
+    }
+    for bad_decl in [
+        "<?xml version=\"1.1\"?>",
+        "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>",
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
+        "<?xml encoding=\"UTF-8\" version=\"1.0\"?>",
+        "<?xml version=\"1.0\" standalone=\"maybe\"?>",
+        "<?xml version=\"1.0\" version=\"1.0\"?>",
+        "<?xml version=\"1.0\" extra=\"x\"?>",
+        "<?xml version=\"1.0'?>",
+    ] {
+        let xml = format!(
+            "{bad_decl}{}",
+            ReceiptFixture::new("ord-1001", "01", "12.50", "2001-0_3").to_xml()
+        );
+        assert_eq!(
+            codec.parse_response(&expected_preauth, &receipt_response(StatusCode::OK, xml)),
+            Err(Error::InvalidXml),
+            "expected InvalidXml for declaration: {bad_decl}"
+        );
+    }
+
+    // Zero-dollar completion void receipt parses cleanly for TransType "02", "0.00".
+    let expected_void = ExpectedReceipt {
+        order_id: "ord-1001",
+        trans_type: "02",
+        amount_minor: Some(0),
+        parent_txn_number: Some("2001-0_1"),
+    };
+    let void_ok = receipt_response(
+        StatusCode::OK,
+        ReceiptFixture::new("ord-1001", "02", "0.00", "2001-0_2").to_xml(),
+    );
+    assert!(matches!(
+        codec.parse_response(&expected_void, &void_ok),
+        Ok(GatewayOutcome::Approved { .. })
+    ));
+    assert_eq!(
+        codec.parse_response(
+            &expected_preauth,
+            &receipt_response(
+                StatusCode::OK,
+                ReceiptFixture::new("ord-1001", "01", "0.00", "2001-0_2").to_xml()
+            )
+        ),
+        Err(Error::InvalidResponse)
+    );
+    let expected_zero_preauth = ExpectedReceipt {
+        order_id: "ord-1001",
+        trans_type: "01",
+        amount_minor: Some(0),
+        parent_txn_number: None,
+    };
+    assert_eq!(
+        codec.parse_response(&expected_zero_preauth, &void_ok),
+        Err(Error::InvalidAmount)
+    );
+
     // Ensure errors never leak raw XML or masked PAN fragments.
     let err = codec
         .parse_response(&expected_completion, &echoed_parent)
@@ -651,7 +771,7 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
             ReceiptFixture {
                 date: "2026-01-16",
                 time: "13:00:00",
-                ..ReceiptFixture::new("ord-3001", "11", "0.00", "3001-0_3")
+                ..ReceiptFixture::new("ord-3001", "02", "0.00", "3001-0_3")
             }
             .to_xml(),
         )),
@@ -677,12 +797,103 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
             StatusCode::OK,
             ReceiptFixture::not_found().to_xml(),
         )),
+        Ok(receipt_response(
+            StatusCode::OK,
+            ReceiptFixture {
+                date: "2026-01-16",
+                time: "13:00:00",
+                ..ReceiptFixture::new("ord-3001", "02", "0.00", "3001-0_5")
+            }
+            .to_xml(),
+        )),
     ]);
 
     let codec = MonerisCodec::new(sandbox_credentials()).unwrap();
-    let gateway = MonerisGateway::new(codec, mock);
+    assert!(matches!(
+        MonerisGateway::new(codec.clone(), MockHttp::new([]), "   ", Cad),
+        Err(Error::InvalidConfig)
+    ));
+    let gateway = MonerisGateway::new(codec, mock, "acct-main", Cad).unwrap();
+
+    // Account and currency mismatches fail before hitting HTTP transport.
+    assert_eq!(
+        block_on_ready(gateway.authorize(AuthorizeRequest {
+            attempt_id: 1,
+            account: "acct-other".into(),
+            provider_order_id: "ord-3001".into(),
+            amount: Money::from_minor(5000, Cad),
+            token: "ot-synth-gw".into(),
+        })),
+        Err(GatewayError::InvalidRequest)
+    );
+    assert_eq!(
+        block_on_ready(
+            <MonerisGateway<MockHttp, Cad> as PaymentGateway<Cad>>::void(
+                &gateway,
+                VoidRequest {
+                    attempt_id: 2,
+                    account: "acct-other".into(),
+                    authorization: auth_ref.clone(),
+                },
+            )
+        ),
+        Err(GatewayError::InvalidRequest)
+    );
+    assert_eq!(gateway.exchange().take_requests().len(), 0);
+
+    // Separate gateway bound to a multi-variant currency enum proves currency mismatch blocks HTTP.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Curr {
+        Cad,
+        Usd,
+    }
+    let curr_codec = MonerisCodec::new(sandbox_credentials()).unwrap();
+    let curr_gw =
+        MonerisGateway::new(curr_codec, MockHttp::new([]), "acct-main", Curr::Cad).unwrap();
+    assert_eq!(
+        block_on_ready(curr_gw.authorize(AuthorizeRequest {
+            attempt_id: 1,
+            account: "acct-main".into(),
+            provider_order_id: "ord-3001".into(),
+            amount: Money::from_minor(5000, Curr::Usd),
+            token: "ot-synth-gw".into(),
+        })),
+        Err(GatewayError::InvalidRequest)
+    );
+    assert_eq!(
+        block_on_ready(curr_gw.capture(CaptureRequest {
+            attempt_id: 2,
+            account: "acct-main".into(),
+            authorization: auth_ref.clone(),
+            amount: Money::from_minor(4500, Curr::Usd),
+        })),
+        Err(GatewayError::InvalidRequest)
+    );
+    assert_eq!(
+        block_on_ready(curr_gw.refund(RefundRequest {
+            attempt_id: 3,
+            account: "acct-main".into(),
+            capture: cap_ref.clone(),
+            amount: Money::from_minor(1000, Curr::Usd),
+        })),
+        Err(GatewayError::InvalidRequest)
+    );
+    assert_eq!(
+        block_on_ready(curr_gw.inquire_status(StatusInquiryRequest {
+            attempt_id: 4,
+            account: "acct-main".into(),
+            operation: GatewayOperation::Void,
+            provider_order_id: "ord-3001".into(),
+            parent_txn_number: Some("3001-0_1".into()),
+            amount: Some(Money::from_minor(5000, Curr::Usd)),
+            token: None,
+        })),
+        Err(GatewayError::InvalidRequest)
+    );
+    assert_eq!(curr_gw.exchange().take_requests().len(), 0);
 
     let auth_out = block_on_ready(gateway.authorize(AuthorizeRequest {
+        attempt_id: 3001,
         account: "acct-main".into(),
         provider_order_id: "ord-3001".into(),
         amount: Money::from_minor(5000, Cad),
@@ -695,6 +906,7 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
     ));
 
     let cap_out = block_on_ready(gateway.capture(CaptureRequest {
+        attempt_id: 3002,
         account: "acct-main".into(),
         authorization: auth_ref.clone(),
         amount: Money::from_minor(4500, Cad),
@@ -705,13 +917,16 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
         GatewayOutcome::Approved { provider_ref, .. } if provider_ref == cap_ref
     ));
 
-    let void_out = block_on_ready(<MonerisGateway<MockHttp> as PaymentGateway<Cad>>::void(
-        &gateway,
-        VoidRequest {
-            account: "acct-main".into(),
-            authorization: auth_ref.clone(),
-        },
-    ))
+    let void_out = block_on_ready(
+        <MonerisGateway<MockHttp, Cad> as PaymentGateway<Cad>>::void(
+            &gateway,
+            VoidRequest {
+                attempt_id: 3003,
+                account: "acct-main".into(),
+                authorization: auth_ref.clone(),
+            },
+        ),
+    )
     .unwrap();
     assert!(matches!(
         void_out,
@@ -719,6 +934,7 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
     ));
 
     let refund_out = block_on_ready(gateway.refund(RefundRequest {
+        attempt_id: 3004,
         account: "acct-main".into(),
         capture: cap_ref.clone(),
         amount: Money::from_minor(1000, Cad),
@@ -730,6 +946,7 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
     ));
 
     let status_final = block_on_ready(gateway.inquire_status(StatusInquiryRequest {
+        attempt_id: 3002,
         account: "acct-main".into(),
         operation: GatewayOperation::Capture,
         provider_order_id: "ord-3001".into(),
@@ -744,6 +961,7 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
     ));
 
     let status_pending = block_on_ready(gateway.inquire_status(StatusInquiryRequest {
+        attempt_id: 3002,
         account: "acct-main".into(),
         operation: GatewayOperation::Capture,
         provider_order_id: "ord-3001".into(),
@@ -754,9 +972,26 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
     .unwrap();
     assert_eq!(status_pending, StatusResult::PendingOrUnknown);
 
+    // Void status inquiry uses $0.00 completion and expects TransType "02", "0.00".
+    let void_status = block_on_ready(gateway.inquire_status(StatusInquiryRequest {
+        attempt_id: 3003,
+        account: "acct-main".into(),
+        operation: GatewayOperation::Void,
+        provider_order_id: "ord-3001".into(),
+        parent_txn_number: Some("3001-0_1".into()),
+        amount: Some(Money::from_minor(5000, Cad)),
+        token: None,
+    }))
+    .unwrap();
+    assert!(matches!(
+        void_status,
+        StatusResult::Final(GatewayOutcome::Approved { .. })
+    ));
+
     // Missing token on Authorize status inquiry fails closed before hitting network.
     assert_eq!(
         block_on_ready(gateway.inquire_status(StatusInquiryRequest {
+            attempt_id: 3001,
             account: "acct-main".into(),
             operation: GatewayOperation::Authorize,
             provider_order_id: "ord-3001".into(),
@@ -768,7 +1003,7 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
     );
 
     let requests = gateway.exchange().take_requests();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
     assert!(
         std::str::from_utf8(requests[0].body())
             .unwrap()
@@ -782,7 +1017,7 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
     assert!(
         std::str::from_utf8(requests[2].body())
             .unwrap()
-            .contains("<purchasecorrection>")
+            .contains("<completion><order_id>ord-3001</order_id><comp_amount>0.00</comp_amount>")
     );
     assert!(
         std::str::from_utf8(requests[3].body())
@@ -798,5 +1033,10 @@ fn moneris_gateway_implements_payment_gateway_with_mock_exchange() {
         std::str::from_utf8(requests[5].body())
             .unwrap()
             .contains("<status_check>true</status_check>")
+    );
+    assert!(
+        std::str::from_utf8(requests[6].body())
+            .unwrap()
+            .contains("<status_check>true</status_check><completion><order_id>ord-3001</order_id><comp_amount>0.00</comp_amount>")
     );
 }

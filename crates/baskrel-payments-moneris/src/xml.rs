@@ -47,6 +47,13 @@ pub(crate) fn format_amount_minor(amount_minor: i64) -> Result<String, Error> {
     if amount_minor <= 0 {
         return Err(Error::InvalidAmount);
     }
+    format_non_negative_minor(amount_minor)
+}
+
+pub(crate) fn format_non_negative_minor(amount_minor: i64) -> Result<String, Error> {
+    if amount_minor < 0 {
+        return Err(Error::InvalidAmount);
+    }
     let dollars = amount_minor / 100;
     let cents = amount_minor % 100;
     Ok(format!("{dollars}.{cents:02}"))
@@ -98,9 +105,11 @@ impl<'a> XmlCursor<'a> {
             return Err(Error::InvalidXml);
         }
         let end = after_name.find("?>").ok_or(Error::InvalidXml)?;
-        if after_name[..end].contains('<') {
+        let body = &after_name[..end];
+        if body.contains('<') {
             return Err(Error::InvalidXml);
         }
+        validate_xml_decl_attrs(body)?;
         self.pos += 5 + end + 2;
         Ok(())
     }
@@ -151,6 +160,74 @@ impl<'a> XmlCursor<'a> {
         let value = decode_leaf_entities(raw, retain)?;
         self.pos += end;
         Ok(value)
+    }
+}
+
+fn validate_xml_decl_attrs(input: &str) -> Result<(), Error> {
+    fn take_ws(s: &mut &str) -> bool {
+        let trimmed = s.trim_start_matches([' ', '\t', '\r', '\n']);
+        let consumed = trimmed.len() < s.len();
+        *s = trimmed;
+        consumed
+    }
+
+    fn take_attr<'a>(s: &mut &'a str) -> Result<(&'a str, &'a str), Error> {
+        let name_end = s
+            .find([' ', '\t', '\r', '\n', '='])
+            .ok_or(Error::InvalidXml)?;
+        let name = &s[..name_end];
+        *s = &s[name_end..];
+        take_ws(s);
+        *s = s.strip_prefix('=').ok_or(Error::InvalidXml)?;
+        take_ws(s);
+        let quote = s
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|&b| b == b'"' || b == b'\'')
+            .ok_or(Error::InvalidXml)?;
+        *s = &s[1..];
+        let val_end = s.find(quote as char).ok_or(Error::InvalidXml)?;
+        let value = &s[..val_end];
+        *s = &s[val_end + 1..];
+        Ok((name, value))
+    }
+
+    let mut rest = input;
+    if !take_ws(&mut rest) {
+        return Err(Error::InvalidXml);
+    }
+    let (name, value) = take_attr(&mut rest)?;
+    if name != "version" || value != "1.0" {
+        return Err(Error::InvalidXml);
+    }
+
+    let mut seen_encoding = false;
+    let mut seen_standalone = false;
+    loop {
+        let had_ws = take_ws(&mut rest);
+        if rest.is_empty() {
+            return Ok(());
+        }
+        if !had_ws {
+            return Err(Error::InvalidXml);
+        }
+        let (name, value) = take_attr(&mut rest)?;
+        match name {
+            "encoding" if !seen_encoding && !seen_standalone => {
+                if !matches!(value, "UTF-8" | "utf-8") {
+                    return Err(Error::InvalidXml);
+                }
+                seen_encoding = true;
+            }
+            "standalone" if !seen_standalone => {
+                if !matches!(value, "yes" | "no") {
+                    return Err(Error::InvalidXml);
+                }
+                seen_standalone = true;
+            }
+            _ => return Err(Error::InvalidXml),
+        }
     }
 }
 

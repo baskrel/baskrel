@@ -5,19 +5,19 @@ use baskrel_payments::gateway::{
     AuthorizeRequest, CaptureRequest, GatewayError, GatewayOperation, GatewayOutcome,
     PaymentGateway, RefundRequest, StatusInquiryRequest, StatusResult, VoidRequest,
 };
+use baskrel_values::Money;
 use http::{Method, Request, Response, StatusCode, header};
 
 use crate::hosted_tokenization::TemporaryToken;
 use crate::xml::{
-    escape_xml, format_amount_minor, has_control_char, parse_moneris_timestamp_ms,
-    parse_receipt_xml, wrap_envelope,
+    escape_xml, format_amount_minor, format_non_negative_minor, has_control_char,
+    parse_moneris_timestamp_ms, parse_receipt_xml, wrap_envelope,
 };
 use crate::{Credentials, Error};
 
 const TRANS_TYPE_PREAUTH: &str = "01";
 const TRANS_TYPE_COMPLETION: &str = "02";
 const TRANS_TYPE_REFUND: &str = "04";
-const TRANS_TYPE_VOID: &str = "11";
 const CRYPT_TYPE_SSL: &str = "7";
 const MAX_ORDER_ID_LEN: usize = 50;
 const MAX_TIMEZONE_OFFSET_MINUTES: i32 = 840;
@@ -145,7 +145,11 @@ impl MonerisCodec {
         self.build_request(status_check, &action)
     }
 
-    /// Build a `purchasecorrection` (void) XML request against an open authorization reference.
+    /// Build a `$0.00` `completion` XML request to release/void an open pre-authorization.
+    ///
+    /// Moneris releases an open pre-authorization with a zero-dollar completion
+    /// (`TransType = "02"`, `TransAmount = "0.00"`). For same-day corrections of
+    /// a purchase or completed capture, use [`Self::build_purchase_correction`].
     pub fn build_void(
         &self,
         auth_ref: &ProviderReference,
@@ -154,6 +158,22 @@ impl MonerisCodec {
         validate_reference(auth_ref)?;
         let order_id = escape_xml(&auth_ref.order_id)?;
         let txn_number = escape_xml(&auth_ref.txn_number)?;
+        let action = format!(
+            "<completion><order_id>{order_id}</order_id><comp_amount>0.00</comp_amount><txn_number>{txn_number}</txn_number><crypt_type>{CRYPT_TYPE_SSL}</crypt_type></completion>"
+        );
+        self.build_request(status_check, &action)
+    }
+
+    /// Build a `purchasecorrection` (`TransType = "11"`) XML request for same-day
+    /// correction of a purchase or completed capture.
+    pub fn build_purchase_correction(
+        &self,
+        capture_ref: &ProviderReference,
+        status_check: bool,
+    ) -> Result<Request<Vec<u8>>, Error> {
+        validate_reference(capture_ref)?;
+        let order_id = escape_xml(&capture_ref.order_id)?;
+        let txn_number = escape_xml(&capture_ref.txn_number)?;
         let action = format!(
             "<purchasecorrection><order_id>{order_id}</order_id><txn_number>{txn_number}</txn_number><crypt_type>{CRYPT_TYPE_SSL}</crypt_type></purchasecorrection>"
         );
@@ -189,7 +209,16 @@ impl MonerisCodec {
         response: &Response<Vec<u8>>,
     ) -> Result<GatewayOutcome, Error> {
         validate_order_id(expected.order_id)?;
-        let expected_amount = expected.amount_minor.map(format_amount_minor).transpose()?;
+        let expected_amount = expected
+            .amount_minor
+            .map(|minor| {
+                if minor == 0 && expected.trans_type == TRANS_TYPE_COMPLETION {
+                    format_non_negative_minor(minor)
+                } else {
+                    format_amount_minor(minor)
+                }
+            })
+            .transpose()?;
         if response.status() != StatusCode::OK {
             return Err(Error::HttpStatus(response.status().as_u16()));
         }
@@ -234,6 +263,13 @@ impl MonerisCodec {
             return Err(Error::InvalidResponse);
         }
 
+        if let (Some(parent), Some(trans_id)) =
+            (expected.parent_txn_number, receipt.trans_id.as_deref())
+            && trans_id == parent
+        {
+            return Err(Error::InvalidResponse);
+        }
+
         match code_num {
             0..=49 => {
                 let trans_id = receipt.trans_id.as_deref().ok_or(Error::InvalidResponse)?;
@@ -242,9 +278,6 @@ impl MonerisCodec {
                 }
                 let provider_ref = ProviderReference::new(expected.order_id, trans_id)
                     .map_err(|_| Error::InvalidResponse)?;
-                if expected.parent_txn_number == Some(trans_id) {
-                    return Err(Error::InvalidResponse);
-                }
                 let date = receipt
                     .trans_date
                     .as_deref()
@@ -263,9 +296,24 @@ impl MonerisCodec {
                     occurred_ms,
                 })
             }
-            50 | 51 | 55 | 56 | 57 | 58 | 59 => Ok(GatewayOutcome::Declined {
-                code: Some(code_raw.to_string()),
-            }),
+            50 | 51 | 55 | 56 | 57 | 58 | 59 => {
+                let (Some(date), Some(time)) =
+                    (receipt.trans_date.as_deref(), receipt.trans_time.as_deref())
+                else {
+                    return Ok(GatewayOutcome::Uncertain);
+                };
+                let Ok(occurred_ms) = parse_moneris_timestamp_ms(
+                    date,
+                    time,
+                    self.credentials.timezone_offset_minutes,
+                ) else {
+                    return Ok(GatewayOutcome::Uncertain);
+                };
+                Ok(GatewayOutcome::Declined {
+                    code: Some(code_raw.to_string()),
+                    occurred_ms,
+                })
+            }
             _ => Ok(GatewayOutcome::Uncertain),
         }
     }
@@ -280,16 +328,36 @@ pub trait HttpExchange {
 }
 
 /// Canadian Moneris adapter implementing [`PaymentGateway`] over an [`HttpExchange`].
+///
+/// Bound to one opaque store `account` identifier and currency `C` so mismatched
+/// requests fail closed before contacting the HTTP transport.
 #[derive(Debug, Clone)]
-pub struct MonerisGateway<T> {
+pub struct MonerisGateway<T, C> {
     codec: MonerisCodec,
     exchange: T,
+    account: String,
+    currency: C,
 }
 
-impl<T> MonerisGateway<T> {
-    /// Pair a validated [`MonerisCodec`] with an application-supplied HTTP transport.
-    pub fn new(codec: MonerisCodec, exchange: T) -> Self {
-        Self { codec, exchange }
+impl<T, C> MonerisGateway<T, C> {
+    /// Pair a validated [`MonerisCodec`] with an HTTP transport, opaque account,
+    /// and expected currency marker.
+    pub fn new(
+        codec: MonerisCodec,
+        exchange: T,
+        account: impl Into<String>,
+        currency: C,
+    ) -> Result<Self, Error> {
+        let account = account.into();
+        if account.trim().is_empty() || has_control_char(&account) {
+            return Err(Error::InvalidConfig);
+        }
+        Ok(Self {
+            codec,
+            exchange,
+            account,
+            currency,
+        })
     }
 
     /// Borrow the underlying codec.
@@ -301,9 +369,33 @@ impl<T> MonerisGateway<T> {
     pub fn exchange(&self) -> &T {
         &self.exchange
     }
+
+    /// Borrow the bound opaque account identifier.
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    /// Borrow the bound currency marker.
+    pub fn currency(&self) -> &C {
+        &self.currency
+    }
 }
 
-impl<T: HttpExchange> MonerisGateway<T> {
+impl<T, C: Copy + Eq> MonerisGateway<T, C> {
+    fn check_binding(&self, account: &str, amount: Option<Money<C>>) -> Result<(), GatewayError> {
+        if account != self.account {
+            return Err(GatewayError::InvalidRequest);
+        }
+        if let Some(money) = amount
+            && money.currency != self.currency
+        {
+            return Err(GatewayError::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+impl<T: HttpExchange, C> MonerisGateway<T, C> {
     async fn send_and_parse(
         &self,
         request: Request<Vec<u8>>,
@@ -324,15 +416,16 @@ fn build_status_reference(
     ProviderReference::new(order_id, parent).map_err(|_| GatewayError::InvalidRequest)
 }
 
-impl<C, T> PaymentGateway<C> for MonerisGateway<T>
+impl<C, T> PaymentGateway<C> for MonerisGateway<T, C>
 where
-    C: Send,
+    C: Copy + Eq + Send + Sync,
     T: HttpExchange + Sync,
 {
     async fn authorize(
         &self,
         request: AuthorizeRequest<C>,
     ) -> Result<GatewayOutcome, GatewayError> {
+        self.check_binding(&request.account, Some(request.amount))?;
         let token = TemporaryToken::new(request.token).map_err(|_| GatewayError::InvalidRequest)?;
         let http_req = self
             .codec
@@ -353,6 +446,7 @@ where
     }
 
     async fn capture(&self, request: CaptureRequest<C>) -> Result<GatewayOutcome, GatewayError> {
+        self.check_binding(&request.account, Some(request.amount))?;
         let http_req = self
             .codec
             .build_completion(&request.authorization, request.amount.minor, false)
@@ -367,20 +461,22 @@ where
     }
 
     async fn void(&self, request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        self.check_binding(&request.account, None)?;
         let http_req = self
             .codec
             .build_void(&request.authorization, false)
             .map_err(|_| GatewayError::InvalidRequest)?;
         let expected = ExpectedReceipt {
             order_id: &request.authorization.order_id,
-            trans_type: TRANS_TYPE_VOID,
-            amount_minor: None,
+            trans_type: TRANS_TYPE_COMPLETION,
+            amount_minor: Some(0),
             parent_txn_number: Some(&request.authorization.txn_number),
         };
         self.send_and_parse(http_req, expected).await
     }
 
     async fn refund(&self, request: RefundRequest<C>) -> Result<GatewayOutcome, GatewayError> {
+        self.check_binding(&request.account, Some(request.amount))?;
         let http_req = self
             .codec
             .build_refund(&request.capture, request.amount.minor, false)
@@ -398,6 +494,7 @@ where
         &self,
         request: StatusInquiryRequest<C>,
     ) -> Result<StatusResult, GatewayError> {
+        self.check_binding(&request.account, request.amount)?;
         let outcome = match request.operation {
             GatewayOperation::Authorize => {
                 let raw_token = request.token.ok_or(GatewayError::InvalidRequest)?;
@@ -445,8 +542,8 @@ where
                     .map_err(|_| GatewayError::InvalidRequest)?;
                 let expected = ExpectedReceipt {
                     order_id: &auth_ref.order_id,
-                    trans_type: TRANS_TYPE_VOID,
-                    amount_minor: None,
+                    trans_type: TRANS_TYPE_COMPLETION,
+                    amount_minor: Some(0),
                     parent_txn_number: Some(&auth_ref.txn_number),
                 };
                 self.send_and_parse(http_req, expected).await?
