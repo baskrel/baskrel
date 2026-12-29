@@ -2,7 +2,10 @@
 -- line-level metadata, multi-component stock links, and append-only order notes.
 
 ALTER TABLE baskrel_orders.quotes
-    ADD COLUMN per_line_scaled numeric(30,0) CHECK (per_line_scaled >= 0);
+    ADD COLUMN per_line_scaled numeric(30,0) CHECK (per_line_scaled >= 0),
+    ADD COLUMN per_line_settled bigint CHECK (per_line_settled >= 0),
+    ADD CONSTRAINT quotes_per_line_settled_requires_scaled_check
+        CHECK (per_line_settled IS NULL OR per_line_scaled IS NOT NULL);
 
 ALTER TABLE baskrel_orders.quotes
     DROP CONSTRAINT quotes_check3;

@@ -51,7 +51,10 @@ pub enum Promotion<'a, C> {
         tiers: &'a [Tier],
         basis: SpendBasis,
     },
-    PerLine(&'a [(u64, ExactAmount<C>)]),
+    PerLine {
+        reductions: &'a [(u64, ExactAmount<C>)],
+        settled: Option<Money<C>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,7 @@ pub enum Applied<C> {
     },
     PerLine {
         total: ExactAmount<C>,
+        settled: Option<Money<C>>,
     },
 }
 
@@ -199,8 +203,10 @@ fn per_line<C: Copy + Eq, U: Copy + Eq>(
     lines: &[Line<'_, C, U>],
     bases: &[ExactAmount<C>],
     entries: &[(u64, ExactAmount<C>)],
+    settled: Option<Money<C>>,
 ) -> Result<(Applied<C>, Vec<ExactAmount<C>>), Error> {
-    let zero = ExactAmount::from(Money::from_minor(0, bases[0].currency));
+    let currency = bases[0].currency;
+    let zero = ExactAmount::from(Money::from_minor(0, currency));
     let mut shares = vec![zero; lines.len()];
     let mut seen = std::collections::HashSet::with_capacity(entries.len());
     let mut total = zero;
@@ -223,7 +229,15 @@ fn per_line<C: Copy + Eq, U: Copy + Eq>(
         shares[index] = amount;
         total = total.checked_add(amount).map_err(Error::Arithmetic)?;
     }
-    Ok((Applied::PerLine { total }, shares))
+    if let Some(amount) = settled {
+        if amount.currency != currency {
+            return Err(Error::Arithmetic(ArithmeticError::CurrencyMismatch));
+        }
+        if ExactAmount::from(amount) != total {
+            return Err(Error::InvalidReduction(0));
+        }
+    }
+    Ok((Applied::PerLine { total, settled }, shares))
 }
 
 pub fn quote<C: Copy + Eq, U: Copy + Eq>(
@@ -264,7 +278,11 @@ fn quote_bases<C: Copy + Eq, U: Copy + Eq>(
     let (applied, shares) = reductions(lines, &bases, promotion)?;
     let taxable = tax_lines(lines, bases, shares);
     let bill = match applied {
-        Applied::Fixed(total) => baskrel_tax::calculate_allocated(&taxable, total, rounding),
+        Applied::Fixed(total)
+        | Applied::PerLine {
+            settled: Some(total),
+            ..
+        } => baskrel_tax::calculate_allocated(&taxable, total, rounding),
         _ => calculate_exact(&taxable, rounding),
     }
     .map_err(Error::Tax)?;
@@ -318,7 +336,10 @@ fn reductions<C: Copy + Eq, U: Copy + Eq>(
             (Applied::Fixed(total), shares)
         }
         Promotion::Tiered { tiers, basis } => tiered(lines, bases, tiers, basis)?,
-        Promotion::PerLine(entries) => per_line(lines, bases, entries)?,
+        Promotion::PerLine {
+            reductions,
+            settled,
+        } => per_line(lines, bases, reductions, settled)?,
     })
 }
 

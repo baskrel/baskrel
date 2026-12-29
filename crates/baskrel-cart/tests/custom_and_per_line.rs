@@ -118,8 +118,22 @@ fn per_line_coupon_reduction_applies_exact_shares_and_rejects_invalid_targets() 
         },
     ];
     let exact_red = ExactAmount::from(Money::from_minor(150, Cad));
-    let q = quote(&lines, Promotion::PerLine(&[(1, exact_red)]), RoundAt::Line).unwrap();
-    assert_eq!(q.promotion, Applied::PerLine { total: exact_red });
+    let q = quote(
+        &lines,
+        Promotion::PerLine {
+            reductions: &[(1, exact_red)],
+            settled: None,
+        },
+        RoundAt::Line,
+    )
+    .unwrap();
+    assert_eq!(
+        q.promotion,
+        Applied::PerLine {
+            total: exact_red,
+            settled: None,
+        }
+    );
     assert_eq!(q.lines[0].reduction, exact_red);
     assert_eq!(
         q.lines[1].reduction,
@@ -129,13 +143,23 @@ fn per_line_coupon_reduction_applies_exact_shares_and_rejects_invalid_targets() 
 
     // Reject reduction on non-discountable line, unknown line, duplicate line, > base, or negative.
     assert_eq!(
-        quote(&lines, Promotion::PerLine(&[(2, exact_red)]), RoundAt::Line),
+        quote(
+            &lines,
+            Promotion::PerLine {
+                reductions: &[(2, exact_red)],
+                settled: None,
+            },
+            RoundAt::Line
+        ),
         Err(Error::InvalidReduction(2))
     );
     assert_eq!(
         quote(
             &lines,
-            Promotion::PerLine(&[(99, exact_red)]),
+            Promotion::PerLine {
+                reductions: &[(99, exact_red)],
+                settled: None,
+            },
             RoundAt::Line
         ),
         Err(Error::InvalidReduction(99))
@@ -143,20 +167,111 @@ fn per_line_coupon_reduction_applies_exact_shares_and_rejects_invalid_targets() 
     assert_eq!(
         quote(
             &lines,
-            Promotion::PerLine(&[(1, exact_red), (1, exact_red)]),
+            Promotion::PerLine {
+                reductions: &[(1, exact_red), (1, exact_red)],
+                settled: None,
+            },
             RoundAt::Line
         ),
         Err(Error::InvalidReduction(1))
     );
     let too_big = ExactAmount::from(Money::from_minor(1001, Cad));
     assert_eq!(
-        quote(&lines, Promotion::PerLine(&[(1, too_big)]), RoundAt::Line),
+        quote(
+            &lines,
+            Promotion::PerLine {
+                reductions: &[(1, too_big)],
+                settled: None,
+            },
+            RoundAt::Line
+        ),
         Err(Error::InvalidReduction(1))
     );
     let negative = ExactAmount::from(Money::from_minor(-1, Cad));
     assert_eq!(
-        quote(&lines, Promotion::PerLine(&[(1, negative)]), RoundAt::Line),
+        quote(
+            &lines,
+            Promotion::PerLine {
+                reductions: &[(1, negative)],
+                settled: None,
+            },
+            RoundAt::Line
+        ),
         Err(Error::InvalidReduction(1))
+    );
+}
+
+#[test]
+fn per_line_fixed_discount_reconciles_fractional_cents_across_lines() {
+    let lines = [
+        Line {
+            id: 1,
+            kind: Kind::Product {
+                unit_price: Money::from_minor(100, Cad).per(Each),
+                quantity: Quantity::from_thousandths(1000, Each),
+                eligible: true,
+            },
+            treatment: Treatment::ZeroRated,
+        },
+        Line {
+            id: 2,
+            kind: Kind::Product {
+                unit_price: Money::from_minor(100, Cad).per(Each),
+                quantity: Quantity::from_thousandths(1000, Each),
+                eligible: true,
+            },
+            treatment: Treatment::ZeroRated,
+        },
+    ];
+    let half_cent = ExactAmount::from_parts(Money::from_minor(0, Cad), 500_000).unwrap();
+    assert_eq!(half_cent.scaled(), 5_000_000_000);
+    let coupon = Money::from_minor(1, Cad);
+    let q = quote(
+        &lines,
+        Promotion::PerLine {
+            reductions: &[(1, half_cent), (2, half_cent)],
+            settled: Some(coupon),
+        },
+        RoundAt::Line,
+    )
+    .unwrap();
+    assert_eq!(
+        q.promotion,
+        Applied::PerLine {
+            total: ExactAmount::from(coupon),
+            settled: Some(coupon),
+        }
+    );
+    assert_eq!(q.lines[0].reduction, half_cent);
+    assert_eq!(q.lines[1].reduction, half_cent);
+    assert_eq!(q.totals.merchandise, Money::from_minor(200, Cad));
+    assert_eq!(q.totals.discount, Money::from_minor(1, Cad));
+    assert_eq!(q.totals.net, Money::from_minor(199, Cad));
+    assert_eq!(q.totals.tax, Money::from_minor(0, Cad));
+    assert_eq!(q.totals.gross, Money::from_minor(199, Cad));
+
+    // Settled total that disagrees with the sum of exact reductions is rejected.
+    assert_eq!(
+        quote(
+            &lines,
+            Promotion::PerLine {
+                reductions: &[(1, half_cent), (2, half_cent)],
+                settled: Some(Money::from_minor(2, Cad)),
+            },
+            RoundAt::Line,
+        ),
+        Err(Error::InvalidReduction(0))
+    );
+    assert_eq!(
+        quote(
+            &lines,
+            Promotion::PerLine {
+                reductions: &[(1, half_cent)],
+                settled: Some(Money::from_minor(1, Cad)),
+            },
+            RoundAt::Line,
+        ),
+        Err(Error::InvalidReduction(0))
     );
 }
 
@@ -181,7 +296,22 @@ fn per_line_reduction_rejects_currency_mismatch() {
     assert_eq!(
         quote(
             &lines,
-            Promotion::PerLine(&[(1, wrong_currency)]),
+            Promotion::PerLine {
+                reductions: &[(1, wrong_currency)],
+                settled: None,
+            },
+            RoundAt::Line
+        ),
+        Err(Error::Arithmetic(ArithmeticError::CurrencyMismatch))
+    );
+    let ok_reduction = ExactAmount::from(Money::from_minor(100, 1u8));
+    assert_eq!(
+        quote(
+            &lines,
+            Promotion::PerLine {
+                reductions: &[(1, ok_reduction)],
+                settled: Some(Money::from_minor(100, 2u8)),
+            },
             RoundAt::Line
         ),
         Err(Error::Arithmetic(ArithmeticError::CurrencyMismatch))

@@ -30,8 +30,15 @@ fn validate<C: Copy + Eq, U: Copy + Eq>(quote: &Quote<C, U>) -> Result<(), Error
         Applied::None => currency,
         Applied::Tiered { spend, .. } => spend.currency,
         Applied::Fixed(amount) => amount.currency,
-        Applied::PerLine { total } => {
+        Applied::PerLine { total, settled } => {
             if total.scaled() < 0 {
+                return Err(Error::Invalid);
+            }
+            if let Some(amount) = settled
+                && (amount.currency != currency
+                    || amount.minor < 0
+                    || ExactAmount::from(amount) != total)
+            {
                 return Err(Error::Invalid);
             }
             total.currency
@@ -47,6 +54,7 @@ fn validate<C: Copy + Eq, U: Copy + Eq>(quote: &Quote<C, U>) -> Result<(), Error
     let mut net = 0i128;
     let mut tax = 0i128;
     let mut discount = 0i128;
+    let mut reduction_scaled = 0i128;
     let mut merchandise = false;
     for line in &quote.lines {
         let price = match line.kind {
@@ -90,6 +98,19 @@ fn validate<C: Copy + Eq, U: Copy + Eq>(quote: &Quote<C, U>) -> Result<(), Error
         net += i128::from(a.net.minor);
         tax += i128::from(a.tax.minor);
         discount += i128::from(line.discount.minor);
+        if matches!(quote.promotion, Applied::PerLine { .. }) {
+            if line.reduction.scaled() < 0 {
+                return Err(Error::Invalid);
+            }
+            reduction_scaled = reduction_scaled
+                .checked_add(line.reduction.scaled())
+                .ok_or(Error::Invalid)?;
+        }
+    }
+    if let Applied::PerLine { total, .. } = quote.promotion
+        && reduction_scaled != total.scaled()
+    {
+        return Err(Error::Invalid);
     }
     if !merchandise
         || net != i128::from(t.net.minor)
@@ -124,9 +145,10 @@ pub async fn save<C: Copy + Eq, U: Copy + Eq + Into<i64>>(
         RoundAt::Line => "line",
         RoundAt::Subtotal => "subtotal",
     };
-    let (coupon, minimum, points, basis, spend, per_line) = match quote.promotion {
-        Applied::None => (None, None, None, None, None, None),
-        Applied::Fixed(amount) => (Some(amount.minor), None, None, None, None, None),
+    let (coupon, minimum, points, basis, spend, per_line, per_line_settled) = match quote.promotion
+    {
+        Applied::None => (None, None, None, None, None, None, None),
+        Applied::Fixed(amount) => (Some(amount.minor), None, None, None, None, None, None),
         Applied::Tiered { tier, basis, spend } => {
             let basis = match basis {
                 SpendBasis::Eligible => "eligible",
@@ -139,22 +161,24 @@ pub async fn save<C: Copy + Eq, U: Copy + Eq + Into<i64>>(
                 Some(basis),
                 Some(spend.scaled().to_string()),
                 None,
+                None,
             )
         }
-        Applied::PerLine { total } => (
+        Applied::PerLine { total, settled } => (
             None,
             None,
             None,
             None,
             None,
             Some(total.scaled().to_string()),
+            settled.map(|amount| amount.minor),
         ),
     };
     sqlx::query(
         "INSERT INTO baskrel_orders.quotes
         (order_id,revision,rounding,coupon,tier_minimum,basis_points,spend_basis,spend_scaled,
-         per_line_scaled,merchandise,discount,shipping,fees,net,tax,gross,line_count,component_count)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::numeric,$9::text::numeric,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+         per_line_scaled,per_line_settled,merchandise,discount,shipping,fees,net,tax,gross,line_count,component_count)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::numeric,$9::text::numeric,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
     )
     .bind(order_id)
     .bind(revision)
@@ -165,6 +189,7 @@ pub async fn save<C: Copy + Eq, U: Copy + Eq + Into<i64>>(
     .bind(basis)
     .bind(spend)
     .bind(per_line)
+    .bind(per_line_settled)
     .bind(t.merchandise.minor)
     .bind(t.discount.minor)
     .bind(t.shipping.minor)
@@ -281,7 +306,12 @@ fn promotion<C: Copy + Eq>(row: &PgRow, currency: C) -> Result<Applied<C>, Error
     } else if let Some(per_line) = row.try_get::<Option<&str>, _>("per_line_scaled")? {
         let value = per_line.parse().map_err(|_| Error::Invalid)?;
         let total = ExactAmount::from_scaled(value, currency).map_err(|_| Error::Invalid)?;
-        Ok(Applied::PerLine { total })
+        let settled = row
+            .try_get::<Option<i64>, _>("per_line_settled")?
+            .map(|minor| Money::from_minor(minor, currency));
+        Ok(Applied::PerLine { total, settled })
+    } else if row.try_get::<Option<i64>, _>("per_line_settled")?.is_some() {
+        Err(Error::Invalid)
     } else {
         Ok(Applied::None)
     }
@@ -398,7 +428,7 @@ pub async fn load<C: Copy + Eq, U: Copy + Eq + From<i64>>(
 ) -> Result<Quote<C, U>, Error> {
     let row = sqlx::query(
         "SELECT line_count,component_count,rounding,coupon,tier_minimum,basis_points,spend_basis,spend_scaled::text,
-        per_line_scaled::text AS per_line_scaled,merchandise,discount,shipping,fees,net,tax,gross
+        per_line_scaled::text AS per_line_scaled,per_line_settled,merchandise,discount,shipping,fees,net,tax,gross
         FROM baskrel_orders.quotes WHERE order_id=$1 AND revision=$2",
     )
     .bind(order_id)

@@ -54,7 +54,15 @@ fn custom_order_quote() -> baskrel_cart::Quote<Cad, i64> {
         },
     ];
     let discounts = [(10, ExactAmount::from(cad(400)))];
-    quote(&lines, Promotion::PerLine(&discounts), RoundAt::Line).unwrap()
+    quote(
+        &lines,
+        Promotion::PerLine {
+            reductions: &discounts,
+            settled: None,
+        },
+        RoundAt::Line,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -344,6 +352,115 @@ async fn append_only_order_notes_ordering_replay_and_conflict() {
     transaction(&mut fresh, async |tx| {
         let notes = list_notes(tx, 90003).await?;
         assert_eq!(notes, vec![note_1, note_2, note_max]);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn per_line_settled_round_trips_and_rejects_mismatched_totals_on_save_and_load() {
+    let mut db = connect().await;
+    let lines = [
+        Line {
+            id: 1,
+            kind: Kind::Product {
+                unit_price: cad(100).per(1),
+                quantity: Quantity::from_thousandths(1_000, 1),
+                eligible: true,
+            },
+            treatment: Treatment::ZeroRated,
+        },
+        Line {
+            id: 2,
+            kind: Kind::Product {
+                unit_price: cad(100).per(1),
+                quantity: Quantity::from_thousandths(1_000, 1),
+                eligible: true,
+            },
+            treatment: Treatment::ZeroRated,
+        },
+    ];
+    let half_cent = ExactAmount::from_parts(cad(0), 500_000).unwrap();
+    let coupon = cad(1);
+    let quoted = quote(
+        &lines,
+        Promotion::PerLine {
+            reductions: &[(1, half_cent), (2, half_cent)],
+            settled: Some(coupon),
+        },
+        RoundAt::Line,
+    )
+    .unwrap();
+    assert_eq!(
+        quoted.promotion,
+        Applied::PerLine {
+            total: ExactAmount::from(coupon),
+            settled: Some(coupon),
+        }
+    );
+    let order = Order::new(
+        quoted.clone(),
+        Stamp {
+            actor: 42,
+            at_ms: 1_700_000_300,
+        },
+    )
+    .unwrap();
+
+    transaction(&mut db, async |tx| {
+        assert!(accept(tx, 90004, &order).await?);
+
+        // Save rejects mismatched per_line total vs sum of line reductions.
+        let mut bad_total = quoted.clone();
+        bad_total.promotion = Applied::PerLine {
+            total: ExactAmount::from(cad(2)),
+            settled: Some(cad(2)),
+        };
+        assert!(matches!(
+            baskrel_orders_postgres::quote::save(tx, 90004, 1, &bad_total).await,
+            Err(Error::Invalid)
+        ));
+
+        // Save rejects mismatched settled vs exact total.
+        let mut bad_settled = quoted.clone();
+        bad_settled.promotion = Applied::PerLine {
+            total: ExactAmount::from(coupon),
+            settled: Some(cad(2)),
+        };
+        assert!(matches!(
+            baskrel_orders_postgres::quote::save(tx, 90004, 2, &bad_settled).await,
+            Err(Error::Invalid)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Round-trip preserves Applied::PerLine { total, settled: Some(coupon) }.
+    let mut fresh = connect().await;
+    transaction(&mut fresh, async |tx| {
+        let loaded: Order<Cad, i64> = load(tx, 90004, Cad).await?;
+        assert_eq!(loaded.original(), &quoted);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Corrupted per_line_scaled in DB (no longer equal to sum of line reductions) is rejected on load.
+    transaction(&mut fresh, async |tx| {
+        sqlx::query(
+            "UPDATE baskrel_orders.quotes
+             SET per_line_scaled = 20000000000, per_line_settled = 2
+             WHERE order_id = 90004 AND revision = 0",
+        )
+        .execute(&mut **tx)
+        .await?;
+        assert!(matches!(
+            load::<Cad, i64>(tx, 90004, Cad).await,
+            Err(Error::Invalid)
+        ));
         Ok::<_, Error>(())
     })
     .await
