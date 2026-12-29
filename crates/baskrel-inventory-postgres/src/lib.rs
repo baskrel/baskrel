@@ -318,6 +318,11 @@ pub async fn reserve(
     })
 }
 
+mod backorders;
+pub use backorders::{
+    allocate_restock_to_obligations, cancel_obligation, capture_counter_shortfall, oversell_policy,
+    record_obligation, set_backorder_allowed,
+};
 mod counts;
 pub use counts::{Correction, correct, load_opening, set_channel_blocked};
 mod substitution;

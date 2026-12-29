@@ -1,0 +1,485 @@
+//! Channel-scoped backorder obligations and audited counter shortfalls.
+use super::{Error, Key, Receipt, committed_quantity, lock_request, now_ms, set_stock, state_name};
+use baskrel_inventory::{
+    Balance, Demand, Obligation, OversellPolicy, State, allocate_restock_fifo,
+    plan_counter_shortfall,
+};
+use baskrel_values::Quantity;
+use sqlx::{PgConnection, Postgres, Transaction};
+
+async fn lock_balance(db: &mut PgConnection, key: Key) -> Result<(i64, Vec<String>), Error> {
+    let (on_hand, blocked, fresh): (i64, Vec<String>, bool) = sqlx::query_as(
+        "SELECT on_hand,blocked_channels,current_setting('transaction_isolation')='read committed'
+         FROM baskrel_inventory.balances WHERE location_id=$1 AND variant_id=$2 FOR UPDATE",
+    )
+    .bind(key.location)
+    .bind(key.variant)
+    .fetch_one(db)
+    .await?;
+    if !fresh {
+        return Err(Error::Isolation);
+    }
+    Ok((on_hand, blocked))
+}
+
+fn obligation_from_row(
+    key: Key,
+    requested: i64,
+    fulfilled: i64,
+    cancelled: i64,
+) -> Obligation<Key> {
+    Obligation {
+        requested: Quantity::from_thousandths(requested, key),
+        fulfilled: Quantity::from_thousandths(fulfilled, key),
+        cancelled: Quantity::from_thousandths(cancelled, key),
+    }
+}
+
+/// Opt a sales channel in or out of backorder acceptance for one balance.
+/// Repeating the same setting has no further effect.
+pub async fn set_backorder_allowed(
+    tx: &mut Transaction<'_, Postgres>,
+    key: Key,
+    channel: &str,
+    allowed: bool,
+) -> Result<(), Error> {
+    lock_balance(tx, key).await?;
+    if allowed {
+        sqlx::query(
+            "INSERT INTO baskrel_inventory.backorder_channels (location_id,variant_id,channel)
+             VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+        )
+        .bind(key.location)
+        .bind(key.variant)
+        .bind(channel)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "DELETE FROM baskrel_inventory.backorder_channels
+             WHERE location_id=$1 AND variant_id=$2 AND channel=$3",
+        )
+        .bind(key.location)
+        .bind(key.variant)
+        .bind(channel)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Inspect the oversell policy for one balance and sales channel.
+pub async fn oversell_policy(
+    tx: &mut Transaction<'_, Postgres>,
+    key: Key,
+    channel: &str,
+) -> Result<OversellPolicy, Error> {
+    let (fresh, allowed): (bool, bool) = sqlx::query_as(
+        "SELECT current_setting('transaction_isolation')='read committed',
+                EXISTS(
+                    SELECT 1 FROM baskrel_inventory.backorder_channels bc
+                    WHERE bc.location_id=b.location_id
+                      AND bc.variant_id=b.variant_id
+                      AND bc.channel=$3
+                )
+         FROM baskrel_inventory.balances b
+         WHERE b.location_id=$1 AND b.variant_id=$2",
+    )
+    .bind(key.location)
+    .bind(key.variant)
+    .bind(channel)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !fresh {
+        return Err(Error::Isolation);
+    }
+    Ok(if allowed {
+        OversellPolicy::AllowBackorder
+    } else {
+        OversellPolicy::Strict
+    })
+}
+
+/// Record an unmet backorder obligation for an opted-in channel.
+/// Exact retries return the current obligation with `replayed = true`.
+pub async fn record_obligation(
+    tx: &mut Transaction<'_, Postgres>,
+    request_key: &str,
+    channel: &str,
+    quantity: Quantity<Key>,
+) -> Result<Receipt<Obligation<Key>>, Error> {
+    let fresh_ob = Obligation::new(quantity)?;
+    let unit = quantity.unit;
+    let (_, blocked) = lock_balance(tx, unit).await?;
+
+    let existing: Option<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT channel,requested,fulfilled,cancelled FROM baskrel_inventory.obligations
+         WHERE request_key=$1 AND location_id=$2 AND variant_id=$3",
+    )
+    .bind(request_key)
+    .bind(unit.location)
+    .bind(unit.variant)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((existing_channel, requested, fulfilled, cancelled)) = existing {
+        if existing_channel != channel || requested != quantity.thousandths {
+            return Err(Error::KeyConflict);
+        }
+        return Ok(Receipt {
+            value: obligation_from_row(unit, requested, fulfilled, cancelled),
+            replayed: true,
+        });
+    }
+
+    if blocked.iter().any(|item| item == channel) {
+        return Err(Error::ChannelBlocked);
+    }
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM baskrel_inventory.backorder_channels
+             WHERE location_id=$1 AND variant_id=$2 AND channel=$3
+         )",
+    )
+    .bind(unit.location)
+    .bind(unit.variant)
+    .bind(channel)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !allowed {
+        return Err(baskrel_inventory::Error::Shortage.into());
+    }
+
+    let now = now_ms(tx).await?;
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.obligations
+         (request_key,location_id,variant_id,channel,requested,fulfilled,cancelled,created_ms)
+         VALUES ($1,$2,$3,$4,$5,0,0,$6)",
+    )
+    .bind(request_key)
+    .bind(unit.location)
+    .bind(unit.variant)
+    .bind(channel)
+    .bind(quantity.thousandths)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(Receipt {
+        value: fresh_ob,
+        replayed: false,
+    })
+}
+
+/// Allocate incoming restock across open obligations in deterministic FIFO order.
+/// Replaying the same `request_key` returns the recorded allocation list.
+pub async fn allocate_restock_to_obligations(
+    tx: &mut Transaction<'_, Postgres>,
+    request_key: &str,
+    restock: Quantity<Key>,
+) -> Result<Receipt<Vec<(String, Quantity<Key>)>>, Error> {
+    if restock.thousandths <= 0 {
+        return Err(baskrel_inventory::Error::Quantity.into());
+    }
+    if !request_key.chars().any(|c| !c.is_whitespace()) {
+        return Err(Error::InvalidRecord);
+    }
+    let unit = restock.unit;
+    lock_balance(tx, unit).await?;
+
+    let existing: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT e.obligation_request_key,e.kind,e.quantity
+         FROM baskrel_inventory.obligation_events e
+         JOIN baskrel_inventory.obligations o
+           ON o.request_key=e.obligation_request_key
+          AND o.location_id=e.location_id
+          AND o.variant_id=e.variant_id
+         WHERE e.event_key=$1 AND e.location_id=$2 AND e.variant_id=$3
+         ORDER BY o.created_ms,o.request_key",
+    )
+    .bind(request_key)
+    .bind(unit.location)
+    .bind(unit.variant)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !existing.is_empty() {
+        let mut total = 0_i64;
+        let mut replay = Vec::with_capacity(existing.len());
+        for (ob_key, kind, amount) in existing {
+            if kind != "allocate" {
+                return Err(Error::KeyConflict);
+            }
+            total = total
+                .checked_add(amount)
+                .ok_or(baskrel_inventory::Error::Overflow)?;
+            replay.push((ob_key, Quantity::from_thousandths(amount, unit)));
+        }
+        if total > restock.thousandths {
+            return Err(Error::KeyConflict);
+        }
+        return Ok(Receipt {
+            value: replay,
+            replayed: true,
+        });
+    }
+
+    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT request_key,requested,fulfilled,cancelled
+         FROM baskrel_inventory.obligations
+         WHERE location_id=$1 AND variant_id=$2
+         ORDER BY created_ms,request_key
+         FOR UPDATE",
+    )
+    .bind(unit.location)
+    .bind(unit.variant)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut keys = Vec::with_capacity(rows.len());
+    let mut obligations = Vec::with_capacity(rows.len());
+    for (ob_key, requested, fulfilled, cancelled) in rows {
+        keys.push(ob_key);
+        obligations.push(obligation_from_row(unit, requested, fulfilled, cancelled));
+    }
+
+    let steps = allocate_restock_fifo(restock, &obligations)?;
+    let now = now_ms(tx).await?;
+    let mut allocated = Vec::with_capacity(steps.len());
+    for step in steps {
+        let ob_key = &keys[step.index];
+        let updated = obligations[step.index].allocate(step.allocated)?;
+        sqlx::query(
+            "UPDATE baskrel_inventory.obligations SET fulfilled=$4
+             WHERE request_key=$1 AND location_id=$2 AND variant_id=$3",
+        )
+        .bind(ob_key)
+        .bind(unit.location)
+        .bind(unit.variant)
+        .bind(updated.fulfilled.thousandths)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO baskrel_inventory.obligation_events
+             (event_key,location_id,variant_id,obligation_request_key,kind,quantity,recorded_ms)
+             VALUES ($1,$2,$3,$4,'allocate',$5,$6)",
+        )
+        .bind(request_key)
+        .bind(unit.location)
+        .bind(unit.variant)
+        .bind(ob_key)
+        .bind(step.allocated.thousandths)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+        allocated.push((ob_key.clone(), step.allocated));
+    }
+
+    Ok(Receipt {
+        value: allocated,
+        replayed: false,
+    })
+}
+
+/// Cancel all or part of an open obligation using an idempotent `command` ID.
+pub async fn cancel_obligation(
+    tx: &mut Transaction<'_, Postgres>,
+    request_key: &str,
+    command: i64,
+    key: Key,
+    quantity: Quantity<Key>,
+) -> Result<Receipt<Obligation<Key>>, Error> {
+    if quantity.unit != key {
+        return Err(baskrel_inventory::Error::UnitMismatch.into());
+    }
+    if quantity.thousandths <= 0 {
+        return Err(baskrel_inventory::Error::Quantity.into());
+    }
+    if command <= 0 {
+        return Err(Error::InvalidRecord);
+    }
+    lock_balance(tx, key).await?;
+
+    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT requested,fulfilled,cancelled FROM baskrel_inventory.obligations
+         WHERE request_key=$1 AND location_id=$2 AND variant_id=$3 FOR UPDATE",
+    )
+    .bind(request_key)
+    .bind(key.location)
+    .bind(key.variant)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((requested, fulfilled, cancelled)) = row else {
+        return Err(Error::InvalidRecord);
+    };
+    let current = obligation_from_row(key, requested, fulfilled, cancelled);
+    let event_key = format!("cancel:{command}");
+
+    let existing: Option<(String, i64)> = sqlx::query_as(
+        "SELECT kind,quantity FROM baskrel_inventory.obligation_events
+         WHERE event_key=$1 AND location_id=$2 AND variant_id=$3 AND obligation_request_key=$4",
+    )
+    .bind(&event_key)
+    .bind(key.location)
+    .bind(key.variant)
+    .bind(request_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((kind, recorded)) = existing {
+        if kind != "cancel" || recorded != quantity.thousandths {
+            return Err(Error::KeyConflict);
+        }
+        return Ok(Receipt {
+            value: current,
+            replayed: true,
+        });
+    }
+
+    let next = current.cancel(quantity)?;
+    let now = now_ms(tx).await?;
+    sqlx::query(
+        "UPDATE baskrel_inventory.obligations SET cancelled=$4
+         WHERE request_key=$1 AND location_id=$2 AND variant_id=$3",
+    )
+    .bind(request_key)
+    .bind(key.location)
+    .bind(key.variant)
+    .bind(next.cancelled.thousandths)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.obligation_events
+         (event_key,location_id,variant_id,obligation_request_key,kind,quantity,recorded_ms)
+         VALUES ($1,$2,$3,$4,'cancel',$5,$6)",
+    )
+    .bind(&event_key)
+    .bind(key.location)
+    .bind(key.variant)
+    .bind(request_key)
+    .bind(quantity.thousandths)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(Receipt {
+        value: next,
+        replayed: false,
+    })
+}
+
+/// Capture an in-person counter sale atomically, recording an audited
+/// `shortfall_found` count when unrecorded shelf stock is needed to protect
+/// existing holds. Returns `found_delta` in thousandths.
+pub async fn capture_counter_shortfall(
+    tx: &mut Transaction<'_, Postgres>,
+    request_key: &str,
+    channel: &str,
+    requested: Quantity<Key>,
+    reason: &str,
+) -> Result<Receipt<i64>, Error> {
+    let demand = Demand::new(&[requested])?;
+    let unit = requested.unit;
+    if let Some(existing) = lock_request(tx, request_key).await? {
+        if existing.channel != channel
+            || existing.lease.state != State::Captured
+            || existing.demand != demand
+        {
+            return Err(Error::KeyConflict);
+        }
+        let found: Option<(i64, i64, String)> = sqlx::query_as(
+            "SELECT expected,on_hand,reason FROM baskrel_inventory.shortfall_counts
+             WHERE location_id=$1 AND variant_id=$2 AND request_key=$3",
+        )
+        .bind(unit.location)
+        .bind(unit.variant)
+        .bind(request_key)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let found_delta = match found {
+            Some((expected, on_hand, recorded_reason)) => {
+                if recorded_reason != reason {
+                    return Err(Error::KeyConflict);
+                }
+                on_hand
+                    .checked_sub(expected)
+                    .ok_or(baskrel_inventory::Error::Overflow)?
+            }
+            None => 0,
+        };
+        return Ok(Receipt {
+            value: found_delta,
+            replayed: true,
+        });
+    }
+
+    let (on_hand, blocked) = lock_balance(tx, unit).await?;
+    if blocked.iter().any(|item| item == channel) {
+        return Err(Error::ChannelBlocked);
+    }
+    let now = now_ms(tx).await?;
+    let expires_ms = now
+        .checked_add(1)
+        .ok_or(baskrel_inventory::Error::Overflow)?;
+    let reserved = committed_quantity(tx, request_key, unit, now).await?;
+    let balance = Balance {
+        on_hand: Quantity::from_thousandths(on_hand, unit),
+        reserved,
+    };
+    let plan = plan_counter_shortfall(balance, requested)?;
+
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.reservations
+         (request_key,channel,state,created_ms,expires_ms) VALUES ($1,$2,$3,$4,$5)",
+    )
+    .bind(request_key)
+    .bind(channel)
+    .bind(state_name(State::Captured))
+    .bind(now)
+    .bind(expires_ms)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.lines (request_key,location_id,variant_id,quantity)
+         VALUES ($1,$2,$3,$4)",
+    )
+    .bind(request_key)
+    .bind(unit.location)
+    .bind(unit.variant)
+    .bind(requested.thousandths)
+    .execute(&mut **tx)
+    .await?;
+
+    if plan.found_delta.thousandths > 0 {
+        let restored = on_hand
+            .checked_add(plan.found_delta.thousandths)
+            .ok_or(baskrel_inventory::Error::Overflow)?;
+        sqlx::query(
+            "INSERT INTO baskrel_inventory.shortfall_counts
+             (location_id,variant_id,request_key,expected,on_hand,reason,recorded_ms)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(unit.location)
+        .bind(unit.variant)
+        .bind(request_key)
+        .bind(on_hand)
+        .bind(restored)
+        .bind(reason)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    set_stock(tx, plan.after.on_hand).await?;
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.movements (request_key,location_id,variant_id,kind,delta)
+         VALUES ($1,$2,$3,'capture',$4)",
+    )
+    .bind(request_key)
+    .bind(unit.location)
+    .bind(unit.variant)
+    .bind(plan.sale_delta.thousandths)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(Receipt {
+        value: plan.found_delta.thousandths,
+        replayed: false,
+    })
+}
