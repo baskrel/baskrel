@@ -1,4 +1,4 @@
-//! Run with scripts/check-postgres.sh --upgrade against a disposable cluster.
+//! Run against a disposable PostgreSQL cluster with BASKREL_TEST_DATABASE_URL set.
 use baskrel_cart::{Kind, Line, Promotion, quote};
 use baskrel_orders::{Order, Stamp};
 use baskrel_orders_postgres::{Currency, accept, load};
@@ -93,7 +93,7 @@ async fn verify(db: &mut PgConnection) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let url = std::env::var("BASKREL_TEST_DATABASE_URL")
-        .expect("run scripts/check-postgres.sh --upgrade");
+        .expect("set BASKREL_TEST_DATABASE_URL to a disposable PostgreSQL database");
     let mut db = PgConnection::connect(&url).await.unwrap();
     #[cfg(feature = "inventory")]
     baskrel_inventory_postgres::migrate(&mut db).await.unwrap();

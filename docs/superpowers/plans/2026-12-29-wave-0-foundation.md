@@ -77,14 +77,14 @@
 
 - [ ] **Step 1: Create an isolated worktree branched from `origin/main`**
 
-Run from `/Users/pleblanc/web/baskrel`:
+Run from `<repo-root>`:
 ```bash
-git worktree add -b wave-0/foundation /Users/pleblanc/web/baskrel-worktrees/wave-0-foundation origin/main
+git worktree add -b wave-0/foundation <worktree-path> origin/main
 ```
 Copy the untracked spec and plan files into the worktree and commit them by path:
 ```bash
-git -C /Users/pleblanc/web/baskrel-worktrees/wave-0-foundation add -- docs/superpowers/specs/2026-12-29-full-year-commerce-program-design.md docs/superpowers/plans/2026-12-29-wave-0-foundation.md
-git -C /Users/pleblanc/web/baskrel-worktrees/wave-0-foundation commit -m "docs: add full-year commerce program design and wave 0 plan" -- docs/superpowers/specs/2026-12-29-full-year-commerce-program-design.md docs/superpowers/plans/2026-12-29-wave-0-foundation.md
+git -C <worktree-path> add -- docs/superpowers/specs/2026-12-29-full-year-commerce-program-design.md docs/superpowers/plans/2026-12-29-wave-0-foundation.md
+git -C <worktree-path> commit -m "docs: add full-year commerce program design and wave 0 plan" -- docs/superpowers/specs/2026-12-29-full-year-commerce-program-design.md docs/superpowers/plans/2026-12-29-wave-0-foundation.md
 ```
 
 - [ ] **Step 2: Port `codex/baskrel-95` crate changes onto `origin/main` without overwriting `origin/main`'s release checker or `tools/store-check`**

@@ -23,6 +23,7 @@
       "baskrel-inventory-postgres: record_obligation",
       "baskrel-inventory-postgres: allocate_restock_to_obligations",
       "baskrel-inventory-postgres: cancel_obligation",
+      "baskrel-inventory-postgres: capture_fulfilled_obligation",
       "baskrel-inventory-postgres: capture_counter_shortfall",
       "baskrel-cart: LineCapabilities",
       "baskrel-cart: Kind::capabilities",
@@ -30,6 +31,7 @@
       "baskrel-cart: Promotion::PerLine",
       "baskrel-cart: Applied::PerLine",
       "baskrel-cart: Error::InvalidReduction",
+      "baskrel-orders: Order::line_kind",
       "baskrel-orders: notes::NoteVisibility (re-exported as NoteVisibility)",
       "baskrel-orders: notes::OrderNote (re-exported as OrderNote)",
       "baskrel-orders-postgres: LineMetadata",
@@ -67,12 +69,12 @@
       {
         "crate": "baskrel-cart",
         "item": "Promotion",
-        "replacement": "Adds variant Promotion::PerLine(&[(u64, ExactAmount<C>)]). Handle Promotion::PerLine in exhaustive matches."
+        "replacement": "Adds variant Promotion::PerLine { reductions: &[(u64, ExactAmount<C>)], settled: Option<Money<C>> }. Handle Promotion::PerLine in exhaustive matches."
       },
       {
         "crate": "baskrel-cart",
         "item": "Applied",
-        "replacement": "Adds variant Applied::PerLine { total: ExactAmount<C> }. Handle Applied::PerLine in exhaustive matches."
+        "replacement": "Adds variant Applied::PerLine { total: ExactAmount<C>, settled: Option<Money<C>> }. Handle Applied::PerLine in exhaustive matches."
       },
       {
         "crate": "baskrel-carts-postgres",
@@ -285,23 +287,23 @@
   "behavior": {
     "prices": {
       "changed": false,
-      "review": "Existing Product, Shipping and Fee quotes with None, Fixed and Tiered promotions produce identical totals and rounding, verified by store-check against 0.43.0. New Kind::Custom lines and Promotion::PerLine reductions are opt-in and only take effect when constructed by the caller."
+      "review": "Existing Product, Shipping and Fee quotes with None, Fixed and Tiered promotions produce identical totals and rounding, verified by store-check against 0.43.0. New Kind::Custom lines and Promotion::PerLine reductions (including optional settled fixed-discount reconciliation via baskrel_tax::calculate_allocated) are opt-in and only take effect when constructed by the caller."
     },
     "tax": {
       "changed": false,
-      "review": "No tax calculation changed. baskrel-tax only marks its error enum #[non_exhaustive], and Kind::Custom and Promotion::PerLine feed into the existing exact tax assessment pipeline."
+      "review": "No tax calculation changed. baskrel-tax only marks its error enum #[non_exhaustive], and Kind::Custom and Promotion::PerLine feed into the existing exact or allocated tax assessment pipeline."
     },
     "stock": {
       "changed": true,
-      "review": "Existing balances and strict reservation behavior are preserved. New functions add opening stock loads, physical stock corrections with a reason, channel blocking, opt-in channel-scoped backorder obligations with deterministic FIFO restock allocation, and audited counter shortfall captures that protect active holds. Balances created before the upgrade get no opening row, so their history does not add up to the count on hand. Entries from baskrel_inventory.counts (kind 'opening' and 'correction') and baskrel_inventory.shortfall_counts (kind 'shortfall_found') in baskrel_inventory.stock_history do not count as sales."
+      "review": "Existing balances and strict reservation behavior are preserved. New functions add opening stock loads, physical stock corrections with a reason, channel blocking, opt-in channel-scoped backorder obligations with strict insertion-order (seq) FIFO restock allocation backed by physical stock coverage, obligation capture (capture_fulfilled_obligation), and audited counter shortfall captures that protect active holds. Uncaptured fulfilled obligation units count as committed stock in reservations, corrections and availability projections so allocated restock cannot be double-sold. Balances created before the upgrade get no opening row, so their history does not add up to the count on hand. Entries from baskrel_inventory.counts (kind 'opening' and 'correction') and baskrel_inventory.shortfall_counts (kind 'shortfall_found') in baskrel_inventory.stock_history do not count as sales."
     },
     "orders": {
       "changed": true,
-      "review": "Existing Product, Shipping and Fee orders behave identically, verified by store-check against 0.43.0. Order::apply now enforces Kind::capabilities().returnable on Action::Return (rejecting returns of non-returnable Kind::Custom lines with Error::State) and supports Kind::Custom in remaining, reduce, cancel and short_pick. baskrel-orders-postgres now persists Kind::Custom lines, Applied::PerLine promotions, optional line_metadata, multi-component line_stock_components and append-only order notes."
+      "review": "Existing Product, Shipping and Fee orders behave identically, verified by store-check against 0.43.0. Order::apply preserves Error::Line for Action::Return on non-quantity-bearing Shipping and Fee lines, rejects returns on non-returnable Kind::Custom lines with Error::State, and supports Kind::Custom in remaining, reduce, cancel and short_pick. Order::line_kind exposes the line kind for capability checks, and baskrel-orders-postgres enforces stock_bearing checks in substitute, increase and save_stock_components while persisting Kind::Custom lines, reconciled Applied::PerLine quotes (validating exact line-reduction sums on save and load), optional line_metadata, multi-component line_stock_components and append-only order notes."
     },
     "reports": {
       "changed": true,
-      "review": "baskrel_inventory.stock_history now also returns kind 'opening' (delta is the opening quantity), kind 'correction' (delta is new count minus previous count, and can be zero) and kind 'shortfall_found' (delta is found shelf stock added before a counter capture), all with a null command. A custom sales report that sums or counts every row will include stock that was never sold or returned. Select the kinds the report means, such as 'capture' and 'restock', and check which release, missing, return and increase rows it already counts. Opening loads share request_key 'opening' and counter shortfalls emit both a 'shortfall_found' row and a 'capture' row under the same request_key, so do not treat request_key alone as an order."
+      "review": "baskrel_inventory.stock_history now also returns kind 'opening' (delta is the opening quantity), kind 'correction' (delta is new count minus previous count, and can be zero), kind 'shortfall_found' (delta is found shelf stock added before a counter capture), and kind 'capture' rows from captured backorder obligations (using the obligation request_key and negative delta), all with a null command. A custom sales report that sums or counts every row will include stock that was never sold or returned. Select the kinds the report means, such as 'capture' and 'restock', and check which release, missing, return and increase rows it already counts. Opening loads share request_key 'opening' and counter shortfalls emit both a 'shortfall_found' row and a 'capture' row under the same request_key, so do not treat request_key alone as an order."
     }
   },
   "config": "Workspace MSRV is set to Rust 1.101 via rust-version = \"1.101\" in [workspace.package]. Adds optional workspace crate baskrel-sequences-postgres (PostgreSQL schema baskrel_sequences, migration ledger _baskrel_sequences_migrations). No new runtime setting, environment variable or mandatory feature flag.",
@@ -314,12 +316,12 @@
     {
       "crate": "baskrel-inventory-postgres",
       "file": "0006_backorders_and_shortfalls.sql",
-      "effect": "Applies after 0005_counts.sql. Adds tables baskrel_inventory.backorder_channels, obligations, restock_allocations, obligation_events, counter_shortfalls and shortfall_counts, and replaces view baskrel_inventory.stock_history to also include kind 'shortfall_found'. Changes no existing balance."
+      "effect": "Applies after 0005_counts.sql. Adds tables baskrel_inventory.backorder_channels, obligations (with insertion seq, captured tracking and open-obligation FIFO index), restock_allocations, obligation_events, counter_shortfalls and shortfall_counts, and replaces view baskrel_inventory.stock_history to also include kind 'shortfall_found' and obligation 'capture' rows. Changes no existing balance."
     },
     {
       "crate": "baskrel-orders-postgres",
       "file": "0009_custom_lines_metadata_and_notes.sql",
-      "effect": "Independent of inventory migrations. Adds per_line_scaled to baskrel_orders.quotes and returnable to baskrel_orders.quote_lines, widens check constraints for Kind::Custom and Applied::PerLine, and adds tables baskrel_orders.line_metadata, line_stock_components and notes. Changes no existing order rows."
+      "effect": "Independent of inventory migrations. Adds per_line_scaled and per_line_settled to baskrel_orders.quotes and returnable to baskrel_orders.quote_lines, widens check constraints for Kind::Custom and Applied::PerLine, and adds tables baskrel_orders.line_metadata, line_stock_components and notes. Changes no existing order rows."
     },
     {
       "crate": "baskrel-sequences-postgres",
@@ -329,7 +331,7 @@
   ],
   "rollback": {
     "safe_after_migration": false,
-    "limits": "After 0005_counts.sql, 0006_backorders_and_shortfalls.sql or 0009_custom_lines_metadata_and_notes.sql are applied, 0.43.0 migrators fail because the applied migrations are missing from their sources, and 0.43.0 quote decoders reject persisted 'custom' lines or per_line_scaled quotes. There are no down migrations, and baskrel-sequences-postgres 0001_sequences.sql creates a new schema. Back up before upgrading. To go back, restore that backup with the previous revision and lockfile; writes made after the backup are lost unless you account for them separately. Enum fallback arms can be left in place on rollback but then warn as unreachable."
+    "limits": "After 0005_counts.sql, 0006_backorders_and_shortfalls.sql or 0009_custom_lines_metadata_and_notes.sql are applied, 0.43.0 migrators fail because the applied migrations are missing from their sources, 0.43.0 quote decoders reject persisted 'custom' lines, and a 0.43.0 reader silently interprets persisted Applied::PerLine promotions on product-only orders as Applied::None because 0.43.0 ignores per_line_scaled and per_line_settled. Upgrade all readers to 0.44.0 before writing Applied::PerLine quotes. There are no down migrations, and baskrel-sequences-postgres 0001_sequences.sql creates a new schema. Back up before upgrading. To go back, restore that backup with the previous revision and lockfile; writes made after the backup are lost unless you account for them separately. Enum fallback arms can be left in place on rollback but then warn as unreachable."
   },
   "actions": [
     "Back up the database and rehearse on a disposable copy with existing orders and your own reports.",
@@ -337,6 +339,8 @@
     "Build, then update exhaustive matches on baskrel_cart::{Kind, Promotion, Applied} and add a fail-closed fallback arm to each listed #[non_exhaustive] enum. Never approve, charge or release stock from an unknown variant.",
     "Filter custom queries on baskrel_inventory.stock_history by kind before migrating live data so opening, correction and shortfall_found rows are not counted as sales.",
     "Run migrate() for each PostgreSQL adapter you use: baskrel-inventory-postgres applies 0005_counts.sql then 0006_backorders_and_shortfalls.sql; baskrel-orders-postgres applies 0009_custom_lines_metadata_and_notes.sql; and if adopted, baskrel-sequences-postgres applies 0001_sequences.sql.",
+    "Upgrade all order readers to 0.44.0 before writing Applied::PerLine quotes, because a 0.43.0 reader silently interprets Applied::PerLine on product-only orders as Applied::None.",
+    "If adopting baskrel-sequences-postgres, call baskrel_sequences_postgres::initialize with your store's starting high-water mark for each document sequence before calling allocate.",
     "Run scripts/check-store.sh against your previous revision and compare prices, tax, stock, existing orders and report totals before and after."
   ]
 }

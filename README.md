@@ -6,7 +6,7 @@
 
 > [baskrel.com](https://baskrel.com) · [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) · [Getting Started](docs/getting-started.md) · MIT License
 
-Baskrel replaces WordPress plugin chains, `/wp-login.php` password risk, and PHP hook roulette with **40 MIT-licensed Rust crates** and optional PostgreSQL adapters. Choose the crates you need at build time, theme in plain HTML/CSS/SVG, and let your AI coding agent write custom rules verified by `cargo test`.
+Baskrel replaces WordPress plugin chains, `/wp-login.php` password risk, and PHP hook roulette with **41 MIT-licensed Rust crates** and optional PostgreSQL adapters. Choose the crates you need at build time, theme in plain HTML/CSS/SVG, and let your AI coding agent write custom rules verified by `cargo test`.
 
 ## Why WooCommerce developers switch
 
@@ -87,7 +87,7 @@ The [workspace manifest](Cargo.toml) and [lockfile](Cargo.lock) identify this so
 
 ## Honest scope
 
-- **Included in Baskrel Core:** 40 MIT-licensed domain and PostgreSQL crates, scaled-integer arithmetic, B2B company partitioning, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), PDF/thermal receipt renderers, and the stateless JSON subset of MCP 2026-07-28.
+- **Included in Baskrel Core:** 41 MIT-licensed domain and PostgreSQL crates, scaled-integer arithmetic, B2B company partitioning, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), PDF/thermal receipt renderers, and the stateless JSON subset of MCP 2026-07-28.
 - **Supplied by your store application:** Trusted browser pages (passkey sign-in, profile switch, preview viewer, transaction approvals, customer OAuth consent), payment provider integration, shipping carrier rates, tax jurisdiction rules, TLS/hosting, and migration of custom plugins or order history.
 
 ## Verify changes

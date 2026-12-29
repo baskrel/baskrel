@@ -67,7 +67,7 @@ Read `blocked_channels` when a stock setup rule must reject a balance with any b
 
 ## Can my store lock a listed row?
 
-Yes. `SELECT ... FOR UPDATE` on a listed table is not a write. Lock an order before its reservation, and lock the reservation before its stock balances. Lock balances in order of location, then product variant. Baskrel uses the same order, which prevents two checkouts from blocking each other. Do not lock the views `claim_lines` and `stock_history`.
+Yes, except `baskrel_inventory.reservations` and the views `claim_lines` and `stock_history`. `SELECT ... FOR UPDATE` on other listed tables is not a write. Never lock `baskrel_inventory.reservations` directly with `SELECT ... FOR UPDATE` before calling inventory adapter functions: Baskrel Core acquires a per-reservation advisory lock before taking the row lock, so locking the reservation row directly first can deadlock against concurrent inventory calls. Lock an order before calling inventory adapter functions, and lock stock balances in order of location, then product variant. Baskrel uses the same order, which prevents two checkouts from blocking each other.
 
 ## Where should my store keep its own data?
 
@@ -75,6 +75,6 @@ Keep it in your store's own schema and link it by ID. Never add a column, index 
 
 ## What can change when I update Baskrel?
 
-Any table, column, constraint or index not listed above can change in any release. Migration tables whose names start with `_baskrel_` are private too. A test checks every listed column, type and foreign key target against a new database. The release check also compares this list with the last tagged list. Removing a column or foreign key target, renaming a column or changing its type requires a new minor version during 0.x and upgrade notes.
+Any table, column, constraint or index not listed above can change in any release. Migration tables whose names start with `_baskrel_` are private too. A test checks every listed column, type and foreign key target against a new database, and `scripts/check-release.py` verifies upgrade notes and migration immutability. Removing a column or foreign key target, renaming a column or changing its type requires a new minor version during 0.x and upgrade notes.
 
 Released migrations never change. An update adds new migration files and runs them after the ones you already have. Do not edit or remove an applied migration.

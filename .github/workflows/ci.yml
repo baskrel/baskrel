@@ -65,7 +65,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          source <(cargo +stable llvm-cov show-env --export-prefix)
+          env_out="$(cargo +stable llvm-cov show-env --export-prefix)"
+          eval "$env_out"
           cargo +stable llvm-cov clean --workspace
           cargo +stable nextest run --workspace --all-features --locked
           RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh --workspace --all-features
@@ -111,6 +112,9 @@ jobs:
   publish-coverage-badge:
     needs: coverage
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: coverage-badge
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
