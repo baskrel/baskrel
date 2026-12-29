@@ -105,7 +105,7 @@ pub async fn initialize(
     sequence_name: &str,
     config: &SequenceConfig,
 ) -> Result<bool, Error> {
-    if store_id <= 0 {
+    if store_id <= 0 || config.start_at.checked_add(1).is_none() {
         return Err(Error::Invalid);
     }
     validate_identifier(sequence_name, MAX_SEQUENCE_NAME_BYTES)?;
@@ -133,8 +133,7 @@ pub async fn initialize(
     let existing: Option<(String, i16, i64)> = sqlx::query_as(
         "SELECT prefix, min_width, start_at
          FROM baskrel_sequences.counters
-         WHERE store_id = $1 AND sequence_name = $2
-         FOR SHARE",
+         WHERE store_id = $1 AND sequence_name = $2",
     )
     .bind(store_id)
     .bind(sequence_name)

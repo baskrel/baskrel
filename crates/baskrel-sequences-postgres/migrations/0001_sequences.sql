@@ -5,7 +5,7 @@ CREATE TABLE baskrel_sequences.counters (
     sequence_name text COLLATE "C" NOT NULL CHECK (octet_length(sequence_name) BETWEEN 1 AND 128),
     prefix text COLLATE "C" NOT NULL CHECK (octet_length(prefix) <= 64),
     min_width smallint NOT NULL CHECK (min_width BETWEEN 0 AND 18),
-    start_at bigint NOT NULL CHECK (start_at > 0),
+    start_at bigint NOT NULL CHECK (start_at > 0 AND start_at < 9223372036854775807),
     next_value bigint NOT NULL CHECK (next_value >= start_at),
     PRIMARY KEY (store_id, sequence_name)
 );

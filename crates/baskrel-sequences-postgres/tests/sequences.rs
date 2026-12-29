@@ -285,3 +285,163 @@ async fn invalid_arguments_and_non_read_committed_isolation_are_rejected() -> Re
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_initialize_replay_and_allocate_in_same_tx_never_deadlocks() -> Result<(), Error>
+{
+    let mut setup = connection().await;
+    let store_id = 505;
+    let cfg = SequenceConfig {
+        prefix: "ORD-".into(),
+        min_width: 5,
+        start_at: 1,
+    };
+    let mut tx = setup.begin().await?;
+    assert!(initialize(&mut tx, store_id, "order", &cfg).await?);
+    tx.commit().await?;
+
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut join_set = JoinSet::new();
+    for i in 0..10 {
+        let url = url.clone();
+        let cfg = cfg.clone();
+        join_set.spawn(async move {
+            let mut conn = PgConnection::connect(&url).await?;
+            let mut tx = conn.begin().await?;
+            let created = initialize(&mut tx, store_id, "order", &cfg).await?;
+            assert!(!created);
+            let alloc = allocate(&mut tx, store_id, "order", &format!("init-alloc-{i}")).await?;
+            tx.commit().await?;
+            Ok::<Allocation, Error>(alloc)
+        });
+    }
+
+    let mut values = BTreeSet::new();
+    while let Some(res) = join_set.join_next().await {
+        let alloc = res.unwrap()?;
+        assert!(!alloc.replayed);
+        assert!(values.insert(alloc.value));
+    }
+
+    let expected: BTreeSet<i64> = (1..=10).collect();
+    assert_eq!(values, expected);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn start_at_max_boundary_rejects_unallocatable_and_preserves_replay() -> Result<(), Error> {
+    let mut db = connection().await;
+    let store_id = 606;
+
+    // start_at == i64::MAX cannot be allocated once and must be rejected on initialize.
+    let mut tx = db.begin().await?;
+    let max_cfg = SequenceConfig {
+        prefix: "MAX-".into(),
+        min_width: 0,
+        start_at: i64::MAX,
+    };
+    assert!(matches!(
+        initialize(&mut tx, store_id, "max", &max_cfg).await,
+        Err(Error::Invalid)
+    ));
+    tx.rollback().await?;
+
+    // start_at == i64::MAX - 1 allows one allocation, rejects the next fresh allocation,
+    // and still replays the existing request_key cleanly.
+    let mut tx = db.begin().await?;
+    let boundary_cfg = SequenceConfig {
+        prefix: "MAX-".into(),
+        min_width: 0,
+        start_at: i64::MAX - 1,
+    };
+    assert!(initialize(&mut tx, store_id, "boundary", &boundary_cfg).await?);
+    let first = allocate(&mut tx, store_id, "boundary", "req-max-1").await?;
+    tx.commit().await?;
+    assert_eq!(
+        first,
+        Allocation {
+            value: i64::MAX - 1,
+            formatted: format!("MAX-{}", i64::MAX - 1),
+            replayed: false,
+        }
+    );
+
+    let mut tx = db.begin().await?;
+    assert!(matches!(
+        allocate(&mut tx, store_id, "boundary", "req-max-2").await,
+        Err(Error::Invalid)
+    ));
+    tx.rollback().await?;
+
+    let mut tx = db.begin().await?;
+    let replayed = allocate(&mut tx, store_id, "boundary", "req-max-1").await?;
+    tx.commit().await?;
+    assert_eq!(
+        replayed,
+        Allocation {
+            value: i64::MAX - 1,
+            formatted: format!("MAX-{}", i64::MAX - 1),
+            replayed: true,
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_same_request_key_retries_return_single_allocation() -> Result<(), Error> {
+    let mut setup = connection().await;
+    let store_id = 707;
+    let cfg = SequenceConfig {
+        prefix: "ORD-".into(),
+        min_width: 5,
+        start_at: 1,
+    };
+    let mut tx = setup.begin().await?;
+    assert!(initialize(&mut tx, store_id, "order", &cfg).await?);
+    tx.commit().await?;
+
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut join_set = JoinSet::new();
+    for _ in 0..10 {
+        let url = url.clone();
+        join_set.spawn(async move {
+            let mut conn = PgConnection::connect(&url).await?;
+            let mut tx = conn.begin().await?;
+            let alloc = allocate(&mut tx, store_id, "order", "same-key").await?;
+            tx.commit().await?;
+            Ok::<Allocation, Error>(alloc)
+        });
+    }
+
+    let mut fresh_count = 0usize;
+    let mut replayed_count = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        let alloc = res.unwrap()?;
+        assert_eq!(alloc.value, 1);
+        assert_eq!(alloc.formatted, "ORD-00001");
+        if alloc.replayed {
+            replayed_count += 1;
+        } else {
+            fresh_count += 1;
+        }
+    }
+    assert_eq!(fresh_count, 1);
+    assert_eq!(replayed_count, 9);
+
+    // Counter advanced only once.
+    let mut tx = setup.begin().await?;
+    let next = allocate(&mut tx, store_id, "order", "after-same-key").await?;
+    tx.commit().await?;
+    assert_eq!(
+        next,
+        Allocation {
+            value: 2,
+            formatted: "ORD-00002".into(),
+            replayed: false,
+        }
+    );
+    Ok(())
+}
