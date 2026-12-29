@@ -5,11 +5,25 @@ use baskrel_tax::{Assessment, ExactLine, Mode, RoundAt, Treatment, calculate_exa
 use baskrel_values::{ArithmeticError, ExactAmount, Money, Quantity, Rounding, UnitPrice};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineCapabilities {
+    pub quantity_bearing: bool,
+    pub discountable: bool,
+    pub returnable: bool,
+    pub stock_bearing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind<C, U> {
     Product {
         unit_price: UnitPrice<C, U>,
         quantity: Quantity<U>,
         eligible: bool,
+    },
+    Custom {
+        unit_price: UnitPrice<C, U>,
+        quantity: Quantity<U>,
+        discountable: bool,
+        returnable: bool,
     },
     Shipping(Money<C>),
     Fee(Money<C>),
@@ -37,6 +51,7 @@ pub enum Promotion<'a, C> {
         tiers: &'a [Tier],
         basis: SpendBasis,
     },
+    PerLine(&'a [(u64, ExactAmount<C>)]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +62,9 @@ pub enum Applied<C> {
         tier: Tier,
         basis: SpendBasis,
         spend: ExactAmount<C>,
+    },
+    PerLine {
+        total: ExactAmount<C>,
     },
 }
 
@@ -89,9 +107,39 @@ pub enum Error {
     DuplicateLine(u64),
     InvalidQuantity(u64),
     InvalidShipping(u64),
+    InvalidReduction(u64),
     Arithmetic(ArithmeticError),
     Pricing(PricingError),
     Tax(baskrel_tax::Error),
+}
+
+impl<C, U> Kind<C, U> {
+    pub fn capabilities(self) -> LineCapabilities {
+        match self {
+            Self::Product { eligible, .. } => LineCapabilities {
+                quantity_bearing: true,
+                discountable: eligible,
+                returnable: true,
+                stock_bearing: true,
+            },
+            Self::Custom {
+                discountable,
+                returnable,
+                ..
+            } => LineCapabilities {
+                quantity_bearing: true,
+                discountable,
+                returnable,
+                stock_bearing: false,
+            },
+            Self::Shipping(_) | Self::Fee(_) => LineCapabilities {
+                quantity_bearing: false,
+                discountable: false,
+                returnable: false,
+                stock_bearing: false,
+            },
+        }
+    }
 }
 
 impl<C: Copy + Eq, U: Copy + Eq> Kind<C, U> {
@@ -101,13 +149,14 @@ impl<C: Copy + Eq, U: Copy + Eq> Kind<C, U> {
                 unit_price,
                 quantity,
                 ..
+            }
+            | Self::Custom {
+                unit_price,
+                quantity,
+                ..
             } => unit_price.exact_total(quantity).map_err(Error::Arithmetic),
             Self::Shipping(amount) | Self::Fee(amount) => Ok(amount.into()),
         }
-    }
-
-    fn eligible(self) -> bool {
-        matches!(self, Self::Product { eligible: true, .. })
     }
 }
 
@@ -121,9 +170,8 @@ fn tiered<C: Copy + Eq, U: Copy + Eq>(
     let zero = ExactAmount::from(Money::from_minor(0, currency));
     let mut spend = zero;
     for (line, &base) in lines.iter().zip(bases) {
-        if let Kind::Product { eligible, .. } = line.kind
-            && (eligible || basis == SpendBasis::Merchandise)
-        {
+        let caps = line.kind.capabilities();
+        if caps.quantity_bearing && (caps.discountable || basis == SpendBasis::Merchandise) {
             spend = spend.checked_add(base).map_err(Error::Arithmetic)?;
         }
     }
@@ -134,7 +182,7 @@ fn tiered<C: Copy + Eq, U: Copy + Eq>(
         .tier;
     let mut shares = Vec::with_capacity(lines.len());
     for (line, &base) in lines.iter().zip(bases) {
-        let reduction = if line.kind.eligible() {
+        let reduction = if line.kind.capabilities().discountable {
             schedule
                 .quote_exact(base, spend)
                 .map_err(Error::Pricing)?
@@ -145,6 +193,37 @@ fn tiered<C: Copy + Eq, U: Copy + Eq>(
         shares.push(reduction);
     }
     Ok((Applied::Tiered { tier, basis, spend }, shares))
+}
+
+fn per_line<C: Copy + Eq, U: Copy + Eq>(
+    lines: &[Line<'_, C, U>],
+    bases: &[ExactAmount<C>],
+    entries: &[(u64, ExactAmount<C>)],
+) -> Result<(Applied<C>, Vec<ExactAmount<C>>), Error> {
+    let zero = ExactAmount::from(Money::from_minor(0, bases[0].currency));
+    let mut shares = vec![zero; lines.len()];
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    let mut total = zero;
+    for &(id, amount) in entries {
+        if !seen.insert(id) {
+            return Err(Error::InvalidReduction(id));
+        }
+        let Some(index) = lines.iter().position(|line| line.id == id) else {
+            return Err(Error::InvalidReduction(id));
+        };
+        if !lines[index].kind.capabilities().discountable {
+            return Err(Error::InvalidReduction(id));
+        }
+        if amount.currency != bases[index].currency {
+            return Err(Error::Arithmetic(ArithmeticError::CurrencyMismatch));
+        }
+        if amount.scaled() < 0 || amount.scaled() > bases[index].scaled() {
+            return Err(Error::InvalidReduction(id));
+        }
+        shares[index] = amount;
+        total = total.checked_add(amount).map_err(Error::Arithmetic)?;
+    }
+    Ok((Applied::PerLine { total }, shares))
 }
 
 pub fn quote<C: Copy + Eq, U: Copy + Eq>(
@@ -201,7 +280,7 @@ fn price_lines<C: Copy + Eq, U: Copy + Eq>(
         if !ids.insert(line.id) {
             return Err(Error::DuplicateLine(line.id));
         }
-        if let Kind::Product { quantity, .. } = line.kind {
+        if let Kind::Product { quantity, .. } | Kind::Custom { quantity, .. } = line.kind {
             if quantity.thousandths <= 0 {
                 return Err(Error::InvalidQuantity(line.id));
             }
@@ -226,13 +305,20 @@ fn reductions<C: Copy + Eq, U: Copy + Eq>(
             let weights = lines
                 .iter()
                 .zip(bases)
-                .map(|(line, &price)| if line.kind.eligible() { price } else { zero })
+                .map(|(line, &price)| {
+                    if line.kind.capabilities().discountable {
+                        price
+                    } else {
+                        zero
+                    }
+                })
                 .collect::<Vec<_>>();
             let shares =
                 baskrel_tax::allocate_exact_discount(total, &weights).map_err(Error::Tax)?;
             (Applied::Fixed(total), shares)
         }
         Promotion::Tiered { tiers, basis } => tiered(lines, bases, tiers, basis)?,
+        Promotion::PerLine(entries) => per_line(lines, bases, entries)?,
     })
 }
 
@@ -285,7 +371,7 @@ fn summarize<C: Copy + Eq, U: Copy>(
             .checked_sub(assessment.net)
             .map_err(Error::Arithmetic)?;
         let bucket = match line.kind {
-            Kind::Product { .. } => &mut totals.merchandise,
+            Kind::Product { .. } | Kind::Custom { .. } => &mut totals.merchandise,
             Kind::Shipping(_) => &mut totals.shipping,
             Kind::Fee(_) => &mut totals.fees,
         };
