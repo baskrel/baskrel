@@ -941,3 +941,191 @@ async fn invoice_dispatch_triggers_honor_manual_and_status_modes() {
     assert!(!enqueued.replayed);
     assert_eq!(enqueued.status, OutboxStatus::Pending);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn tampered_envelope_or_attachment_list_fails_payload_fingerprint_before_transport_call() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 309;
+    let policy = default_policy();
+    let transport = RecordingTransport::new([]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+
+    // Case 1: envelope field (`to_email`) altered in SQL while subject/body hashes stay valid.
+    let msg_env = base_message("key-fp-envelope", Sensitivity::Standard);
+    let env_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &msg_env).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    sqlx::query("UPDATE baskrel_mail.outbox SET to_email = $2 WHERE id = $1")
+        .bind(env_id)
+        .bind("attacker@example.test")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    // Case 2: attachment row deleted in SQL after enqueue.
+    let mut msg_del = base_message("key-fp-deleted-att", Sensitivity::Standard);
+    msg_del
+        .attachments
+        .push(MailAttachment::pdf("slip.pdf", sample_packing_slip_pdf()).unwrap());
+    let del_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &msg_del).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    sqlx::query("DELETE FROM baskrel_mail.attachments WHERE outbox_id = $1")
+        .bind(del_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    // Case 3: attachment ordering swapped in SQL after enqueue.
+    let mut msg_swap = base_message("key-fp-swapped-att", Sensitivity::Standard);
+    msg_swap
+        .attachments
+        .push(MailAttachment::new("a.txt", "text/plain", b"first".to_vec()).unwrap());
+    msg_swap
+        .attachments
+        .push(MailAttachment::new("b.txt", "text/plain", b"second".to_vec()).unwrap());
+    let swap_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &msg_swap).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+    sqlx::query(
+        "UPDATE baskrel_mail.attachments
+         SET position = CASE position WHEN 0 THEN 2 ELSE 0 END
+         WHERE outbox_id = $1",
+    )
+    .bind(swap_id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE baskrel_mail.attachments SET position = 1 WHERE outbox_id = $1 AND position = 2",
+    )
+    .bind(swap_id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    let report = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!(report.claimed, 3);
+    assert_eq!(report.dead_lettered, 3);
+    assert_eq!(report.sent, 0);
+    assert!(transport.calls().is_empty());
+
+    for id in [env_id, del_id, swap_id] {
+        let row = transaction(&mut db, async |tx| load_outbox_item(tx, store, id).await)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, OutboxStatus::DeadLetter);
+
+        let audits = transaction(&mut db, async |tx| list_delivery_audit(tx, store, id).await)
+            .await
+            .unwrap();
+        assert!(
+            audits
+                .iter()
+                .any(|entry| entry.outcome == AuditOutcome::IntegrityFailed)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn expired_lease_reclaim_dead_letters_past_max_attempts_without_dispatch() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 310;
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 1_000,
+        max_delay_ms: 10_000,
+        lease_duration_ms: 5_000,
+    };
+
+    let mkt = marketing_message("key-poison-mkt", Sensitivity::Standard);
+    let mkt_id = transaction(&mut db, async |tx| enqueue(tx, store, NOW_MS, &mkt).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    let mut redacted = base_message("key-poison-redacted", Sensitivity::RedactedAudit);
+    redacted.text_body = "SECRET_POISON".to_owned();
+    redacted.html_body = Some("<p>SECRET_POISON</p>".to_owned());
+    redacted.unsubscribe_url = Some("https://example.test/pref/SECRET_POISON".to_owned());
+    let redacted_id = transaction(&mut db, async |tx| {
+        enqueue(tx, store, NOW_MS, &redacted).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+
+    // Simulate both rows having crashed on their final attempt with expired leases.
+    sqlx::query(
+        "UPDATE baskrel_mail.outbox
+         SET status = 'in_flight',
+             attempts = $1,
+             lease_token = 3,
+             lease_expires_at_ms = $2
+         WHERE id IN ($3, $4)",
+    )
+    .bind(policy.max_attempts as i32)
+    .bind(NOW_MS)
+    .bind(mkt_id)
+    .bind(redacted_id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    let transport = RecordingTransport::new([]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+    let report = process_outbox(&mut db, NOW_MS, 10, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!(report.claimed, 2);
+    assert_eq!(report.dead_lettered, 2);
+    assert_eq!(report.sent, 0);
+    assert_eq!(consent.call_count(), 0);
+    assert!(transport.calls().is_empty());
+
+    for id in [mkt_id, redacted_id] {
+        let row = transaction(&mut db, async |tx| load_outbox_item(tx, store, id).await)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, OutboxStatus::DeadLetter);
+        assert_eq!(
+            row.last_error_code.as_deref(),
+            Some("max_attempts_exceeded")
+        );
+
+        let audits = transaction(&mut db, async |tx| list_delivery_audit(tx, store, id).await)
+            .await
+            .unwrap();
+        assert!(audits.iter().any(|entry| {
+            entry.outcome == AuditOutcome::DeadLetter
+                && entry.error_code.as_deref() == Some("max_attempts_exceeded")
+        }));
+    }
+
+    let redacted_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, redacted_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(redacted_row.subject, "[redacted]");
+    assert!(redacted_row.text_body.is_none());
+    assert!(redacted_row.html_body.is_none());
+    assert!(redacted_row.unsubscribe_url.is_none());
+    assert!(redacted_row.scrubbed_at_ms.is_some());
+}

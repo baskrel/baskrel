@@ -42,6 +42,7 @@ struct ClaimedOutboxRow {
     unsubscribe_url: Option<String>,
     subject_sha256: Vec<u8>,
     body_sha256: Vec<u8>,
+    payload_fingerprint: Vec<u8>,
     attempts: i32,
     lease_token: i64,
 }
@@ -73,6 +74,7 @@ struct ClaimedItem {
     unsubscribe_url: Option<String>,
     subject_sha256: [u8; 32],
     body_sha256: [u8; 32],
+    payload_fingerprint: [u8; 32],
     attempt_i32: i32,
     attempt: u32,
     lease_token: i64,
@@ -203,7 +205,7 @@ async fn claim_next(
                       o.sensitivity, o.from_email, o.to_email, o.reply_to,
                       o.consent_subject, o.subject, o.text_body, o.html_body,
                       o.unsubscribe_url, o.subject_sha256, o.body_sha256,
-                      o.attempts, o.lease_token",
+                      o.payload_fingerprint, o.attempts, o.lease_token",
         )
         .bind(now_ms)
         .bind(lease_expires_at_ms)
@@ -247,6 +249,7 @@ async fn claim_next(
             unsubscribe_url: row.unsubscribe_url,
             subject_sha256: decode_sha256(&row.subject_sha256)?,
             body_sha256: decode_sha256(&row.body_sha256)?,
+            payload_fingerprint: decode_sha256(&row.payload_fingerprint)?,
             attempt_i32: row.attempts,
             attempt: u32::try_from(row.attempts).map_err(|_| Error::Invalid)?,
             lease_token: row.lease_token,
@@ -292,6 +295,7 @@ fn verify_and_build_message(claimed: &ClaimedItem) -> Result<OutboundMessage, ()
 
     if message.subject_sha256() != claimed.subject_sha256
         || message.body_sha256() != claimed.body_sha256
+        || message.payload_fingerprint() != claimed.payload_fingerprint
     {
         return Err(());
     }
@@ -306,6 +310,13 @@ async fn execute_claimed<T: MailTransport, C: ConsentChecker>(
     transport: &T,
     consent: &C,
 ) -> OutcomeDecision {
+    if claimed.attempt > policy.max_attempts {
+        return OutcomeDecision::DeadLetter {
+            audit_outcome: AuditOutcome::DeadLetter,
+            error_code: "max_attempts_exceeded".to_owned(),
+        };
+    }
+
     let Ok(message) = verify_and_build_message(claimed) else {
         return OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::IntegrityFailed,
