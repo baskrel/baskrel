@@ -202,7 +202,16 @@ impl<C: Copy + Eq> Rule<C> {
     }
 }
 
+pub(crate) fn is_valid_request_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key.trim() == key
+        && !key.chars().any(char::is_control)
+}
+
+pub mod allocation;
 mod card;
 pub use card::{Credit, GiftCard, State};
 mod quote;
 pub use quote::{Line, Quote};
+pub mod usage;
