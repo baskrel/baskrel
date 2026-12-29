@@ -140,7 +140,7 @@ impl<K: Ord + Copy> Demand<K> {
 }
 
 mod adjustment;
-pub use adjustment::{Adjustment, AdjustmentPlan, Disposition};
+pub use adjustment::{Adjustment, AdjustmentPlan, Disposition, ReturnDisposition};
 
 mod backorder;
 pub use backorder::{

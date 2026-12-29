@@ -9,11 +9,12 @@ repository.workspace = true
 
 [features]
 inventory = ["dep:baskrel-inventory-postgres", "dep:baskrel-inventory"]
-payments = ["dep:baskrel-payments-postgres"]
+payments = ["dep:baskrel-payments", "dep:baskrel-payments-postgres"]
 
 [dependencies]
 baskrel-inventory-postgres = { path = "../baskrel-inventory-postgres", optional = true }
 baskrel-inventory = { path = "../baskrel-inventory", optional = true }
+baskrel-payments = { path = "../baskrel-payments", optional = true }
 baskrel-payments-postgres = { path = "../baskrel-payments-postgres", optional = true }
 sqlx.workspace = true
 baskrel-orders = { path = "../baskrel-orders" }

@@ -16,6 +16,10 @@ pub use metadata::{
 mod notes;
 pub use notes::{append_note, list_notes};
 pub mod quote;
+#[cfg(feature = "inventory")]
+mod returns;
+#[cfg(feature = "inventory")]
+pub use returns::{ReturnReceipt, return_line};
 mod revisions;
 #[cfg(feature = "inventory")]
 pub use cancellation::{CancellationReceipt, cancel};
@@ -25,7 +29,7 @@ mod stock_links;
 mod substitution;
 pub use revisions::{Command, Receipt, apply};
 #[cfg(feature = "payments")]
-pub use revisions::{reconcile, reconcile_refund};
+pub use revisions::{reconcile, reconcile_refund, request_capture_from_authorization};
 #[cfg(feature = "inventory")]
 pub use substitution::{SubstitutionReceipt, substitute};
 

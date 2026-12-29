@@ -66,6 +66,12 @@ pub enum Action<C, U> {
         quantity: Quantity<U>,
         reason: Reason,
     },
+    /// Credit a positive net amount against a non-quantity shipping or fee line.
+    CreditCharge {
+        line_id: u64,
+        amount: Money<C>,
+        reason: Reason,
+    },
 }
 
 impl<C, U> Action<C, U> {
@@ -242,6 +248,60 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
         }
         Ok(quantity)
     }
+    /// Remaining uncredited net amount on a shipping or fee line.
+    pub fn remaining_charge(&self, id: u64) -> Result<Money<C>, Error> {
+        let line = self.line(id)?;
+        if line_quantity(line.kind).is_some() {
+            return Err(Error::Line);
+        }
+        let mut remaining = line.assessment.net;
+        for credit in self
+            .history
+            .iter()
+            .flat_map(|r| &r.credits)
+            .filter(|c| c.line_id == id)
+        {
+            remaining = remaining
+                .checked_add(credit.amount.net)
+                .map_err(|_| Error::Amount)?;
+            if remaining.minor < 0 {
+                return Err(Error::Amount);
+            }
+        }
+        Ok(remaining)
+    }
+    /// Confirmed net settled amount (captures minus refunds) in the order currency.
+    pub fn net_captured(&self) -> Money<C> {
+        self.ledger.net()
+    }
+    fn credit_charge(&self, id: u64, amount: Money<C>) -> Result<Adjustment<C, U>, Error> {
+        let line = self.line(id)?;
+        if line_quantity(line.kind).is_some() {
+            return Err(Error::Line);
+        }
+        let total = line.assessment.net;
+        if amount.currency != total.currency || amount.minor <= 0 {
+            return Err(Error::Amount);
+        }
+        let remaining = self.remaining_charge(id)?;
+        if amount.minor > remaining.minor {
+            return Err(Error::Amount);
+        }
+        let total_u64 = u64::try_from(total.minor).map_err(|_| Error::Amount)?;
+        let previous = total_u64 - u64::try_from(remaining.minor).map_err(|_| Error::Amount)?;
+        let through = previous
+            .checked_add(u64::try_from(amount.minor).map_err(|_| Error::Amount)?)
+            .ok_or(Error::Amount)?;
+        let amount = line
+            .assessment
+            .credit(previous, through, total_u64)
+            .map_err(|_| Error::Amount)?;
+        Ok(Adjustment {
+            line_id: id,
+            quantity: None,
+            amount,
+        })
+    }
     fn reduce(&self, id: u64, remove: Quantity<U>) -> Result<Adjustment<C, U>, Error> {
         let line = self.line(id)?;
         let quantity = line_quantity(line.kind).ok_or(Error::Line)?;
@@ -276,11 +336,21 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
                     credits.push(self.reduce(line.id, q)?);
                 }
             } else {
-                credits.push(Adjustment {
-                    line_id: line.id,
-                    quantity: None,
-                    amount: line.assessment.credit(0, 1, 1).map_err(|_| Error::Amount)?,
-                });
+                let remaining = self.remaining_charge(line.id)?;
+                if remaining.minor > 0 {
+                    let total =
+                        u64::try_from(line.assessment.net.minor).map_err(|_| Error::Amount)?;
+                    let previous =
+                        total - u64::try_from(remaining.minor).map_err(|_| Error::Amount)?;
+                    credits.push(Adjustment {
+                        line_id: line.id,
+                        quantity: None,
+                        amount: line
+                            .assessment
+                            .credit(previous, total, total)
+                            .map_err(|_| Error::Amount)?,
+                    });
+                }
             }
         }
         Ok(credits)
@@ -476,6 +546,12 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
                     line_id, quantity, ..
                 },
             ) => (current, vec![self.short_pick(*line_id, *quantity)?]),
+            (
+                Status::Open | Status::Completed(_),
+                Action::CreditCharge {
+                    line_id, amount, ..
+                },
+            ) => (current, vec![self.credit_charge(*line_id, *amount)?]),
             (Status::Open, Action::Cancel(_)) => (Status::Cancelled, self.cancel()?),
             (Status::Open, Action::Complete) => {
                 if self.outstanding().is_some() || self.balance() != Balance::Settled {

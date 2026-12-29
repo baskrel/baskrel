@@ -18,6 +18,18 @@ pub enum Disposition {
     Release,
 }
 
+/// How to account for physical units returned from a captured sale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnDisposition {
+    /// Returned to sellable stock (`on_hand` and `available` increase).
+    Restock,
+    /// Not returned to stock (`on_hand`, `quarantined`, and `available` unchanged).
+    Discard,
+    /// Physically returned and held out of sellable stock (`on_hand` and
+    /// `quarantined` both increase, leaving `available` unchanged).
+    Quarantine,
+}
+
 impl Disposition {
     pub fn quarantine<K: Copy>(self, removed: Quantity<K>) -> Option<Quantity<K>> {
         match self {
@@ -144,6 +156,29 @@ impl Reservation {
         };
         Ok(AdjustmentPlan {
             remaining: current.deduct(q)?,
+            quarantine,
+            restock,
+        })
+    }
+
+    /// Account for a physical return from a captured sale under an explicit disposition.
+    pub fn adjust_return<K: Ord + Copy>(
+        self,
+        current: &Demand<K>,
+        quantity: Quantity<K>,
+        disposition: ReturnDisposition,
+        now_ms: i64,
+    ) -> Result<AdjustmentPlan<K>, Error> {
+        if self.effective(now_ms)? != State::Captured {
+            return Err(Error::Conflict);
+        }
+        let (quarantine, restock) = match disposition {
+            ReturnDisposition::Restock => (None, Some(quantity)),
+            ReturnDisposition::Discard => (None, None),
+            ReturnDisposition::Quarantine => (Some(quantity), Some(quantity)),
+        };
+        Ok(AdjustmentPlan {
+            remaining: current.deduct(quantity)?,
             quarantine,
             restock,
         })

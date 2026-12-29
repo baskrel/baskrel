@@ -9,6 +9,8 @@ pub(super) async fn check_prior_links(tx: &mut Tx<'_>, id: i64, key: &str) -> Re
         "SELECT order_id,request_key FROM baskrel_orders.substitutions
          WHERE order_id=$1 OR request_key=$2
          UNION SELECT order_id,request_key FROM baskrel_orders.increases
+         WHERE order_id=$1 OR request_key=$2
+         UNION SELECT order_id,request_key FROM baskrel_orders.returns
          WHERE order_id=$1 OR request_key=$2",
     )
     .bind(id)

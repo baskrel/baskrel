@@ -1,9 +1,40 @@
 //! One command ID per reservation edit. The revision counts accepted edits.
 //! The expected lease state also guards against capture or expiry in the meantime.
-use super::{Error, Key, lock_positions, lock_request, set_state, set_stock, state_name};
-use baskrel_inventory::{Adjustment, AdjustmentPlan, Movement, State};
+use super::{
+    Error, Key, Positions, lock_positions, lock_request, set_state, set_stock, state_name,
+};
+use baskrel_inventory::{Adjustment, AdjustmentPlan, Movement, ReturnDisposition, State};
 use baskrel_values::Quantity;
 use sqlx::{PgConnection, Postgres, Transaction};
+
+fn disposition_name(disposition: ReturnDisposition) -> &'static str {
+    match disposition {
+        ReturnDisposition::Restock => "restock",
+        ReturnDisposition::Discard => "discard",
+        ReturnDisposition::Quarantine => "quarantine",
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+pub struct ReturnEdit {
+    pub command: i64,
+    pub expected: i64,
+    pub quantity: Quantity<Key>,
+    pub disposition: ReturnDisposition,
+}
+
+impl ReturnEdit {
+    fn record(self) -> Record {
+        Record {
+            command: self.command,
+            expected: self.expected,
+            state: State::Captured,
+            kind: "return",
+            disposition: Some(disposition_name(self.disposition)),
+            quantity: self.quantity,
+        }
+    }
+}
 
 #[derive(Debug, Copy, Clone)]
 pub struct Edit {
@@ -26,6 +57,7 @@ impl Edit {
             expected: self.expected,
             state: self.state,
             kind,
+            disposition: None,
             quantity: self.quantity,
         }
     }
@@ -37,25 +69,31 @@ pub(super) struct Record {
     expected: i64,
     state: State,
     kind: &'static str,
+    disposition: Option<&'static str>,
     quantity: Quantity<Key>,
 }
 
 impl Record {
+    fn blocks_reversal(self) -> bool {
+        (self.state == State::Captured && self.kind == "missing")
+            || matches!(self.disposition, Some("discard" | "quarantine"))
+    }
+
     pub(super) async fn replay(
         self,
         db: &mut PgConnection,
         key: &str,
         replacement: Option<Quantity<Key>>,
     ) -> Result<Option<i64>, Error> {
-        let row = sqlx::query_as::<_, (i64, i64, i64, String, String, i64)>(
-            "SELECT revision,location_id,variant_id,prior_state,kind,quantity
+        let row = sqlx::query_as::<_, (i64, i64, i64, String, String, Option<String>, i64)>(
+            "SELECT revision,location_id,variant_id,prior_state,kind,disposition,quantity
              FROM baskrel_inventory.adjustments WHERE request_key=$1 AND command=$2",
         )
         .bind(key)
         .bind(self.command)
         .fetch_optional(&mut *db)
         .await?;
-        let Some((revision, location, variant, state, kind, n)) = row else {
+        let Some((revision, location, variant, state, kind, disposition, n)) = row else {
             return Ok(None);
         };
         let original = Quantity::from_thousandths(n, Key { location, variant });
@@ -63,6 +101,7 @@ impl Record {
             || original != self.quantity
             || state != state_name(self.state)
             || kind != self.kind
+            || disposition.as_deref() != self.disposition
         {
             return Err(Error::KeyConflict);
         }
@@ -109,14 +148,15 @@ impl Record {
                     .find(|line| line.unit == self.quantity.unit)
             })
             .map_or(0, |q| q.thousandths);
-        let blocks_reversal = self.state == State::Captured && self.kind == "missing";
+        let blocks_reversal = self.blocks_reversal();
         sqlx::query("INSERT INTO baskrel_inventory.adjustments
-            (request_key,revision,command,location_id,variant_id,prior_state,kind,quantity,recorded_ms,
+            (request_key,revision,command,location_id,variant_id,prior_state,kind,disposition,quantity,recorded_ms,
              remaining_after,quarantined,restock_delta,blocks_reversal)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
             .bind(key).bind(next).bind(self.command)
             .bind(self.quantity.unit.location).bind(self.quantity.unit.variant)
-            .bind(state_name(self.state)).bind(self.kind).bind(self.quantity.thousandths).bind(now)
+            .bind(state_name(self.state)).bind(self.kind).bind(self.disposition)
+            .bind(self.quantity.thousandths).bind(now)
             .bind(remaining)
             .bind(plan.quarantine.map_or(0,|q|q.thousandths))
             .bind(plan.restock.map_or(0,|q|q.thousandths))
@@ -154,28 +194,13 @@ pub(super) async fn has_discrepancy(db: &mut PgConnection, key: &str) -> Result<
     .await?)
 }
 
-/// Persist an authorized edit under the reservation lock and return the
-/// recorded revision, including on exact retries.
-pub async fn adjust(
+async fn apply_plan(
     tx: &mut Transaction<'_, Postgres>,
     key: &str,
-    edit: Edit,
-) -> Result<super::Receipt<i64>, Error> {
-    let claim = lock_request(tx, key).await?.ok_or(Error::InvalidRecord)?;
-    if let Some(revision) = edit.record().replay(tx, key, None).await? {
-        return Ok(super::Receipt {
-            value: revision,
-            replayed: true,
-        });
-    }
-    edit.record()
-        .check_revision(tx, key, claim.lease.state)
-        .await?;
-    let current = claim.remaining.ok_or(baskrel_inventory::Error::Conflict)?;
-    let positions = lock_positions(tx, key, &current, &claim.channel).await?;
-    let plan = claim
-        .lease
-        .adjust(&current, edit.kind, edit.quantity, positions.now)?;
+    record: Record,
+    positions: &Positions,
+    plan: &AdjustmentPlan<Key>,
+) -> Result<i64, Error> {
     if let Some(q) = plan.restock {
         let balance = positions
             .balances
@@ -185,14 +210,70 @@ pub async fn adjust(
         set_stock(tx, balance.apply(Movement::Restock, q)?.on_hand).await?;
     }
     if plan.remaining.is_none() {
-        if edit.state == State::Held {
+        if record.state == State::Held {
             set_state(tx, key, State::Released).await?;
-        } else if plan.restock.is_some() && !has_discrepancy(tx, key).await? {
+        } else if plan.restock.is_some()
+            && !record.blocks_reversal()
+            && !has_discrepancy(tx, key).await?
+        {
             set_state(tx, key, State::Restocked).await?;
         }
     }
     // The history also supplies quarantined quantities to the balance query.
-    let revision = edit.record().append(tx, key, positions.now, &plan).await?;
+    record.append(tx, key, positions.now, plan).await
+}
+
+/// Persist an authorized edit under the reservation lock and return the
+/// recorded revision, including on exact retries.
+pub async fn adjust(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    edit: Edit,
+) -> Result<super::Receipt<i64>, Error> {
+    let claim = lock_request(tx, key).await?.ok_or(Error::InvalidRecord)?;
+    let record = edit.record();
+    if let Some(revision) = record.replay(tx, key, None).await? {
+        return Ok(super::Receipt {
+            value: revision,
+            replayed: true,
+        });
+    }
+    record.check_revision(tx, key, claim.lease.state).await?;
+    let current = claim.remaining.ok_or(baskrel_inventory::Error::Conflict)?;
+    let positions = lock_positions(tx, key, &current, &claim.channel).await?;
+    let plan = claim
+        .lease
+        .adjust(&current, edit.kind, edit.quantity, positions.now)?;
+    let revision = apply_plan(tx, key, record, &positions, &plan).await?;
+    Ok(super::Receipt {
+        value: revision,
+        replayed: false,
+    })
+}
+
+/// Persist a captured return with an explicit physical disposition under the
+/// reservation lock and return the recorded revision, including on exact retries.
+pub async fn record_return(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    edit: ReturnEdit,
+) -> Result<super::Receipt<i64>, Error> {
+    let claim = lock_request(tx, key).await?.ok_or(Error::InvalidRecord)?;
+    let record = edit.record();
+    if let Some(revision) = record.replay(tx, key, None).await? {
+        return Ok(super::Receipt {
+            value: revision,
+            replayed: true,
+        });
+    }
+    record.check_revision(tx, key, claim.lease.state).await?;
+    let current = claim.remaining.ok_or(baskrel_inventory::Error::Conflict)?;
+    let positions = lock_positions(tx, key, &current, &claim.channel).await?;
+    let plan =
+        claim
+            .lease
+            .adjust_return(&current, edit.quantity, edit.disposition, positions.now)?;
+    let revision = apply_plan(tx, key, record, &positions, &plan).await?;
     Ok(super::Receipt {
         value: revision,
         replayed: false,
@@ -220,6 +301,7 @@ pub async fn increase(
         expected: change.expected,
         state: State::Held,
         kind: "increase",
+        disposition: None,
         quantity: change.add,
     };
     if let Some(revision) = record.replay(tx, key, None).await? {

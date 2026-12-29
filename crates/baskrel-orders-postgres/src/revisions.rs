@@ -2,7 +2,7 @@ use super::{Currency, Error, Tx, load, quote};
 #[cfg(feature = "payments")]
 use baskrel_orders::payments::{Kind, Resolution};
 use baskrel_orders::{Action, Order, Reason, Stamp};
-use baskrel_values::Quantity;
+use baskrel_values::{Money, Quantity};
 use sqlx::{Row, postgres::PgRow};
 
 #[derive(Debug)]
@@ -70,6 +70,18 @@ async fn action<C: Currency, U: Copy + Eq + From<i64>>(
         "return" => {
             let (line_id, quantity) = line(row)?;
             Action::Return { line_id, quantity }
+        }
+        "credit_charge" => {
+            let line_id = row
+                .try_get::<&str, _>("line_id")?
+                .parse()
+                .map_err(|_| Error::Invalid)?;
+            let amount_minor: i64 = row.try_get("amount_minor")?;
+            Action::CreditCharge {
+                line_id,
+                amount: Money::from_minor(amount_minor, currency),
+                reason: reason(row)?,
+            }
         }
         "add" => Action::Add {
             quote: Box::new(quote::load(tx, id, revision, currency).await?),
@@ -151,7 +163,7 @@ pub(super) async fn replay<C: Currency, U: Copy + Eq + From<i64>>(
             .bind(id)
             .fetch_one(&mut **tx)
             .await?;
-    let rows=sqlx::query("SELECT revision,actor,recorded_ms,kind,reason,line_id::text AS line_id,quantity,unit,net,tax,gross
+    let rows=sqlx::query("SELECT revision,actor,recorded_ms,kind,reason,line_id::text AS line_id,quantity,unit,amount_minor,net,tax,gross
         FROM baskrel_orders.revisions WHERE order_id=$1 ORDER BY revision").bind(id).fetch_all(&mut **tx).await?;
     if usize::try_from(count).ok() != Some(rows.len()) {
         return Err(Error::Invalid);
@@ -182,6 +194,75 @@ pub(super) async fn replay<C: Currency, U: Copy + Eq + From<i64>>(
     Ok(())
 }
 
+struct RevisionRow {
+    kind: &'static str,
+    reason: Option<Reason>,
+    line_id: Option<String>,
+    quantity: Option<i64>,
+    unit: Option<i64>,
+    amount_minor: Option<i64>,
+}
+
+impl RevisionRow {
+    fn plain(kind: &'static str, reason: Option<Reason>) -> Self {
+        Self {
+            kind,
+            reason,
+            line_id: None,
+            quantity: None,
+            unit: None,
+            amount_minor: None,
+        }
+    }
+
+    fn with_item<U: Copy + Into<i64>>(
+        kind: &'static str,
+        reason: Option<Reason>,
+        item: Option<(u64, Quantity<U>)>,
+    ) -> Self {
+        Self {
+            kind,
+            reason,
+            line_id: item.map(|(id, _)| id.to_string()),
+            quantity: item.map(|(_, q)| q.thousandths),
+            unit: item.map(|(_, q)| q.unit.into()),
+            amount_minor: None,
+        }
+    }
+}
+
+async fn insert_revision<C: Currency, U: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    command: i64,
+    order: &Order<C, U>,
+    fields: RevisionRow,
+) -> Result<i64, Error> {
+    let revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
+    let event = order.history().last().ok_or(Error::Invalid)?;
+    sqlx::query("INSERT INTO baskrel_orders.revisions
+        (order_id,revision,command_id,actor,recorded_ms,kind,reason,line_id,quantity,unit,amount_minor,net,tax,gross)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8::text::numeric,$9,$10,$11,$12,$13,$14)")
+        .bind(id).bind(revision).bind(command)
+        .bind(i64::try_from(event.stamp.actor).map_err(|_|Error::Invalid)?)
+        .bind(event.stamp.at_ms).bind(fields.kind).bind(fields.reason.map(reason_name))
+        .bind(fields.line_id).bind(fields.quantity).bind(fields.unit).bind(fields.amount_minor)
+        .bind(event.totals.net.minor).bind(event.totals.tax.minor).bind(event.totals.gross.minor)
+        .execute(&mut **tx).await?;
+    let changed = sqlx::query(
+        "UPDATE baskrel_orders.orders SET revision=$2 WHERE order_id=$1 AND revision=$3",
+    )
+    .bind(id)
+    .bind(revision)
+    .bind(revision - 1)
+    .execute(&mut **tx)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(Error::Stale);
+    }
+    Ok(revision)
+}
+
 async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
@@ -190,22 +271,36 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
 ) -> Result<i64, Error> {
     let revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
     let event = order.history().last().ok_or(Error::Invalid)?;
-    let (kind, reason, item) = match &event.action {
+    let fields = match &event.action {
         Action::Reduce {
             line_id,
             quantity,
             reason,
-        } => ("reduce", Some(*reason), Some((*line_id, *quantity))),
-        Action::Return { line_id, quantity } => ("return", None, Some((*line_id, *quantity))),
-        Action::Cancel(reason) => ("cancel", Some(*reason), None),
-        Action::Complete => ("complete", None, None),
+        } => RevisionRow::with_item("reduce", Some(*reason), Some((*line_id, *quantity))),
+        Action::Return { line_id, quantity } => {
+            RevisionRow::with_item("return", None, Some((*line_id, *quantity)))
+        }
+        Action::CreditCharge {
+            line_id,
+            amount,
+            reason,
+        } => RevisionRow {
+            kind: "credit_charge",
+            reason: Some(*reason),
+            line_id: Some(line_id.to_string()),
+            quantity: None,
+            unit: None,
+            amount_minor: Some(amount.minor),
+        },
+        Action::Cancel(reason) => RevisionRow::plain("cancel", Some(*reason)),
+        Action::Complete => RevisionRow::plain("complete", None),
         Action::Add {
             quote,
             replace,
             reason,
         } => {
             quote::save(tx, id, revision, quote).await?;
-            ("add", Some(*reason), *replace)
+            RevisionRow::with_item("add", Some(*reason), *replace)
         }
         #[cfg(feature = "payments")]
         Action::RequestCapture(_) | Action::RequestRefund { .. } => {
@@ -224,7 +319,7 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
                 Kind::Capture => "request_capture",
                 Kind::Refund { .. } => "request_refund",
             };
-            (name, None, None)
+            RevisionRow::plain(name, None)
         }
         #[cfg(feature = "payments")]
         Action::ResolveCapture(_) | Action::ResolveRefund { .. } => {
@@ -243,7 +338,7 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
                 Kind::Capture => "resolve_capture",
                 Kind::Refund { .. } => "resolve_refund",
             };
-            (name, None, None)
+            RevisionRow::plain(name, None)
         }
         #[cfg(feature = "payments")]
         Action::Payment(payment) => {
@@ -256,7 +351,7 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
             )
             .await
             .map_err(Error::Payment)?;
-            ("payment", None, None)
+            RevisionRow::plain("payment", None)
         }
         #[cfg(not(feature = "payments"))]
         Action::Payment(_)
@@ -267,28 +362,7 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
             return Err(Error::Invalid);
         }
     };
-    sqlx::query("INSERT INTO baskrel_orders.revisions
-        (order_id,revision,command_id,actor,recorded_ms,kind,reason,line_id,quantity,unit,net,tax,gross)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8::text::numeric,$9,$10,$11,$12,$13)")
-        .bind(id).bind(revision).bind(command)
-        .bind(i64::try_from(event.stamp.actor).map_err(|_|Error::Invalid)?)
-        .bind(event.stamp.at_ms).bind(kind).bind(reason.map(reason_name))
-        .bind(item.map(|(id,_)|id.to_string())).bind(item.map(|(_,q)|q.thousandths))
-        .bind(item.map(|(_,q)|Into::<i64>::into(q.unit)))
-        .bind(event.totals.net.minor).bind(event.totals.tax.minor).bind(event.totals.gross.minor)
-        .execute(&mut **tx).await?;
-    let changed = sqlx::query(
-        "UPDATE baskrel_orders.orders SET revision=$2 WHERE order_id=$1 AND revision=$3",
-    )
-    .bind(id)
-    .bind(revision)
-    .bind(revision - 1)
-    .execute(&mut **tx)
-    .await?;
-    if changed.rows_affected() != 1 {
-        return Err(Error::Stale);
-    }
-    Ok(revision)
+    insert_revision(tx, id, command, order, fields).await
 }
 
 /// Lock the header before checking idempotency. A replay returns the original
@@ -371,12 +445,81 @@ async fn reconcile_payment<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     .await
 }
 
-pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
+/// Lock the order, validate `Action::RequestCapture` against the current order
+/// and the open authorization's over-capture policy, record the linked capture
+/// attempt, and append the order revision atomically. Exact retries verify the
+/// stored authorization link matches `authorization_id`.
+#[cfg(feature = "payments")]
+pub async fn request_capture_from_authorization<
+    C: Currency,
+    U: Copy + Eq + From<i64> + Into<i64>,
+>(
     tx: &mut Tx<'_>,
     id: i64,
-    mut order: Order<C, U>,
+    currency: C,
+    authorization_id: u64,
+    policy: baskrel_payments::OverCapturePolicy,
     command: Command<C, U>,
 ) -> Result<Receipt, Error> {
+    let Action::RequestCapture(attempt) = command.action.clone() else {
+        return Err(Error::Invalid);
+    };
+    let mut order: Order<C, U> = load(tx, id, currency).await?;
+    if let Some(revision) = check_replay(tx, id, &order, &command).await? {
+        let linked = baskrel_payments_postgres::authorization_for_payment(tx, attempt.id)
+            .await
+            .map_err(Error::Payment)?;
+        if linked != Some(authorization_id) {
+            return Err(Error::Conflict);
+        }
+        return Ok(Receipt {
+            revision,
+            replayed: true,
+        });
+    }
+    if order.history().len() != command.expected {
+        return Err(Error::Stale);
+    }
+    let order_gross = order.totals().gross;
+    let order_net_captured = order.net_captured();
+    order.apply(command.expected, command.stamp, command.action)?;
+    if order.history().len() == command.expected {
+        return Err(Error::Conflict);
+    }
+    let revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
+    baskrel_payments_postgres::start_capture_from_authorization(
+        tx,
+        id,
+        revision,
+        currency.code(),
+        authorization_id,
+        &attempt,
+        order_gross,
+        order_net_captured,
+        policy,
+    )
+    .await
+    .map_err(Error::Payment)?;
+    let recorded = insert_revision(
+        tx,
+        id,
+        command.id,
+        &order,
+        RevisionRow::plain("request_capture", None),
+    )
+    .await?;
+    Ok(Receipt {
+        revision: recorded,
+        replayed: false,
+    })
+}
+
+async fn check_replay<C: Currency, U: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    order: &Order<C, U>,
+    command: &Command<C, U>,
+) -> Result<Option<i64>, Error> {
     let prior: Option<i64> = sqlx::query_scalar(
         "SELECT revision FROM baskrel_orders.revisions WHERE order_id=$1 AND command_id=$2",
     )
@@ -384,15 +527,27 @@ pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
     .bind(command.id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some(revision) = prior {
-        let index = (revision - 1) as usize;
-        let saved = order.history().get(index).ok_or(Error::Invalid)?;
-        if command.expected != index
-            || saved.stamp.actor != command.stamp.actor
-            || saved.action != command.action
-        {
-            return Err(Error::Conflict);
-        }
+    let Some(revision) = prior else {
+        return Ok(None);
+    };
+    let index = (revision - 1) as usize;
+    let saved = order.history().get(index).ok_or(Error::Invalid)?;
+    if command.expected != index
+        || saved.stamp.actor != command.stamp.actor
+        || saved.action != command.action
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(revision))
+}
+
+pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    mut order: Order<C, U>,
+    command: Command<C, U>,
+) -> Result<Receipt, Error> {
+    if let Some(revision) = check_replay(tx, id, &order, &command).await? {
         return Ok(Receipt {
             revision,
             replayed: true,
