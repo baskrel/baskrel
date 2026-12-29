@@ -7,6 +7,7 @@ CREATE TABLE baskrel_reports.digest_schedules (
     recipients text[] NOT NULL CHECK (cardinality(recipients) BETWEEN 1 AND 100),
     include_csv boolean NOT NULL DEFAULT false,
     enabled boolean NOT NULL DEFAULT true,
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
     updated_by bigint NOT NULL CHECK (updated_by > 0),
     updated_at_ms bigint NOT NULL CHECK (updated_at_ms >= 0),
     PRIMARY KEY (store, digest_key)
@@ -27,5 +28,6 @@ CREATE TABLE baskrel_reports.digest_runs (
     outbox_ids bigint[] NOT NULL DEFAULT '{}',
     recorded_at_ms bigint NOT NULL CHECK (recorded_at_ms >= 0),
     PRIMARY KEY (store, digest_key, period_key),
-    FOREIGN KEY (store, digest_key) REFERENCES baskrel_reports.digest_schedules(store, digest_key)
+    FOREIGN KEY (store, digest_key) REFERENCES baskrel_reports.digest_schedules(store, digest_key),
+    CHECK (cardinality(outbox_ids) = 0 OR cardinality(outbox_ids) = recipient_count)
 );

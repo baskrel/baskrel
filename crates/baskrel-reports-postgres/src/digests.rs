@@ -38,6 +38,7 @@ pub struct DigestSchedule {
     pub recipients: Vec<String>,
     pub include_csv: bool,
     pub enabled: bool,
+    pub revision: u64,
     pub updated_by: u64,
     pub updated_at_ms: i64,
 }
@@ -73,6 +74,7 @@ struct ScheduleRow {
     recipients: Vec<String>,
     include_csv: bool,
     enabled: bool,
+    revision: i64,
     updated_by: i64,
     updated_at_ms: i64,
 }
@@ -90,6 +92,7 @@ impl TryFrom<ScheduleRow> for DigestSchedule {
             recipients: row.recipients,
             include_csv: row.include_csv,
             enabled: row.enabled,
+            revision: u64::try_from(row.revision).map_err(|_| Error::Invalid)?,
             updated_by: u64::try_from(row.updated_by).map_err(|_| Error::Invalid)?,
             updated_at_ms: row.updated_at_ms,
         })
@@ -150,7 +153,7 @@ enum ClaimOutcome {
     Replayed { existing: ExistingRun },
 }
 
-/// Create or update a digest schedule for `(store, digest_key)`.
+/// Create or update a digest schedule for `(store, digest_key)`, returning the new revision.
 ///
 /// Recipients are lowercased, validated, deduplicated (rejecting duplicates with
 /// `Error::Invalid`), and stored in sorted order.
@@ -161,7 +164,7 @@ pub async fn upsert_schedule(
     actor: u64,
     now_ms: i64,
     input: &DigestScheduleInput,
-) -> Result<DigestSchedule, Error> {
+) -> Result<u64, Error> {
     let store_id = positive(store)?;
     let digest_key = key(digest_key)?;
     let actor_id = positive(actor)?;
@@ -170,11 +173,11 @@ pub async fn upsert_schedule(
     let from_email = normalize_email(&input.from_email)?;
     let recipients = normalize_recipients(&input.recipients)?;
 
-    let row = sqlx::query_as::<_, ScheduleRow>(
+    let revision: i64 = sqlx::query_scalar(
         "INSERT INTO baskrel_reports.digest_schedules (
             store, digest_key, cadence, zone, from_email, recipients,
-            include_csv, enabled, updated_by, updated_at_ms
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            include_csv, enabled, revision, updated_by, updated_at_ms
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10)
          ON CONFLICT (store, digest_key) DO UPDATE
          SET cadence = EXCLUDED.cadence,
              zone = EXCLUDED.zone,
@@ -182,10 +185,10 @@ pub async fn upsert_schedule(
              recipients = EXCLUDED.recipients,
              include_csv = EXCLUDED.include_csv,
              enabled = EXCLUDED.enabled,
+             revision = baskrel_reports.digest_schedules.revision + 1,
              updated_by = EXCLUDED.updated_by,
              updated_at_ms = EXCLUDED.updated_at_ms
-         RETURNING store, digest_key, cadence, zone, from_email, recipients,
-                   include_csv, enabled, updated_by, updated_at_ms",
+         RETURNING revision",
     )
     .bind(store_id)
     .bind(digest_key)
@@ -200,7 +203,7 @@ pub async fn upsert_schedule(
     .fetch_one(&mut **tx)
     .await?;
 
-    DigestSchedule::try_from(row)
+    u64::try_from(revision).map_err(|_| Error::Invalid)
 }
 
 /// Load a single digest schedule scoped to `store`.
@@ -213,7 +216,7 @@ pub async fn load_schedule(
     let digest_key = key(digest_key)?;
     let row = sqlx::query_as::<_, ScheduleRow>(
         "SELECT store, digest_key, cadence, zone, from_email, recipients,
-                include_csv, enabled, updated_by, updated_at_ms
+                include_csv, enabled, revision, updated_by, updated_at_ms
          FROM baskrel_reports.digest_schedules
          WHERE store = $1 AND digest_key = $2",
     )
@@ -234,7 +237,7 @@ pub async fn list_schedules(
     let store_id = positive(store)?;
     let rows = sqlx::query_as::<_, ScheduleRow>(
         "SELECT store, digest_key, cadence, zone, from_email, recipients,
-                include_csv, enabled, updated_by, updated_at_ms
+                include_csv, enabled, revision, updated_by, updated_at_ms
          FROM baskrel_reports.digest_schedules
          WHERE store = $1 AND ($2 = false OR enabled = true)
          ORDER BY digest_key ASC",
@@ -249,18 +252,29 @@ pub async fn list_schedules(
 
 /// Record a due digest run without coupling to mail outbox storage.
 ///
-/// Rejects disabled/missing schedules, mismatched cadence/zone, and premature windows with
-/// `Error::Invalid`. Returns `replayed: true` only when `(cadence, zone, start_ms, end_ms,
-/// content_sha256, recipients)` match the frozen row; any drift returns `Error::Conflict`.
+/// Requires `expected_schedule_revision` matching the locked schedule row (`Error::Conflict`
+/// on drift). Rejects disabled/missing schedules, mismatched cadence/zone, and premature
+/// windows with `Error::Invalid`. Returns `replayed: true` only when `(cadence, zone,
+/// start_ms, end_ms, content_sha256, recipients)` match the frozen row; any drift returns
+/// `Error::Conflict`.
 pub async fn record_digest_run(
     tx: &mut Tx<'_>,
     store: u64,
     digest_key: &str,
+    expected_schedule_revision: u64,
     period: &DigestPeriod,
     now_ms: i64,
     content_sha256: [u8; 32],
 ) -> Result<DigestRunReceipt, Error> {
-    let schedule = load_schedule_for_run(tx, store, digest_key, period, now_ms).await?;
+    let schedule = load_schedule_for_run(
+        tx,
+        store,
+        digest_key,
+        expected_schedule_revision,
+        period,
+        now_ms,
+    )
+    .await?;
     match claim_or_load_run(tx, &schedule, period, now_ms, content_sha256).await? {
         ClaimOutcome::Claimed { recorded_at_ms } => Ok(DigestRunReceipt {
             period_key: period.period_key().to_owned(),
@@ -282,14 +296,17 @@ pub async fn record_digest_run(
 /// Atomically claim `(store, digest_key, period_key)` in `baskrel_reports.digest_runs`
 /// and enqueue one transactional email per recipient into `baskrel_mail.outbox`.
 ///
-/// Validates schedule policy, attachments, and outbound envelopes before claiming
-/// `baskrel_reports.digest_runs`, and writes `digest_runs` before calling
-/// `baskrel_mail_postgres::enqueue` to preserve canonical lock ordering.
+/// Verifies `expected_schedule_revision` under `FOR SHARE` lock before claiming
+/// `baskrel_reports.digest_runs` (`Error::Conflict` on drift). Preserves canonical lock
+/// ordering (`digest_schedules` -> `digest_runs` -> `baskrel_mail.outbox`), rejects
+/// pre-existing outbox rows on fresh claims, and verifies full replay parity across all
+/// recipients on existing runs.
 #[cfg(feature = "mail")]
 pub async fn enqueue_digest_emails(
     tx: &mut Tx<'_>,
     store: u64,
     digest_key: &str,
+    expected_schedule_revision: u64,
     period: &DigestPeriod,
     now_ms: i64,
     rendered: &baskrel_reports::digest::RenderedDigest,
@@ -302,7 +319,15 @@ pub async fn enqueue_digest_emails(
     }
     rendered.verify_integrity().map_err(|_| Error::Invalid)?;
 
-    let schedule = load_schedule_for_run(tx, store, digest_key, period, now_ms).await?;
+    let schedule = load_schedule_for_run(
+        tx,
+        store,
+        digest_key,
+        expected_schedule_revision,
+        period,
+        now_ms,
+    )
+    .await?;
     if schedule.include_csv == rendered.csv_attachments.is_empty() {
         return Err(Error::Invalid);
     }
@@ -347,10 +372,18 @@ pub async fn enqueue_digest_emails(
             ClaimOutcome::Claimed { recorded_at_ms } => recorded_at_ms,
             ClaimOutcome::Replayed { existing } => {
                 if existing.from_email != schedule.from_email
-                    || existing.outbox_ids.len() != existing.recipients.len()
+                    || existing.outbox_ids.len() != messages.len()
                     || existing.outbox_ids.iter().any(|&id| id <= 0)
                 {
                     return Err(Error::Conflict);
+                }
+                for (message, &expected_outbox_id) in messages.iter().zip(&existing.outbox_ids) {
+                    let receipt: EnqueueReceipt = enqueue(tx, store, now_ms, message)
+                        .await
+                        .map_err(map_mail_error)?;
+                    if !receipt.replayed || receipt.outbox_id != expected_outbox_id {
+                        return Err(Error::Conflict);
+                    }
                 }
                 return Ok(DigestEnqueueReceipt {
                     period_key: period.period_key().to_owned(),
@@ -364,7 +397,12 @@ pub async fn enqueue_digest_emails(
 
     let mut outbox_ids = Vec::with_capacity(messages.len());
     for message in &messages {
-        let receipt: EnqueueReceipt = enqueue(tx, store, now_ms, message).await?;
+        let receipt: EnqueueReceipt = enqueue(tx, store, now_ms, message)
+            .await
+            .map_err(map_mail_error)?;
+        if receipt.replayed {
+            return Err(Error::Conflict);
+        }
         outbox_ids.push(receipt.outbox_id);
     }
 
@@ -391,20 +429,30 @@ pub async fn enqueue_digest_emails(
     })
 }
 
+#[cfg(feature = "mail")]
+fn map_mail_error(err: baskrel_mail_postgres::Error) -> Error {
+    match err {
+        baskrel_mail_postgres::Error::Conflict => Error::Conflict,
+        other => Error::Mail(other),
+    }
+}
+
 async fn load_schedule_for_run(
     tx: &mut Tx<'_>,
     store: u64,
     digest_key: &str,
+    expected_schedule_revision: u64,
     period: &DigestPeriod,
     now_ms: i64,
 ) -> Result<DigestSchedule, Error> {
     let store_id = positive(store)?;
     let digest_key = key(digest_key)?;
+    positive(expected_schedule_revision)?;
     non_negative(now_ms)?;
 
     let row = sqlx::query_as::<_, ScheduleRow>(
         "SELECT store, digest_key, cadence, zone, from_email, recipients,
-                include_csv, enabled, updated_by, updated_at_ms
+                include_csv, enabled, revision, updated_by, updated_at_ms
          FROM baskrel_reports.digest_schedules
          WHERE store = $1 AND digest_key = $2
          FOR SHARE",
@@ -416,6 +464,9 @@ async fn load_schedule_for_run(
     .ok_or(Error::Invalid)?;
     let schedule = DigestSchedule::try_from(row)?;
 
+    if schedule.revision != expected_schedule_revision {
+        return Err(Error::Conflict);
+    }
     if !schedule.enabled
         || schedule.cadence != period.cadence()
         || schedule.zone != period.zone()

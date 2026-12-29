@@ -1,9 +1,9 @@
 //! Deterministic calendar periods and multi-format rendering for scheduled report digests.
 //! Applications resolve DST-aware timezone boundaries and own delivery authority.
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 
 use crate::{Cell, Error, Result, Table, render};
@@ -39,13 +39,64 @@ impl DigestCadence {
 }
 
 /// Validated, half-open `[start_ms, end_ms)` reporting period bound to a calendar key and zone.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct DigestPeriod {
     cadence: DigestCadence,
     period_key: String,
     zone: String,
     start_ms: i64,
     end_ms: i64,
+}
+
+impl<'de> Deserialize<'de> for DigestPeriod {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DigestPeriodWire {
+            cadence: DigestCadence,
+            period_key: String,
+            zone: String,
+            start_ms: i64,
+            end_ms: i64,
+        }
+
+        let wire = DigestPeriodWire::deserialize(deserializer)?;
+        let parsed = match wire.cadence {
+            DigestCadence::Daily => {
+                let raw = wire
+                    .period_key
+                    .strip_prefix("daily:")
+                    .ok_or_else(|| de::Error::custom("invalid daily period key"))?;
+                let (year, month, day) =
+                    parse_daily_key(raw).ok_or_else(|| de::Error::custom("invalid daily date"))?;
+                Self::daily(year, month, day, &wire.zone, wire.start_ms, wire.end_ms)
+            }
+            DigestCadence::Weekly => {
+                let raw = wire
+                    .period_key
+                    .strip_prefix("weekly:")
+                    .ok_or_else(|| de::Error::custom("invalid weekly period key"))?;
+                let (iso_year, iso_week) =
+                    parse_weekly_key(raw).ok_or_else(|| de::Error::custom("invalid ISO week"))?;
+                Self::weekly(iso_year, iso_week, &wire.zone, wire.start_ms, wire.end_ms)
+            }
+            DigestCadence::Monthly => {
+                let raw = wire
+                    .period_key
+                    .strip_prefix("monthly:")
+                    .ok_or_else(|| de::Error::custom("invalid monthly period key"))?;
+                let (year, month) = parse_monthly_key(raw)
+                    .ok_or_else(|| de::Error::custom("invalid monthly key"))?;
+                Self::monthly(year, month, &wire.zone, wire.start_ms, wire.end_ms)
+            }
+        }
+        .map_err(|_| de::Error::custom("invalid digest period"))?;
+
+        if parsed.period_key != wire.period_key {
+            return Err(de::Error::custom("non-canonical digest period key"));
+        }
+        Ok(parsed)
+    }
 }
 
 impl DigestPeriod {
@@ -183,16 +234,25 @@ impl DigestPeriod {
 }
 
 /// Sanitized UTF-8 CSV attachment paired with its SHA-256 digest.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct DigestCsvAttachment {
     pub filename: String,
     pub bytes: Vec<u8>,
     pub sha256: [u8; 32],
 }
 
+impl fmt::Debug for DigestCsvAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DigestCsvAttachment")
+            .field("filename_len", &self.filename.len())
+            .field("byte_len", &self.bytes.len())
+            .finish()
+    }
+}
+
 /// Deterministic digest bundle containing plain text, standalone HTML, optional CSVs,
 /// and a domain-separated SHA-256 content digest.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct RenderedDigest {
     pub period: DigestPeriod,
     pub language: String,
@@ -201,6 +261,22 @@ pub struct RenderedDigest {
     pub html_body: String,
     pub csv_attachments: Vec<DigestCsvAttachment>,
     pub content_sha256: [u8; 32],
+}
+
+impl fmt::Debug for RenderedDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let csv_total_bytes: usize = self.csv_attachments.iter().map(|a| a.bytes.len()).sum();
+        f.debug_struct("RenderedDigest")
+            .field("period", &self.period)
+            .field("language", &self.language)
+            .field("content_sha256", &encode_hex(&self.content_sha256))
+            .field("subject_len", &self.subject.len())
+            .field("text_body_len", &self.text_body.len())
+            .field("html_body_len", &self.html_body.len())
+            .field("csv_attachment_count", &self.csv_attachments.len())
+            .field("csv_total_bytes", &csv_total_bytes)
+            .finish()
+    }
 }
 
 impl RenderedDigest {
@@ -391,6 +467,48 @@ fn compute_content_sha256(
         hasher.update(att.sha256);
     }
     hasher.finalize().into()
+}
+
+fn parse_fixed_digits(bytes: &[u8]) -> Option<u32> {
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        val = val * 10 + u32::from(b - b'0');
+    }
+    Some(val)
+}
+
+fn parse_daily_key(raw: &str) -> Option<(i32, u8, u8)> {
+    let b = raw.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year = parse_fixed_digits(&b[0..4])? as i32;
+    let month = parse_fixed_digits(&b[5..7])? as u8;
+    let day = parse_fixed_digits(&b[8..10])? as u8;
+    Some((year, month, day))
+}
+
+fn parse_weekly_key(raw: &str) -> Option<(i32, u8)> {
+    let b = raw.as_bytes();
+    if b.len() != 8 || b[4] != b'-' || b[5] != b'W' {
+        return None;
+    }
+    let year = parse_fixed_digits(&b[0..4])? as i32;
+    let week = parse_fixed_digits(&b[6..8])? as u8;
+    Some((year, week))
+}
+
+fn parse_monthly_key(raw: &str) -> Option<(i32, u8)> {
+    let b = raw.as_bytes();
+    if b.len() != 7 || b[4] != b'-' {
+        return None;
+    }
+    let year = parse_fixed_digits(&b[0..4])? as i32;
+    let month = parse_fixed_digits(&b[5..7])? as u8;
+    Some((year, month))
 }
 
 fn validate_year(year: i32) -> Result<()> {

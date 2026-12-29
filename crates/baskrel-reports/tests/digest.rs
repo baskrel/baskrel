@@ -329,3 +329,119 @@ fn render_digest_produces_deterministic_text_html_csv_and_sha256() {
     bad_att_dropped.csv_attachments.clear();
     assert!(bad_att_dropped.verify_integrity().is_err());
 }
+
+#[test]
+fn digest_period_deserialize_validates_calendar_bounds_and_cadence() {
+    let valid_daily =
+        DigestPeriod::daily(2026, 4, 21, "America/Toronto", DAY_START_MS, DAY_END_MS).unwrap();
+    let json = serde_json::to_string(&valid_daily).unwrap();
+    let roundtrip: DigestPeriod = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, valid_daily);
+
+    let cases = [
+        serde_json::json!({
+            "cadence": "daily",
+            "period_key": "daily:2026-4-21",
+            "zone": "America/Toronto",
+            "start_ms": DAY_START_MS,
+            "end_ms": DAY_END_MS,
+        }),
+        serde_json::json!({
+            "cadence": "daily",
+            "period_key": "daily:2026-02-29",
+            "zone": "America/Toronto",
+            "start_ms": DAY_START_MS,
+            "end_ms": DAY_END_MS,
+        }),
+        serde_json::json!({
+            "cadence": "weekly",
+            "period_key": "weekly:2025-W53",
+            "zone": "America/Toronto",
+            "start_ms": DAY_START_MS,
+            "end_ms": DAY_END_MS,
+        }),
+        serde_json::json!({
+            "cadence": "daily",
+            "period_key": "monthly:2026-04",
+            "zone": "America/Toronto",
+            "start_ms": DAY_START_MS,
+            "end_ms": DAY_END_MS,
+        }),
+        serde_json::json!({
+            "cadence": "daily",
+            "period_key": "daily:2026-04-21",
+            "zone": "America/Toronto",
+            "start_ms": DAY_END_MS,
+            "end_ms": DAY_START_MS,
+        }),
+        serde_json::json!({
+            "cadence": "daily",
+            "period_key": "daily:2026-04-21",
+            "zone": "America/Toronto",
+            "start_ms": DAY_END_MS,
+            "end_ms": DAY_END_MS,
+        }),
+        serde_json::json!({
+            "cadence": "monthly",
+            "period_key": "monthly:2026-13",
+            "zone": "America/Toronto",
+            "start_ms": DAY_START_MS,
+            "end_ms": DAY_END_MS,
+        }),
+        serde_json::json!({
+            "cadence": "daily",
+            "period_key": "daily:2026-04-21",
+            "zone": " ",
+            "start_ms": DAY_START_MS,
+            "end_ms": DAY_END_MS,
+        }),
+    ];
+    for case in cases {
+        assert!(
+            serde_json::from_value::<DigestPeriod>(case.clone()).is_err(),
+            "expected deserialize error for {case}"
+        );
+    }
+}
+
+#[test]
+fn rendered_digest_and_csv_attachment_debug_emit_metadata_only() {
+    let period =
+        DigestPeriod::daily(2026, 4, 21, "America/Toronto", DAY_START_MS, DAY_END_MS).unwrap();
+    let table = Table {
+        columns: vec![Column::new("secret_col", "Secret Column", Kind::Text)],
+        rows: vec![vec![Cell::Text("PRIVATE_CELL_SENTINEL".to_owned())]],
+        totals: vec![],
+    };
+    let rendered = render_digest(
+        &period,
+        "en-CA",
+        "PrivateTitleSentinel",
+        "PrivateSubtitleSentinel",
+        "Total",
+        &[("PrivateHeadingSentinel", &table)],
+        true,
+    )
+    .unwrap();
+
+    let digest_debug = format!("{rendered:?}");
+    let att_debug = format!("{:?}", rendered.csv_attachments[0]);
+    for sentinel in [
+        "PRIVATE_CELL_SENTINEL",
+        "PrivateTitleSentinel",
+        "PrivateSubtitleSentinel",
+        "PrivateHeadingSentinel",
+        "privateheadingsentinel",
+    ] {
+        assert!(
+            !digest_debug.contains(sentinel),
+            "RenderedDigest debug leaked {sentinel}: {digest_debug}"
+        );
+        assert!(
+            !att_debug.contains(sentinel),
+            "DigestCsvAttachment debug leaked {sentinel}: {att_debug}"
+        );
+    }
+    assert!(digest_debug.contains("daily:2026-04-21"));
+    assert!(digest_debug.contains("en-CA"));
+}

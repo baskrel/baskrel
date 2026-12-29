@@ -73,7 +73,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
     }
 
     let mut tx = db.begin().await?;
-    let enabled = upsert_schedule(
+    let rev = upsert_schedule(
         &mut tx,
         store,
         "sales.daily",
@@ -82,15 +82,18 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
         &base_schedule(vec!["Ops@Example.test", "owner@example.test"], false, true),
     )
     .await?;
+    assert_eq!(rev, 1);
+    let enabled = load_schedule(&mut tx, store, "sales.daily").await?.unwrap();
     assert_eq!(enabled.store, store);
     assert_eq!(enabled.digest_key, "sales.daily");
     assert_eq!(enabled.cadence, DigestCadence::Daily);
+    assert_eq!(enabled.revision, 1);
     assert_eq!(
         enabled.recipients,
         vec!["ops@example.test", "owner@example.test"]
     );
 
-    upsert_schedule(
+    let tax_rev = upsert_schedule(
         &mut tx,
         store,
         "tax.daily",
@@ -99,6 +102,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
         &base_schedule(vec!["finance@example.test"], true, false),
     )
     .await?;
+    assert_eq!(tax_rev, 1);
     tx.commit().await?;
 
     let mut tx = db.begin().await?;
@@ -130,6 +134,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &period,
             DAY_END_MS - 1,
             rendered.content_sha256,
@@ -144,6 +149,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
             &mut tx,
             store,
             "tax.daily",
+            tax_rev,
             &period,
             DAY_END_MS,
             rendered.content_sha256,
@@ -160,6 +166,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &weekly,
             DAY_END_MS,
             rendered.content_sha256,
@@ -173,6 +180,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
         &mut tx,
         store,
         "sales.daily",
+        rev,
         &period,
         DAY_END_MS,
         rendered.content_sha256,
@@ -189,6 +197,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
         &mut tx,
         store,
         "sales.daily",
+        rev,
         &period,
         DAY_END_MS + 1000,
         rendered.content_sha256,
@@ -215,6 +224,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &period,
             DAY_END_MS + 2000,
             rendered_modified.content_sha256,
@@ -231,6 +241,7 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &shifted_window,
             DAY_END_MS + 2000,
             rendered.content_sha256,
@@ -239,8 +250,8 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
         Err(Error::Conflict)
     ));
 
-    // Drift in recipient set returns Conflict even when recipient count stays 2.
-    upsert_schedule(
+    // Drift in recipient set bumps revision and returns Conflict.
+    let rev2 = upsert_schedule(
         &mut tx,
         store,
         "sales.daily",
@@ -253,11 +264,27 @@ async fn digest_schedules_and_standalone_runs_enforce_due_window_and_idempotency
         ),
     )
     .await?;
+    assert_eq!(rev2, 2);
     assert!(matches!(
         record_digest_run(
             &mut tx,
             store,
             "sales.daily",
+            rev2,
+            &period,
+            DAY_END_MS + 3000,
+            rendered.content_sha256,
+        )
+        .await,
+        Err(Error::Conflict)
+    ));
+    // Stale expected_schedule_revision also returns Conflict.
+    assert!(matches!(
+        record_digest_run(
+            &mut tx,
+            store,
+            "sales.daily",
+            rev,
             &period,
             DAY_END_MS + 3000,
             rendered.content_sha256,
@@ -276,10 +303,27 @@ mod mail_integration {
     use super::*;
     use baskrel_mail::{
         DeliveryReceipt, DenyAllMarketingConsent, DispatchMessage, MailCategory, MailTransport,
-        TransportError,
+        OutboundMessage, Sensitivity, TransportError,
     };
+    use baskrel_mail_postgres::enqueue;
     use baskrel_mail_postgres::worker::process_outbox;
     use baskrel_reports_postgres::digests::enqueue_digest_emails;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    static MAIL_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+    async fn isolated_mail_connection() -> (tokio::sync::MutexGuard<'static, ()>, PgConnection) {
+        let guard = MAIL_TEST_LOCK.lock().await;
+        let mut db = connection().await;
+        baskrel_mail_postgres::migrate(&mut db).await.unwrap();
+        sqlx::query(
+            "TRUNCATE baskrel_mail.delivery_audit, baskrel_mail.attachments, baskrel_mail.outbox, baskrel_mail.triggers RESTART IDENTITY",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        (guard, db)
+    }
 
     struct RecordingTransport {
         sent: Arc<Mutex<Vec<DispatchMessage>>>,
@@ -311,8 +355,7 @@ mod mail_integration {
     #[ignore = "requires disposable PostgreSQL"]
     async fn enqueue_digest_emails_enqueues_atomically_deduplicates_retries_and_delivers_end_to_end()
     -> Result<(), Error> {
-        let mut db = connection().await;
-        baskrel_mail_postgres::migrate(&mut db).await.unwrap();
+        let (_guard, mut db) = isolated_mail_connection().await;
 
         let store = 402;
         let period = daily_period(22);
@@ -329,7 +372,7 @@ mod mail_integration {
         .unwrap();
 
         let mut tx = db.begin().await?;
-        upsert_schedule(
+        let rev = upsert_schedule(
             &mut tx,
             store,
             "sales.daily",
@@ -356,6 +399,7 @@ mod mail_integration {
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &period,
             DAY_END_MS,
             &without_csv,
@@ -376,6 +420,7 @@ mod mail_integration {
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &period,
             DAY_END_MS,
             &rendered,
@@ -401,6 +446,7 @@ mod mail_integration {
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &period,
             DAY_END_MS,
             &rendered,
@@ -416,6 +462,7 @@ mod mail_integration {
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &period,
             DAY_END_MS + 500,
             &rendered,
@@ -469,6 +516,7 @@ mod mail_integration {
                 &mut tx,
                 store,
                 "sales.daily",
+                rev,
                 &period,
                 DAY_END_MS + 750,
                 &tampered,
@@ -484,6 +532,7 @@ mod mail_integration {
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &period,
             DAY_END_MS + 1000,
             &rendered_changed,
@@ -497,7 +546,7 @@ mod mail_integration {
         let policy = baskrel_mail::RetryPolicy::default();
         let report = process_outbox(
             &mut db,
-            DAY_END_MS,
+            || DAY_END_MS,
             10,
             &policy,
             &transport,
@@ -550,6 +599,7 @@ mod mail_integration {
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &standalone_period,
             DAY_END_MS,
             standalone_rendered.content_sha256,
@@ -560,6 +610,7 @@ mod mail_integration {
             &mut tx,
             store,
             "sales.daily",
+            rev,
             &standalone_period,
             DAY_END_MS,
             &standalone_rendered,
@@ -568,9 +619,9 @@ mod mail_integration {
         assert!(matches!(conflict_after_standalone, Err(Error::Conflict)));
         tx.rollback().await?;
 
-        // Drift in from_email on schedule causes replay conflict on enqueue_digest_emails.
+        // Drift in from_email on schedule bumps revision and causes conflict on enqueue_digest_emails.
         let mut tx = db.begin().await?;
-        upsert_schedule(
+        let rev2 = upsert_schedule(
             &mut tx,
             store,
             "sales.daily",
@@ -582,16 +633,250 @@ mod mail_integration {
             },
         )
         .await?;
+        assert_eq!(rev2, 2);
         let sender_conflict = enqueue_digest_emails(
             &mut tx,
             store,
             "sales.daily",
+            rev2,
             &period,
             DAY_END_MS + 2000,
             &rendered,
         )
         .await;
         assert!(matches!(sender_conflict, Err(Error::Conflict)));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn stale_schedule_revision_and_outbox_replay_mismatches_return_conflict()
+    -> Result<(), Error> {
+        let (_guard, mut db_a) = isolated_mail_connection().await;
+        let mut db_b = connection().await;
+        let store = 403;
+        let period = daily_period(24);
+        let table = sample_table(20_000);
+        let rendered = render_digest(
+            &period,
+            "en-CA",
+            "Daily Digest",
+            "Close summary",
+            "Total",
+            &[("Sales Summary", &table)],
+            false,
+        )
+        .unwrap();
+
+        let mut tx = db_a.begin().await?;
+        let rev1 = upsert_schedule(
+            &mut tx,
+            store,
+            "rev.check",
+            30,
+            DAY_END_MS,
+            &base_schedule(vec!["owner@example.test", "ops@example.test"], false, true),
+        )
+        .await?;
+        assert_eq!(rev1, 1);
+        tx.commit().await?;
+
+        // Two-connection C4 test: Conn A loads rev 1, Conn B updates recipients to rev 2 and commits.
+        let mut tx_a = db_a.begin().await?;
+        let loaded = load_schedule(&mut tx_a, store, "rev.check").await?.unwrap();
+        assert_eq!(loaded.revision, 1);
+
+        let mut tx_b = db_b.begin().await?;
+        let rev2 = upsert_schedule(
+            &mut tx_b,
+            store,
+            "rev.check",
+            31,
+            DAY_END_MS + 100,
+            &base_schedule(
+                vec!["owner@example.test", "audit@example.test"],
+                false,
+                true,
+            ),
+        )
+        .await?;
+        assert_eq!(rev2, 2);
+        tx_b.commit().await?;
+
+        let stale = enqueue_digest_emails(
+            &mut tx_a,
+            store,
+            "rev.check",
+            loaded.revision,
+            &period,
+            DAY_END_MS + 200,
+            &rendered,
+        )
+        .await;
+        assert!(matches!(stale, Err(Error::Conflict)));
+        tx_a.rollback().await?;
+
+        let (runs_after_stale, outbox_after_stale): (i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT count(*) FROM baskrel_reports.digest_runs WHERE store = $1),
+                (SELECT count(*) FROM baskrel_mail.outbox WHERE store = $1)",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut db_a)
+        .await?;
+        assert_eq!((runs_after_stale, outbox_after_stale), (0, 0));
+
+        // I4(a): Pre-existing outbox row under one recipient's idempotency key on fresh claim.
+        let collision_key = period
+            .mail_idempotency_key(store, "rev.check", "owner@example.test")
+            .unwrap();
+        let pre_msg = OutboundMessage {
+            idempotency_key: collision_key,
+            event_key: "report.digest.daily".to_owned(),
+            category: MailCategory::Transactional,
+            sensitivity: Sensitivity::Standard,
+            from_email: "reports@example.test".to_owned(),
+            to_email: "owner@example.test".to_owned(),
+            reply_to: None,
+            consent_subject: None,
+            subject: rendered.subject.clone(),
+            text_body: rendered.text_body.clone(),
+            html_body: Some(rendered.html_body.clone()),
+            unsubscribe_url: None,
+            attachments: Vec::new(),
+        };
+        let mut tx = db_a.begin().await?;
+        enqueue(&mut tx, store, DAY_END_MS, &pre_msg).await.unwrap();
+        tx.commit().await?;
+
+        let mut tx = db_a.begin().await?;
+        let collided = enqueue_digest_emails(
+            &mut tx,
+            store,
+            "rev.check",
+            rev2,
+            &period,
+            DAY_END_MS + 300,
+            &rendered,
+        )
+        .await;
+        assert!(matches!(collided, Err(Error::Conflict)));
+        tx.rollback().await?;
+
+        let runs_after_collision: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM baskrel_reports.digest_runs WHERE store = $1")
+                .bind(store as i64)
+                .fetch_one(&mut db_a)
+                .await?;
+        assert_eq!(runs_after_collision, 0);
+
+        // I4(b): Tampered outbox_ids on replay returns Conflict.
+        let clean_period = daily_period(25);
+        let clean_rendered = render_digest(
+            &clean_period,
+            "en-CA",
+            "Daily Digest",
+            "Close summary",
+            "Total",
+            &[("Sales Summary", &table)],
+            false,
+        )
+        .unwrap();
+        let mut tx = db_a.begin().await?;
+        let first = enqueue_digest_emails(
+            &mut tx,
+            store,
+            "rev.check",
+            rev2,
+            &clean_period,
+            DAY_END_MS + 400,
+            &clean_rendered,
+        )
+        .await?;
+        assert_eq!(first.outbox_ids.len(), 2);
+        tx.commit().await?;
+
+        sqlx::query(
+            "UPDATE baskrel_reports.digest_runs
+             SET outbox_ids = ARRAY[outbox_ids[2], outbox_ids[1]]
+             WHERE store = $1 AND digest_key = 'rev.check' AND period_key = $2",
+        )
+        .bind(store as i64)
+        .bind(clean_period.period_key())
+        .execute(&mut db_a)
+        .await?;
+
+        let mut tx = db_a.begin().await?;
+        let swapped = enqueue_digest_emails(
+            &mut tx,
+            store,
+            "rev.check",
+            rev2,
+            &clean_period,
+            DAY_END_MS + 500,
+            &clean_rendered,
+        )
+        .await;
+        assert!(matches!(swapped, Err(Error::Conflict)));
+        tx.rollback().await?;
+
+        // Restore order, then tamper outbox row payload_fingerprint -> Conflict.
+        sqlx::query(
+            "UPDATE baskrel_reports.digest_runs
+             SET outbox_ids = $3
+             WHERE store = $1 AND digest_key = 'rev.check' AND period_key = $2",
+        )
+        .bind(store as i64)
+        .bind(clean_period.period_key())
+        .bind(&first.outbox_ids)
+        .execute(&mut db_a)
+        .await?;
+
+        sqlx::query(
+            "UPDATE baskrel_mail.outbox
+             SET payload_fingerprint = decode(repeat('ab', 32), 'hex')
+             WHERE id = $1",
+        )
+        .bind(first.outbox_ids[0])
+        .execute(&mut db_a)
+        .await?;
+
+        let mut tx = db_a.begin().await?;
+        let fp_mismatch = enqueue_digest_emails(
+            &mut tx,
+            store,
+            "rev.check",
+            rev2,
+            &clean_period,
+            DAY_END_MS + 600,
+            &clean_rendered,
+        )
+        .await;
+        assert!(matches!(fp_mismatch, Err(Error::Conflict)));
+        tx.rollback().await?;
+
+        // Delete one outbox row referenced by digest_runs -> replay detects non-replay and returns Conflict.
+        sqlx::query("DELETE FROM baskrel_mail.delivery_audit WHERE outbox_id = $1")
+            .bind(first.outbox_ids[0])
+            .execute(&mut db_a)
+            .await?;
+        sqlx::query("DELETE FROM baskrel_mail.outbox WHERE id = $1")
+            .bind(first.outbox_ids[0])
+            .execute(&mut db_a)
+            .await?;
+        let mut tx = db_a.begin().await?;
+        let missing = enqueue_digest_emails(
+            &mut tx,
+            store,
+            "rev.check",
+            rev2,
+            &clean_period,
+            DAY_END_MS + 700,
+            &clean_rendered,
+        )
+        .await;
+        assert!(matches!(missing, Err(Error::Conflict)));
         tx.rollback().await?;
         Ok(())
     }
