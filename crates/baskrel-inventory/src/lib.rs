@@ -141,3 +141,9 @@ impl<K: Ord + Copy> Demand<K> {
 
 mod adjustment;
 pub use adjustment::{Adjustment, AdjustmentPlan, Disposition};
+
+mod backorder;
+pub use backorder::{
+    AllocationStep, BackorderSplit, CounterShortfallPlan, Obligation, OversellPolicy,
+    allocate_restock_fifo, plan_counter_shortfall, split_demand,
+};
