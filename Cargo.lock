@@ -603,6 +603,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-tax-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-tax",
+ "baskrel-values",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-template-mcp"
 version = "0.44.0"
 dependencies = [
