@@ -3,8 +3,8 @@ mod draw;
 pub(crate) mod fonts;
 mod text;
 pub(crate) mod trade;
-use draw::{Cell, Pages, Style, WIDTH, count};
-pub(super) use text::encode;
+pub(crate) use draw::{Cell, Pages, Style, WIDTH, count};
+pub(crate) use text::{encode, wrap};
 
 fn amount(value: i64) -> String {
     let abs = value.unsigned_abs();

@@ -12,8 +12,11 @@ fn main() -> io::Result<()> {
         billing_email: "studio@example.test".into(),
         billing_phone: String::new(),
         ship_to: String::new(),
+        shipping_phone: String::new(),
         payment_method: String::new(),
+        payment_summary: String::new(),
         notes: "Exemple fictif / Fictional example".into(),
+        invoice_note: String::new(),
         lines: vec![
             Line {
                 description: "Café d’été — mélange de spécialité".into(),

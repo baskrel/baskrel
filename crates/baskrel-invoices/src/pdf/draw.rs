@@ -6,7 +6,7 @@ const LEFT: f32 = 42.;
 const TOP: f32 = 704.;
 const BOTTOM: f32 = 80.;
 const STEP: f32 = 13.;
-pub(super) const WIDTH: f32 = 528.;
+pub(crate) const WIDTH: f32 = 528.;
 const DARK: [u8; 3] = [25, 40, 57];
 const MUTED: [u8; 3] = [62, 83, 102];
 const RULE: [u8; 3] = [214, 224, 232];
@@ -34,7 +34,7 @@ pub(super) fn show(
         .end_text();
 }
 
-pub(super) struct Cell {
+pub(crate) struct Cell {
     x: f32,
     width: f32,
     right: bool,
@@ -42,10 +42,10 @@ pub(super) struct Cell {
 }
 
 impl Cell {
-    pub(super) fn prepend_blank_lines(&mut self, n: usize) {
+    pub(crate) fn prepend_blank_lines(&mut self, n: usize) {
         self.lines.splice(..0, std::iter::repeat_n(Vec::new(), n));
     }
-    pub(super) fn new(text: &str, x: f32, width: f32, right: bool) -> Result<Self, Error> {
+    pub(crate) fn new(text: &str, x: f32, width: f32, right: bool) -> Result<Self, Error> {
         Ok(Self {
             x: x + LEFT,
             width,
@@ -56,7 +56,7 @@ impl Cell {
 }
 
 #[derive(Copy, Clone, PartialEq)]
-pub(super) enum Style {
+pub(crate) enum Style {
     Detail,
     Heading,
     Item,
@@ -64,7 +64,7 @@ pub(super) enum Style {
     Total,
 }
 
-pub(super) fn count(cells: &[Cell]) -> usize {
+pub(crate) fn count(cells: &[Cell]) -> usize {
     cells
         .iter()
         .map(|c| c.lines.len())
@@ -72,13 +72,13 @@ pub(super) fn count(cells: &[Cell]) -> usize {
         .unwrap_or_default()
 }
 
-pub(super) struct Pages {
+pub(crate) struct Pages {
     pages: Vec<Content>,
     y: f32,
 }
 
 impl Pages {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             pages: vec![Content::new()],
             y: TOP,
@@ -136,7 +136,7 @@ impl Pages {
         self.y = bottom;
     }
 
-    pub(super) fn reserve(&mut self, points: f32) -> Result<(), Error> {
+    pub(crate) fn reserve(&mut self, points: f32) -> Result<(), Error> {
         if self.y - BOTTOM < points {
             self.next()?
         }
@@ -145,7 +145,7 @@ impl Pages {
 
     /// A short row stays intact. Oversized cells continue in lockstep,
     /// reprinting column headings after every page break.
-    pub(super) fn row(
+    pub(crate) fn row(
         &mut self,
         cells: &[Cell],
         style: Style,
@@ -178,8 +178,18 @@ impl Pages {
     }
 
     pub(super) fn finish(self, t: &Template) -> Result<Vec<u8>, Error> {
-        let title = wrap(&t.title, 438., 22.)?;
-        let footer = wrap(t.footer.as_deref().unwrap_or_default(), 435., 9.)?;
+        self.finish_document(&t.title, t.accent, t.footer.as_deref(), Some(b"CAD"))
+    }
+
+    pub(crate) fn finish_document(
+        self,
+        title: &str,
+        accent: [u8; 3],
+        footer: Option<&str>,
+        badge: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
+        let title = wrap(title, 438., 22.)?;
+        let footer = wrap(footer.unwrap_or_default(), 435., 9.)?;
         let mut pdf = Pdf::new();
         let root = Ref::new(2);
         pdf.catalog(Ref::new(1)).pages(root);
@@ -203,10 +213,12 @@ impl Pages {
                 .pair(FONT, Ref::new(3))
                 .pair(BOLD, Ref::new(4));
             page.finish();
-            color(&mut content, t.accent);
+            color(&mut content, accent);
             content.rect(LEFT, 757., WIDTH, 4.).fill_nonzero();
             show(&mut content, &title[0], [LEFT, 723.], 22., BOLD, DARK);
-            show(&mut content, b"CAD", [547., 724.], 10., BOLD, MUTED);
+            if let Some(badge) = badge {
+                show(&mut content, badge, [547., 724.], 10., BOLD, MUTED);
+            }
             color(&mut content, RULE);
             content.rect(LEFT, 66., WIDTH, 0.7).fill_nonzero();
             for (n, line) in footer.iter().enumerate() {

@@ -9,9 +9,12 @@ fn sample() -> Snapshot {
         billing_email: "HIDDENEMAIL".into(),
         billing_phone: "PHONE555".into(),
         ship_to: "HIDDENADDRESS".into(),
+        shipping_phone: String::new(),
         order_reference: "ORDER099".into(),
         payment_method: "HIDDENPAYMENT".into(),
+        payment_summary: String::new(),
         notes: String::new(),
+        invoice_note: String::new(),
         lines: vec![Line {
             description: "Café d’été".into(),
             sku: "HIDDENSKU".into(),
@@ -247,4 +250,166 @@ fn issuance_reconciles_signed_adjustments_without_wrapping_or_pricing_lines_agai
     s.subtotal_minor = i64::MIN;
     s.total_minor = s.subtotal_minor.wrapping_sub(25);
     assert!(!s.reconciles());
+}
+
+#[test]
+fn extended_invoice_fields_render_when_enabled_and_remain_json_compatible() {
+    let legacy_json = serde_json::json!({
+        "number": "INV-043",
+        "issued": "2026-04-21",
+        "seller": "Atelier Étoile",
+        "bill_to": "Studio Boréal",
+        "billing_email": "studio@example.test",
+        "billing_phone": "514-555-0100",
+        "ship_to": "123 Rue Exemple",
+        "order_reference": "ORD-043",
+        "payment_method": "Card",
+        "notes": "Legacy note",
+        "lines": [{
+            "description": "Item",
+            "sku": "SKU-1",
+            "weight": "100 g",
+            "quantity": "1",
+            "unit_price_minor": 1000,
+            "amount_minor": 1000
+        }],
+        "subtotal_minor": 1000,
+        "adjustments": [],
+        "total_minor": 1000
+    });
+    let legacy: Snapshot = serde_json::from_value(legacy_json).unwrap();
+    assert!(legacy.shipping_phone.is_empty());
+    assert!(legacy.payment_summary.is_empty());
+    assert!(legacy.invoice_note.is_empty());
+
+    let summary = PaymentSummary::new("Visa", "4242").unwrap();
+    assert_eq!(
+        summary.format_display(),
+        "Visa \u{2022}\u{2022}\u{2022}\u{2022} 4242"
+    );
+    for bad_last4 in ["42", "424a", "42424"] {
+        assert_eq!(
+            PaymentSummary::new("Visa", bad_last4),
+            Err(Error::InvalidText)
+        );
+    }
+    assert_eq!(PaymentSummary::new("", "4242"), Err(Error::InvalidText));
+    assert_eq!(PaymentSummary::new("   ", "4242"), Err(Error::InvalidText));
+    assert_eq!(
+        PaymentSummary::new("B".repeat(41), "4242"),
+        Err(Error::InvalidText)
+    );
+    assert_eq!(
+        PaymentSummary::new("Visa 1234567", "4242"),
+        Err(Error::InvalidText)
+    );
+    assert_eq!(
+        PaymentSummary::new("Card \u{1f4e6}", "4242"),
+        Err(Error::UnsupportedCharacter)
+    );
+
+    let mut s = sample();
+    s.shipping_phone = "514-555-0199".into();
+    s.payment_summary = summary.format_display();
+    s.invoice_note = "Frozen pre-issuance note".into();
+
+    let mut t = Template::default();
+    t.fields
+        .push(Label::new(Field::ShippingPhone, "Ship phone"));
+    t.fields
+        .push(Label::new(Field::PaymentSummary, "Paid with"));
+    t.fields
+        .push(Label::new(Field::InvoiceNote, "Invoice note"));
+
+    let details = TradeDetails {
+        items: vec![LineDetail::default()],
+        ..Default::default()
+    };
+
+    // pdf-writer encodes strings containing non-ASCII WinAnsi bytes (bullet 0x95) as hex.
+    let expected_payment_pdf = b"<5669736120959595952034323432>";
+    let has = |pdf: &[u8], value: &[u8]| pdf.windows(value.len()).any(|part| part == value);
+
+    let plain = render(&s, &t, &policy()).unwrap();
+    assert_eq!(plain, render(&s, &t, &policy()).unwrap());
+    assert!(has(&plain, b"514-555-0199"));
+    assert!(has(&plain, expected_payment_pdf));
+    assert!(has(&plain, b"Frozen pre-issuance note"));
+
+    let trade = render_trade(&s, &t, &policy(), &details).unwrap();
+    assert_eq!(trade, render_trade(&s, &t, &policy(), &details).unwrap());
+    assert!(has(&trade, b"514-555-0199"));
+    assert!(has(&trade, expected_payment_pdf));
+    assert!(has(&trade, b"Frozen pre-issuance note"));
+
+    let hidden_template = Template::default();
+    let plain_hidden = render(&s, &hidden_template, &policy()).unwrap();
+    let trade_hidden = render_trade(&s, &hidden_template, &policy(), &details).unwrap();
+    for pdf in [&plain_hidden, &trade_hidden] {
+        assert!(!has(pdf, b"514-555-0199"));
+        assert!(!has(pdf, expected_payment_pdf));
+        assert!(!has(pdf, b"Frozen pre-issuance note"));
+    }
+
+    for field in [
+        Field::ShippingPhone,
+        Field::PaymentSummary,
+        Field::InvoiceNote,
+    ] {
+        let mut req_policy = policy();
+        req_policy.required_fields.push(field);
+        let mut req_template = t.clone();
+        req_template.fields.retain(|entry| {
+            entry.field == field
+                || matches!(
+                    entry.field,
+                    Field::Issued
+                        | Field::Number
+                        | Field::Items
+                        | Field::Subtotal
+                        | Field::Adjustments
+                        | Field::Total
+                )
+        });
+        let empty = sample();
+        assert_eq!(
+            render(&empty, &req_template, &req_policy),
+            Err(Error::MissingField(field))
+        );
+        assert_eq!(
+            render_trade(&empty, &req_template, &req_policy, &details),
+            Err(Error::MissingField(field))
+        );
+    }
+}
+
+#[test]
+fn invoice_rejects_pan_like_payment_summary() {
+    let details = TradeDetails {
+        items: vec![LineDetail::default()],
+        ..Default::default()
+    };
+    let mut t = Template::default();
+    t.fields
+        .push(Label::new(Field::PaymentSummary, "Paid with"));
+
+    for bad in [
+        "4111 1111 1111 1111",
+        "4111-1111-1111-1111",
+        "4111111111111111",
+        "Visa 1234567",
+    ] {
+        let mut s = sample();
+        s.payment_summary = bad.into();
+        assert_eq!(render(&s, &t, &policy()), Err(Error::InvalidText));
+        assert_eq!(
+            render_trade(&s, &t, &policy(), &details),
+            Err(Error::InvalidText)
+        );
+    }
+
+    let mut s = sample();
+    s.payment_summary = "Visa \u{2022}\u{2022}\u{2022}\u{2022} 4242, Gift Card \u{2022}\u{2022}\u{2022}\u{2022} 9012".into();
+    assert!(render(&s, &t, &policy()).is_ok());
+    assert!(render_trade(&s, &t, &policy(), &details).is_ok());
 }

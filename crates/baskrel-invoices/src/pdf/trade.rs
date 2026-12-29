@@ -95,12 +95,16 @@ fn addresses(
                 ship.add_heading(&format!("{} :", entry.label))?;
                 ship.add(value)?;
             }
+            Field::ShippingPhone => {
+                ship.add(value)?;
+            }
             Field::BillTo | Field::BillingEmail | Field::BillingPhone => bill.add(value)?,
             Field::Issued
             | Field::Number
             | Field::OrderReference
             | Field::Ordered
-            | Field::PaymentMethod => {
+            | Field::PaymentMethod
+            | Field::PaymentSummary => {
                 labels.pair(&mut facts, &format!("{} :", entry.label), value)?;
             }
             _ => {}
@@ -221,6 +225,7 @@ fn summary(
         let value = match entry.field {
             Field::Notes => &s.notes,
             Field::CustomerNotes => d.customer_notes,
+            Field::InvoiceNote => &s.invoice_note,
             _ => continue,
         };
         if !value.is_empty() {

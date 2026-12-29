@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub mod credit;
+pub mod packing_slip;
 mod pdf;
 pub use pdf::trade::{LineDetail, Logo, TradeDetails, render_trade};
 
@@ -22,9 +23,12 @@ pub enum Field {
     BillingEmail,
     BillingPhone,
     ShipTo,
+    ShippingPhone,
     OrderReference,
     PaymentMethod,
+    PaymentSummary,
     Notes,
+    InvoiceNote,
     Items,
     Subtotal,
     Adjustments,
@@ -134,6 +138,38 @@ pub struct Adjustment {
     pub amount_minor: i64,
 }
 
+/// Display-only payment summary carrying a brand name and trailing four digits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentSummary {
+    pub brand: String,
+    pub last4: String,
+}
+
+impl PaymentSummary {
+    /// Validate a display brand and 4-digit suffix without accepting PAN-like runs.
+    pub fn new(brand: impl Into<String>, last4: impl Into<String>) -> Result<Self, Error> {
+        let brand = brand.into();
+        let last4 = last4.into();
+        if brand.trim().is_empty() || brand.chars().count() > 40 || brand.contains('\n') {
+            return Err(Error::InvalidText);
+        }
+        pdf::encode(&brand)?;
+        validate_payment_summary(&brand)?;
+        if last4.len() != 4 || !last4.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::InvalidText);
+        }
+        Ok(Self { brand, last4 })
+    }
+
+    pub fn format_display(&self) -> String {
+        format!(
+            "{} \u{2022}\u{2022}\u{2022}\u{2022} {}",
+            self.brand, self.last4
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
@@ -144,9 +180,15 @@ pub struct Snapshot {
     pub billing_email: String,
     pub billing_phone: String,
     pub ship_to: String,
+    #[serde(default)]
+    pub shipping_phone: String,
     pub order_reference: String,
     pub payment_method: String,
+    #[serde(default)]
+    pub payment_summary: String,
     pub notes: String,
+    #[serde(default)]
+    pub invoice_note: String,
     pub lines: Vec<Line>,
     pub subtotal_minor: i64,
     pub adjustments: Vec<Adjustment>,
@@ -164,7 +206,7 @@ pub enum Error {
     LimitExceeded,
 }
 
-fn unique<T: Copy + Ord>(labels: &[Label<T>]) -> Result<BTreeSet<T>, Error> {
+pub(crate) fn unique<T: Copy + Ord>(labels: &[Label<T>]) -> Result<BTreeSet<T>, Error> {
     let mut seen = BTreeSet::new();
     for label in labels {
         if !seen.insert(label.field) {
@@ -208,6 +250,26 @@ impl Template {
     }
 }
 
+fn validate_payment_summary(text: &str) -> Result<(), Error> {
+    let mut digit_run = 0usize;
+    let mut pan_run_digits = 0usize;
+    for byte in text.bytes() {
+        if byte.is_ascii_digit() {
+            digit_run += 1;
+            pan_run_digits += 1;
+            if digit_run >= 7 || pan_run_digits >= 10 {
+                return Err(Error::InvalidText);
+            }
+        } else {
+            digit_run = 0;
+            if byte != b' ' && byte != b'-' {
+                pan_run_digits = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Snapshot {
     /// Check the invoice total before issuance. Signed adjustments include
     /// discounts, taxes and freight. Never reprice settled or measured lines.
@@ -230,9 +292,12 @@ impl Snapshot {
             BillingEmail => &self.billing_email,
             BillingPhone => &self.billing_phone,
             ShipTo => &self.ship_to,
+            ShippingPhone => &self.shipping_phone,
             OrderReference => &self.order_reference,
             PaymentMethod => &self.payment_method,
+            PaymentSummary => &self.payment_summary,
             Notes => &self.notes,
+            InvoiceNote => &self.invoice_note,
             Items | Subtotal | Adjustments | Total | Ordered | ShippingMethod | CustomerNotes => {
                 return None;
             }
@@ -246,6 +311,7 @@ impl Snapshot {
         if self.lines.len() > 5000 || self.adjustments.len() > 100 {
             return Err(Error::LimitExceeded);
         }
+        validate_payment_summary(&self.payment_summary)?;
         for &field in &policy.required_fields {
             if self
                 .value(field)
