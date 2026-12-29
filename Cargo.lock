@@ -441,6 +441,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-payments-moneris"
+version = "0.44.0"
+dependencies = [
+ "baskrel-payments",
+ "baskrel-values",
+ "http",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "baskrel-payments-postgres"
 version = "0.44.0"
 dependencies = [

@@ -1,0 +1,16 @@
+[package]
+name = "baskrel-payments-moneris"
+description = "Sans-IO Canadian Moneris Gateway XML and Hosted Tokenization adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-payments = { path = "../baskrel-payments" }
+baskrel-values = { path = "../baskrel-values" }
+http = "1"
+serde_json = "1"
+url = "2"
