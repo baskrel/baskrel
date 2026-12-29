@@ -483,3 +483,212 @@ async fn repeatable_read_isolation_is_rejected_on_all_backorder_entry_points() {
         capture_counter_shortfall(tx, "iso-3", "pos", q(74104, 1, 1_000), "found").await
     });
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn restock_allocation_replay_guards_empty_allocations_and_mismatched_amounts() {
+    let mut db = db().await;
+    let unit = q(74105, 1, 0).unit;
+    load(&mut db, &[q(74105, 1, 0)]).await.unwrap();
+
+    // 1. Zero-allocation restock when no obligations exist must still record the request key.
+    let empty = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "restock-empty", q(74105, 1, 5_000)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        empty,
+        Receipt {
+            value: vec![],
+            replayed: false,
+        }
+    );
+
+    // Later obligation must NOT be mutated when "restock-empty" is replayed.
+    transaction(&mut db, async |tx| {
+        set_backorder_allowed(tx, unit, "web", true).await?;
+        record_obligation(tx, "ob-later", "web", q(74105, 1, 3_000)).await
+    })
+    .await
+    .unwrap();
+
+    let empty_replay = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "restock-empty", q(74105, 1, 5_000)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        empty_replay,
+        Receipt {
+            value: vec![],
+            replayed: true,
+        }
+    );
+
+    // Mismatched restock quantity on empty replay rejects with KeyConflict.
+    let empty_conflict = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "restock-empty", q(74105, 1, 4_000)).await
+    })
+    .await;
+    assert!(matches!(empty_conflict, Err(Error::KeyConflict)));
+
+    // 2. Over-supply restock (5_000 against 3_000 obligation) rejects larger or smaller replay amounts.
+    let over = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "restock-over", q(74105, 1, 5_000)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        over,
+        Receipt {
+            value: vec![("ob-later".to_string(), q(74105, 1, 3_000))],
+            replayed: false,
+        }
+    );
+
+    for wrong in [3_000, 4_000, 6_000, 10_000] {
+        let conflict = transaction(&mut db, async |tx| {
+            allocate_restock_to_obligations(tx, "restock-over", q(74105, 1, wrong)).await
+        })
+        .await;
+        assert!(
+            matches!(conflict, Err(Error::KeyConflict)),
+            "expected KeyConflict for mismatched restock replay {wrong}, got {conflict:?}"
+        );
+    }
+
+    let exact = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "restock-over", q(74105, 1, 5_000)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        exact,
+        Receipt {
+            value: over.value,
+            replayed: true,
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn allocation_event_keys_do_not_collide_with_cancel_commands() {
+    let mut db = db().await;
+    let unit = q(74106, 1, 0).unit;
+    load(&mut db, &[q(74106, 1, 0)]).await.unwrap();
+    transaction(&mut db, async |tx| {
+        set_backorder_allowed(tx, unit, "web", true).await?;
+        record_obligation(tx, "ob-1", "web", q(74106, 1, 5_000)).await
+    })
+    .await
+    .unwrap();
+
+    // Allocate using request_key "cancel:1" and cancel using command = 1 on the same obligation.
+    let alloc = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "cancel:1", q(74106, 1, 2_000)).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        alloc,
+        Receipt {
+            value: vec![("ob-1".to_string(), q(74106, 1, 2_000))],
+            replayed: false,
+        }
+    );
+
+    let cancel = transaction(&mut db, async |tx| {
+        cancel_obligation(tx, "ob-1", 1, unit, q(74106, 1, 3_000)).await
+    })
+    .await
+    .unwrap();
+    assert!(!cancel.replayed);
+    assert_eq!(cancel.value.fulfilled, q(74106, 1, 2_000));
+    assert_eq!(cancel.value.cancelled, q(74106, 1, 3_000));
+
+    // Both replay cleanly without colliding.
+    let alloc_replay = transaction(&mut db, async |tx| {
+        allocate_restock_to_obligations(tx, "cancel:1", q(74106, 1, 2_000)).await
+    })
+    .await
+    .unwrap();
+    assert!(alloc_replay.replayed);
+    assert_eq!(alloc_replay.value, alloc.value);
+
+    let cancel_replay = transaction(&mut db, async |tx| {
+        cancel_obligation(tx, "ob-1", 1, unit, q(74106, 1, 3_000)).await
+    })
+    .await
+    .unwrap();
+    assert!(cancel_replay.replayed);
+    assert_eq!(cancel_replay.value, cancel.value);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn counter_shortfall_replay_handles_cross_api_zero_delta_reason_and_restock() {
+    let mut db = db().await;
+    load(&mut db, &[q(74107, 1, 5_000)]).await.unwrap();
+
+    // 1. Cross-API collision: normal reserve + capture key cannot replay as counter shortfall.
+    transaction(&mut db, async |tx| {
+        reserve(tx, "normal-sale", "pos", i64::MAX, &[q(74107, 1, 1_000)]).await?;
+        transition(tx, "normal-sale", Action::Capture).await
+    })
+    .await
+    .unwrap();
+    let cross_api = transaction(&mut db, async |tx| {
+        capture_counter_shortfall(tx, "normal-sale", "pos", q(74107, 1, 1_000), "counter").await
+    })
+    .await;
+    assert!(matches!(cross_api, Err(Error::KeyConflict)));
+
+    // 2. Zero-shortfall call rejects blank reason and enforces exact reason on replay.
+    let blank_reason = transaction(&mut db, async |tx| {
+        capture_counter_shortfall(tx, "pos-blank", "pos", q(74107, 1, 1_000), " \t ").await
+    })
+    .await;
+    assert!(matches!(blank_reason, Err(Error::InvalidRecord)));
+
+    let zero_sale = transaction(&mut db, async |tx| {
+        capture_counter_shortfall(tx, "pos-zero", "pos", q(74107, 1, 1_000), "walk-in").await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        zero_sale,
+        Receipt {
+            value: 0,
+            replayed: false,
+        }
+    );
+
+    let zero_reason_conflict = transaction(&mut db, async |tx| {
+        capture_counter_shortfall(tx, "pos-zero", "pos", q(74107, 1, 1_000), "other").await
+    })
+    .await;
+    assert!(matches!(zero_reason_conflict, Err(Error::KeyConflict)));
+
+    // 3. Post-restock replay: after returning/restocking a counter shortfall, exact replay still succeeds.
+    let restocked = transaction(&mut db, async |tx| {
+        transition(tx, "pos-zero", Action::Restock).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(restocked, State::Restocked);
+
+    let after_restock_replay = transaction(&mut db, async |tx| {
+        capture_counter_shortfall(tx, "pos-zero", "pos", q(74107, 1, 1_000), "walk-in").await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        after_restock_replay,
+        Receipt {
+            value: 0,
+            replayed: true,
+        }
+    );
+}

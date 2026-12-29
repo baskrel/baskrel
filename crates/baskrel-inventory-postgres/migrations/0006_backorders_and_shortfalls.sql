@@ -25,6 +25,16 @@ CREATE TABLE baskrel_inventory.obligations (
 CREATE INDEX inventory_obligations_fifo
     ON baskrel_inventory.obligations (location_id, variant_id, created_ms, request_key);
 
+CREATE TABLE baskrel_inventory.restock_allocations (
+    request_key text CHECK (request_key ~ '[^[:space:]]'),
+    location_id bigint,
+    variant_id bigint,
+    restock bigint NOT NULL CHECK (restock > 0),
+    recorded_ms bigint NOT NULL CHECK (recorded_ms >= 0),
+    PRIMARY KEY (request_key, location_id, variant_id),
+    FOREIGN KEY (location_id, variant_id) REFERENCES baskrel_inventory.balances
+);
+
 CREATE TABLE baskrel_inventory.obligation_events (
     event_key text CHECK (event_key ~ '[^[:space:]]'),
     location_id bigint,
@@ -33,9 +43,18 @@ CREATE TABLE baskrel_inventory.obligation_events (
     kind text NOT NULL CHECK (kind IN ('allocate', 'cancel')),
     quantity bigint NOT NULL CHECK (quantity > 0),
     recorded_ms bigint NOT NULL CHECK (recorded_ms >= 0),
-    PRIMARY KEY (event_key, location_id, variant_id, obligation_request_key),
+    PRIMARY KEY (kind, event_key, location_id, variant_id, obligation_request_key),
     FOREIGN KEY (obligation_request_key, location_id, variant_id)
         REFERENCES baskrel_inventory.obligations (request_key, location_id, variant_id)
+);
+
+CREATE TABLE baskrel_inventory.counter_shortfalls (
+    request_key text PRIMARY KEY REFERENCES baskrel_inventory.reservations,
+    location_id bigint NOT NULL,
+    variant_id bigint NOT NULL,
+    reason text NOT NULL CHECK (reason ~ '[^[:space:]]'),
+    found_delta bigint NOT NULL CHECK (found_delta >= 0),
+    FOREIGN KEY (request_key, location_id, variant_id) REFERENCES baskrel_inventory.lines
 );
 
 CREATE TABLE baskrel_inventory.shortfall_counts (
