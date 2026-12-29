@@ -1,0 +1,282 @@
+use baskrel_cart::Applied;
+use baskrel_coupons::{Benefit, Context, Rule};
+use baskrel_pos::Error;
+use baskrel_pos::basket::{
+    BarcodeLookup, BasketLine, BasketLineKind, BasketStatus, CatalogLookupItem, CounterBasket,
+    DiscountTarget, ManualDiscountOverride, quote_basket,
+};
+use baskrel_tax::{Rate, RoundAt, Treatment};
+use baskrel_values::{ExactAmount, Money};
+
+const CAD: [u8; 3] = *b"CAD";
+const GST: [Rate; 1] = [Rate {
+    revision_id: 1,
+    ppm: 50_000,
+    compound: false,
+}];
+
+struct MemoryLookup;
+
+impl BarcodeLookup for MemoryLookup {
+    fn lookup(&self, store: u64, code: &str) -> Result<Option<CatalogLookupItem>, Error> {
+        if store == 1 && code == "012345678905" {
+            return Ok(Some(CatalogLookupItem {
+                store: 1,
+                product_id: 101,
+                variant_id: 201,
+                sku: "CANDY-BOX".to_owned(),
+                label: "Candy Box".to_owned(),
+                description: "Assorted chocolates".to_owned(),
+                unit_price_minor: 1_000,
+                tax_class: "standard".to_owned(),
+                categories: vec![10],
+                on_sale: false,
+                eligible: true,
+                unit_id: 1,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+fn treatment(class: &str) -> Result<Treatment<'static>, Error> {
+    match class {
+        "standard" => Ok(Treatment::Taxable(&GST)),
+        "exempt" => Ok(Treatment::Exempt),
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn catalog_line(line_id: u64, item: CatalogLookupItem, quantity_units: u32) -> BasketLine {
+    BasketLine {
+        line_id,
+        description: item.description,
+        quantity_units,
+        kind: BasketLineKind::Catalog {
+            product_id: item.product_id,
+            variant_id: item.variant_id,
+            sku: item.sku,
+            label: item.label,
+            unit_price_minor: item.unit_price_minor,
+            tax_class: item.tax_class,
+            categories: item.categories,
+            on_sale: item.on_sale,
+            eligible: item.eligible,
+            unit_id: item.unit_id,
+        },
+    }
+}
+
+fn custom_line(line_id: u64, discountable: bool, returnable: bool) -> BasketLine {
+    BasketLine {
+        line_id,
+        description: "Gift wrapping service".to_owned(),
+        quantity_units: 1,
+        kind: BasketLineKind::Custom {
+            sku: "WRAP".to_owned(),
+            label: "Gift Wrap".to_owned(),
+            unit_price_minor: 500,
+            tax_class: "standard".to_owned(),
+            discountable,
+            returnable,
+            unit_id: 1,
+        },
+    }
+}
+
+#[test]
+fn basket_quotes_catalog_custom_and_coupon_via_baskrel_cart_per_line() {
+    let item = MemoryLookup.lookup(1, "012345678905").unwrap().unwrap();
+    let mut basket = CounterBasket::new(1, 1, 10).unwrap();
+
+    // Whole-unit quantity == 0 is rejected.
+    let zero_qty = catalog_line(99, item.clone(), 0);
+    assert_eq!(basket.add_line(zero_qty), Err(Error::Invalid));
+
+    basket.add_line(catalog_line(1, item, 2)).unwrap();
+    basket.add_line(custom_line(2, false, false)).unwrap();
+
+    let rule = Rule::new(42, CAD, Benefit::Percent(1_000)); // 10%
+    let ctx = Context {
+        now: 1_000,
+        roles: Some(&[]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(2_000, CAD)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    basket.set_coupon(rule.id).unwrap();
+
+    let quote =
+        quote_basket::<[u8; 3], i64>(&basket, CAD, RoundAt::Line, treatment, Some((&rule, &ctx)))
+            .unwrap();
+
+    assert_eq!(quote.applied_coupon_id, Some(42));
+    assert_eq!(quote.applied_override, None);
+    assert!(matches!(
+        quote.cart_quote.promotion,
+        Applied::PerLine { .. }
+    ));
+
+    // Catalog line (2 * 1000 = 2000) receives 10% = 200; custom non-discountable line gets 0.
+    assert_eq!(quote.cart_quote.lines[0].discount.minor, 200);
+    assert_eq!(quote.cart_quote.lines[1].discount.minor, 0);
+    assert_eq!(quote.cart_quote.totals.merchandise.minor, 2_500);
+    assert_eq!(quote.cart_quote.totals.discount.minor, 200);
+    assert_eq!(quote.cart_quote.totals.net.minor, 2_300);
+    assert_eq!(quote.cart_quote.totals.tax.minor, 115);
+    assert_eq!(quote.cart_quote.totals.gross.minor, 2_415);
+
+    // Line text metadata preserved accurately.
+    assert_eq!(quote.line_metadata.len(), 2);
+    assert_eq!(quote.line_metadata[0].line_id, 1);
+    assert_eq!(quote.line_metadata[0].sku, "CANDY-BOX");
+    assert_eq!(quote.line_metadata[0].label, "Candy Box");
+    assert_eq!(quote.line_metadata[0].description, "Assorted chocolates");
+    assert_eq!(quote.line_metadata[1].line_id, 2);
+    assert_eq!(quote.line_metadata[1].sku, "WRAP");
+    assert_eq!(quote.line_metadata[1].label, "Gift Wrap");
+    assert_eq!(quote.line_metadata[1].description, "Gift wrapping service");
+
+    // Coupon + manual override simultaneously returns DiscountConflict.
+    let override_spec = ManualDiscountOverride {
+        target: DiscountTarget::Cart,
+        amount_minor: 100,
+        reason: "Manager goodwill".to_owned(),
+        authorized_by: 99,
+        at_ms: 2_000,
+    };
+    assert_eq!(
+        basket.set_manual_override(override_spec),
+        Err(Error::DiscountConflict)
+    );
+
+    // Clear coupon, set override, then verify calling quote_basket with coupon also conflicts.
+    basket.clear_promotion().unwrap();
+    basket
+        .set_manual_override(ManualDiscountOverride {
+            target: DiscountTarget::Cart,
+            amount_minor: 100,
+            reason: "Manager goodwill".to_owned(),
+            authorized_by: 99,
+            at_ms: 2_000,
+        })
+        .unwrap();
+    assert_eq!(
+        quote_basket::<[u8; 3], i64>(&basket, CAD, RoundAt::Line, treatment, Some((&rule, &ctx))),
+        Err(Error::DiscountConflict)
+    );
+}
+
+#[test]
+fn manual_line_and_cart_discount_overrides_require_audit_and_park_cycle() {
+    let item = MemoryLookup.lookup(1, "012345678905").unwrap().unwrap();
+    let mut basket = CounterBasket::new(2, 1, 10).unwrap();
+    basket.add_line(catalog_line(1, item, 1)).unwrap(); // base = 1000
+    basket.add_line(custom_line(2, false, false)).unwrap(); // non-discountable base = 500
+
+    // Blank reason rejected.
+    assert_eq!(
+        basket.set_manual_override(ManualDiscountOverride {
+            target: DiscountTarget::Line { line_id: 1 },
+            amount_minor: 100,
+            reason: "   ".to_owned(),
+            authorized_by: 99,
+            at_ms: 1_000,
+        }),
+        Err(Error::Invalid)
+    );
+
+    // authorized_by == 0 rejected.
+    assert_eq!(
+        basket.set_manual_override(ManualDiscountOverride {
+            target: DiscountTarget::Line { line_id: 1 },
+            amount_minor: 100,
+            reason: "Damaged box".to_owned(),
+            authorized_by: 0,
+            at_ms: 1_000,
+        }),
+        Err(Error::Unauthorized)
+    );
+
+    // Non-discountable target rejected.
+    assert_eq!(
+        basket.set_manual_override(ManualDiscountOverride {
+            target: DiscountTarget::Line { line_id: 2 },
+            amount_minor: 100,
+            reason: "Try override".to_owned(),
+            authorized_by: 99,
+            at_ms: 1_000,
+        }),
+        Err(Error::NotDiscountable)
+    );
+
+    // Line override above line base rejected.
+    assert_eq!(
+        basket.set_manual_override(ManualDiscountOverride {
+            target: DiscountTarget::Line { line_id: 1 },
+            amount_minor: 1_001,
+            reason: "Too large".to_owned(),
+            authorized_by: 99,
+            at_ms: 1_000,
+        }),
+        Err(Error::Invalid)
+    );
+
+    // Valid line override uses Promotion::PerLine.
+    basket
+        .set_manual_override(ManualDiscountOverride {
+            target: DiscountTarget::Line { line_id: 1 },
+            amount_minor: 1_000,
+            reason: "Damaged box comp".to_owned(),
+            authorized_by: 99,
+            at_ms: 1_000,
+        })
+        .unwrap();
+    let line_quote =
+        quote_basket::<[u8; 3], i64>(&basket, CAD, RoundAt::Line, treatment, None).unwrap();
+    assert!(matches!(
+        line_quote.cart_quote.promotion,
+        Applied::PerLine { .. }
+    ));
+    assert_eq!(line_quote.cart_quote.lines[0].discount.minor, 1_000);
+    assert_eq!(line_quote.cart_quote.lines[1].discount.minor, 0);
+
+    // Valid cart override uses Promotion::Fixed and ignores non-discountable custom line.
+    basket.clear_promotion().unwrap();
+    basket
+        .set_manual_override(ManualDiscountOverride {
+            target: DiscountTarget::Cart,
+            amount_minor: 250,
+            reason: "Goodwill".to_owned(),
+            authorized_by: 99,
+            at_ms: 1_500,
+        })
+        .unwrap();
+    let cart_quote =
+        quote_basket::<[u8; 3], i64>(&basket, CAD, RoundAt::Line, treatment, None).unwrap();
+    assert!(matches!(
+        cart_quote.cart_quote.promotion,
+        Applied::Fixed(m) if m.minor == 250
+    ));
+    assert_eq!(cart_quote.cart_quote.lines[0].discount.minor, 250);
+    assert_eq!(cart_quote.cart_quote.lines[1].discount.minor, 0);
+
+    // Park -> Resume preserves lines without mutating them.
+    basket.park().unwrap();
+    assert_eq!(basket.status(), BasketStatus::Parked);
+    assert_eq!(
+        quote_basket::<[u8; 3], i64>(&basket, CAD, RoundAt::Line, treatment, None),
+        Err(Error::InvalidState)
+    );
+    basket.resume().unwrap();
+    assert_eq!(basket.status(), BasketStatus::Active);
+    assert_eq!(basket.lines().len(), 2);
+
+    // Discard transitions cleanly and rejects resuming.
+    basket.discard().unwrap();
+    assert_eq!(basket.status(), BasketStatus::Discarded);
+    assert_eq!(basket.resume(), Err(Error::InvalidState));
+}

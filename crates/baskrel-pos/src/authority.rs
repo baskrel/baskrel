@@ -1,0 +1,107 @@
+//! Store-scoped POS permissions, commands, and attribution-only operator shifts.
+
+use crate::Error;
+use baskrel_access::{Actor, Operation, Permission, Protection};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Fine-grained POS staff permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PosPermission {
+    OpenSession,
+    CloseSession,
+    ParkBasket,
+    LookupItem,
+    Checkout,
+    ApplyCashierCoupon,
+    RecordCashMovement,
+    ManualDiscountOverride,
+    TenderReclassify,
+    ProcessReturn,
+    RecordPostCloseVariance,
+}
+
+impl Permission for PosPermission {
+    fn protection(self) -> Protection {
+        match self {
+            Self::ManualDiscountOverride
+            | Self::TenderReclassify
+            | Self::ProcessReturn
+            | Self::RecordPostCloseVariance => Protection::Confirm,
+            Self::OpenSession
+            | Self::CloseSession
+            | Self::ParkBasket
+            | Self::LookupItem
+            | Self::Checkout
+            | Self::ApplyCashierCoupon
+            | Self::RecordCashMovement => Protection::Routine,
+        }
+    }
+}
+
+/// Effect-bearing POS command bound to exact target, revision, and amount for confirmation checks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PosCommand {
+    pub permission: PosPermission,
+    pub store: u64,
+    pub register_id: u64,
+    pub session_id: u64,
+    pub expected_revision: u64,
+    pub order_id: Option<u64>,
+    pub amount_minor: Option<i64>,
+}
+
+impl PosCommand {
+    pub fn store(&self) -> u64 {
+        self.store
+    }
+}
+
+impl Operation for PosCommand {
+    type Permission = PosPermission;
+
+    fn permission(&self) -> Self::Permission {
+        self.permission
+    }
+
+    fn target(&self) -> u64 {
+        if let Some(order_id) = self.order_id {
+            order_id
+        } else if self.session_id != 0 {
+            self.session_id
+        } else {
+            self.register_id
+        }
+    }
+
+    fn in_scope(&self, actor: Actor, grants: &BTreeSet<Self::Permission>) -> bool {
+        self.store != 0
+            && actor.person != 0
+            && actor.store == self.store
+            && grants.contains(&self.permission)
+    }
+}
+
+/// Attribution record for who worked at a register during a session.
+/// Never carries or caches continuing `baskrel_access::Session` authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorShift {
+    pub store: u64,
+    pub register_id: u64,
+    pub session_id: u64,
+    pub operator_person: u64,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+}
+
+/// Verify that an authenticated actor matches the command's store scope.
+pub fn verify_authorized_actor(actor: Actor, command: &PosCommand) -> Result<(), Error> {
+    if actor.store == 0
+        || actor.person == 0
+        || command.store() == 0
+        || actor.store != command.store()
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}

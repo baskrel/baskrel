@@ -1,0 +1,262 @@
+use baskrel_access::{
+    Access, Actor, Change, Denied, Permission, Profile, Protection, Request, Verifier,
+};
+use baskrel_pos::Error;
+use baskrel_pos::authority::{OperatorShift, PosCommand, PosPermission, verify_authorized_actor};
+use std::collections::BTreeSet;
+
+struct StaticVerifier(bool);
+
+impl Verifier for StaticVerifier {
+    type Proof = &'static str;
+
+    fn verify(&self, _challenge: baskrel_access::Challenge, proof: &Self::Proof) -> bool {
+        self.0 && *proof == "ok"
+    }
+}
+
+fn cmd(
+    permission: PosPermission,
+    store: u64,
+    session_id: u64,
+    expected_revision: u64,
+    order_id: Option<u64>,
+    amount_minor: Option<i64>,
+) -> PosCommand {
+    PosCommand {
+        permission,
+        store,
+        register_id: 1,
+        session_id,
+        expected_revision,
+        order_id,
+        amount_minor,
+    }
+}
+
+#[test]
+fn permission_protections_match_pos_policy() {
+    for p in [
+        PosPermission::OpenSession,
+        PosPermission::CloseSession,
+        PosPermission::ParkBasket,
+        PosPermission::LookupItem,
+        PosPermission::Checkout,
+        PosPermission::ApplyCashierCoupon,
+        PosPermission::RecordCashMovement,
+    ] {
+        assert_eq!(p.protection(), Protection::Routine);
+    }
+    for p in [
+        PosPermission::ManualDiscountOverride,
+        PosPermission::TenderReclassify,
+        PosPermission::ProcessReturn,
+        PosPermission::RecordPostCloseVariance,
+    ] {
+        assert_eq!(p.protection(), Protection::Confirm);
+    }
+}
+
+#[test]
+fn register_unlock_never_confers_continuing_authority_across_handover() {
+    let admin_grants = [
+        PosPermission::OpenSession,
+        PosPermission::Checkout,
+        PosPermission::ManualDiscountOverride,
+        PosPermission::TenderReclassify,
+        PosPermission::ProcessReturn,
+        PosPermission::RecordPostCloseVariance,
+    ];
+    let mut access = Access::bootstrap(1, 100, admin_grants, 1, StaticVerifier(true));
+
+    let admin_actor = Actor {
+        store: 1,
+        person: 100,
+        profile: Profile::Admin,
+        client: 1,
+    };
+    let admin_session = access.sign_in(admin_actor, 100, 10_000).unwrap();
+
+    // Operator A: ManualDiscountOverride + ProcessReturn.
+    let op_a_grants = BTreeSet::from([
+        PosPermission::ManualDiscountOverride,
+        PosPermission::ProcessReturn,
+    ]);
+    // Operator B: Checkout only.
+    let op_b_grants = BTreeSet::from([PosPermission::Checkout]);
+
+    let mut now = 110;
+    for edit in [
+        Change::Create(1, op_a_grants),
+        Change::Assign(201, Profile::Staff(1)),
+        Change::Create(2, op_b_grants),
+        Change::Assign(202, Profile::Staff(2)),
+    ] {
+        let ch = access
+            .propose(admin_session, now, 5_000, Request::Manage(edit.clone()))
+            .unwrap();
+        now += 1;
+        access
+            .confirm(admin_session, now, ch, &"ok", Request::Manage(edit))
+            .unwrap();
+        now += 1;
+    }
+
+    let op_a = Actor {
+        store: 1,
+        person: 201,
+        profile: Profile::Staff(1),
+        client: 2,
+    };
+    let op_b = Actor {
+        store: 1,
+        person: 202,
+        profile: Profile::Staff(2),
+        client: 3,
+    };
+    let session_a = access.sign_in(op_a, 200, 10_000).unwrap();
+    let session_b = access.sign_in(op_b, 210, 10_000).unwrap();
+
+    // Operator A unlocked the register; shift record is attribution only.
+    let shift_a = OperatorShift {
+        store: 1,
+        register_id: 1,
+        session_id: 50,
+        operator_person: op_a.person,
+        started_at_ms: 200,
+        ended_at_ms: None,
+    };
+    assert_eq!(shift_a.operator_person, 201);
+
+    // Operator A hits ConfirmationRequired (not direct permit) for protected actions.
+    let override_cmd = cmd(
+        PosPermission::ManualDiscountOverride,
+        1,
+        50,
+        3,
+        Some(900),
+        Some(250),
+    );
+    assert_eq!(
+        access
+            .authorize(session_a, 220, override_cmd.clone())
+            .unwrap_err(),
+        Denied::ConfirmationRequired
+    );
+    assert_eq!(
+        access
+            .authorize(
+                session_a,
+                225,
+                cmd(PosPermission::ProcessReturn, 1, 50, 3, Some(900), Some(500)),
+            )
+            .unwrap_err(),
+        Denied::ConfirmationRequired
+    );
+
+    // Operator B can perform routine Checkout.
+    assert!(
+        access
+            .authorize(
+                session_b,
+                230,
+                cmd(PosPermission::Checkout, 1, 50, 3, Some(900), Some(1_000)),
+            )
+            .is_ok()
+    );
+
+    // Operator A's shift does NOT grant Operator B protected permissions.
+    let mut check_now = 240;
+    for perm in [
+        PosPermission::ManualDiscountOverride,
+        PosPermission::TenderReclassify,
+        PosPermission::ProcessReturn,
+        PosPermission::RecordPostCloseVariance,
+    ] {
+        let protected = cmd(perm, 1, 50, 3, Some(900), Some(250));
+        assert_eq!(
+            access
+                .authorize(session_b, check_now, protected.clone())
+                .unwrap_err(),
+            Denied::Permission
+        );
+        check_now += 1;
+        assert_eq!(
+            access.propose(session_b, check_now, 5_000, Request::Perform(protected)),
+            Err(Denied::Permission)
+        );
+        check_now += 1;
+    }
+
+    // Confirmation proof cannot be replayed against a mutated command.
+    let ch = access
+        .propose(
+            session_a,
+            250,
+            5_000,
+            Request::Perform(override_cmd.clone()),
+        )
+        .unwrap();
+    for mutated in [
+        cmd(
+            PosPermission::ManualDiscountOverride,
+            1,
+            50,
+            3,
+            Some(900),
+            Some(251),
+        ),
+        cmd(
+            PosPermission::ManualDiscountOverride,
+            1,
+            50,
+            3,
+            Some(901),
+            Some(250),
+        ),
+        cmd(
+            PosPermission::ManualDiscountOverride,
+            1,
+            51,
+            3,
+            Some(900),
+            Some(250),
+        ),
+        cmd(
+            PosPermission::ManualDiscountOverride,
+            1,
+            50,
+            4,
+            Some(900),
+            Some(250),
+        ),
+    ] {
+        assert_ne!(override_cmd, mutated);
+        assert_eq!(
+            access
+                .confirm(session_a, 260, ch, &"ok", Request::Perform(mutated))
+                .unwrap_err(),
+            Denied::Mismatch
+        );
+    }
+
+    // Cross-store scope denied.
+    let wrong_store_cmd = cmd(PosPermission::Checkout, 2, 50, 3, Some(900), Some(1_000));
+    assert_eq!(
+        access
+            .authorize(session_b, 270, wrong_store_cmd.clone())
+            .unwrap_err(),
+        Denied::Scope
+    );
+    assert_eq!(
+        verify_authorized_actor(op_b, &wrong_store_cmd),
+        Err(Error::Unauthorized)
+    );
+    assert_eq!(
+        verify_authorized_actor(
+            op_b,
+            &cmd(PosPermission::Checkout, 1, 50, 3, Some(900), Some(1_000))
+        ),
+        Ok(())
+    );
+}

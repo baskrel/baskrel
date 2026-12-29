@@ -1,0 +1,17 @@
+[package]
+name = "baskrel-pos"
+description = "SQLx-free point-of-sale session, authority, basket, and split-tender domain rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-access = { path = "../baskrel-access" }
+baskrel-cart = { path = "../baskrel-cart" }
+baskrel-coupons = { path = "../baskrel-coupons" }
+baskrel-tax = { path = "../baskrel-tax" }
+baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
