@@ -8,6 +8,13 @@ mod cancellation;
 mod increase;
 #[cfg(feature = "inventory")]
 pub use increase::{IncreaseReceipt, increase};
+mod metadata;
+pub use metadata::{
+    LineMetadata, StockComponent, load_line_metadata, load_stock_components, save_line_metadata,
+    save_stock_components,
+};
+mod notes;
+pub use notes::{append_note, list_notes};
 pub mod quote;
 mod revisions;
 #[cfg(feature = "inventory")]
@@ -54,6 +61,18 @@ pub async fn migrate(db: &mut PgConnection) -> Result<(), sqlx::migrate::Migrate
 }
 
 type Tx<'a> = Transaction<'a, Postgres>;
+
+pub(crate) async fn lock_order(tx: &mut Tx<'_>, order_id: i64) -> Result<(), Error> {
+    let exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM baskrel_orders.orders WHERE order_id=$1 FOR UPDATE")
+            .bind(order_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if exists.is_none() {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
 
 /// The application supplies a stable, unique code for each currency.
 pub trait Currency: Copy + Eq {

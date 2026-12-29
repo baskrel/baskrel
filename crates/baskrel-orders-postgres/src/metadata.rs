@@ -1,0 +1,193 @@
+//! Line-level metadata and multi-component stock links scoped to a persisted quote revision.
+use crate::{Error, Tx, lock_order};
+use sqlx::{Row, postgres::PgRow};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineMetadata {
+    pub line_id: u64,
+    pub description: String,
+    pub sku: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StockComponent {
+    pub line_id: u64,
+    pub location_id: i64,
+    pub variant_id: i64,
+    pub quantity_thousandths: i64,
+}
+
+async fn ensure_quote_exists(tx: &mut Tx<'_>, order_id: i64, revision: i64) -> Result<(), Error> {
+    let exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM baskrel_orders.quotes WHERE order_id=$1 AND revision=$2")
+            .bind(order_id)
+            .bind(revision)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if exists.is_none() {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn decode_metadata(row: &PgRow) -> Result<LineMetadata, Error> {
+    let line_id = row
+        .try_get::<&str, _>("line_id_text")?
+        .parse()
+        .map_err(|_| Error::Invalid)?;
+    Ok(LineMetadata {
+        line_id,
+        description: row.try_get("description")?,
+        sku: row.try_get("sku")?,
+        label: row.try_get("label")?,
+    })
+}
+
+fn decode_stock_component(row: &PgRow) -> Result<StockComponent, Error> {
+    let line_id = row
+        .try_get::<&str, _>("line_id_text")?
+        .parse()
+        .map_err(|_| Error::Invalid)?;
+    Ok(StockComponent {
+        line_id,
+        location_id: row.try_get("location_id")?,
+        variant_id: row.try_get("variant_id")?,
+        quantity_thousandths: row.try_get("quantity_thousandths")?,
+    })
+}
+
+pub async fn save_line_metadata(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    revision: i64,
+    items: &[LineMetadata],
+) -> Result<(), Error> {
+    if revision < 0 {
+        return Err(Error::Invalid);
+    }
+    let mut seen = HashSet::with_capacity(items.len());
+    for item in items {
+        if item.description.trim().is_empty() || !seen.insert(item.line_id) {
+            return Err(Error::Invalid);
+        }
+    }
+    let mut canonical = items.to_vec();
+    canonical.sort_by_key(|item| item.line_id);
+
+    lock_order(tx, order_id).await?;
+    ensure_quote_exists(tx, order_id, revision).await?;
+
+    let existing = load_line_metadata(tx, order_id, revision).await?;
+    if !existing.is_empty() {
+        if existing == canonical {
+            return Ok(());
+        }
+        return Err(Error::Conflict);
+    }
+
+    for item in &canonical {
+        sqlx::query(
+            "INSERT INTO baskrel_orders.line_metadata
+            (order_id, revision, line_id, description, sku, label)
+            VALUES ($1, $2, $3::text::numeric, $4, $5, $6)",
+        )
+        .bind(order_id)
+        .bind(revision)
+        .bind(item.line_id.to_string())
+        .bind(&item.description)
+        .bind(&item.sku)
+        .bind(&item.label)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn load_line_metadata(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    revision: i64,
+) -> Result<Vec<LineMetadata>, Error> {
+    let rows = sqlx::query(
+        "SELECT line_id::text AS line_id_text, description, sku, label
+        FROM baskrel_orders.line_metadata
+        WHERE order_id=$1 AND revision=$2
+        ORDER BY line_id",
+    )
+    .bind(order_id)
+    .bind(revision)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(decode_metadata).collect()
+}
+
+pub async fn save_stock_components(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    revision: i64,
+    items: &[StockComponent],
+) -> Result<(), Error> {
+    if revision < 0 {
+        return Err(Error::Invalid);
+    }
+    let mut seen = HashSet::with_capacity(items.len());
+    for item in items {
+        if item.location_id <= 0
+            || item.variant_id <= 0
+            || item.quantity_thousandths <= 0
+            || !seen.insert((item.line_id, item.location_id, item.variant_id))
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    let mut canonical = items.to_vec();
+    canonical.sort_by_key(|item| (item.line_id, item.location_id, item.variant_id));
+
+    lock_order(tx, order_id).await?;
+    ensure_quote_exists(tx, order_id, revision).await?;
+
+    let existing = load_stock_components(tx, order_id, revision).await?;
+    if !existing.is_empty() {
+        if existing == canonical {
+            return Ok(());
+        }
+        return Err(Error::Conflict);
+    }
+
+    for item in &canonical {
+        sqlx::query(
+            "INSERT INTO baskrel_orders.line_stock_components
+            (order_id, revision, line_id, location_id, variant_id, quantity_thousandths)
+            VALUES ($1, $2, $3::text::numeric, $4, $5, $6)",
+        )
+        .bind(order_id)
+        .bind(revision)
+        .bind(item.line_id.to_string())
+        .bind(item.location_id)
+        .bind(item.variant_id)
+        .bind(item.quantity_thousandths)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn load_stock_components(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    revision: i64,
+) -> Result<Vec<StockComponent>, Error> {
+    let rows = sqlx::query(
+        "SELECT line_id::text AS line_id_text, location_id, variant_id, quantity_thousandths
+        FROM baskrel_orders.line_stock_components
+        WHERE order_id=$1 AND revision=$2
+        ORDER BY line_id, location_id, variant_id",
+    )
+    .bind(order_id)
+    .bind(revision)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(decode_stock_component).collect()
+}
