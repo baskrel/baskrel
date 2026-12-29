@@ -265,9 +265,7 @@ fn validate_payment_summary(text: &str) -> Result<(), Error> {
             }
         } else {
             digit_run = 0;
-            let is_separator = ch.is_whitespace()
-                || matches!(ch, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '_' | '.');
-            if !is_separator {
+            if ch.is_alphabetic() {
                 pan_run_digits = 0;
             }
         }

@@ -541,14 +541,14 @@ struct RequeueRow {
     subject_sha256: Vec<u8>,
     body_sha256: Vec<u8>,
     status: String,
-    last_error_code: Option<String>,
     scrubbed_at_ms: Option<i64>,
 }
 
 /// Requeue a `Standard` `DeadLetter` outbox item back to `Pending`.
 ///
-/// Rejects `RedactedAudit`, `integrity_failed`, and scrubbed items with
-/// `Err(Error::Invalid)` and non-`DeadLetter` items with `Err(Error::Conflict)`.
+/// Rejects `RedactedAudit`, items with a recorded `integrity_failed` audit
+/// outcome, and scrubbed items with `Err(Error::Invalid)`, and non-`DeadLetter`
+/// items with `Err(Error::Conflict)`.
 pub async fn requeue_dead_letter(
     tx: &mut Tx<'_>,
     store: u64,
@@ -563,7 +563,7 @@ pub async fn requeue_dead_letter(
 
     let row = sqlx::query_as::<_, RequeueRow>(
         "SELECT event_key, category, sensitivity, to_email, subject,
-                subject_sha256, body_sha256, status, last_error_code, scrubbed_at_ms
+                subject_sha256, body_sha256, status, scrubbed_at_ms
          FROM baskrel_mail.outbox
          WHERE store = $1 AND id = $2
          FOR UPDATE",
@@ -575,10 +575,19 @@ pub async fn requeue_dead_letter(
     .ok_or(Error::Invalid)?;
 
     let sensitivity = parse_sensitivity(&row.sensitivity)?;
-    if sensitivity != Sensitivity::Standard
-        || row.scrubbed_at_ms.is_some()
-        || row.last_error_code.as_deref() == Some("integrity_failed")
-    {
+    if sensitivity != Sensitivity::Standard || row.scrubbed_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
+    let has_integrity_failure: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM baskrel_mail.delivery_audit
+             WHERE outbox_id = $1 AND outcome = 'integrity_failed'
+         )",
+    )
+    .bind(outbox_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if has_integrity_failure {
         return Err(Error::Invalid);
     }
     if OutboxStatus::parse(&row.status)? != OutboxStatus::DeadLetter {

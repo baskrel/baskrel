@@ -6,7 +6,7 @@ use baskrel_mail::{
     safe_audit_code, safe_provider_message_id,
 };
 use baskrel_postgres::transaction;
-use sqlx::{Connection, FromRow, PgConnection};
+use sqlx::{Connection, FromRow, PgConnection, Postgres, Transaction};
 
 use crate::outbox::{AuditInsert, OutboxStatus, REDACTED_SUBJECT, insert_delivery_audit};
 use crate::{Error, decode_sha256, non_negative_timestamp, parse_category, parse_sensitivity};
@@ -45,6 +45,7 @@ struct ClaimedOutboxRow {
     payload_fingerprint: Vec<u8>,
     attempts: i32,
     lease_token: i64,
+    lease_expires_at_ms: i64,
 }
 
 #[derive(FromRow)]
@@ -78,6 +79,7 @@ struct ClaimedItem {
     attempt_i32: i32,
     attempt: u32,
     lease_token: i64,
+    lease_expires_at_ms: i64,
     attachments: Vec<StoredAttachmentRow>,
     attachment_sha256s: Vec<[u8; 32]>,
 }
@@ -174,11 +176,24 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
             PreDispatch::Decided(outcome) => outcome,
             PreDispatch::Ready(dispatch) => {
                 if claimed.category == MailCategory::Marketing {
-                    let renew_now_ms = non_negative_timestamp(now_ms())?;
-                    let renew_expires_at_ms = renew_now_ms
+                    let pre_renew_now = non_negative_timestamp(now_ms())?;
+                    if pre_renew_now >= claimed.lease_expires_at_ms {
+                        record_lease_lost(db, &claimed, pre_renew_now).await?;
+                        report.lease_lost += 1;
+                        continue;
+                    }
+                    let renew_expires_at_ms = pre_renew_now
                         .checked_add(policy.lease_duration_ms)
                         .ok_or(Error::Invalid)?;
-                    if !renew_lease(db, &claimed, renew_now_ms, renew_expires_at_ms).await? {
+                    let Some(new_expiry) =
+                        renew_lease(db, &claimed, pre_renew_now, renew_expires_at_ms).await?
+                    else {
+                        report.lease_lost += 1;
+                        continue;
+                    };
+                    let post_renew_now = non_negative_timestamp(now_ms())?;
+                    if post_renew_now >= new_expiry {
+                        record_lease_lost(db, &claimed, post_renew_now).await?;
                         report.lease_lost += 1;
                         continue;
                     }
@@ -220,12 +235,52 @@ async fn ensure_no_active_transaction(db: &mut PgConnection) -> Result<(), Error
     }
 }
 
+async fn insert_lease_lost_audit(
+    tx: &mut Transaction<'_, Postgres>,
+    claimed: &ClaimedItem,
+    now_ms: i64,
+    subject_preview: Option<&str>,
+) -> Result<(), Error> {
+    insert_delivery_audit(
+        tx,
+        AuditInsert {
+            store: claimed.store_id,
+            outbox_id: claimed.id,
+            attempt: claimed.attempt_i32,
+            event_key: &claimed.event_key,
+            category: claimed.category,
+            sensitivity: claimed.sensitivity,
+            outcome: AuditOutcome::LeaseLost,
+            recipient: &claimed.to_email,
+            subject_sha256: &claimed.subject_sha256,
+            body_sha256: &claimed.body_sha256,
+            subject_preview,
+            attachment_sha256s: &claimed.attachment_sha256s,
+            provider_message_id: None,
+            error_code: Some("lease_lost"),
+            occurred_at_ms: now_ms,
+        },
+    )
+    .await
+}
+
+async fn record_lease_lost(
+    db: &mut PgConnection,
+    claimed: &ClaimedItem,
+    now_ms: i64,
+) -> Result<(), Error> {
+    transaction(db, async |tx| {
+        insert_lease_lost_audit(tx, claimed, now_ms, Some(&claimed.subject)).await
+    })
+    .await
+}
+
 async fn renew_lease(
     db: &mut PgConnection,
     claimed: &ClaimedItem,
     now_ms: i64,
     lease_expires_at_ms: i64,
-) -> Result<bool, Error> {
+) -> Result<Option<i64>, Error> {
     transaction(db, async |tx| {
         let updated = sqlx::query(
             "UPDATE baskrel_mail.outbox
@@ -244,30 +299,10 @@ async fn renew_lease(
         .await?;
 
         if updated.rows_affected() != 1 {
-            insert_delivery_audit(
-                tx,
-                AuditInsert {
-                    store: claimed.store_id,
-                    outbox_id: claimed.id,
-                    attempt: claimed.attempt_i32,
-                    event_key: &claimed.event_key,
-                    category: claimed.category,
-                    sensitivity: claimed.sensitivity,
-                    outcome: AuditOutcome::LeaseLost,
-                    recipient: &claimed.to_email,
-                    subject_sha256: &claimed.subject_sha256,
-                    body_sha256: &claimed.body_sha256,
-                    subject_preview: Some(&claimed.subject),
-                    attachment_sha256s: &claimed.attachment_sha256s,
-                    provider_message_id: None,
-                    error_code: Some("lease_lost"),
-                    occurred_at_ms: now_ms,
-                },
-            )
-            .await?;
-            return Ok(false);
+            insert_lease_lost_audit(tx, claimed, now_ms, Some(&claimed.subject)).await?;
+            return Ok(None);
         }
-        Ok(true)
+        Ok(Some(lease_expires_at_ms))
     })
     .await
 }
@@ -300,7 +335,8 @@ async fn claim_next(
                       o.sensitivity, o.from_email, o.to_email, o.reply_to,
                       o.consent_subject, o.subject, o.text_body, o.html_body,
                       o.unsubscribe_url, o.subject_sha256, o.body_sha256,
-                      o.payload_fingerprint, o.attempts, o.lease_token",
+                      o.payload_fingerprint, o.attempts, o.lease_token,
+                      o.lease_expires_at_ms",
         )
         .bind(now_ms)
         .bind(lease_expires_at_ms)
@@ -348,6 +384,7 @@ async fn claim_next(
             attempt_i32: row.attempts,
             attempt: u32::try_from(row.attempts).map_err(|_| Error::Invalid)?,
             lease_token: row.lease_token,
+            lease_expires_at_ms: row.lease_expires_at_ms,
             attachments,
             attachment_sha256s,
         }))
@@ -404,19 +441,19 @@ async fn prepare_dispatch<C: ConsentChecker>(
     consent: &C,
     now_ms: &mut impl FnMut() -> i64,
 ) -> Result<PreDispatch, Error> {
-    if claimed.attempt > policy.max_attempts {
-        return Ok(PreDispatch::Decided(OutcomeDecision::DeadLetter {
-            audit_outcome: AuditOutcome::DeadLetter,
-            error_code: "max_attempts_exceeded".to_owned(),
-        }));
-    }
-
     let Ok(message) = verify_and_build_message(claimed) else {
         return Ok(PreDispatch::Decided(OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::IntegrityFailed,
             error_code: "integrity_failed".to_owned(),
         }));
     };
+
+    if claimed.attempt > policy.max_attempts {
+        return Ok(PreDispatch::Decided(OutcomeDecision::DeadLetter {
+            audit_outcome: AuditOutcome::DeadLetter,
+            error_code: "max_attempts_exceeded".to_owned(),
+        }));
+    }
 
     if claimed.category == MailCategory::Marketing {
         let Some(consent_subject) = message.consent_subject.as_deref() else {
@@ -651,27 +688,7 @@ async fn commit_outcome(
         .await?;
 
         if updated.rows_affected() != 1 {
-            insert_delivery_audit(
-                tx,
-                AuditInsert {
-                    store: claimed.store_id,
-                    outbox_id: claimed.id,
-                    attempt: claimed.attempt_i32,
-                    event_key: &claimed.event_key,
-                    category: claimed.category,
-                    sensitivity: claimed.sensitivity,
-                    outcome: AuditOutcome::LeaseLost,
-                    recipient: &claimed.to_email,
-                    subject_sha256: &claimed.subject_sha256,
-                    body_sha256: &claimed.body_sha256,
-                    subject_preview,
-                    attachment_sha256s: &claimed.attachment_sha256s,
-                    provider_message_id: None,
-                    error_code: Some("lease_lost"),
-                    occurred_at_ms: now_ms,
-                },
-            )
-            .await?;
+            insert_lease_lost_audit(tx, claimed, now_ms, subject_preview).await?;
             return Ok(false);
         }
 

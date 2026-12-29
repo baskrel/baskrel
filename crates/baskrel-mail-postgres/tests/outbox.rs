@@ -1476,7 +1476,7 @@ async fn corrupted_sensitivity_integrity_failure_scrubs_outbox_attachment_and_bl
     .await;
     assert!(matches!(requeue, Err(Error::Invalid)));
 
-    // Unscrubbed standard dead_letter with last_error_code = 'integrity_failed' must also be rejected.
+    // Unscrubbed standard dead_letter with a recorded integrity_failed audit event must also be rejected.
     let std_msg = base_message("key-c3-std-unscrubbed", Sensitivity::Standard);
     let std_id = transaction(&mut db, async |tx| {
         enqueue(tx, store, NOW_MS, &std_msg).await
@@ -1484,10 +1484,26 @@ async fn corrupted_sensitivity_integrity_failure_scrubs_outbox_attachment_and_bl
     .await
     .unwrap()
     .outbox_id;
+    sqlx::query("UPDATE baskrel_mail.outbox SET status = 'dead_letter' WHERE id = $1")
+        .bind(std_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
     sqlx::query(
-        "UPDATE baskrel_mail.outbox SET status = 'dead_letter', last_error_code = 'integrity_failed' WHERE id = $1",
+        "INSERT INTO baskrel_mail.delivery_audit (
+             store, outbox_id, attempt, event_key, category, sensitivity, outcome,
+             recipient, subject_sha256, body_sha256, subject_preview,
+             attachment_count, attachment_sha256s, provider_message_id, error_code,
+             occurred_at_ms
+         )
+         SELECT store, id, 1, event_key, category, sensitivity, 'integrity_failed',
+                to_email, subject_sha256, body_sha256, NULL,
+                0, '[]'::jsonb, NULL, 'integrity_failed', $2
+         FROM baskrel_mail.outbox
+         WHERE id = $1",
     )
     .bind(std_id)
+    .bind(NOW_MS + 10)
     .execute(&mut db)
     .await
     .unwrap();
@@ -1759,4 +1775,292 @@ async fn mixed_case_pdf_mime_type_normalizes_on_enqueue_and_delivers_cleanly() {
     .unwrap();
     assert_eq!(report.sent, 1);
     assert_eq!(report.dead_lettered, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn expired_final_attempt_corrupted_sensitivity_scrubs_before_max_attempts() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 316;
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 1_000,
+        max_delay_ms: 10_000,
+        lease_duration_ms: 5_000,
+    };
+
+    let mut msg = base_message("key-c3-expired-final", Sensitivity::RedactedAudit);
+    msg.subject = "PRIVATE_SUBJECT_C3_EXP".to_owned();
+    msg.text_body = "PRIVATE_BODY_C3_EXP".to_owned();
+    msg.html_body = Some("<p>PRIVATE_HTML_C3_EXP</p>".to_owned());
+    msg.unsubscribe_url = Some("https://example.test/c3/PRIVATE_URL_C3_EXP".to_owned());
+    msg.attachments.push(
+        MailAttachment::new(
+            "PRIVATE_FILE_C3_EXP.txt",
+            "text/plain",
+            b"PRIVATE_ATT_C3_EXP".to_vec(),
+        )
+        .unwrap(),
+    );
+
+    let outbox_id = transaction(&mut db, async |tx| enqueue(tx, store, NOW_MS, &msg).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    sqlx::query(
+        "UPDATE baskrel_mail.outbox
+         SET sensitivity = 'standard',
+             status = 'in_flight',
+             attempts = $2,
+             lease_token = 3,
+             lease_expires_at_ms = $3
+         WHERE id = $1",
+    )
+    .bind(outbox_id)
+    .bind(policy.max_attempts as i32)
+    .bind(NOW_MS)
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    let transport = RecordingTransport::new([]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+    let report = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.claimed, report.dead_lettered, report.sent),
+        (1, 1, 0)
+    );
+    assert!(transport.calls().is_empty());
+
+    let row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.status, OutboxStatus::DeadLetter);
+    assert_eq!(row.last_error_code.as_deref(), Some("integrity_failed"));
+    assert_eq!(row.subject, "[redacted]");
+    assert!(row.text_body.is_none());
+    assert!(row.html_body.is_none());
+    assert!(row.unsubscribe_url.is_none());
+    assert!(row.scrubbed_at_ms.is_some());
+
+    let (filename, content, att_scrubbed): (String, Option<Vec<u8>>, Option<i64>) = sqlx::query_as(
+        "SELECT filename, content, scrubbed_at_ms FROM baskrel_mail.attachments WHERE outbox_id = $1",
+    )
+    .bind(outbox_id)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(filename, "redacted-attachment-0");
+    assert!(content.is_none());
+    assert!(att_scrubbed.is_some());
+
+    let audits = transaction(&mut db, async |tx| {
+        list_delivery_audit(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|entry| entry.outcome == AuditOutcome::IntegrityFailed)
+    );
+    assert!(audits.iter().all(|entry| entry.subject_preview.is_none()));
+
+    let requeue = transaction(&mut db, async |tx| {
+        requeue_dead_letter(tx, store, outbox_id, NOW_MS + 1000).await
+    })
+    .await;
+    assert!(matches!(requeue, Err(Error::Invalid)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn marketing_lease_renewal_delayed_by_row_lock_past_new_expiry_abandons_without_send() {
+    let (_guard, mut db_worker) = isolated_connection().await;
+    let mut db_lock = connection().await;
+    let mut db_obs = connection().await;
+    let store = 317;
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 1_000,
+        max_delay_ms: 10_000,
+        lease_duration_ms: 5_000,
+    };
+
+    let msg = marketing_message("key-i2-post-renew-lock", Sensitivity::Standard);
+    let outbox_id = transaction(&mut db_worker, async |tx| {
+        enqueue(tx, store, NOW_MS, &msg).await
+    })
+    .await
+    .unwrap()
+    .outbox_id;
+
+    let clock = Arc::new(AtomicI64::new(NOW_MS));
+    let consent_entered = Arc::new(Notify::new());
+    struct LockOnConsent {
+        consent_entered: Arc<Notify>,
+        lock_acquired: Arc<Notify>,
+    }
+    impl ConsentChecker for LockOnConsent {
+        async fn check_marketing_consent(
+            &self,
+            _store: u64,
+            _consent_subject: &str,
+            _recipient_email: &str,
+            _event_key: &str,
+        ) -> Result<ConsentDecision, ConsentError> {
+            self.consent_entered.notify_one();
+            self.lock_acquired.notified().await;
+            Ok(ConsentDecision::Allowed)
+        }
+    }
+
+    let lock_acquired = Arc::new(Notify::new());
+    let consent = LockOnConsent {
+        consent_entered: consent_entered.clone(),
+        lock_acquired: lock_acquired.clone(),
+    };
+    let transport = RecordingTransport::new([]);
+    let clock_for_holder = clock.clone();
+
+    let lock_holder = async {
+        consent_entered.notified().await;
+        let mut tx = db_lock.begin().await.unwrap();
+        let locked_id: i64 =
+            sqlx::query_scalar("SELECT id FROM baskrel_mail.outbox WHERE id = $1 FOR UPDATE")
+                .bind(outbox_id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(locked_id, outbox_id);
+        lock_acquired.notify_one();
+
+        let mut saw_lock_wait = false;
+        for _ in 0..1000 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM pg_stat_activity
+                     WHERE pid <> pg_backend_pid()
+                       AND state = 'active'
+                       AND wait_event_type = 'Lock'
+                       AND query LIKE '%SET lease_expires_at_ms%'
+                 )",
+            )
+            .fetch_one(&mut db_obs)
+            .await
+            .unwrap();
+            if waiting {
+                saw_lock_wait = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Advance clock past the renewal's new_expiry (NOW_MS + 5_000) before releasing the row lock.
+        clock_for_holder.store(NOW_MS + 5_000, Ordering::SeqCst);
+        tx.rollback().await.unwrap();
+        assert!(saw_lock_wait, "expected renew_lease to block on row lock");
+    };
+
+    let (report, ()) = tokio::join!(
+        process_outbox(
+            &mut db_worker,
+            || clock.load(Ordering::SeqCst),
+            1,
+            &policy,
+            &transport,
+            &consent,
+        ),
+        lock_holder,
+    );
+    let report = report.unwrap();
+    assert_eq!((report.claimed, report.lease_lost, report.sent), (1, 1, 0));
+    assert!(transport.calls().is_empty());
+
+    let (status, lease_expires_at_ms): (String, Option<i64>) =
+        sqlx::query_as("SELECT status, lease_expires_at_ms FROM baskrel_mail.outbox WHERE id = $1")
+            .bind(outbox_id)
+            .fetch_one(&mut db_worker)
+            .await
+            .unwrap();
+    assert_eq!(status, OutboxStatus::InFlight.as_str());
+    assert_eq!(lease_expires_at_ms, Some(NOW_MS + 5_000));
+
+    let audits = transaction(&mut db_worker, async |tx| {
+        list_delivery_audit(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|entry| entry.outcome == AuditOutcome::LeaseLost)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn standard_provider_integrity_failed_error_code_allows_requeue_and_redelivery() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 318;
+    let policy = default_policy();
+    let msg = base_message("key-n1-provider-code", Sensitivity::Standard);
+    let outbox_id = transaction(&mut db, async |tx| enqueue(tx, store, NOW_MS, &msg).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    let transport = RecordingTransport::new([
+        Err(TransportError::Permanent {
+            code: "integrity_failed".to_owned(),
+        }),
+        Ok(DeliveryReceipt {
+            provider_message_id: "prov-n1-requeued".to_owned(),
+            accepted_ms: NOW_MS + 1_000,
+        }),
+    ]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+
+    let first = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!(first.dead_lettered, 1);
+
+    let dead = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(dead.status, OutboxStatus::DeadLetter);
+    assert_eq!(dead.last_error_code.as_deref(), Some("integrity_failed"));
+    assert!(dead.scrubbed_at_ms.is_none());
+
+    transaction(&mut db, async |tx| {
+        requeue_dead_letter(tx, store, outbox_id, NOW_MS + 500).await
+    })
+    .await
+    .unwrap();
+
+    let second = process_outbox(&mut db, || NOW_MS + 500, 10, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!(second.sent, 1);
+
+    let sent = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(sent.status, OutboxStatus::Sent);
+    assert_eq!(
+        sent.provider_message_id.as_deref(),
+        Some("prov-n1-requeued")
+    );
 }
