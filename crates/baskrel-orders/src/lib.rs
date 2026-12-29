@@ -2,8 +2,10 @@
 //! authorization, persistence and physical handling of edited lines.
 use baskrel_cart::{Kind, Quote, QuotedLine};
 use baskrel_tax::Credit;
+pub mod notes;
 pub mod payments;
 use baskrel_values::{Money, Quantity};
+pub use notes::{NoteVisibility, OrderNote};
 use payments::{Kind as Tender, Ledger, Payment, PaymentError};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -158,6 +160,13 @@ impl<C: Copy + Eq> Totals<C> {
     }
 }
 
+fn line_quantity<C, U>(kind: Kind<C, U>) -> Option<Quantity<U>> {
+    match kind {
+        Kind::Product { quantity, .. } | Kind::Custom { quantity, .. } => Some(quantity),
+        Kind::Shipping(_) | Kind::Fee(_) => None,
+    }
+}
+
 impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
     /// Accept a trusted result of baskrel_cart::quote. Never deserialize a client quote.
     pub fn new(original: Quote<C, U>, accepted: Stamp) -> Result<Self, Error> {
@@ -217,9 +226,7 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
         self.lines().find(|l| l.id == id).ok_or(Error::Line)
     }
     pub fn remaining(&self, id: u64) -> Result<Quantity<U>, Error> {
-        let Kind::Product { mut quantity, .. } = self.line(id)?.kind else {
-            return Err(Error::Line);
-        };
+        let mut quantity = line_quantity(self.line(id)?.kind).ok_or(Error::Line)?;
         for credit in self
             .history
             .iter()
@@ -234,9 +241,7 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
     }
     fn reduce(&self, id: u64, remove: Quantity<U>) -> Result<Adjustment<C, U>, Error> {
         let line = self.line(id)?;
-        let Kind::Product { quantity, .. } = line.kind else {
-            return Err(Error::Line);
-        };
+        let quantity = line_quantity(line.kind).ok_or(Error::Line)?;
         let remaining = self.remaining(id)?;
         if remove.unit != quantity.unit
             || remove.thousandths <= 0
@@ -262,18 +267,17 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
     fn cancel(&self) -> Result<Vec<Adjustment<C, U>>, Error> {
         let mut credits = Vec::new();
         for line in self.lines() {
-            match line.kind {
-                Kind::Product { .. } => {
-                    let q = self.remaining(line.id)?;
-                    if q.thousandths > 0 {
-                        credits.push(self.reduce(line.id, q)?);
-                    }
+            if line_quantity(line.kind).is_some() {
+                let q = self.remaining(line.id)?;
+                if q.thousandths > 0 {
+                    credits.push(self.reduce(line.id, q)?);
                 }
-                Kind::Shipping(_) | Kind::Fee(_) => credits.push(Adjustment {
+            } else {
+                credits.push(Adjustment {
                     line_id: line.id,
                     quantity: None,
                     amount: line.assessment.credit(0, 1, 1).map_err(|_| Error::Amount)?,
-                }),
+                });
             }
         }
         Ok(credits)
@@ -477,6 +481,9 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
                 (Status::Completed(stamp), vec![])
             }
             (Status::Completed(_), Action::Return { line_id, quantity }) => {
+                if !self.line(*line_id)?.kind.capabilities().returnable {
+                    return Err(Error::State);
+                }
                 (current, vec![self.reduce(*line_id, *quantity)?])
             }
             _ => return Err(Error::State),
