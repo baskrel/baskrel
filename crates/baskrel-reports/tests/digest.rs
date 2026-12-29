@@ -283,4 +283,49 @@ fn render_digest_produces_deterministic_text_html_csv_and_sha256() {
         )
         .is_err()
     );
+
+    // Integrity verification accepts unmodified digests and rejects any field tampering.
+    assert_eq!(with_csv_1.language, "en-CA");
+    assert!(with_csv_1.verify_integrity().is_ok());
+    assert!(no_csv.verify_integrity().is_ok());
+
+    let mut bad_subject = with_csv_1.clone();
+    bad_subject.subject.push('!');
+    assert!(bad_subject.verify_integrity().is_err());
+
+    let mut bad_text = with_csv_1.clone();
+    bad_text.text_body.push('!');
+    assert!(bad_text.verify_integrity().is_err());
+
+    let mut bad_html = with_csv_1.clone();
+    bad_html.html_body.push(' ');
+    assert!(bad_html.verify_integrity().is_err());
+
+    let mut bad_lang = with_csv_1.clone();
+    bad_lang.language = "fr-CA".to_owned();
+    assert!(bad_lang.verify_integrity().is_err());
+
+    let mut bad_att_bytes = with_csv_1.clone();
+    bad_att_bytes.csv_attachments[0].bytes.push(b'x');
+    assert!(bad_att_bytes.verify_integrity().is_err());
+
+    let mut bad_att_rehashed = with_csv_1.clone();
+    bad_att_rehashed.csv_attachments[0].bytes = b"\"col\"\r\n1\r\n".to_vec();
+    bad_att_rehashed.csv_attachments[0].sha256 = baskrel_reports::digest::render_digest(
+        &period,
+        "en-CA",
+        "Daily Sales Digest",
+        "Store close summary",
+        "Total",
+        &[("Channel Breakdown: Q2/2026", &summary)],
+        true,
+    )
+    .unwrap()
+    .csv_attachments[0]
+        .sha256;
+    assert!(bad_att_rehashed.verify_integrity().is_err());
+
+    let mut bad_att_dropped = with_csv_1.clone();
+    bad_att_dropped.csv_attachments.clear();
+    assert!(bad_att_dropped.verify_integrity().is_err());
 }

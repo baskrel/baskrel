@@ -195,11 +195,38 @@ pub struct DigestCsvAttachment {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RenderedDigest {
     pub period: DigestPeriod,
+    pub language: String,
     pub subject: String,
     pub text_body: String,
     pub html_body: String,
     pub csv_attachments: Vec<DigestCsvAttachment>,
     pub content_sha256: [u8; 32],
+}
+
+impl RenderedDigest {
+    /// Verifies each CSV attachment SHA-256 and recomputes `content_sha256` across
+    /// all rendered fields so callers cannot replay mutated payloads under a stale digest.
+    pub fn verify_integrity(&self) -> Result<()> {
+        for att in &self.csv_attachments {
+            let digest: [u8; 32] = Sha256::digest(&att.bytes).into();
+            if digest != att.sha256 {
+                return Err(Error::Invalid);
+            }
+        }
+        let expected = compute_content_sha256(
+            &self.period,
+            &self.language,
+            &self.subject,
+            &self.text_body,
+            &self.html_body,
+            !self.csv_attachments.is_empty(),
+            &self.csv_attachments,
+        );
+        if expected != self.content_sha256 {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
 }
 
 /// Render one or more report tables for `period` into plain text, standalone HTML,
@@ -274,6 +301,7 @@ pub fn render_digest(
 
     Ok(RenderedDigest {
         period: period.clone(),
+        language: language.to_owned(),
         subject,
         text_body,
         html_body,

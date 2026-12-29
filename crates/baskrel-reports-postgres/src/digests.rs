@@ -300,6 +300,7 @@ pub async fn enqueue_digest_emails(
     if rendered.period != *period {
         return Err(Error::Invalid);
     }
+    rendered.verify_integrity().map_err(|_| Error::Invalid)?;
 
     let schedule = load_schedule_for_run(tx, store, digest_key, period, now_ms).await?;
     if schedule.include_csv == rendered.csv_attachments.is_empty() {

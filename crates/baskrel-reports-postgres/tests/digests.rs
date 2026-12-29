@@ -432,7 +432,8 @@ mod mail_integration {
                 .await?;
         assert_eq!(total_outbox, 2);
 
-        // Retry with modified report content returns Conflict.
+        // Retry with tampered payload while keeping stale content_sha256 must fail with Invalid,
+        // never short-circuiting to replayed = true.
         let changed = sample_table(50_000);
         let rendered_changed = render_digest(
             &period,
@@ -444,6 +445,40 @@ mod mail_integration {
             true,
         )
         .unwrap();
+
+        let mut tampered_subject = rendered.clone();
+        tampered_subject.subject = "Tampered Subject".to_owned();
+        let mut tampered_text = rendered.clone();
+        tampered_text.text_body = "Tampered body.".to_owned();
+        let mut tampered_html = rendered.clone();
+        tampered_html.html_body = "<p>Tampered</p>".to_owned();
+        let mut tampered_lang = rendered.clone();
+        tampered_lang.language = "fr-CA".to_owned();
+        let mut tampered_csv = rendered.clone();
+        tampered_csv.csv_attachments[0] = rendered_changed.csv_attachments[0].clone();
+
+        for tampered in [
+            tampered_subject,
+            tampered_text,
+            tampered_html,
+            tampered_lang,
+            tampered_csv,
+        ] {
+            let mut tx = db.begin().await?;
+            let res = enqueue_digest_emails(
+                &mut tx,
+                store,
+                "sales.daily",
+                &period,
+                DAY_END_MS + 750,
+                &tampered,
+            )
+            .await;
+            assert!(matches!(res, Err(Error::Invalid)));
+            tx.rollback().await?;
+        }
+
+        // Retry with modified report content returns Conflict.
         let mut tx = db.begin().await?;
         let conflict = enqueue_digest_emails(
             &mut tx,
