@@ -37,7 +37,9 @@ impl std::error::Error for Error {}
 fn validate_component(value: &str) -> Result<(), Error> {
     if value.is_empty()
         || value.eq_ignore_ascii_case("null")
-        || value.chars().any(|ch| ch == ':' || ch.is_whitespace())
+        || value
+            .chars()
+            .any(|ch| ch == ':' || ch.is_whitespace() || ch.is_control())
     {
         return Err(Error::Invalid);
     }
@@ -56,7 +58,7 @@ pub struct ProviderReference {
 
 impl ProviderReference {
     /// Create a validated provider reference rejecting empty strings, `"null"`,
-    /// colons, and whitespace in either component.
+    /// colons, whitespace, and control characters in either component.
     pub fn new(order_id: impl Into<String>, txn_number: impl Into<String>) -> Result<Self, Error> {
         let order_id = order_id.into();
         let txn_number = txn_number.into();
@@ -135,6 +137,8 @@ pub struct Authorization<C> {
     pub order_id: i64,
     pub account: String,
     pub authorized: Money<C>,
+    pub authorized_order_gross: Money<C>,
+    pub authorized_order_revision: i64,
     pub provider_ref: ProviderReference,
     pub authorized_ms: i64,
     pub expires_ms: i64,
@@ -149,6 +153,8 @@ impl<C: Copy + Eq> Authorization<C> {
         order_id: i64,
         account: impl Into<String>,
         authorized: Money<C>,
+        authorized_order_gross: Money<C>,
+        authorized_order_revision: i64,
         provider_ref: ProviderReference,
         authorized_ms: i64,
         expires_ms: i64,
@@ -161,7 +167,13 @@ impl<C: Copy + Eq> Authorization<C> {
         if authorized.minor <= 0 {
             return Err(Error::Amount);
         }
-        if expires_ms <= authorized_ms {
+        if authorized_order_gross.currency != authorized.currency {
+            return Err(Error::Currency);
+        }
+        if authorized_order_gross.minor < 0 {
+            return Err(Error::Amount);
+        }
+        if authorized_order_revision < 0 || expires_ms <= authorized_ms {
             return Err(Error::Invalid);
         }
         validate_component(&provider_ref.order_id)?;
@@ -171,6 +183,8 @@ impl<C: Copy + Eq> Authorization<C> {
             order_id,
             account,
             authorized,
+            authorized_order_gross,
+            authorized_order_revision,
             provider_ref,
             authorized_ms,
             expires_ms,
@@ -195,15 +209,23 @@ impl<C: Copy + Eq> Authorization<C> {
         i128::from(self.expires_ms) - i128::from(now_ms) <= i128::from(warn_window_ms)
     }
 
-    /// Validate a capture against authorization state, currencies, policy, and order gross.
+    /// Validate a capture against authorization state, expiry, currencies, policy,
+    /// and order gross.
+    ///
+    /// Capturing above `self.authorized` (over-capture) requires an upward order
+    /// gross revision strictly exceeding `self.authorized_order_gross` in addition
+    /// to staying within `policy.max_capturable(self.authorized.minor)` and keeping
+    /// `order_net_captured + amount <= order_gross`; otherwise
+    /// [`Error::OverCaptureLimit`] is returned.
     pub fn validate_capture(
         &self,
         amount: Money<C>,
         order_gross: Money<C>,
         order_net_captured: Money<C>,
         policy: OverCapturePolicy,
+        now_ms: i64,
     ) -> Result<(), Error> {
-        if self.status != AuthorizationStatus::Open {
+        if self.status != AuthorizationStatus::Open || self.is_expired_at(now_ms) {
             return Err(Error::InvalidState);
         }
         let expected = self.authorized.currency;
@@ -216,9 +238,14 @@ impl<C: Copy + Eq> Authorization<C> {
         if amount.minor <= 0 || order_net_captured.minor < 0 || order_gross.minor < 0 {
             return Err(Error::Amount);
         }
-        let max_capturable = policy.max_capturable(self.authorized.minor)?;
-        if amount.minor > max_capturable {
-            return Err(Error::OverCaptureLimit);
+        if amount.minor > self.authorized.minor {
+            if order_gross.minor <= self.authorized_order_gross.minor {
+                return Err(Error::OverCaptureLimit);
+            }
+            let max_capturable = policy.max_capturable(self.authorized.minor)?;
+            if amount.minor > max_capturable {
+                return Err(Error::OverCaptureLimit);
+            }
         }
         let projected = order_net_captured
             .minor
@@ -230,9 +257,9 @@ impl<C: Copy + Eq> Authorization<C> {
         Ok(())
     }
 
-    /// Validate that this authorization can be voided.
-    pub fn validate_void(&self) -> Result<(), Error> {
-        if self.status != AuthorizationStatus::Open {
+    /// Validate that this authorization is `Open` and not expired at `now_ms`.
+    pub fn validate_void(&self, now_ms: i64) -> Result<(), Error> {
+        if self.status != AuthorizationStatus::Open || self.is_expired_at(now_ms) {
             return Err(Error::InvalidState);
         }
         Ok(())

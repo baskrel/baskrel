@@ -18,6 +18,7 @@ pub enum GatewayOperation {
 /// Request to place an authorization hold against a single-use payment token.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuthorizeRequest<C> {
+    pub attempt_id: u64,
     pub account: String,
     pub provider_order_id: String,
     pub amount: Money<C>,
@@ -27,6 +28,7 @@ pub struct AuthorizeRequest<C> {
 impl<C: fmt::Debug> fmt::Debug for AuthorizeRequest<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthorizeRequest")
+            .field("attempt_id", &self.attempt_id)
             .field("account", &self.account)
             .field("provider_order_id", &self.provider_order_id)
             .field("amount", &self.amount)
@@ -38,6 +40,7 @@ impl<C: fmt::Debug> fmt::Debug for AuthorizeRequest<C> {
 /// Request to capture funds against an open authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureRequest<C> {
+    pub attempt_id: u64,
     pub account: String,
     pub authorization: ProviderReference,
     pub amount: Money<C>,
@@ -46,6 +49,7 @@ pub struct CaptureRequest<C> {
 /// Request to void an open authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoidRequest {
+    pub attempt_id: u64,
     pub account: String,
     pub authorization: ProviderReference,
 }
@@ -53,6 +57,7 @@ pub struct VoidRequest {
 /// Request to refund funds against a verified capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefundRequest<C> {
+    pub attempt_id: u64,
     pub account: String,
     pub capture: ProviderReference,
     pub amount: Money<C>,
@@ -61,6 +66,7 @@ pub struct RefundRequest<C> {
 /// Request to verify the final outcome of an uncertain gateway operation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StatusInquiryRequest<C> {
+    pub attempt_id: u64,
     pub account: String,
     pub operation: GatewayOperation,
     pub provider_order_id: String,
@@ -72,6 +78,7 @@ pub struct StatusInquiryRequest<C> {
 impl<C: fmt::Debug> fmt::Debug for StatusInquiryRequest<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StatusInquiryRequest")
+            .field("attempt_id", &self.attempt_id)
             .field("account", &self.account)
             .field("operation", &self.operation)
             .field("provider_order_id", &self.provider_order_id)
@@ -91,6 +98,7 @@ pub enum GatewayOutcome {
     },
     Declined {
         code: Option<String>,
+        occurred_ms: i64,
     },
     Uncertain,
 }

@@ -30,6 +30,8 @@ fn sample_auth(authorized_minor: i64, status: AuthorizationStatus) -> Authorizat
         42,
         "acct-sandbox-1",
         cad(authorized_minor),
+        cad(authorized_minor),
+        0,
         provider_ref,
         1_000,
         10_000,
@@ -48,7 +50,10 @@ fn provider_reference_validates_and_round_trips() {
     assert_eq!(encoded, "ord-123_ABC:999-001_xyz");
     assert_eq!(ProviderReference::decode(&encoded), Ok(reference));
 
-    for bad in ["", " ", "ord 1", "ord\t1", "ord\n1", "null", "NULL", "a:b"] {
+    for bad in [
+        "", " ", "ord 1", "ord\t1", "ord\n1", "ord\x001", "ord\x1f1", "ord\x7f1", "null", "NULL",
+        "a:b",
+    ] {
         assert_eq!(ProviderReference::new(bad, "txn1"), Err(Error::Invalid));
         assert_eq!(ProviderReference::new("ord1", bad), Err(Error::Invalid));
     }
@@ -75,15 +80,15 @@ fn over_capture_policy_and_authorization_capture_bounds() {
 
     // Exact and under-capture pass; +1 minor fails OverCaptureLimit.
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none),
+        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 9_999),
         Ok(())
     );
     assert_eq!(
-        auth_100.validate_capture(cad(8_500), cad(10_000), cad(0), none),
+        auth_100.validate_capture(cad(8_500), cad(10_000), cad(0), none, 9_999),
         Ok(())
     );
     assert_eq!(
-        auth_100.validate_capture(cad(10_001), cad(12_000), cad(0), none),
+        auth_100.validate_capture(cad(10_001), cad(12_000), cad(0), none, 9_999),
         Err(Error::OverCaptureLimit)
     );
 
@@ -112,62 +117,105 @@ fn over_capture_policy_and_authorization_capture_bounds() {
 
     // Over-capture within policy fails if order_gross was not revised upward.
     assert_eq!(
-        auth_100.validate_capture(cad(11_500), cad(10_000), cad(0), policy),
+        auth_100.validate_capture(cad(11_500), cad(10_000), cad(0), policy, 9_999),
+        Err(Error::OverCaptureLimit)
+    );
+    // Partial auth regression: $120 gross / $100 partial auth / 10% tolerance / $110 capture.
+    let ten_pct = OverCapturePolicy {
+        max_over_capture_bps: 1_000,
+        max_over_capture_minor: None,
+    };
+    let partial_auth = Authorization::new(
+        9,
+        42,
+        "acct-sandbox-1",
+        cad(10_000),
+        cad(12_000),
+        0,
+        ProviderReference::new("order-1009", "txn_2009").expect("valid ref"),
+        1_000,
+        10_000,
+        AuthorizationStatus::Open,
+    )
+    .expect("valid partial auth");
+    assert_eq!(
+        partial_auth.validate_capture(cad(11_000), cad(12_000), cad(0), ten_pct, 9_999),
+        Err(Error::OverCaptureLimit)
+    );
+    assert_eq!(
+        partial_auth.validate_capture(cad(11_000), cad(13_000), cad(0), ten_pct, 9_999),
+        Ok(())
+    );
+    // Upward gross revision that still falls short of amount returns ExcessCapture.
+    assert_eq!(
+        auth_100.validate_capture(cad(11_500), cad(11_000), cad(0), policy, 9_999),
         Err(Error::ExcessCapture)
     );
     // Succeeds once order_gross rises to cover the capture.
     assert_eq!(
-        auth_100.validate_capture(cad(11_500), cad(11_500), cad(0), policy),
+        auth_100.validate_capture(cad(11_500), cad(11_500), cad(0), policy, 9_999),
         Ok(())
     );
     // Prior net capture reduces remaining order room.
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(11_500), cad(1_501), policy),
+        auth_100.validate_capture(cad(10_000), cad(11_500), cad(1_501), policy, 9_999),
         Err(Error::ExcessCapture)
     );
     // Overflow in order_net_captured + amount returns Overflow (never silently passes).
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(i64::MAX), cad(i64::MAX - 1), policy),
+        auth_100.validate_capture(cad(10_000), cad(i64::MAX), cad(i64::MAX - 1), policy, 9_999),
         Err(Error::Overflow)
     );
     // Exceeding policy tolerance fails even when order_gross is large enough.
     assert_eq!(
-        auth_100.validate_capture(cad(11_501), cad(20_000), cad(0), policy),
+        auth_100.validate_capture(cad(11_501), cad(20_000), cad(0), policy, 9_999),
         Err(Error::OverCaptureLimit)
     );
 
     // Invalid amounts and mismatched currencies fail explicitly.
     assert_eq!(
-        auth_100.validate_capture(cad(0), cad(10_000), cad(0), none),
+        auth_100.validate_capture(cad(0), cad(10_000), cad(0), none, 9_999),
         Err(Error::Amount)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(-10), cad(10_000), cad(0), none),
+        auth_100.validate_capture(cad(-10), cad(10_000), cad(0), none, 9_999),
         Err(Error::Amount)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(100), cad(-1), cad(0), none),
+        auth_100.validate_capture(cad(100), cad(-1), cad(0), none, 9_999),
         Err(Error::Amount)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(100), cad(10_000), cad(-1), none),
+        auth_100.validate_capture(cad(100), cad(10_000), cad(-1), none, 9_999),
         Err(Error::Amount)
     );
     assert_eq!(
-        auth_100.validate_capture(usd(10_000), cad(10_000), cad(0), none),
+        auth_100.validate_capture(usd(10_000), cad(10_000), cad(0), none, 9_999),
         Err(Error::Currency)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), usd(10_000), cad(0), none),
+        auth_100.validate_capture(cad(10_000), usd(10_000), cad(0), none, 9_999),
         Err(Error::Currency)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(10_000), usd(0), none),
+        auth_100.validate_capture(cad(10_000), cad(10_000), usd(0), none, 9_999),
         Err(Error::Currency)
     );
 
+    // Expiry boundaries on Open authorization: expires_ms - 1 ok, expires_ms and +1 rejected.
+    assert_eq!(auth_100.validate_void(9_999), Ok(()));
+    assert_eq!(auth_100.validate_void(10_000), Err(Error::InvalidState));
+    assert_eq!(auth_100.validate_void(10_001), Err(Error::InvalidState));
+    assert_eq!(
+        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 10_000),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(
+        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 10_001),
+        Err(Error::InvalidState)
+    );
+
     // Capture and void require Open state.
-    assert_eq!(auth_100.validate_void(), Ok(()));
     for closed in [
         AuthorizationStatus::Captured,
         AuthorizationStatus::Voided,
@@ -175,10 +223,10 @@ fn over_capture_policy_and_authorization_capture_bounds() {
     ] {
         let auth = sample_auth(10_000, closed);
         assert_eq!(
-            auth.validate_capture(cad(10_000), cad(10_000), cad(0), none),
+            auth.validate_capture(cad(10_000), cad(10_000), cad(0), none, 9_999),
             Err(Error::InvalidState)
         );
-        assert_eq!(auth.validate_void(), Err(Error::InvalidState));
+        assert_eq!(auth.validate_void(9_999), Err(Error::InvalidState));
     }
 }
 
@@ -196,6 +244,8 @@ fn authorization_constructor_validates_invariants() {
             42,
             "acct",
             cad(100),
+            cad(100),
+            0,
             valid_ref.clone(),
             10,
             20,
@@ -209,6 +259,8 @@ fn authorization_constructor_validates_invariants() {
             0,
             "acct",
             cad(100),
+            cad(100),
+            0,
             valid_ref.clone(),
             10,
             20,
@@ -222,6 +274,8 @@ fn authorization_constructor_validates_invariants() {
             42,
             "   ",
             cad(100),
+            cad(100),
+            0,
             valid_ref.clone(),
             10,
             20,
@@ -235,6 +289,8 @@ fn authorization_constructor_validates_invariants() {
             42,
             "acct",
             cad(0),
+            cad(100),
+            0,
             valid_ref.clone(),
             10,
             20,
@@ -248,6 +304,53 @@ fn authorization_constructor_validates_invariants() {
             42,
             "acct",
             cad(100),
+            usd(100),
+            0,
+            valid_ref.clone(),
+            10,
+            20,
+            AuthorizationStatus::Open
+        ),
+        Err(Error::Currency)
+    );
+    assert_eq!(
+        Authorization::new(
+            1,
+            42,
+            "acct",
+            cad(100),
+            cad(-1),
+            0,
+            valid_ref.clone(),
+            10,
+            20,
+            AuthorizationStatus::Open
+        ),
+        Err(Error::Amount)
+    );
+    assert_eq!(
+        Authorization::new(
+            1,
+            42,
+            "acct",
+            cad(100),
+            cad(100),
+            -1,
+            valid_ref.clone(),
+            10,
+            20,
+            AuthorizationStatus::Open
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        Authorization::new(
+            1,
+            42,
+            "acct",
+            cad(100),
+            cad(100),
+            0,
             valid_ref,
             20,
             20,
@@ -261,6 +364,8 @@ fn authorization_constructor_validates_invariants() {
             42,
             "acct",
             cad(100),
+            cad(100),
+            0,
             invalid_ref,
             10,
             20,
@@ -291,6 +396,8 @@ fn expiry_alerting_only_flags_open_authorizations() {
         42,
         "acct-1",
         cad(100),
+        cad(100),
+        0,
         ProviderReference::new("ord-2", "txn-2").expect("valid ref"),
         i64::MIN,
         i64::MAX,
@@ -391,6 +498,7 @@ fn gateway_trait_compiles_with_fake_implementation() {
             }),
             Ok(GatewayOutcome::Declined {
                 code: Some("050".into()),
+                occurred_ms: 1_100,
             }),
             Ok(GatewayOutcome::Uncertain),
             Ok(GatewayOutcome::Approved {
@@ -409,6 +517,7 @@ fn gateway_trait_compiles_with_fake_implementation() {
 
     assert_eq!(
         block_on(gw.authorize(AuthorizeRequest {
+            attempt_id: 101,
             account: "acct".into(),
             provider_order_id: "ord-1".into(),
             amount: cad(5_000),
@@ -421,16 +530,19 @@ fn gateway_trait_compiles_with_fake_implementation() {
     );
     assert_eq!(
         block_on(gw.capture(CaptureRequest {
+            attempt_id: 102,
             account: "acct".into(),
             authorization: auth_ref.clone(),
             amount: cad(5_000),
         })),
         Ok(GatewayOutcome::Declined {
             code: Some("050".into()),
+            occurred_ms: 1_100,
         })
     );
     assert_eq!(
         block_on(gw.void(VoidRequest {
+            attempt_id: 103,
             account: "acct".into(),
             authorization: auth_ref,
         })),
@@ -438,6 +550,7 @@ fn gateway_trait_compiles_with_fake_implementation() {
     );
     assert_eq!(
         block_on(gw.refund(RefundRequest {
+            attempt_id: 104,
             account: "acct".into(),
             capture: cap_ref,
             amount: cad(2_000),
@@ -449,6 +562,7 @@ fn gateway_trait_compiles_with_fake_implementation() {
     );
     assert_eq!(
         block_on(gw.inquire_status(StatusInquiryRequest {
+            attempt_id: 102,
             account: "acct".into(),
             operation: GatewayOperation::Capture,
             provider_order_id: "ord-1".into(),
@@ -460,6 +574,7 @@ fn gateway_trait_compiles_with_fake_implementation() {
     );
     assert!(matches!(
         block_on(gw.inquire_status(StatusInquiryRequest {
+            attempt_id: 101,
             account: "acct".into(),
             operation: GatewayOperation::Authorize,
             provider_order_id: "ord-1".into(),
@@ -483,6 +598,7 @@ fn gateway_trait_compiles_with_fake_implementation() {
 #[test]
 fn gateway_requests_redact_token_in_debug() {
     let auth_req = AuthorizeRequest {
+        attempt_id: 201,
         account: "acct".into(),
         provider_order_id: "ord-1".into(),
         amount: cad(5_000),
@@ -491,8 +607,10 @@ fn gateway_requests_redact_token_in_debug() {
     let auth_debug = format!("{auth_req:?}");
     assert!(!auth_debug.contains("ot-secret-123"));
     assert!(auth_debug.contains("<redacted>"));
+    assert!(auth_debug.contains("attempt_id: 201"));
 
     let status_with_token = StatusInquiryRequest {
+        attempt_id: 201,
         account: "acct".into(),
         operation: GatewayOperation::Authorize,
         provider_order_id: "ord-1".into(),
@@ -503,8 +621,10 @@ fn gateway_requests_redact_token_in_debug() {
     let status_some_debug = format!("{status_with_token:?}");
     assert!(!status_some_debug.contains("ot-secret-456"));
     assert!(status_some_debug.contains("Some(\"<redacted>\")"));
+    assert!(status_some_debug.contains("attempt_id: 201"));
 
     let status_without_token = StatusInquiryRequest {
+        attempt_id: 202,
         account: "acct".into(),
         operation: GatewayOperation::Capture,
         provider_order_id: "ord-1".into(),
