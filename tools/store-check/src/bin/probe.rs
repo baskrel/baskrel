@@ -271,6 +271,8 @@ fn shown(quote: &Quote<Cad, i64>) -> Value {
                     Some(quantity.thousandths),
                 ),
                 Kind::Shipping(amount) | Kind::Fee(amount) => (Ok(amount.into()), None),
+                #[allow(unreachable_patterns)]
+                _ => return json!({"refused": "unsupported line kind"}),
             };
             json!({
                 "id": line.id,
