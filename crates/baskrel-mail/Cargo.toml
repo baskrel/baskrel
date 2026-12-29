@@ -1,0 +1,19 @@
+[package]
+name = "baskrel-mail"
+description = "SQLx-free mail transport, consent, attachment, and policy contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-emails = { path = "../baskrel-emails" }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+url = "2"
+
+[dev-dependencies]
+serde_json = "1"
+tokio.workspace = true

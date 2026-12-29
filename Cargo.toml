@@ -12,6 +12,7 @@ members = [
     "crates/baskrel-invoices",
     "crates/baskrel-receipts",
     "crates/baskrel-emails",
+    "crates/baskrel-mail",
     "crates/baskrel-previews",
     "crates/baskrel-values",
     "crates/baskrel-decision",
