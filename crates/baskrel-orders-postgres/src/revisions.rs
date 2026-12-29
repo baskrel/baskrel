@@ -497,6 +497,7 @@ pub async fn request_capture_from_authorization<
         order_gross,
         order_net_captured,
         policy,
+        command.stamp.at_ms,
     )
     .await
     .map_err(Error::Payment)?;

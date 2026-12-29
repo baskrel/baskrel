@@ -1,10 +1,10 @@
-use baskrel_cart::{Kind, Line, Promotion, quote};
+use baskrel_cart::{Kind, Line, Promotion, quote, quote_with_shipping};
 use baskrel_orders::{
     Action, Error, Order, Reason, Stamp, Status,
     payments::{Kind as Tender, Payment},
 };
 use baskrel_tax::{Rate, RoundAt, Treatment};
-use baskrel_values::{Money, Quantity};
+use baskrel_values::{ExactAmount, Money, Quantity};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum Currency {
@@ -270,4 +270,46 @@ fn credit_charge_allowed_on_completed_order_and_rejected_on_product_or_custom_li
         ),
         Err(Error::State)
     );
+}
+
+#[test]
+fn cancel_credits_zero_net_shipping_with_nonzero_allocated_tax() {
+    let rates = hst();
+    let mut lines: Vec<Line<'_, Currency, u8>> = (1..=9)
+        .map(|id| Line {
+            id,
+            kind: Kind::Product {
+                unit_price: cad(7).per(1),
+                quantity: qty(1_000),
+                eligible: false,
+            },
+            treatment: Treatment::Taxable(&rates),
+        })
+        .collect();
+    lines.push(Line {
+        id: 10,
+        kind: Kind::Shipping(cad(0)),
+        treatment: Treatment::Taxable(&rates),
+    });
+    let accepted = quote_with_shipping(
+        &lines,
+        Promotion::None,
+        RoundAt::Subtotal,
+        10,
+        ExactAmount::from_parts(cad(0), 490_000).unwrap(),
+    )
+    .unwrap();
+    let shipping = accepted.lines.iter().find(|l| l.id == 10).unwrap();
+    assert_eq!(shipping.assessment.net, cad(0));
+    assert!(shipping.assessment.tax.minor > 0);
+    assert!(shipping.assessment.gross.minor > 0);
+
+    let mut order = Order::new(accepted, at(1)).unwrap();
+    order
+        .apply(0, at(2), Action::Cancel(Reason::CustomerRequest))
+        .unwrap();
+    assert_eq!(order.status(), Status::Cancelled);
+    assert_eq!(order.totals().net, cad(0));
+    assert_eq!(order.totals().tax, cad(0));
+    assert_eq!(order.totals().gross, cad(0));
 }

@@ -1,9 +1,9 @@
-use baskrel_cart::{Kind, Line, Promotion, quote};
+use baskrel_cart::{Kind, Line, Promotion, quote, quote_with_shipping};
 use baskrel_orders::{Action, Order, Reason, Stamp, Status};
 use baskrel_orders_postgres::{Command, Currency, Error, Receipt, accept, apply, load, migrate};
 use baskrel_postgres::transaction;
 use baskrel_tax::{Rate, RoundAt, Treatment};
-use baskrel_values::{Money, Quantity};
+use baskrel_values::{ExactAmount, Money, Quantity};
 use sqlx::{Connection, PgConnection};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -215,6 +215,100 @@ async fn credit_charge_persists_replays_and_survives_no_default_features() {
         .unwrap();
     assert_eq!(cancelled.status(), Status::Cancelled);
     assert_eq!(cancelled.totals().gross, cad(0));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn zero_net_shipping_with_tax_cancel_persists_and_replays() {
+    let mut db = connect().await;
+    let id = 94003;
+    let rates = hst();
+    let mut lines: Vec<Line<'_, Cad, i64>> = (1..=9)
+        .map(|id| Line {
+            id,
+            kind: Kind::Product {
+                unit_price: cad(7).per(1),
+                quantity: qty(1_000),
+                eligible: false,
+            },
+            treatment: Treatment::Taxable(&rates),
+        })
+        .collect();
+    lines.push(Line {
+        id: 10,
+        kind: Kind::Shipping(cad(0)),
+        treatment: Treatment::Taxable(&rates),
+    });
+    let accepted = quote_with_shipping(
+        &lines,
+        Promotion::None,
+        RoundAt::Subtotal,
+        10,
+        ExactAmount::from_parts(cad(0), 490_000).unwrap(),
+    )
+    .unwrap();
+    let shipping = accepted.lines.iter().find(|l| l.id == 10).unwrap();
+    assert_eq!(shipping.assessment.net, cad(0));
+    assert!(shipping.assessment.tax.minor > 0);
+    let order = Order::new(accepted, stamp(10)).unwrap();
+
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        let r = apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+        assert_eq!(
+            r,
+            Receipt {
+                revision: 1,
+                replayed: false,
+            }
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let reloaded: Order<Cad, i64> = transaction(&mut db, async |tx| load(tx, id, Cad).await)
+        .await
+        .unwrap();
+    assert_eq!(reloaded.status(), Status::Cancelled);
+    assert_eq!(reloaded.totals().net, cad(0));
+    assert_eq!(reloaded.totals().tax, cad(0));
+    assert_eq!(reloaded.totals().gross, cad(0));
+
+    let replay = transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(99),
+                action: Action::<Cad, i64>::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        replay,
+        Receipt {
+            revision: 1,
+            replayed: true,
+        }
+    );
 }
 
 #[cfg(feature = "payments")]
@@ -564,6 +658,268 @@ async fn return_line_orchestrates_order_and_inventory_atomically() {
     }
 }
 
+#[cfg(feature = "inventory")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn return_line_rejects_multi_component_and_handles_inventory_only_zero_balance() {
+    use baskrel_inventory::{Action as StockAction, ReturnDisposition};
+    use baskrel_inventory_postgres::{self as stock, Key};
+    use baskrel_orders_postgres::{StockComponent, return_line, save_stock_components};
+
+    let mut db = connect().await;
+    stock::migrate(&mut db).await.unwrap();
+
+    let id = 94151;
+    let key = "wave1-inv-only-zero";
+    let unit = Key {
+        location: id,
+        variant: 1,
+    };
+    let rates = hst();
+    let accepted = quote(
+        &[
+            Line {
+                id: 1,
+                kind: Kind::Product {
+                    unit_price: cad(500).per(1),
+                    quantity: qty(2_000),
+                    eligible: true,
+                },
+                treatment: Treatment::Taxable(&rates),
+            },
+            Line {
+                id: 2,
+                kind: Kind::Product {
+                    unit_price: cad(500).per(1),
+                    quantity: qty(1_000),
+                    eligible: true,
+                },
+                treatment: Treatment::Taxable(&rates),
+            },
+        ],
+        Promotion::Fixed(cad(1_500)),
+        RoundAt::Line,
+    )
+    .unwrap();
+    let order = Order::new(accepted, stamp(10)).unwrap();
+    assert_eq!(order.totals().gross, cad(0));
+
+    let opening1 = Quantity::from_thousandths(2_000, unit);
+    let unit2 = Key {
+        location: id,
+        variant: 2,
+    };
+    let opening2 = Quantity::from_thousandths(1_000, unit2);
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        save_stock_components(
+            tx,
+            id,
+            0,
+            &[
+                StockComponent {
+                    line_id: 2,
+                    location_id: id,
+                    variant_id: 1,
+                    quantity_thousandths: 500,
+                },
+                StockComponent {
+                    line_id: 2,
+                    location_id: id,
+                    variant_id: 2,
+                    quantity_thousandths: 500,
+                },
+            ],
+        )
+        .await?;
+        stock::load_opening(tx, &[opening1, opening2])
+            .await
+            .unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &[opening1, opening2])
+            .await
+            .unwrap();
+        stock::transition(tx, key, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let map = |_line_id: u64, variant: i64| Key {
+        location: id,
+        variant,
+    };
+
+    // Multi-component line 2 must be rejected without mutating order or inventory.
+    let multi_err = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 2,
+                    quantity: qty(1_000),
+                },
+            },
+            map,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(multi_err, Err(Error::Invalid)));
+
+    // Single-component mismatch also rejects cleanly.
+    let id_mismatch = 94152;
+    let key_mismatch = "wave1-inv-mismatch";
+    let single_order = Order::new(
+        quote(
+            &[Line {
+                id: 1,
+                kind: Kind::Product {
+                    unit_price: cad(500).per(1),
+                    quantity: qty(1_000),
+                    eligible: true,
+                },
+                treatment: Treatment::ZeroRated,
+            }],
+            Promotion::Fixed(cad(500)),
+            RoundAt::Line,
+        )
+        .unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+    transaction(&mut db, async |tx| {
+        accept(tx, id_mismatch, &single_order).await?;
+        save_stock_components(
+            tx,
+            id_mismatch,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id_mismatch,
+                variant_id: 99,
+                quantity_thousandths: 1_000,
+            }],
+        )
+        .await?;
+        let item = Quantity::from_thousandths(
+            1_000,
+            Key {
+                location: id_mismatch,
+                variant: 1,
+            },
+        );
+        stock::load_opening(tx, &[item]).await.unwrap();
+        stock::reserve(tx, key_mismatch, "web", i64::MAX, &[item])
+            .await
+            .unwrap();
+        stock::transition(tx, key_mismatch, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id_mismatch,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let mismatch_err = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id_mismatch,
+            Cad,
+            key_mismatch,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_line_id, variant| Key {
+                location: id_mismatch,
+                variant,
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(mismatch_err, Err(Error::Invalid)));
+
+    // Verify zero order or stock mutation occurred on multi-component order.
+    let unchanged: Order<Cad, i64> = transaction(&mut db, async |tx| load(tx, id, Cad).await)
+        .await
+        .unwrap();
+    assert_eq!(unchanged.history().len(), 1);
+    let pos_before = stock::availability(&mut db, "web", &[unit]).await.unwrap()[&unit];
+    assert_eq!(pos_before.on_hand.thousandths, 0);
+
+    // Unmapped single product line 1 on zero-balance completed order returns and restocks cleanly.
+    let ok = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 3,
+                expected: 1,
+                stamp: stamp(31),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            map,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (ok.order_revision, ok.stock_revision, ok.replayed),
+        (2, 1, false)
+    );
+    let pos_after = stock::availability(&mut db, "web", &[unit]).await.unwrap()[&unit];
+    assert_eq!(pos_after.on_hand.thousandths, 1_000);
+    assert_eq!(pos_after.available.thousandths, 1_000);
+}
+
 #[cfg(feature = "payments")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
@@ -599,8 +955,12 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
         .unwrap()
     };
 
-    let setup_auth = async |db: &mut PgConnection, order_id: i64, auth_id: u64, auth_minor: i64| {
-        let initial = Order::new(product_quote(1, auth_minor), stamp(10)).unwrap();
+    let setup_auth = async |db: &mut PgConnection,
+                            order_id: i64,
+                            auth_id: u64,
+                            order_gross_minor: i64,
+                            auth_minor: i64| {
+        let initial = Order::new(product_quote(1, order_gross_minor), stamp(10)).unwrap();
         transaction(db, async |tx| {
             accept(tx, order_id, &initial).await?;
             pay::start_authorize(
@@ -610,6 +970,8 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
                 "store-a",
                 "CAD",
                 cad(auth_minor),
+                cad(order_gross_minor),
+                0,
                 &format!("ord-{order_id}"),
                 100,
                 10_000,
@@ -642,7 +1004,7 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
     let order1 = 94201;
     let auth1 = 9420101u64;
     let auth2_wrong = 9420199u64;
-    setup_auth(&mut db, order1, auth1, 10_000).await;
+    setup_auth(&mut db, order1, auth1, 10_000, 10_000).await;
 
     transaction(&mut db, async |tx| {
         apply(
@@ -664,6 +1026,33 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
     })
     .await
     .unwrap();
+
+    // Expired auth rejected at command.stamp.at_ms >= expires_ms (10_000).
+    let expired_capture = transaction(&mut db, async |tx| {
+        request_capture_from_authorization(
+            tx,
+            order1,
+            Cad,
+            auth1,
+            policy,
+            Command {
+                id: 19,
+                expected: 1,
+                stamp: stamp(10_000),
+                action: Action::<Cad, i64>::RequestCapture(Attempt {
+                    id: 9420100,
+                    account: "store-a".into(),
+                    amount: cad(9_000),
+                }),
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        expired_capture,
+        Err(Error::Payment(pay::Error::InvalidState))
+    ));
 
     // Excess over policy (max_capturable = 11_000) is rejected.
     let over_policy = transaction(&mut db, async |tx| {
@@ -771,7 +1160,45 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
     .await;
     assert!(matches!(wrong_link, Err(Error::Conflict)));
 
-    // Reconcile closes the authorization atomically.
+    // Linked capture rejects plain non-composite ref, wrong order_id, and echoed auth txn_number.
+    for (bad_ref, is_conflict) in [
+        ("cap-9420103".to_string(), false),
+        (
+            ProviderReference::new("ord-other", "cap-9420103")
+                .unwrap()
+                .encode(),
+            true,
+        ),
+        (
+            ProviderReference::new(format!("ord-{order1}"), format!("txn-{auth1}"))
+                .unwrap()
+                .encode(),
+            true,
+        ),
+    ] {
+        let res = transaction(&mut db, async |tx| {
+            reconcile::<Cad, i64>(
+                tx,
+                order1,
+                4,
+                stamp(40),
+                Resolution {
+                    attempt: cap_attempt.clone(),
+                    occurred_ms: 200,
+                    outcome: Outcome::Captured { reference: bad_ref },
+                },
+            )
+            .await
+        })
+        .await;
+        if is_conflict {
+            assert!(matches!(res, Err(Error::Payment(pay::Error::Conflict))));
+        } else {
+            assert!(matches!(res, Err(Error::Payment(pay::Error::Invalid))));
+        }
+    }
+
+    // Reconcile closes the authorization atomically with canonical composite reference.
     transaction(&mut db, async |tx| {
         reconcile::<Cad, i64>(
             tx,
@@ -782,7 +1209,9 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
                 attempt: cap_attempt,
                 occurred_ms: 200,
                 outcome: Outcome::Captured {
-                    reference: "cap-9420103".into(),
+                    reference: ProviderReference::new(format!("ord-{order1}"), "cap-9420103")
+                        .unwrap()
+                        .encode(),
                 },
             },
         )
@@ -798,21 +1227,49 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
     .unwrap();
     assert_eq!(closed.status, AuthorizationStatus::Captured);
 
-    // Case 2: Policy-bounded over-capture succeeds and reconciles atomically.
+    // Case 2: Partial auth ($120 gross / $100 auth): over-capture rejected before upward
+    // gross revision, accepted after Add raises gross to $130, then partial refund reconciled.
     let order2 = 94202;
     let auth2 = 9420201u64;
-    setup_auth(&mut db, order2, auth2, 10_000).await;
+    setup_auth(&mut db, order2, auth2, 12_000, 10_000).await;
+    let over_attempt = Attempt {
+        id: 9420202,
+        account: "store-a".into(),
+        amount: cad(11_000),
+    };
+    let rejected_no_rev = transaction(&mut db, async |tx| {
+        request_capture_from_authorization(
+            tx,
+            order2,
+            Cad,
+            auth2,
+            policy,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::RequestCapture(over_attempt.clone()),
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        rejected_no_rev,
+        Err(Error::Payment(pay::Error::OverCaptureLimit))
+    ));
+
     transaction(&mut db, async |tx| {
         apply(
             tx,
             order2,
             Cad,
             Command {
-                id: 1,
+                id: 2,
                 expected: 0,
-                stamp: stamp(20),
+                stamp: stamp(21),
                 action: Action::Add {
-                    quote: Box::new(product_quote(2, 500)),
+                    quote: Box::new(product_quote(2, 1_000)),
                     replace: None,
                     reason: Reason::CustomerRequest,
                 },
@@ -822,11 +1279,6 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
     })
     .await
     .unwrap();
-    let over_attempt = Attempt {
-        id: 9420202,
-        account: "store-a".into(),
-        amount: cad(10_500),
-    };
     let r = transaction(&mut db, async |tx| {
         request_capture_from_authorization(
             tx,
@@ -835,7 +1287,7 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
             auth2,
             policy,
             Command {
-                id: 2,
+                id: 3,
                 expected: 1,
                 stamp: stamp(30),
                 action: Action::<Cad, i64>::RequestCapture(over_attempt.clone()),
@@ -852,13 +1304,15 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
         reconcile::<Cad, i64>(
             tx,
             order2,
-            3,
+            4,
             stamp(40),
             Resolution {
                 attempt: over_attempt,
                 occurred_ms: 210,
                 outcome: Outcome::Captured {
-                    reference: "cap-9420202".into(),
+                    reference: ProviderReference::new(format!("ord-{order2}"), "cap-9420202")
+                        .unwrap()
+                        .encode(),
                 },
             },
         )
@@ -873,4 +1327,63 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
     .await
     .unwrap();
     assert_eq!(closed2.status, AuthorizationStatus::Captured);
+
+    // Cancel order2 to create refundable balance, then partial refund request -> reconcile -> verified net_captured.
+    let refund_attempt = Attempt {
+        id: 9420203,
+        account: "store-a".into(),
+        amount: cad(2_500),
+    };
+    transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            order2,
+            Cad,
+            Command {
+                id: 5,
+                expected: 3,
+                stamp: stamp(45),
+                action: Action::<Cad, i64>::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+        apply(
+            tx,
+            order2,
+            Cad,
+            Command {
+                id: 6,
+                expected: 4,
+                stamp: stamp(50),
+                action: Action::<Cad, i64>::RequestRefund {
+                    capture_id: 9420202,
+                    attempt: refund_attempt.clone(),
+                },
+            },
+        )
+        .await?;
+        baskrel_orders_postgres::reconcile_refund::<Cad, i64>(
+            tx,
+            order2,
+            7,
+            stamp(60),
+            9420202,
+            Resolution {
+                attempt: refund_attempt,
+                occurred_ms: 260,
+                outcome: Outcome::Refunded {
+                    reference: ProviderReference::new(format!("ord-{order2}"), "ref-9420203")
+                        .unwrap()
+                        .encode(),
+                },
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let final_order: Order<Cad, i64> = transaction(&mut db, async |tx| load(tx, order2, Cad).await)
+        .await
+        .unwrap();
+    assert_eq!(final_order.net_captured(), cad(8_500));
 }

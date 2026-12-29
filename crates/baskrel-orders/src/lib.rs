@@ -288,7 +288,8 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
             return Err(Error::Amount);
         }
         let total_u64 = u64::try_from(total.minor).map_err(|_| Error::Amount)?;
-        let previous = total_u64 - u64::try_from(remaining.minor).map_err(|_| Error::Amount)?;
+        let rem_u64 = u64::try_from(remaining.minor).map_err(|_| Error::Amount)?;
+        let previous = total_u64.checked_sub(rem_u64).ok_or(Error::Amount)?;
         let through = previous
             .checked_add(u64::try_from(amount.minor).map_err(|_| Error::Amount)?)
             .ok_or(Error::Amount)?;
@@ -335,13 +336,13 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
                 if q.thousandths > 0 {
                     credits.push(self.reduce(line.id, q)?);
                 }
-            } else {
+            } else if line.assessment.net.minor > 0 {
                 let remaining = self.remaining_charge(line.id)?;
                 if remaining.minor > 0 {
                     let total =
                         u64::try_from(line.assessment.net.minor).map_err(|_| Error::Amount)?;
-                    let previous =
-                        total - u64::try_from(remaining.minor).map_err(|_| Error::Amount)?;
+                    let rem = u64::try_from(remaining.minor).map_err(|_| Error::Amount)?;
+                    let previous = total.checked_sub(rem).ok_or(Error::Amount)?;
                     credits.push(Adjustment {
                         line_id: line.id,
                         quantity: None,
@@ -349,6 +350,19 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
                             .assessment
                             .credit(previous, total, total)
                             .map_err(|_| Error::Amount)?,
+                    });
+                }
+            } else if line.assessment.gross.minor > 0 {
+                let prior_credit = self
+                    .history
+                    .iter()
+                    .flat_map(|r| &r.credits)
+                    .any(|c| c.line_id == line.id);
+                if !prior_credit {
+                    credits.push(Adjustment {
+                        line_id: line.id,
+                        quantity: None,
+                        amount: line.assessment.credit(0, 1, 1).map_err(|_| Error::Amount)?,
                     });
                 }
             }

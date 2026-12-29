@@ -1,9 +1,9 @@
 //! Compose a completed order return with its inventory disposition in one transaction.
 use super::stock_links::check_prior_links;
-use super::{Command, Currency, Error, Tx, load, revisions::apply_locked};
+use super::{Command, Currency, Error, Tx, load, load_stock_components, revisions::apply_locked};
 use baskrel_inventory::ReturnDisposition;
 use baskrel_inventory_postgres::{self as stock, Key, ReturnEdit};
-use baskrel_orders::Action;
+use baskrel_orders::{Action, Order};
 use baskrel_values::Quantity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,9 +21,32 @@ fn disposition_name(disposition: ReturnDisposition) -> &'static str {
     }
 }
 
-/// Lock the order, verify the returned line is stock-bearing, apply the order
-/// revision, record the physical return disposition in inventory, and store a
-/// replay receipt in `baskrel_orders.returns` within the caller's transaction.
+fn quote_revision_for_line<C: Copy + Eq, U: Copy + Eq>(
+    order: &Order<C, U>,
+    line_id: u64,
+) -> Result<i64, Error> {
+    if order.original().lines.iter().any(|l| l.id == line_id) {
+        return Ok(0);
+    }
+    for (idx, revision) in order.history().iter().enumerate() {
+        if let Action::Add { quote, .. } = &revision.action
+            && quote.lines.iter().any(|l| l.id == line_id)
+        {
+            return i64::try_from(idx + 1).map_err(|_| Error::Invalid);
+        }
+    }
+    Err(Error::Order(baskrel_orders::Error::Line))
+}
+
+/// Lock the order, verify the returned line is stock-bearing and maps to at
+/// most one matching stock component, apply the order revision, record the
+/// physical return disposition in inventory, and store a replay receipt in
+/// `baskrel_orders.returns` within the caller's transaction.
+///
+/// Wave 1 enforces a one-to-one line-to-stock-component contract: lines with
+/// multiple rows in `baskrel_orders.line_stock_components`, or a single row
+/// whose `(location_id, variant_id)` disagrees with `map(line_id, unit)`, are
+/// rejected with [`Error::Invalid`] before mutating the order or inventory.
 #[allow(clippy::too_many_arguments)]
 pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     tx: &mut Tx<'_>,
@@ -43,10 +66,25 @@ pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     if !line_kind.capabilities().stock_bearing {
         return Err(Error::Invalid);
     }
+    let mapped = map(line_id, quantity.unit);
+    let quote_revision = quote_revision_for_line(&order, line_id)?;
+    let components: Vec<_> = load_stock_components(tx, id, quote_revision)
+        .await?
+        .into_iter()
+        .filter(|component| component.line_id == line_id)
+        .collect();
+    if components.len() > 1 {
+        return Err(Error::Invalid);
+    }
+    if let Some(component) = components.first()
+        && (component.location_id != mapped.location || component.variant_id != mapped.variant)
+    {
+        return Err(Error::Invalid);
+    }
     let edit = ReturnEdit {
         command: command.id,
         expected: stock_revision,
-        quantity: Quantity::from_thousandths(quantity.thousandths, map(line_id, quantity.unit)),
+        quantity: Quantity::from_thousandths(quantity.thousandths, mapped),
         disposition,
     };
     let order_receipt = apply_locked(tx, id, order, command).await?;
