@@ -1,5 +1,7 @@
 # Baskrel Core
 
+[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/baskrel/baskrel/badges/coverage.json)](https://github.com/baskrel/baskrel/actions/workflows/ci.yml)
+
 **Self-hosted Rust commerce. No `/wp-admin`. No passwords. Built for AI agents to customize, operate, and shop.**
 
 > [baskrel.com](https://baskrel.com) · [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) · [Getting Started](docs/getting-started.md) · MIT License

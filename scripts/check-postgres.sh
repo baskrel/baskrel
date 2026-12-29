@@ -26,7 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 isolated initdb -D "$cluster/data" -U postgres --no-locale -E UTF8 --auth-local=trust --auth-host=reject >/dev/null
-isolated pg_ctl -D "$cluster/data" -l "$cluster/server.log" -o "-k $cluster -h '' -p 5432" -w start
+isolated pg_ctl -D "$cluster/data" -l "$cluster/server.log" -o "-k $cluster -h '' -p 5432 -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200" -w start
 export BASKREL_TEST_DATABASE_URL="postgresql://postgres@localhost:5432/postgres?host=$cluster"
 if [[ $# == 0 ]]; then set -- --workspace; fi
 cargo test --locked "$@" -- --ignored

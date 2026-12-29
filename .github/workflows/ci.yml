@@ -11,6 +11,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # Full test suite targets < 3 minutes using fast disposable PostgreSQL flags.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
@@ -46,3 +47,99 @@ jobs:
           cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
           scripts/check-postgres.sh --workspace --all-features
           scripts/check-postgres.sh -p baskrel-orders-postgres --no-default-features
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Select stable Rust with LLVM coverage tools
+        run: rustup toolchain install stable --profile minimal --component llvm-tools-preview
+      - name: Install cargo-llvm-cov and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,nextest
+      - name: Collect workspace and PostgreSQL test coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          source <(cargo +stable llvm-cov show-env --export-prefix)
+          cargo +stable llvm-cov clean --workspace
+          cargo +stable nextest run --workspace --all-features --locked
+          RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh --workspace --all-features
+          RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-orders-postgres --no-default-features
+          cargo +stable llvm-cov report \
+            --ignore-filename-regex '(^|/)tools/' \
+            --summary-only \
+            --json \
+            --output-path coverage-summary.json \
+            --fail-under-lines 90
+      - name: Build Shields.io coverage endpoint JSON
+        run: |
+          python3 -I -B - <<'PY'
+          import json
+          from pathlib import Path
+
+          summary = json.loads(Path("coverage-summary.json").read_text())
+          pct = float(summary["data"][0]["totals"]["lines"]["percent"])
+          color = (
+              "brightgreen" if pct >= 95
+              else "green" if pct >= 90
+              else "yellowgreen" if pct >= 80
+              else "yellow" if pct >= 70
+              else "red"
+          )
+          badge = {
+              "schemaVersion": 1,
+              "label": "coverage",
+              "message": f"{pct:.1f}%",
+              "color": color,
+          }
+          Path("coverage.json").write_text(json.dumps(badge, indent=2) + "\n")
+          print(f"Line coverage: {pct:.1f}% ({color})")
+          PY
+      - name: Upload coverage badge payload
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-badge
+          path: coverage.json
+          retention-days: 1
+
+  publish-coverage-badge:
+    needs: coverage
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - name: Download coverage badge payload
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-badge
+          path: ${{ runner.temp }}/coverage-badge
+      - name: Push coverage.json to orphan badges branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin badges >/dev/null 2>&1; then
+            git fetch --depth=1 origin badges
+            git checkout -B badges FETCH_HEAD
+          else
+            git checkout --orphan badges
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp "${RUNNER_TEMP}/coverage-badge/coverage.json" coverage.json
+          git add coverage.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(badges): update coverage badge"
+            git push origin HEAD:refs/heads/badges
+          fi
