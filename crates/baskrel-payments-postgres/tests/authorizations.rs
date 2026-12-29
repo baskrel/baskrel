@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use baskrel_orders::payments::{Attempt, Kind, Outcome, Resolution};
@@ -7,8 +7,11 @@ use baskrel_payments::gateway::{
     PaymentGateway, RefundRequest, StatusInquiryRequest, StatusResult, VoidRequest,
 };
 use baskrel_payments::{Authorization, AuthorizationStatus, OverCapturePolicy, ProviderReference};
+use baskrel_payments_moneris::{
+    Credentials, Environment, HttpExchange, MonerisCodec, MonerisGateway,
+};
 use baskrel_payments_postgres::worker::{
-    poll_pending_attempts, reconcile_pending_authorization_ops,
+    PaymentInquiryPolicy, poll_pending_attempts, reconcile_pending_authorization_ops,
 };
 use baskrel_payments_postgres::{
     Error, authorization_for_payment, expiring_authorizations, load_authorization,
@@ -18,6 +21,7 @@ use baskrel_payments_postgres::{
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Money;
+use http::{Request, Response, StatusCode};
 use sqlx::{Connection, PgConnection};
 
 async fn database() -> PgConnection {
@@ -54,6 +58,8 @@ async fn create_open_auth(
                 account,
                 "CAD",
                 cad(amount),
+                cad(amount),
+                0,
                 &provider_order_id,
                 requested_ms,
                 expires_ms,
@@ -93,6 +99,8 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
                 account,
                 "CAD",
                 cad(1000),
+                cad(1000),
+                0,
                 "ord-50001",
                 100,
                 10_000
@@ -107,6 +115,8 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
                 account,
                 "CAD",
                 cad(1000),
+                cad(1000),
+                0,
                 "ord-50001",
                 100,
                 10_000
@@ -121,6 +131,25 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
                 account,
                 "CAD",
                 cad(1001),
+                cad(1000),
+                0,
+                "ord-50001",
+                100,
+                10_000
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            start_authorize(
+                tx,
+                50001,
+                50001,
+                account,
+                "CAD",
+                cad(1000),
+                cad(1200),
+                0,
                 "ord-50001",
                 100,
                 10_000
@@ -146,6 +175,8 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
         .unwrap();
         assert_eq!(auth.status, AuthorizationStatus::Open);
         assert_eq!(auth.authorization_id, 50001);
+        assert_eq!(auth.authorized_order_gross, cad(1000));
+        assert_eq!(auth.authorized_order_revision, 0);
         Ok::<_, Error>(())
     })
     .await
@@ -168,6 +199,7 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
             cad(1000),
             cad(0),
             policy,
+            200,
         )
         .await?;
         assert_eq!(authorization_for_payment(tx, 50002).await?, Some(50001));
@@ -203,7 +235,8 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
                 &second,
                 cad(2000),
                 cad(1000),
-                policy
+                policy,
+                210
             )
             .await,
             Err(Error::InvalidState)
@@ -231,6 +264,7 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
             cad(1000),
             cad(0),
             policy,
+            200,
         )
         .await?;
         resolve_payment(
@@ -265,7 +299,8 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
                 &second,
                 cad(1000),
                 cad(750),
-                policy
+                policy,
+                210
             )
             .await,
             Err(Error::InvalidState)
@@ -294,10 +329,11 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
                 &within_policy,
                 cad(1000),
                 cad(0),
-                policy
+                policy,
+                200
             )
             .await,
-            Err(Error::Invalid)
+            Err(Error::OverCaptureLimit)
         ));
         let above_policy = Attempt {
             id: 50022,
@@ -314,7 +350,8 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
                 &above_policy,
                 cad(1500),
                 cad(0),
-                policy
+                policy,
+                200
             )
             .await,
             Err(Error::OverCaptureLimit)
@@ -329,6 +366,7 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
             cad(1200),
             cad(0),
             policy,
+            200,
         )
         .await?;
         resolve_payment(
@@ -348,6 +386,196 @@ async fn authorize_capture_exact_under_and_over_within_policy() {
         .await?;
         let closed = load_authorization(tx, 50020, "CAD", 1).await?;
         assert_eq!(closed.status, AuthorizationStatus::Captured);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_identical_start_authorize_replays_cleanly() {
+    let mut db1 = database().await;
+    let mut db2 = database().await;
+    let account = "auth-concurrent/shop";
+
+    let (r1, r2) = tokio::join!(
+        transaction(&mut db1, async |tx| {
+            start_authorize(
+                tx,
+                50501,
+                50501,
+                account,
+                "CAD",
+                cad(1500),
+                cad(1500),
+                0,
+                "ord-50501",
+                100,
+                10_000,
+            )
+            .await
+        }),
+        transaction(&mut db2, async |tx| {
+            start_authorize(
+                tx,
+                50501,
+                50501,
+                account,
+                "CAD",
+                cad(1500),
+                cad(1500),
+                0,
+                "ord-50501",
+                100,
+                10_000,
+            )
+            .await
+        })
+    );
+
+    assert!(
+        matches!((r1, r2), (Ok(true), Ok(false)) | (Ok(false), Ok(true))),
+        "expected one insert and one replay"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn linked_capture_requires_canonical_ref_and_rejects_echoed_parent_and_expiry() {
+    let mut db = database().await;
+    let account = "auth-refs/shop";
+    let policy = OverCapturePolicy::none();
+
+    create_open_auth(&mut db, 50601, account, 1000, 1_000).await;
+    create_open_auth(&mut db, 50602, account, 1000, 1_000).await;
+
+    // Expired Open authorization rejects fresh capture and fresh void even before expiry worker.
+    transaction(&mut db, async |tx| {
+        let cap_late = Attempt {
+            id: 50610,
+            account: account.into(),
+            amount: cad(1000),
+        };
+        assert!(matches!(
+            start_capture_from_authorization(
+                tx,
+                50602,
+                2,
+                "CAD",
+                50602,
+                &cap_late,
+                cad(1000),
+                cad(0),
+                policy,
+                1_000,
+            )
+            .await,
+            Err(Error::InvalidState)
+        ));
+        assert!(matches!(
+            start_void_authorization(tx, 50602, 50611, "CAD", 1_000).await,
+            Err(Error::InvalidState)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Start capture and void BEFORE expiry; verify linked capture reference checks
+    // and that late reconciliation after expiry remains allowed.
+    let cap = Attempt {
+        id: 50620,
+        account: account.into(),
+        amount: cad(1000),
+    };
+    transaction(&mut db, async |tx| {
+        start_capture_from_authorization(
+            tx,
+            50601,
+            2,
+            "CAD",
+            50601,
+            &cap,
+            cad(1000),
+            cad(0),
+            policy,
+            999,
+        )
+        .await?;
+        for (bad_ref, expected_err) in [
+            ("cap-123".to_string(), "invalid"),
+            (pref("wrong-ord", "cap-50620").encode(), "conflict"),
+            (pref("ord-50601", "txn-50601").encode(), "conflict"),
+        ] {
+            let res = resolve_payment(
+                tx,
+                50601,
+                3,
+                "CAD",
+                Kind::Capture,
+                &Resolution {
+                    attempt: cap.clone(),
+                    occurred_ms: 1_200,
+                    outcome: Outcome::Captured { reference: bad_ref },
+                },
+            )
+            .await;
+            match expected_err {
+                "invalid" => assert!(matches!(res, Err(Error::Invalid))),
+                _ => assert!(matches!(res, Err(Error::Conflict))),
+            }
+        }
+        // Valid late resolution succeeds even though occurred_ms >= expires_ms.
+        resolve_payment(
+            tx,
+            50601,
+            3,
+            "CAD",
+            Kind::Capture,
+            &Resolution {
+                attempt: cap,
+                occurred_ms: 1_200,
+                outcome: Outcome::Captured {
+                    reference: pref("ord-50601", "cap-50620").encode(),
+                },
+            },
+        )
+        .await?;
+        assert_eq!(
+            load_authorization(tx, 50601, "CAD", 1).await?.status,
+            AuthorizationStatus::Captured
+        );
+
+        // Late void resolution succeeds if started before expiry, and rejects echoed parent txn.
+        assert!(start_void_authorization(tx, 50602, 50621, "CAD", 999).await?);
+        assert!(matches!(
+            resolve_void_authorization(
+                tx,
+                50621,
+                &GatewayOutcome::Approved {
+                    provider_ref: pref("ord-50602", "txn-50602"),
+                    occurred_ms: 1_250,
+                },
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        assert!(
+            resolve_void_authorization(
+                tx,
+                50621,
+                &GatewayOutcome::Approved {
+                    provider_ref: pref("ord-50602", "void-50621"),
+                    occurred_ms: 1_250,
+                },
+            )
+            .await?
+        );
+        assert_eq!(
+            load_authorization(tx, 50602, "CAD", 1).await?.status,
+            AuthorizationStatus::Voided
+        );
         Ok::<_, Error>(())
     })
     .await
@@ -386,7 +614,8 @@ async fn void_authorization_lifecycle_and_mutual_exclusion() {
                 &cap,
                 cad(900),
                 cad(0),
-                policy
+                policy,
+                220
             )
             .await,
             Err(Error::Conflict)
@@ -402,6 +631,7 @@ async fn void_authorization_lifecycle_and_mutual_exclusion() {
                 51002,
                 &GatewayOutcome::Declined {
                     code: Some("rejected".into()),
+                    occurred_ms: 215,
                 },
             )
             .await?
@@ -430,6 +660,7 @@ async fn void_authorization_lifecycle_and_mutual_exclusion() {
             cad(900),
             cad(0),
             policy,
+            250,
         )
         .await?;
         assert!(matches!(
@@ -483,13 +714,10 @@ async fn expiry_never_resolves_uncertain_in_flight_capture_or_void() {
     let account = "auth-expiry/shop";
     let policy = OverCapturePolicy::none();
 
-    // 3 expired Open auths: idle, pending capture, pending void.
     create_open_auth(&mut db, 52001, account, 500, 1_000).await;
     create_open_auth(&mut db, 52002, account, 600, 1_000).await;
     create_open_auth(&mut db, 52003, account, 700, 1_000).await;
-    // 1 approaching expiry (idle).
     create_open_auth(&mut db, 52004, account, 800, 1_500).await;
-    // 1 far from expiry (idle).
     create_open_auth(&mut db, 52005, account, 900, 9_000).await;
 
     transaction(&mut db, async |tx| {
@@ -508,6 +736,7 @@ async fn expiry_never_resolves_uncertain_in_flight_capture_or_void() {
             cad(600),
             cad(0),
             policy,
+            500,
         )
         .await?;
         assert!(start_void_authorization(tx, 52003, 52011, "CAD", 500).await?);
@@ -516,14 +745,12 @@ async fn expiry_never_resolves_uncertain_in_flight_capture_or_void() {
     .await
     .unwrap();
 
-    // expiring_authorizations surfaces only idle approaching/past expiry (52001 and 52004).
     let expiring = expiring_authorizations(&mut db, account, "CAD", 1, 1_000, 600)
         .await
         .unwrap();
     let expiring_ids: Vec<u64> = expiring.iter().map(|a| a.authorization_id).collect();
     assert_eq!(expiring_ids, vec![52001, 52004]);
 
-    // mark_expired_authorizations transitions ONLY the idle expired auth (52001).
     let expired = transaction(&mut db, async |tx| {
         mark_expired_authorizations(tx, account, 1_000).await
     })
@@ -564,13 +791,20 @@ fn op_key(op: GatewayOperation) -> &'static str {
 }
 
 type ResponseMap = HashMap<(&'static str, String), Result<StatusResult, GatewayError>>;
+type RecordedCall = (
+    GatewayOperation,
+    u64,
+    String,
+    Option<String>,
+    Option<String>,
+);
 
 struct MockGateway {
     db_url: String,
     lock_check_auth_op_ids: Vec<u64>,
     lock_check_attempt_ids: Vec<u64>,
     responses: Mutex<ResponseMap>,
-    calls: Mutex<Vec<(GatewayOperation, String, Option<String>)>>,
+    calls: Mutex<Vec<RecordedCall>>,
 }
 
 impl PaymentGateway<u8> for MockGateway {
@@ -597,10 +831,9 @@ impl PaymentGateway<u8> for MockGateway {
         &self,
         request: StatusInquiryRequest<u8>,
     ) -> Result<StatusResult, GatewayError> {
-        // Prove no DB row lock or open transaction is held during network I/O.
         let mut probe = PgConnection::connect(&self.db_url).await.unwrap();
         for op_id in &self.lock_check_auth_op_ids {
-            let locked: Option<String> = sqlx::query_scalar(
+            let _: Option<String> = sqlx::query_scalar(
                 "SELECT operation_id::text FROM baskrel_payments.authorization_operations
                  WHERE operation_id = $1::text::numeric FOR UPDATE NOWAIT",
             )
@@ -608,10 +841,9 @@ impl PaymentGateway<u8> for MockGateway {
             .fetch_optional(&mut probe)
             .await
             .expect("authorization_operations row must not be locked during inquire_status");
-            let _ = locked;
         }
         for pay_id in &self.lock_check_attempt_ids {
-            let locked: Option<String> = sqlx::query_scalar(
+            let _: Option<String> = sqlx::query_scalar(
                 "SELECT payment_id::text FROM baskrel_payments.attempts
                  WHERE payment_id = $1::text::numeric FOR UPDATE NOWAIT",
             )
@@ -619,14 +851,15 @@ impl PaymentGateway<u8> for MockGateway {
             .fetch_optional(&mut probe)
             .await
             .expect("attempts row must not be locked during inquire_status");
-            let _ = locked;
         }
         probe.close().await.unwrap();
 
         self.calls.lock().unwrap().push((
             request.operation,
+            request.attempt_id,
             request.provider_order_id.clone(),
             request.parent_txn_number.clone(),
+            request.token.clone(),
         ));
         self.responses
             .lock()
@@ -643,63 +876,33 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
     let mut db = database().await;
     let account = "auth-worker/shop";
     let policy = OverCapturePolicy::none();
+    let inquiry_policy = PaymentInquiryPolicy {
+        max_inquiries: 2,
+        max_age_ms: None,
+    };
 
-    // Pending authorize ops: 53001 -> Approved, 53002 -> Declined, 53003 -> PendingOrUnknown, 53004 -> Transport error.
     transaction(&mut db, async |tx| {
-        start_authorize(
-            tx,
-            53001,
-            53001,
-            account,
-            "CAD",
-            cad(500),
-            "ord-53001",
-            100,
-            10_000,
-        )
-        .await?;
-        start_authorize(
-            tx,
-            53002,
-            53002,
-            account,
-            "CAD",
-            cad(500),
-            "ord-53002",
-            100,
-            10_000,
-        )
-        .await?;
-        start_authorize(
-            tx,
-            53003,
-            53003,
-            account,
-            "CAD",
-            cad(500),
-            "ord-53003",
-            100,
-            10_000,
-        )
-        .await?;
-        start_authorize(
-            tx,
-            53004,
-            53004,
-            account,
-            "CAD",
-            cad(500),
-            "ord-53004",
-            100,
-            10_000,
-        )
-        .await?;
+        for id in [53001u64, 53002, 53003, 53004] {
+            start_authorize(
+                tx,
+                id as i64,
+                id,
+                account,
+                "CAD",
+                cad(500),
+                cad(500),
+                0,
+                &format!("ord-{id}"),
+                100,
+                10_000,
+            )
+            .await?;
+        }
         Ok::<_, Error>(())
     })
     .await
     .unwrap();
 
-    // Pending void op: 53011 -> Approved.
     create_open_auth(&mut db, 53010, account, 700, 10_000).await;
     transaction(&mut db, async |tx| {
         start_void_authorization(tx, 53010, 53011, "CAD", 200).await
@@ -707,9 +910,7 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
     .await
     .unwrap();
 
-    // Pending capture linked to auth: 53021 -> Approved.
     create_open_auth(&mut db, 53020, account, 800, 10_000).await;
-    // Resolved capture + pending refund: 53032 -> Declined.
     let funded_cap = Attempt {
         id: 53031,
         account: account.into(),
@@ -736,6 +937,7 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
             cad(800),
             cad(0),
             policy,
+            200,
         )
         .await?;
         start_payment(tx, 53030, 1, "CAD", Kind::Capture, &funded_cap).await?;
@@ -780,6 +982,7 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
         (op_key(GatewayOperation::Authorize), "ord-53002".into()),
         Ok(StatusResult::Final(GatewayOutcome::Declined {
             code: Some("declined".into()),
+            occurred_ms: 125,
         })),
     );
     responses.insert(
@@ -808,6 +1011,7 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
         (op_key(GatewayOperation::Refund), "ord-53030".into()),
         Ok(StatusResult::Final(GatewayOutcome::Declined {
             code: Some("denied".into()),
+            occurred_ms: 260,
         })),
     );
 
@@ -819,13 +1023,24 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
         calls: Mutex::new(Vec::new()),
     };
 
-    let auth_report = reconcile_pending_authorization_ops(&mut db, &gateway, account, "CAD", 1)
-        .await
-        .unwrap();
+    let tokens = |id: u64| Some(format!("ot-ephemeral-{id}"));
+    let auth_report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        inquiry_policy,
+        tokens,
+    )
+    .await
+    .unwrap();
     assert_eq!(auth_report.approved, 2);
     assert_eq!(auth_report.declined, 1);
     assert_eq!(auth_report.still_pending, 1);
     assert_eq!(auth_report.errors, 1);
+    assert!(auth_report.escalated.is_empty());
 
     transaction(&mut db, async |tx| {
         assert_eq!(
@@ -850,32 +1065,62 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
             .lock()
             .unwrap()
             .iter()
-            .any(|(op, order, parent)| {
+            .any(|(op, id, order, parent, tok)| {
                 *op == GatewayOperation::Void
+                    && *id == 53011
                     && order == "ord-53010"
                     && parent.as_deref() == Some("txn-53010")
+                    && tok.is_none()
             })
     );
 
-    // Second run is idempotent: only the two unresolved ops (53003, 53004) are re-polled.
+    // Second run re-polls only unresolved ops (53003, 53004); 3rd run exhausts budget and escalates.
     gateway.calls.lock().unwrap().clear();
-    let second_report = reconcile_pending_authorization_ops(&mut db, &gateway, account, "CAD", 1)
-        .await
-        .unwrap();
+    let second_report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        400,
+        inquiry_policy,
+        tokens,
+    )
+    .await
+    .unwrap();
     assert_eq!(second_report.approved, 0);
     assert_eq!(second_report.declined, 0);
     assert_eq!(second_report.still_pending, 2);
     assert_eq!(second_report.errors, 0);
+    assert!(second_report.escalated.is_empty());
     assert_eq!(gateway.calls.lock().unwrap().len(), 2);
 
-    // Poll pending attempts produces verified capture/refund candidates with parent txn numbers.
-    let (candidates, attempt_report) = poll_pending_attempts(&mut db, &gateway, account, "CAD", 1)
-        .await
-        .unwrap();
+    gateway.calls.lock().unwrap().clear();
+    let exhausted_report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        500,
+        inquiry_policy,
+        tokens,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exhausted_report.errors, 2);
+    assert_eq!(exhausted_report.escalated, vec![53003, 53004]);
+    assert_eq!(gateway.calls.lock().unwrap().len(), 0);
+
+    let (candidates, attempt_report) =
+        poll_pending_attempts(&mut db, &gateway, account, "CAD", 1, 500, inquiry_policy)
+            .await
+            .unwrap();
     assert_eq!(attempt_report.approved, 1);
     assert_eq!(attempt_report.declined, 1);
     assert_eq!(attempt_report.still_pending, 0);
     assert_eq!(attempt_report.errors, 0);
+    assert!(attempt_report.escalated.is_empty());
     assert_eq!(candidates.len(), 2);
     assert_eq!(candidates[0].pending.payment_id, 53021);
     assert_eq!(candidates[0].pending.kind, Kind::Capture);
@@ -892,9 +1137,13 @@ async fn reconciliation_worker_inquires_outside_transaction_and_reconciles_idemp
         candidates[1].pending.parent_txn_number.as_deref(),
         Some("cap-53031")
     );
-    assert!(attempt_report.escalated.is_empty());
-    assert!(auth_report.escalated.is_empty());
-    assert!(second_report.escalated.is_empty());
+    assert_eq!(
+        candidates[1].outcome,
+        GatewayOutcome::Declined {
+            code: Some("denied".into()),
+            occurred_ms: 260,
+        }
+    );
 }
 
 #[tokio::test]
@@ -903,7 +1152,6 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
     let mut db = database().await;
     let account = "auth-replay/shop";
 
-    // Competing start_authorize on same (order_id, account) conflicts without leaking op ID.
     transaction(&mut db, async |tx| {
         assert!(
             start_authorize(
@@ -913,6 +1161,8 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
                 account,
                 "CAD",
                 cad(500),
+                cad(500),
+                0,
                 "ord-54001",
                 100,
                 1_000,
@@ -927,6 +1177,8 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
                 account,
                 "CAD",
                 cad(500),
+                cad(500),
+                0,
                 "ord-54001-b",
                 100,
                 1_000,
@@ -946,7 +1198,6 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
     .await
     .unwrap();
 
-    // Reusing 54002 on a different order succeeds.
     transaction(&mut db, async |tx| {
         assert!(
             start_authorize(
@@ -956,13 +1207,14 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
                 account,
                 "CAD",
                 cad(600),
+                cad(600),
+                0,
                 "ord-54002",
                 100,
                 1_000,
             )
             .await?
         );
-        // occurred_ms >= expires_ms is rejected without resolving op.
         let late = GatewayOutcome::Approved {
             provider_ref: pref("ord-54001", "txn-54001"),
             occurred_ms: 1_000,
@@ -971,7 +1223,6 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
             resolve_authorize(tx, 54001, "CAD", 1, &late).await,
             Err(Error::Invalid)
         ));
-        // Approved replay returns original auth; mismatches conflict.
         let approved = GatewayOutcome::Approved {
             provider_ref: pref("ord-54001", "txn-54001"),
             occurred_ms: 150,
@@ -984,7 +1235,10 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
             .unwrap();
         assert_eq!(replayed, auth);
         for mismatch in [
-            GatewayOutcome::Declined { code: None },
+            GatewayOutcome::Declined {
+                code: None,
+                occurred_ms: 150,
+            },
             GatewayOutcome::Approved {
                 provider_ref: pref("ord-54001", "txn-other"),
                 occurred_ms: 150,
@@ -1000,9 +1254,10 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
             ));
         }
 
-        // Declined replay returns None; flipping to Approved conflicts.
+        // Declined replay checks exact occurred_ms and decline_code.
         let declined = GatewayOutcome::Declined {
             code: Some("no".into()),
+            occurred_ms: 155,
         };
         assert_eq!(
             resolve_authorize(tx, 54002, "CAD", 1, &declined).await?,
@@ -1012,25 +1267,42 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
             resolve_authorize(tx, 54002, "CAD", 1, &declined).await?,
             None
         );
+        for mismatch in [
+            GatewayOutcome::Declined {
+                code: Some("other".into()),
+                occurred_ms: 155,
+            },
+            GatewayOutcome::Declined {
+                code: Some("no".into()),
+                occurred_ms: 156,
+            },
+            GatewayOutcome::Approved {
+                provider_ref: pref("ord-54002", "txn-54002"),
+                occurred_ms: 150,
+            },
+        ] {
+            assert!(matches!(
+                resolve_authorize(tx, 54002, "CAD", 1, &mismatch).await,
+                Err(Error::Conflict)
+            ));
+        }
+
+        // Void resolve replay and mismatch conflicts.
+        assert!(start_void_authorization(tx, 54001, 54003, "CAD", 200).await?);
+        assert!(!resolve_void_authorization(tx, 54003, &declined).await?);
+        assert!(!resolve_void_authorization(tx, 54003, &declined).await?);
         assert!(matches!(
-            resolve_authorize(
+            resolve_void_authorization(
                 tx,
-                54002,
-                "CAD",
-                1,
-                &GatewayOutcome::Approved {
-                    provider_ref: pref("ord-54002", "txn-54002"),
-                    occurred_ms: 150,
-                },
+                54003,
+                &GatewayOutcome::Declined {
+                    code: Some("no".into()),
+                    occurred_ms: 156,
+                }
             )
             .await,
             Err(Error::Conflict)
         ));
-
-        // Void resolve replay and mismatch conflicts (declined then approved).
-        assert!(start_void_authorization(tx, 54001, 54003, "CAD", 200).await?);
-        assert!(!resolve_void_authorization(tx, 54003, &declined).await?);
-        assert!(!resolve_void_authorization(tx, 54003, &declined).await?);
         let void_approved = GatewayOutcome::Approved {
             provider_ref: pref("ord-54001", "void-54003"),
             occurred_ms: 210,
@@ -1048,7 +1320,10 @@ async fn resolve_replay_conflict_and_competing_pending_authorize() {
         assert!(resolve_void_authorization(tx, 54004, &void_ok).await?);
         assert!(resolve_void_authorization(tx, 54004, &void_ok).await?);
         for mismatch in [
-            GatewayOutcome::Declined { code: None },
+            GatewayOutcome::Declined {
+                code: None,
+                occurred_ms: 230,
+            },
             GatewayOutcome::Approved {
                 provider_ref: pref("ord-54001", "void-other"),
                 occurred_ms: 230,
@@ -1095,9 +1370,9 @@ async fn rejected_void_does_not_poison_operation_id_and_declined_capture_allows_
             cad(500),
             cad(0),
             policy,
+            200,
         )
         .await?;
-        // Expire only the idle auth (55010); 55001 stays open because of pending capture.
         let expired = mark_expired_authorizations(tx, account, 1_000).await?;
         assert_eq!(expired, vec![55010]);
         Ok::<_, Error>(())
@@ -1105,7 +1380,6 @@ async fn rejected_void_does_not_poison_operation_id_and_declined_capture_allows_
     .await
     .unwrap();
 
-    // Handle errors INSIDE committed transactions to verify no orphan identity leak.
     transaction(&mut db, async |tx| {
         assert!(matches!(
             start_void_authorization(tx, 55001, 55003, "CAD", 200).await,
@@ -1129,8 +1403,6 @@ async fn rejected_void_does_not_poison_operation_id_and_declined_capture_allows_
     .await
     .unwrap();
 
-    // Resolve capture as Declined, retry void with the SAME operation_id 55003, decline it,
-    // and verify mark_expired_authorizations now expires 55001.
     transaction(&mut db, async |tx| {
         resolve_payment(
             tx,
@@ -1147,8 +1419,15 @@ async fn rejected_void_does_not_poison_operation_id_and_declined_capture_allows_
         .await?;
         assert!(start_void_authorization(tx, 55001, 55003, "CAD", 200).await?);
         assert!(
-            !resolve_void_authorization(tx, 55003, &GatewayOutcome::Declined { code: None })
-                .await?
+            !resolve_void_authorization(
+                tx,
+                55003,
+                &GatewayOutcome::Declined {
+                    code: None,
+                    occurred_ms: 220,
+                },
+            )
+            .await?
         );
         let expired = mark_expired_authorizations(tx, account, 1_000).await?;
         assert_eq!(expired, vec![55001]);
@@ -1171,30 +1450,22 @@ async fn worker_validates_outcomes_and_escalates_corrupt_or_permanent_failures()
     let policy = OverCapturePolicy::none();
 
     transaction(&mut db, async |tx| {
-        start_authorize(
-            tx,
-            56001,
-            56001,
-            account,
-            "CAD",
-            cad(500),
-            "ord-56001",
-            100,
-            1_000,
-        )
-        .await?;
-        start_authorize(
-            tx,
-            56002,
-            56002,
-            account,
-            "CAD",
-            cad(500),
-            "ord-56002",
-            100,
-            1_000,
-        )
-        .await?;
+        for id in [56001u64, 56002] {
+            start_authorize(
+                tx,
+                id as i64,
+                id,
+                account,
+                "CAD",
+                cad(500),
+                cad(500),
+                0,
+                &format!("ord-{id}"),
+                100,
+                1_000,
+            )
+            .await?;
+        }
         Ok::<_, Error>(())
     })
     .await
@@ -1227,6 +1498,7 @@ async fn worker_validates_outcomes_and_escalates_corrupt_or_permanent_failures()
             cad(800),
             cad(0),
             policy,
+            200,
         )
         .await?;
         start_payment(tx, 56020, 1, "CAD", Kind::Capture, &funded_cap).await?;
@@ -1287,22 +1559,426 @@ async fn worker_validates_outcomes_and_escalates_corrupt_or_permanent_failures()
         calls: Mutex::new(Vec::new()),
     };
 
-    let auth_report = reconcile_pending_authorization_ops(&mut db, &gateway, account, "CAD", 1)
-        .await
-        .unwrap();
+    let auth_report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+        |id| Some(format!("ot-tok-{id}")),
+    )
+    .await
+    .unwrap();
     assert_eq!(auth_report.approved, 0);
     assert_eq!(auth_report.declined, 0);
     assert_eq!(auth_report.still_pending, 1);
     assert_eq!(auth_report.errors, 1);
     assert_eq!(auth_report.escalated, vec![56002]);
 
-    let (candidates, attempt_report) = poll_pending_attempts(&mut db, &gateway, account, "CAD", 1)
-        .await
-        .unwrap();
+    let (candidates, attempt_report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await
+    .unwrap();
     assert!(candidates.is_empty());
     assert_eq!(attempt_report.approved, 0);
     assert_eq!(attempt_report.declined, 0);
     assert_eq!(attempt_report.still_pending, 0);
     assert_eq!(attempt_report.errors, 2);
     assert_eq!(attempt_report.escalated, vec![56011, 56022]);
+}
+
+struct MockMonerisHttp {
+    requests: Mutex<Vec<Request<Vec<u8>>>>,
+    responses: Mutex<VecDeque<Response<Vec<u8>>>>,
+}
+
+impl MockMonerisHttp {
+    fn new(xml_bodies: impl IntoIterator<Item = String>) -> Self {
+        let responses = xml_bodies
+            .into_iter()
+            .map(|xml| {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(xml.into_bytes())
+                    .unwrap()
+            })
+            .collect();
+        Self {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses),
+        }
+    }
+
+    fn take_bodies(&self) -> Vec<String> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+            .into_iter()
+            .map(|req| String::from_utf8(req.into_body()).unwrap())
+            .collect()
+    }
+}
+
+impl HttpExchange for MockMonerisHttp {
+    async fn execute(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, GatewayError> {
+        self.requests.lock().unwrap().push(request);
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| GatewayError::Transport("no mock xml queued".into()))
+    }
+}
+
+fn moneris_xml(
+    order_id: &str,
+    trans_type: &str,
+    amount: &str,
+    txn_id: &str,
+    code: &str,
+    date: &str,
+    time: &str,
+) -> String {
+    format!(
+        "<response><receipt>\
+         <ReceiptId>{order_id}</ReceiptId>\
+         <ResponseCode>{code}</ResponseCode>\
+         <TransID>{txn_id}</TransID>\
+         <TransAmount>{amount}</TransAmount>\
+         <TransDate>{date}</TransDate>\
+         <TransTime>{time}</TransTime>\
+         <TransType>{trans_type}</TransType>\
+         <Complete>true</Complete>\
+         <TimedOut>false</TimedOut>\
+         </receipt></response>"
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn real_moneris_gateway_recovers_ops_attempts_and_enforces_guards() {
+    let mut db = database().await;
+    let account = "moneris-int/shop";
+    let codec = MonerisCodec::new(Credentials {
+        store_id: "store5".into(),
+        api_token: "synthetic-token".into(),
+        environment: Environment::Sandbox,
+        timezone_offset_minutes: 0,
+    })
+    .unwrap();
+    let http = MockMonerisHttp::new([
+        // 1. Pending authorize 57001 approved via status_check + ephemeral token.
+        moneris_xml(
+            "ord-57001",
+            "01",
+            "15.00",
+            "m-auth-1",
+            "027",
+            "2026-01-01",
+            "00:00:10",
+        ),
+        // 2. Pending void 57011 approved via $0.00 completion status_check.
+        moneris_xml(
+            "ord-57010",
+            "02",
+            "0.00",
+            "m-void-1",
+            "027",
+            "2026-01-01",
+            "00:00:20",
+        ),
+        // 3. Pending capture 57021 approved.
+        moneris_xml(
+            "ord-57020",
+            "02",
+            "8.00",
+            "m-cap-57021",
+            "027",
+            "2026-01-01",
+            "00:00:30",
+        ),
+        // 4. Pending refund 57032 approved.
+        moneris_xml(
+            "ord-57030",
+            "04",
+            "2.00",
+            "m-ref-57032",
+            "027",
+            "2026-01-01",
+            "00:00:40",
+        ),
+        // 5. Pending capture 57041 collides with already-recorded provider_reference on 57049!
+        moneris_xml(
+            "ord-57040",
+            "02",
+            "5.00",
+            "m-dup-ref",
+            "027",
+            "2026-01-01",
+            "00:00:50",
+        ),
+    ]);
+    let gateway = MonerisGateway::new(codec, http, account, 1u8).unwrap();
+
+    // Active-transaction guard rejects BOTH workers before touching DB or HTTP.
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        poll_pending_attempts(
+            &mut tx,
+            &gateway,
+            account,
+            "CAD",
+            1,
+            1_000,
+            PaymentInquiryPolicy::moneris_default(),
+        )
+        .await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        reconcile_pending_authorization_ops(
+            &mut tx,
+            &gateway,
+            account,
+            "CAD",
+            1,
+            1_000,
+            PaymentInquiryPolicy::moneris_default(),
+            |_| None,
+        )
+        .await,
+        Err(Error::Invalid)
+    ));
+    tx.rollback().await.unwrap();
+    assert!(gateway.exchange().take_bodies().is_empty());
+
+    let far_expiry = 1_800_000_000_000_i64;
+    let op_time = 1_767_225_600_000_i64; // 2026-01-01T00:00:00Z
+    let policy = OverCapturePolicy::none();
+
+    transaction(&mut db, async |tx| {
+        // 57001 has ephemeral token; 57002 lacks token (escalated without HTTP); 57003 is too old.
+        start_authorize(
+            tx,
+            57001,
+            57001,
+            account,
+            "CAD",
+            cad(1500),
+            cad(1500),
+            0,
+            "ord-57001",
+            op_time,
+            far_expiry,
+        )
+        .await?;
+        start_authorize(
+            tx,
+            57002,
+            57002,
+            account,
+            "CAD",
+            cad(1500),
+            cad(1500),
+            0,
+            "ord-57002",
+            op_time,
+            far_expiry,
+        )
+        .await?;
+        start_authorize(
+            tx,
+            57003,
+            57003,
+            account,
+            "CAD",
+            cad(1500),
+            cad(1500),
+            0,
+            "ord-57003",
+            op_time - 200_000,
+            far_expiry,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    create_open_auth(&mut db, 57010, account, 700, far_expiry).await;
+    create_open_auth(&mut db, 57020, account, 800, far_expiry).await;
+    create_open_auth(&mut db, 57040, account, 500, far_expiry).await;
+
+    let funded_cap = Attempt {
+        id: 57031,
+        account: account.into(),
+        amount: cad(400),
+    };
+    let dup_existing = Attempt {
+        id: 57049,
+        account: account.into(),
+        amount: cad(500),
+    };
+    transaction(&mut db, async |tx| {
+        start_void_authorization(tx, 57010, 57011, "CAD", op_time).await?;
+        start_capture_from_authorization(
+            tx,
+            57020,
+            2,
+            "CAD",
+            57020,
+            &Attempt {
+                id: 57021,
+                account: account.into(),
+                amount: cad(800),
+            },
+            cad(800),
+            cad(0),
+            policy,
+            op_time,
+        )
+        .await?;
+        start_payment(tx, 57030, 1, "CAD", Kind::Capture, &funded_cap).await?;
+        resolve_payment(
+            tx,
+            57030,
+            2,
+            "CAD",
+            Kind::Capture,
+            &Resolution {
+                attempt: funded_cap,
+                occurred_ms: op_time,
+                outcome: Outcome::Captured {
+                    reference: pref("ord-57030", "m-cap-57031").encode(),
+                },
+            },
+        )
+        .await?;
+        start_payment(
+            tx,
+            57030,
+            3,
+            "CAD",
+            Kind::Refund { capture_id: 57031 },
+            &Attempt {
+                id: 57032,
+                account: account.into(),
+                amount: cad(200),
+            },
+        )
+        .await?;
+        // Record existing capture holding ord-57040:m-dup-ref.
+        start_payment(tx, 57049, 1, "CAD", Kind::Capture, &dup_existing).await?;
+        resolve_payment(
+            tx,
+            57049,
+            2,
+            "CAD",
+            Kind::Capture,
+            &Resolution {
+                attempt: dup_existing,
+                occurred_ms: op_time,
+                outcome: Outcome::Captured {
+                    reference: pref("ord-57040", "m-dup-ref").encode(),
+                },
+            },
+        )
+        .await?;
+        start_capture_from_authorization(
+            tx,
+            57040,
+            2,
+            "CAD",
+            57040,
+            &Attempt {
+                id: 57041,
+                account: account.into(),
+                amount: cad(500),
+            },
+            cad(500),
+            cad(0),
+            policy,
+            op_time,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let auth_report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        op_time + 5_000,
+        PaymentInquiryPolicy::moneris_default(),
+        |id| (id != 57002).then(|| format!("ot-synth-{id}")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auth_report.approved, 2);
+    assert_eq!(auth_report.errors, 2);
+    assert_eq!(auth_report.escalated, vec![57002, 57003]);
+
+    let (candidates, attempt_report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        op_time + 5_000,
+        PaymentInquiryPolicy::moneris_default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempt_report.approved, 2);
+    assert_eq!(attempt_report.errors, 1);
+    assert_eq!(attempt_report.escalated, vec![57041]);
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].pending.payment_id, 57021);
+    assert_eq!(candidates[1].pending.payment_id, 57032);
+
+    // Second pass hits single-shot budget on remaining unresolved attempt 57041 without HTTP.
+    let sent = gateway.exchange().take_bodies();
+    assert_eq!(sent.len(), 5);
+    assert!(sent[0].contains("<res_preauth_cc><data_key>ot-synth-57001</data_key>"));
+    assert!(
+        sent[1].contains(
+            "<status_check>true</status_check><completion><order_id>ord-57010</order_id><comp_amount>0.00</comp_amount>"
+        )
+    );
+    assert!(
+        sent[2]
+            .contains("<completion><order_id>ord-57020</order_id><comp_amount>8.00</comp_amount>")
+    );
+    assert!(sent[3].contains("<refund><order_id>ord-57030</order_id><amount>2.00</amount>"));
+    assert!(
+        sent[4]
+            .contains("<completion><order_id>ord-57040</order_id><comp_amount>5.00</comp_amount>")
+    );
+
+    let (candidates2, report2) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        op_time + 6_000,
+        PaymentInquiryPolicy::moneris_default(),
+    )
+    .await
+    .unwrap();
+    assert!(candidates2.is_empty());
+    assert_eq!(report2.errors, 3);
+    assert_eq!(report2.escalated, vec![57021, 57032, 57041]);
+    assert!(gateway.exchange().take_bodies().is_empty());
 }

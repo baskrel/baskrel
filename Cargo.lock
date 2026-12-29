@@ -459,8 +459,10 @@ version = "0.44.0"
 dependencies = [
  "baskrel-orders",
  "baskrel-payments",
+ "baskrel-payments-moneris",
  "baskrel-postgres",
  "baskrel-values",
+ "http",
  "sqlx",
  "tokio",
 ]

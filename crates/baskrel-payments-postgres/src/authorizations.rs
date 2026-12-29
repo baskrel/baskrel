@@ -27,6 +27,8 @@ pub struct AuthorizationOperation<C> {
     pub authorization_id: Option<u64>,
     pub account: String,
     pub amount: Money<C>,
+    pub order_gross: Option<Money<C>>,
+    pub order_revision: Option<i64>,
     pub provider_order_id: String,
     pub requested_ms: i64,
     pub expires_ms: Option<i64>,
@@ -39,6 +41,8 @@ struct AuthorizationRow {
     account: String,
     currency: String,
     authorized_minor: i64,
+    order_gross_minor: i64,
+    order_revision: i64,
     provider_order_id: String,
     provider_txn_number: String,
     authorized_ms: i64,
@@ -54,11 +58,14 @@ struct OperationRow {
     account: String,
     currency: String,
     amount_minor: i64,
+    order_gross_minor: Option<i64>,
+    order_revision: Option<i64>,
     provider_order_id: String,
     requested_ms: i64,
     expires_ms: Option<i64>,
     status: String,
     occurred_ms: Option<i64>,
+    decline_code: Option<String>,
     provider_txn_number: Option<String>,
 }
 
@@ -103,6 +110,8 @@ fn build_authorization<C: Copy + Eq>(
         row.order_id,
         row.account,
         Money::from_minor(row.authorized_minor, currency),
+        Money::from_minor(row.order_gross_minor, currency),
+        row.order_revision,
         provider_ref,
         row.authorized_ms,
         row.expires_ms,
@@ -128,7 +137,8 @@ async fn lock_authorization_row(
 ) -> Result<AuthorizationRow, Error> {
     sqlx::query_as::<_, AuthorizationRow>(
         "SELECT authorization_id::text, order_id, account, currency, authorized_minor,
-                provider_order_id, provider_txn_number, authorized_ms, expires_ms, status
+                order_gross_minor, order_revision, provider_order_id, provider_txn_number,
+                authorized_ms, expires_ms, status
          FROM baskrel_payments.authorizations
          WHERE authorization_id = $1::text::numeric
          FOR UPDATE",
@@ -145,7 +155,8 @@ async fn lock_operation_if_present(
 ) -> Result<Option<OperationRow>, Error> {
     sqlx::query_as::<_, OperationRow>(
         "SELECT kind, order_id, authorization_id::text, account, currency, amount_minor,
-                provider_order_id, requested_ms, expires_ms, status, occurred_ms, provider_txn_number
+                order_gross_minor, order_revision, provider_order_id, requested_ms, expires_ms,
+                status, occurred_ms, decline_code, provider_txn_number
          FROM baskrel_payments.authorization_operations
          WHERE operation_id = $1::text::numeric
          FOR UPDATE",
@@ -236,7 +247,14 @@ fn outcome_matches_recorded(op: &OperationRow, outcome: &GatewayOutcome) -> Resu
                 Err(Error::Conflict)
             }
         }
-        ("declined", GatewayOutcome::Declined { .. }) => Ok(false),
+        ("declined", GatewayOutcome::Declined { code, occurred_ms }) => {
+            if op.occurred_ms == Some(*occurred_ms) && op.decline_code.as_deref() == code.as_deref()
+            {
+                Ok(false)
+            } else {
+                Err(Error::Conflict)
+            }
+        }
         _ => Err(Error::Conflict),
     }
 }
@@ -245,9 +263,13 @@ pub(super) fn validate_approved_outcome(
     op_provider_order_id: &str,
     provider_ref: &ProviderReference,
     occurred_ms: i64,
+    parent_txn_number: Option<&str>,
 ) -> Result<ProviderReference, Error> {
     let validated = ProviderReference::new(&provider_ref.order_id, &provider_ref.txn_number)?;
     if validated.order_id != op_provider_order_id {
+        return Err(Error::Conflict);
+    }
+    if parent_txn_number == Some(validated.txn_number.as_str()) {
         return Err(Error::Conflict);
     }
     if occurred_ms < 0 {
@@ -261,6 +283,8 @@ struct AuthorizeRequestParams<'a> {
     account: &'a str,
     currency_code: &'a str,
     amount_minor: i64,
+    order_gross_minor: i64,
+    order_revision: i64,
     provider_order_id: &'a str,
     requested_ms: i64,
     expires_ms: i64,
@@ -273,6 +297,8 @@ fn authorize_op_matches(op: &OperationRow, req: &AuthorizeRequestParams<'_>) -> 
         && op.account == req.account
         && op.currency == req.currency_code
         && op.amount_minor == req.amount_minor
+        && op.order_gross_minor == Some(req.order_gross_minor)
+        && op.order_revision == Some(req.order_revision)
         && op.provider_order_id == req.provider_order_id
         && op.requested_ms == req.requested_ms
         && op.expires_ms == Some(req.expires_ms)
@@ -313,6 +339,8 @@ pub async fn start_authorize<C: Copy + Eq>(
     account: &str,
     currency_code: &str,
     amount: Money<C>,
+    order_gross: Money<C>,
+    order_revision: i64,
     provider_order_id: &str,
     requested_ms: i64,
     expires_ms: i64,
@@ -322,6 +350,9 @@ pub async fn start_authorize<C: Copy + Eq>(
         || account.trim().is_empty()
         || currency_code.trim().is_empty()
         || amount.minor <= 0
+        || order_gross.currency != amount.currency
+        || order_gross.minor < 0
+        || order_revision < 0
         || requested_ms < 0
         || expires_ms <= requested_ms
     {
@@ -329,11 +360,25 @@ pub async fn start_authorize<C: Copy + Eq>(
     }
     validate_component(provider_order_id)?;
 
+    // Serialize identical or competing authorize starts per (order_id, account)
+    // under READ COMMITTED before checking operation replay or pending state.
+    let lock_key = format!(
+        "baskrel_payments:auth:{order_id}:{}:{account}",
+        account.len()
+    );
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
+        .bind(lock_key)
+        .bind(0x4250_4155_i64)
+        .execute(&mut **tx)
+        .await?;
+
     let req = AuthorizeRequestParams {
         order_id,
         account,
         currency_code,
         amount_minor: amount.minor,
+        order_gross_minor: order_gross.minor,
+        order_revision,
         provider_order_id,
         requested_ms,
         expires_ms,
@@ -363,14 +408,17 @@ pub async fn start_authorize<C: Copy + Eq>(
     sqlx::query(
         "INSERT INTO baskrel_payments.authorization_operations
          (operation_id, kind, order_id, authorization_id, account, currency,
-          amount_minor, provider_order_id, requested_ms, expires_ms, status)
-         VALUES ($1::text::numeric, 'authorize', $2, NULL, $3, $4, $5, $6, $7, $8, 'pending')",
+          amount_minor, order_gross_minor, order_revision, provider_order_id,
+          requested_ms, expires_ms, status)
+         VALUES ($1::text::numeric, 'authorize', $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')",
     )
     .bind(operation_id.to_string())
     .bind(order_id)
     .bind(account)
     .bind(currency_code)
     .bind(amount.minor)
+    .bind(order_gross.minor)
+    .bind(order_revision)
     .bind(provider_order_id)
     .bind(requested_ms)
     .bind(expires_ms)
@@ -398,17 +446,9 @@ pub async fn resolve_authorize<C: Copy + Eq>(
         return Err(Error::Invalid);
     }
 
-    let op = sqlx::query_as::<_, OperationRow>(
-        "SELECT kind, order_id, authorization_id::text, account, currency, amount_minor,
-                provider_order_id, requested_ms, expires_ms, status, occurred_ms, provider_txn_number
-         FROM baskrel_payments.authorization_operations
-         WHERE operation_id = $1::text::numeric
-         FOR UPDATE",
-    )
-    .bind(operation_id.to_string())
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(Error::Invalid)?;
+    let op = lock_operation_if_present(tx, operation_id)
+        .await?
+        .ok_or(Error::Invalid)?;
 
     if op.kind != "authorize" || op.currency != currency_code {
         return Err(Error::Invalid);
@@ -425,13 +465,18 @@ pub async fn resolve_authorize<C: Copy + Eq>(
     }
 
     match outcome {
-        GatewayOutcome::Declined { .. } => {
+        GatewayOutcome::Declined { code, occurred_ms } => {
+            if *occurred_ms < 0 {
+                return Err(Error::Invalid);
+            }
             let changed = sqlx::query(
                 "UPDATE baskrel_payments.authorization_operations
-                 SET status = 'declined'
+                 SET status = 'declined', occurred_ms = $2, decline_code = $3
                  WHERE operation_id = $1::text::numeric AND status = 'pending'",
             )
             .bind(operation_id.to_string())
+            .bind(*occurred_ms)
+            .bind(code.as_deref())
             .execute(&mut **tx)
             .await?;
             if changed.rows_affected() != 1 {
@@ -444,13 +489,17 @@ pub async fn resolve_authorize<C: Copy + Eq>(
             occurred_ms,
         } => {
             let validated =
-                validate_approved_outcome(&op.provider_order_id, provider_ref, *occurred_ms)?;
+                validate_approved_outcome(&op.provider_order_id, provider_ref, *occurred_ms, None)?;
             let expires_ms = op.expires_ms.ok_or(Error::Invalid)?;
+            let order_gross_minor = op.order_gross_minor.ok_or(Error::Invalid)?;
+            let order_revision = op.order_revision.ok_or(Error::Invalid)?;
             let auth = Authorization::new(
                 operation_id,
                 op.order_id,
                 op.account,
                 Money::from_minor(op.amount_minor, currency),
+                Money::from_minor(order_gross_minor, currency),
+                order_revision,
                 validated.clone(),
                 *occurred_ms,
                 expires_ms,
@@ -474,14 +523,17 @@ pub async fn resolve_authorize<C: Copy + Eq>(
             sqlx::query(
                 "INSERT INTO baskrel_payments.authorizations
                  (authorization_id, order_id, account, currency, authorized_minor,
-                  provider_order_id, provider_txn_number, authorized_ms, expires_ms, status)
-                 VALUES ($1::text::numeric, $2, $3, $4, $5, $6, $7, $8, $9, 'open')",
+                  order_gross_minor, order_revision, provider_order_id,
+                  provider_txn_number, authorized_ms, expires_ms, status)
+                 VALUES ($1::text::numeric, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'open')",
             )
             .bind(operation_id.to_string())
             .bind(auth.order_id)
             .bind(&auth.account)
             .bind(currency_code)
             .bind(auth.authorized.minor)
+            .bind(order_gross_minor)
+            .bind(order_revision)
             .bind(&validated.order_id)
             .bind(&validated.txn_number)
             .bind(auth.authorized_ms)
@@ -508,7 +560,8 @@ pub async fn load_authorization<C: Copy + Eq>(
     }
     let row = sqlx::query_as::<_, AuthorizationRow>(
         "SELECT authorization_id::text, order_id, account, currency, authorized_minor,
-                provider_order_id, provider_txn_number, authorized_ms, expires_ms, status
+                order_gross_minor, order_revision, provider_order_id, provider_txn_number,
+                authorized_ms, expires_ms, status
          FROM baskrel_payments.authorizations
          WHERE authorization_id = $1::text::numeric AND currency = $2",
     )
@@ -539,12 +592,12 @@ pub async fn authorization_for_payment(
     id.map(|value| parse_u64(&value)).transpose()
 }
 
-/// Reserve a pending capture attempt against an open authorization.
+/// Reserve a pending capture attempt against an open, unexpired authorization.
 ///
 /// Locks the authorization row `FOR UPDATE`, verifies no capture or void is
-/// already pending on it, validates policy and order gross bounds via
-/// [`Authorization::validate_capture`], starts the payment attempt, and links
-/// it in `baskrel_payments.authorization_captures`.
+/// already pending on it, validates expiry, policy, and order gross bounds via
+/// [`Authorization::validate_capture`], starts the payment attempt, links it in
+/// `baskrel_payments.authorization_captures`, and seeds durable inquiry tracking.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_capture_from_authorization<C: Copy + Eq>(
     tx: &mut Tx<'_>,
@@ -556,8 +609,14 @@ pub async fn start_capture_from_authorization<C: Copy + Eq>(
     order_gross: Money<C>,
     order_net_captured: Money<C>,
     policy: OverCapturePolicy,
+    now_ms: i64,
 ) -> Result<(), Error> {
-    if order_id <= 0 || revision <= 0 || authorization_id == 0 || currency_code.trim().is_empty() {
+    if order_id <= 0
+        || revision <= 0
+        || authorization_id == 0
+        || currency_code.trim().is_empty()
+        || now_ms < 0
+    {
         return Err(Error::Invalid);
     }
     let row = lock_authorization_row(tx, authorization_id).await?;
@@ -573,7 +632,13 @@ pub async fn start_capture_from_authorization<C: Copy + Eq>(
     {
         return Err(Error::Conflict);
     }
-    auth.validate_capture(attempt.amount, order_gross, order_net_captured, policy)?;
+    auth.validate_capture(
+        attempt.amount,
+        order_gross,
+        order_net_captured,
+        policy,
+        now_ms,
+    )?;
     start_payment(
         tx,
         order_id,
@@ -589,6 +654,14 @@ pub async fn start_capture_from_authorization<C: Copy + Eq>(
     )
     .bind(attempt.id.to_string())
     .bind(authorization_id.to_string())
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO baskrel_payments.attempt_inquiries (payment_id, requested_ms, inquiry_attempts)
+         VALUES ($1::text::numeric, $2, 0)",
+    )
+    .bind(attempt.id.to_string())
+    .bind(now_ms)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -637,6 +710,22 @@ pub async fn start_void_authorization(
     {
         return Err(Error::Conflict);
     }
+    let auth = Authorization::new(
+        parse_u64(&row.authorization_id)?,
+        row.order_id,
+        row.account.clone(),
+        Money::from_minor(row.authorized_minor, ()),
+        Money::from_minor(row.order_gross_minor, ()),
+        row.order_revision,
+        ProviderReference::new(
+            row.provider_order_id.clone(),
+            row.provider_txn_number.clone(),
+        )?,
+        row.authorized_ms,
+        row.expires_ms,
+        AuthorizationStatus::Open,
+    )?;
+    auth.validate_void(requested_ms)?;
 
     if !reserve_if_free(tx, operation_id).await? {
         let op = lock_operation_row(tx, operation_id).await?;
@@ -701,17 +790,9 @@ pub async fn resolve_void_authorization(
 
     // Keep global lock order: authorizations -> authorization_operations.
     let auth = lock_authorization_row(tx, authorization_id).await?;
-    let op = sqlx::query_as::<_, OperationRow>(
-        "SELECT kind, order_id, authorization_id::text, account, currency, amount_minor,
-                provider_order_id, requested_ms, expires_ms, status, occurred_ms, provider_txn_number
-         FROM baskrel_payments.authorization_operations
-         WHERE operation_id = $1::text::numeric
-         FOR UPDATE",
-    )
-    .bind(&op_id_str)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(Error::Invalid)?;
+    let op = lock_operation_if_present(tx, operation_id)
+        .await?
+        .ok_or(Error::Invalid)?;
 
     if op.kind != "void" || op.authorization_id.as_deref() != Some(auth_id_str.as_str()) {
         return Err(Error::Invalid);
@@ -722,13 +803,18 @@ pub async fn resolve_void_authorization(
     }
 
     match outcome {
-        GatewayOutcome::Declined { .. } => {
+        GatewayOutcome::Declined { code, occurred_ms } => {
+            if *occurred_ms < 0 {
+                return Err(Error::Invalid);
+            }
             let changed = sqlx::query(
                 "UPDATE baskrel_payments.authorization_operations
-                 SET status = 'declined'
+                 SET status = 'declined', occurred_ms = $2, decline_code = $3
                  WHERE operation_id = $1::text::numeric AND status = 'pending'",
             )
             .bind(&op_id_str)
+            .bind(*occurred_ms)
+            .bind(code.as_deref())
             .execute(&mut **tx)
             .await?;
             if changed.rows_affected() != 1 {
@@ -740,8 +826,12 @@ pub async fn resolve_void_authorization(
             provider_ref,
             occurred_ms,
         } => {
-            let validated =
-                validate_approved_outcome(&op.provider_order_id, provider_ref, *occurred_ms)?;
+            let validated = validate_approved_outcome(
+                &op.provider_order_id,
+                provider_ref,
+                *occurred_ms,
+                Some(&auth.provider_txn_number),
+            )?;
             if parse_status(&auth.status)? != AuthorizationStatus::Open {
                 return Err(Error::InvalidState);
             }
@@ -805,8 +895,9 @@ pub async fn expiring_authorizations<C: Copy + Eq>(
 
     let rows = sqlx::query_as::<_, AuthorizationRow>(
         "SELECT auth.authorization_id::text, auth.order_id, auth.account, auth.currency,
-                auth.authorized_minor, auth.provider_order_id, auth.provider_txn_number,
-                auth.authorized_ms, auth.expires_ms, auth.status
+                auth.authorized_minor, auth.order_gross_minor, auth.order_revision,
+                auth.provider_order_id, auth.provider_txn_number, auth.authorized_ms,
+                auth.expires_ms, auth.status
          FROM baskrel_payments.authorizations auth
          WHERE auth.account = $1
            AND auth.currency = $2

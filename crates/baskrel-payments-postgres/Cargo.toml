@@ -16,4 +16,6 @@ baskrel-postgres = { path = "../baskrel-postgres" }
 baskrel-values = { path = "../baskrel-values" }
 
 [dev-dependencies]
+baskrel-payments-moneris = { path = "../baskrel-payments-moneris" }
+http = "1"
 tokio.workspace = true

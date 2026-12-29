@@ -2,6 +2,7 @@
 //! requests before dispatch and resolve only authenticated final evidence.
 use super::{Error, insert, load};
 use baskrel_orders::payments::{Attempt, Kind, Outcome, Resolution};
+use baskrel_payments::ProviderReference;
 use baskrel_values::Money;
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -118,6 +119,44 @@ pub async fn resolve_payment<C: Copy + Eq>(
 ) -> Result<(), Error> {
     let a = &result.attempt;
     let reference = result.reference(kind).map_err(|_| Error::Invalid)?;
+    let linked_auth_id = if kind == Kind::Capture {
+        super::authorizations::authorization_for_payment(tx, a.id).await?
+    } else {
+        None
+    };
+    if let (Some(authorization_id), Some(ref_str)) = (linked_auth_id, reference) {
+        let row: Option<(i64, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT order_id, account, currency, status, provider_order_id, provider_txn_number
+             FROM baskrel_payments.authorizations
+             WHERE authorization_id = $1::text::numeric
+             FOR UPDATE",
+        )
+        .bind(authorization_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((
+            auth_order_id,
+            auth_account,
+            auth_currency,
+            auth_status,
+            auth_order_ref,
+            auth_txn,
+        )) = row
+        else {
+            return Err(Error::Invalid);
+        };
+        if auth_order_id != order
+            || auth_account != a.account
+            || auth_currency != code
+            || auth_status != "open"
+        {
+            return Err(Error::Invalid);
+        }
+        let decoded = ProviderReference::decode(ref_str)?;
+        if decoded.order_id != auth_order_ref || decoded.txn_number == auth_txn {
+            return Err(Error::Conflict);
+        }
+    }
     let changed = sqlx::query(
         "UPDATE baskrel_payments.attempts
         SET resolved_revision=$1, occurred_ms=$2, provider_reference=$3
@@ -141,10 +180,7 @@ pub async fn resolve_payment<C: Copy + Eq>(
     }
     if reference.is_some() {
         insert(tx, order, revision, code, a.payment(kind)).await?;
-        if kind == Kind::Capture
-            && let Some(authorization_id) =
-                super::authorizations::authorization_for_payment(tx, a.id).await?
-        {
+        if let Some(authorization_id) = linked_auth_id {
             let auth_changed = sqlx::query(
                 "UPDATE baskrel_payments.authorizations
                  SET status='captured', captured_payment_id=$1::text::numeric, captured_minor=$2

@@ -1,5 +1,7 @@
 //! Reconciliation helpers that execute all gateway status inquiries outside DB transactions.
 
+use std::collections::HashSet;
+
 use baskrel_orders::payments::Kind;
 use baskrel_payments::ProviderReference;
 use baskrel_payments::gateway::{
@@ -8,13 +10,38 @@ use baskrel_payments::gateway::{
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Money;
-use sqlx::{FromRow, PgConnection};
+use sqlx::{Connection, FromRow, PgConnection};
 
 use crate::Error;
 use crate::authorizations::{
     AuthorizationOpKind, AuthorizationOperation, parse_u64, resolve_authorize,
     resolve_void_authorization, validate_approved_outcome,
 };
+
+/// Durable budget and age ceiling governing automated gateway status inquiries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaymentInquiryPolicy {
+    pub max_inquiries: u32,
+    pub max_age_ms: Option<i64>,
+}
+
+impl PaymentInquiryPolicy {
+    /// Conservative Moneris default: one status inquiry within two minutes.
+    pub const fn moneris_default() -> Self {
+        Self {
+            max_inquiries: 1,
+            max_age_ms: Some(120_000),
+        }
+    }
+
+    /// Single automated status inquiry with no maximum age cutoff.
+    pub const fn single_shot() -> Self {
+        Self {
+            max_inquiries: 1,
+            max_age_ms: None,
+        }
+    }
+}
 
 /// Unresolved capture or refund attempt loaded without holding a database lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,9 +70,11 @@ pub struct ReconcileCandidate<C> {
 ///
 /// Transient failures (`PendingOrUnknown`, `Uncertain`, gateway transport errors,
 /// and database errors) remain retryable without appearing in `escalated`.
-/// Permanent failures (corrupt parent references, invalid/mismatched gateway
-/// evidence, conflicts, and non-transport gateway errors) are counted in `errors`
-/// and recorded in `escalated` for operator investigation.
+/// Permanent failures (missing ephemeral authorization tokens, exhausted inquiry
+/// budgets, expired inquiry windows, corrupt parent references, duplicate provider
+/// references, invalid/mismatched gateway evidence, conflicts, and non-transport
+/// gateway errors) are counted in `errors` and recorded in `escalated` for
+/// operator investigation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
     pub approved: usize,
@@ -85,17 +114,53 @@ struct PendingOpRow {
     authorization_id: Option<String>,
     account: String,
     amount_minor: i64,
+    order_gross_minor: Option<i64>,
+    order_revision: Option<i64>,
     provider_order_id: String,
     requested_ms: i64,
     expires_ms: Option<i64>,
+    inquiry_attempts: i32,
     parent_txn_number: Option<String>,
 }
 
-fn validate_scope(account: &str, currency_code: &str) -> Result<(), Error> {
-    if account.trim().is_empty() || currency_code.trim().is_empty() {
+fn validate_call(
+    db: &PgConnection,
+    account: &str,
+    currency_code: &str,
+    now_ms: i64,
+    policy: PaymentInquiryPolicy,
+) -> Result<(), Error> {
+    if db.is_in_transaction() {
+        return Err(Error::Invalid);
+    }
+    if account.trim().is_empty() || currency_code.trim().is_empty() || now_ms < 0 {
+        return Err(Error::Invalid);
+    }
+    if policy.max_age_ms.is_some_and(|age| age < 0) {
         return Err(Error::Invalid);
     }
     Ok(())
+}
+
+fn inquiry_allowed(
+    requested_ms: i64,
+    inquiry_attempts: i32,
+    now_ms: i64,
+    policy: PaymentInquiryPolicy,
+) -> bool {
+    if u32::try_from(inquiry_attempts)
+        .ok()
+        .is_none_or(|n| n >= policy.max_inquiries)
+    {
+        return false;
+    }
+    if let Some(max_age_ms) = policy.max_age_ms {
+        let age = i128::from(now_ms) - i128::from(requested_ms);
+        if age > i128::from(max_age_ms) {
+            return false;
+        }
+    }
+    true
 }
 
 fn record_gateway_error(report: &mut ReconcileReport, id: u64, err: &GatewayError) {
@@ -138,53 +203,58 @@ fn classify_attempt_ref(
 
 /// Poll unresolved capture and refund attempts for verified final outcomes.
 ///
-/// Loads pending attempts in a single read query, executes every
-/// `gateway.inquire_status` call outside any database transaction, validates
-/// every approved outcome against the pending attempt's provider order ID and
-/// timestamp invariants, and returns only valid final candidates.
+/// Rejects callers with an active transaction on `db`, durably claims eligible
+/// attempts inside a short transaction according to `policy` before dispatching
+/// any network I/O, executes every `gateway.inquire_status` call outside any
+/// database transaction, validates every approved outcome (rejecting echoed
+/// parent transaction numbers and duplicate provider references), and returns
+/// only verified final candidates.
 pub async fn poll_pending_attempts<C, G>(
     db: &mut PgConnection,
     gateway: &G,
     account: &str,
     currency_code: &str,
     currency: C,
+    now_ms: i64,
+    policy: PaymentInquiryPolicy,
 ) -> Result<(Vec<ReconcileCandidate<C>>, ReconcileReport), Error>
 where
     C: Copy + Eq + Send,
     G: PaymentGateway<C> + Sync,
 {
-    validate_scope(account, currency_code)?;
+    validate_call(db, account, currency_code, now_ms, policy)?;
 
-    let rows = sqlx::query_as::<_, PendingAttemptRow>(
-        "SELECT a.order_id,
-                a.payment_id::text,
-                a.requested_revision,
-                a.account,
-                a.amount_minor,
-                a.capture_id::text,
-                auth.provider_order_id AS auth_provider_order_id,
-                auth.provider_txn_number AS auth_provider_txn_number,
-                parent.provider_reference AS parent_provider_reference
-         FROM baskrel_payments.attempts a
-         LEFT JOIN baskrel_payments.authorization_captures ac
-             ON ac.payment_id = a.payment_id
-         LEFT JOIN baskrel_payments.authorizations auth
-             ON auth.authorization_id = ac.authorization_id
-         LEFT JOIN baskrel_payments.attempts parent
-             ON parent.payment_id = a.capture_id
-         WHERE a.account = $1
-           AND a.currency = $2
-           AND a.resolved_revision IS NULL
-         ORDER BY a.payment_id",
-    )
-    .bind(account)
-    .bind(currency_code)
-    .fetch_all(db)
-    .await?;
+    let (claimed, mut report) = transaction(&mut *db, async |tx| {
+        let rows = sqlx::query_as::<_, PendingAttemptRow>(
+            "SELECT a.order_id,
+                    a.payment_id::text,
+                    a.requested_revision,
+                    a.account,
+                    a.amount_minor,
+                    a.capture_id::text,
+                    auth.provider_order_id AS auth_provider_order_id,
+                    auth.provider_txn_number AS auth_provider_txn_number,
+                    parent.provider_reference AS parent_provider_reference
+             FROM baskrel_payments.attempts a
+             LEFT JOIN baskrel_payments.authorization_captures ac
+                 ON ac.payment_id = a.payment_id
+             LEFT JOIN baskrel_payments.authorizations auth
+                 ON auth.authorization_id = ac.authorization_id
+             LEFT JOIN baskrel_payments.attempts parent
+                 ON parent.payment_id = a.capture_id
+             WHERE a.account = $1
+               AND a.currency = $2
+               AND a.resolved_revision IS NULL
+             ORDER BY a.payment_id",
+        )
+        .bind(account)
+        .bind(currency_code)
+        .fetch_all(&mut **tx)
+        .await?;
 
-    let pending_items: Vec<(PendingAttempt<C>, AttemptRefState)> = rows
-        .into_iter()
-        .map(|row| {
+        let mut report = ReconcileReport::default();
+        let mut claimed = Vec::new();
+        for row in rows {
             let payment_id = parse_u64(&row.payment_id)?;
             let kind = match row.capture_id {
                 None => Kind::Capture,
@@ -198,14 +268,61 @@ where
                 row.auth_provider_txn_number,
                 row.parent_provider_reference,
             );
-            let (provider_order_id, parent_txn_number) = match &ref_state {
+            let (provider_order_id, parent_txn_number) = match ref_state {
                 AttemptRefState::Ready {
                     provider_order_id,
                     parent_txn_number,
-                } => (Some(provider_order_id.clone()), parent_txn_number.clone()),
-                AttemptRefState::Unlinked | AttemptRefState::Corrupt => (None, None),
+                } => (provider_order_id, parent_txn_number),
+                AttemptRefState::Unlinked => {
+                    report.still_pending += 1;
+                    continue;
+                }
+                AttemptRefState::Corrupt => {
+                    report.errors += 1;
+                    report.escalated.push(payment_id);
+                    continue;
+                }
             };
-            Ok((
+
+            sqlx::query(
+                "INSERT INTO baskrel_payments.attempt_inquiries
+                 (payment_id, requested_ms, inquiry_attempts, last_inquired_ms)
+                 VALUES ($1::text::numeric, $2, 0, NULL)
+                 ON CONFLICT (payment_id) DO NOTHING",
+            )
+            .bind(&row.payment_id)
+            .bind(now_ms)
+            .execute(&mut **tx)
+            .await?;
+
+            let (requested_ms, inquiry_attempts): (i64, i32) = sqlx::query_as(
+                "SELECT requested_ms, inquiry_attempts
+                 FROM baskrel_payments.attempt_inquiries
+                 WHERE payment_id = $1::text::numeric
+                 FOR UPDATE",
+            )
+            .bind(&row.payment_id)
+            .fetch_one(&mut **tx)
+            .await?;
+
+            if !inquiry_allowed(requested_ms, inquiry_attempts, now_ms, policy) {
+                report.errors += 1;
+                report.escalated.push(payment_id);
+                continue;
+            }
+
+            sqlx::query(
+                "UPDATE baskrel_payments.attempt_inquiries
+                 SET inquiry_attempts = inquiry_attempts + 1,
+                     last_inquired_ms = $2
+                 WHERE payment_id = $1::text::numeric",
+            )
+            .bind(&row.payment_id)
+            .bind(now_ms)
+            .execute(&mut **tx)
+            .await?;
+
+            claimed.push((
                 PendingAttempt {
                     order_id: row.order_id,
                     payment_id,
@@ -213,63 +330,82 @@ where
                     account: row.account,
                     amount: Money::from_minor(row.amount_minor, currency),
                     kind,
-                    provider_order_id,
-                    parent_txn_number,
+                    provider_order_id: Some(provider_order_id.clone()),
+                    parent_txn_number: parent_txn_number.clone(),
                 },
-                ref_state,
-            ))
-        })
-        .collect::<Result<_, Error>>()?;
-
-    let mut report = ReconcileReport::default();
-    let mut candidates = Vec::new();
-    for (pending, ref_state) in pending_items {
-        let (provider_order_id, parent_txn_number) = match ref_state {
-            AttemptRefState::Ready {
                 provider_order_id,
                 parent_txn_number,
-            } => (provider_order_id, parent_txn_number),
-            AttemptRefState::Unlinked => {
-                report.still_pending += 1;
-                continue;
-            }
-            AttemptRefState::Corrupt => {
-                report.errors += 1;
-                report.escalated.push(pending.payment_id);
-                continue;
-            }
-        };
+            ));
+        }
+
+        Ok::<_, Error>((claimed, report))
+    })
+    .await?;
+
+    let mut candidates = Vec::new();
+    let mut seen_approved_refs = HashSet::new();
+    for (pending, provider_order_id, parent_txn_number) in claimed {
         let operation = match pending.kind {
             Kind::Capture => GatewayOperation::Capture,
             Kind::Refund { .. } => GatewayOperation::Refund,
         };
         let request = StatusInquiryRequest {
+            attempt_id: pending.payment_id,
             account: pending.account.clone(),
             operation,
             provider_order_id: provider_order_id.clone(),
-            parent_txn_number,
+            parent_txn_number: parent_txn_number.clone(),
             amount: Some(pending.amount),
             token: None,
         };
         match gateway.inquire_status(request).await {
             Ok(StatusResult::Final(outcome @ GatewayOutcome::Approved { .. })) => {
-                let valid = match &outcome {
+                let validated = match &outcome {
                     GatewayOutcome::Approved {
                         provider_ref,
                         occurred_ms,
-                    } => validate_approved_outcome(&provider_order_id, provider_ref, *occurred_ms)
-                        .is_ok(),
-                    _ => false,
+                    } => validate_approved_outcome(
+                        &provider_order_id,
+                        provider_ref,
+                        *occurred_ms,
+                        parent_txn_number.as_deref(),
+                    )
+                    .ok(),
+                    _ => None,
                 };
-                if valid {
-                    report.approved += 1;
-                    candidates.push(ReconcileCandidate { pending, outcome });
-                } else {
+                let Some(pref) = validated else {
                     report.errors += 1;
                     report.escalated.push(pending.payment_id);
+                    continue;
+                };
+                let encoded = pref.encode();
+                let duplicate_in_db: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM baskrel_payments.attempts
+                         WHERE account = $1
+                           AND provider_reference = $2
+                           AND payment_id <> $3::text::numeric
+                     )",
+                )
+                .bind(&pending.account)
+                .bind(&encoded)
+                .bind(pending.payment_id.to_string())
+                .fetch_one(&mut *db)
+                .await?;
+                if duplicate_in_db || !seen_approved_refs.insert(encoded) {
+                    report.errors += 1;
+                    report.escalated.push(pending.payment_id);
+                    continue;
                 }
+                report.approved += 1;
+                candidates.push(ReconcileCandidate { pending, outcome });
             }
-            Ok(StatusResult::Final(outcome @ GatewayOutcome::Declined { .. })) => {
+            Ok(StatusResult::Final(outcome @ GatewayOutcome::Declined { occurred_ms, .. })) => {
+                if occurred_ms < 0 {
+                    report.errors += 1;
+                    report.escalated.push(pending.payment_id);
+                    continue;
+                }
                 report.declined += 1;
                 candidates.push(ReconcileCandidate { pending, outcome });
             }
@@ -283,56 +419,69 @@ where
         }
     }
 
+    report.escalated.sort_unstable();
     Ok((candidates, report))
 }
 
 /// Reconcile pending `authorize` and `void` operations via status inquiries.
 ///
-/// Loads pending operations without holding a transaction, executes every
+/// Rejects callers with an active transaction on `db`, looks up ephemeral
+/// single-use tokens for pending `Authorize` operations via caller-owned
+/// `token_for_operation` (escalating operations whose token is unavailable
+/// without claiming or dispatching them), durably claims eligible operations
+/// in a short transaction according to `policy`, executes every
 /// `gateway.inquire_status` call outside any database transaction, and commits
 /// each verified final outcome in its own [`baskrel_postgres::transaction`].
-/// Permanent validation, conflict, or state failures are recorded in
-/// `ReconcileReport::escalated`.
-pub async fn reconcile_pending_authorization_ops<C, G>(
+#[allow(clippy::too_many_arguments)]
+pub async fn reconcile_pending_authorization_ops<C, G, F>(
     db: &mut PgConnection,
     gateway: &G,
     account: &str,
     currency_code: &str,
     currency: C,
+    now_ms: i64,
+    policy: PaymentInquiryPolicy,
+    mut token_for_operation: F,
 ) -> Result<ReconcileReport, Error>
 where
     C: Copy + Eq + Send,
     G: PaymentGateway<C> + Sync,
+    F: FnMut(u64) -> Option<String>,
 {
-    validate_scope(account, currency_code)?;
+    validate_call(db, account, currency_code, now_ms, policy)?;
 
-    let rows = sqlx::query_as::<_, PendingOpRow>(
-        "SELECT o.operation_id::text,
-                o.kind,
-                o.order_id,
-                o.authorization_id::text,
-                o.account,
-                o.amount_minor,
-                o.provider_order_id,
-                o.requested_ms,
-                o.expires_ms,
-                a.provider_txn_number AS parent_txn_number
-         FROM baskrel_payments.authorization_operations o
-         LEFT JOIN baskrel_payments.authorizations a
-             ON a.authorization_id = o.authorization_id
-         WHERE o.account = $1
-           AND o.currency = $2
-           AND o.status = 'pending'
-         ORDER BY o.operation_id",
-    )
-    .bind(account)
-    .bind(currency_code)
-    .fetch_all(&mut *db)
-    .await?;
+    let (claimed, mut report) = transaction(&mut *db, async |tx| {
+        let rows = sqlx::query_as::<_, PendingOpRow>(
+            "SELECT o.operation_id::text,
+                    o.kind,
+                    o.order_id,
+                    o.authorization_id::text,
+                    o.account,
+                    o.amount_minor,
+                    o.order_gross_minor,
+                    o.order_revision,
+                    o.provider_order_id,
+                    o.requested_ms,
+                    o.expires_ms,
+                    o.inquiry_attempts,
+                    a.provider_txn_number AS parent_txn_number
+             FROM baskrel_payments.authorization_operations o
+             LEFT JOIN baskrel_payments.authorizations a
+                 ON a.authorization_id = o.authorization_id
+             WHERE o.account = $1
+               AND o.currency = $2
+               AND o.status = 'pending'
+             ORDER BY o.operation_id
+             FOR UPDATE OF o",
+        )
+        .bind(account)
+        .bind(currency_code)
+        .fetch_all(&mut **tx)
+        .await?;
 
-    let ops: Vec<(AuthorizationOperation<C>, Option<String>)> = rows
-        .into_iter()
-        .map(|row| {
+        let mut report = ReconcileReport::default();
+        let mut claimed = Vec::new();
+        for row in rows {
             let operation_id = parse_u64(&row.operation_id)?;
             let kind = match row.kind.as_str() {
                 "authorize" => AuthorizationOpKind::Authorize,
@@ -340,37 +489,73 @@ where
                 _ => return Err(Error::Invalid),
             };
             let authorization_id = row.authorization_id.as_deref().map(parse_u64).transpose()?;
-            Ok((
-                AuthorizationOperation {
-                    operation_id,
-                    kind,
-                    order_id: row.order_id,
-                    authorization_id,
-                    account: row.account,
-                    amount: Money::from_minor(row.amount_minor, currency),
-                    provider_order_id: row.provider_order_id,
-                    requested_ms: row.requested_ms,
-                    expires_ms: row.expires_ms,
-                },
-                row.parent_txn_number,
-            ))
-        })
-        .collect::<Result<_, Error>>()?;
+            let order_gross = row
+                .order_gross_minor
+                .map(|minor| Money::from_minor(minor, currency));
+            let op = AuthorizationOperation {
+                operation_id,
+                kind,
+                order_id: row.order_id,
+                authorization_id,
+                account: row.account,
+                amount: Money::from_minor(row.amount_minor, currency),
+                order_gross,
+                order_revision: row.order_revision,
+                provider_order_id: row.provider_order_id,
+                requested_ms: row.requested_ms,
+                expires_ms: row.expires_ms,
+            };
 
-    let mut report = ReconcileReport::default();
+            let token = match op.kind {
+                AuthorizationOpKind::Authorize => {
+                    let Some(tok) = token_for_operation(op.operation_id) else {
+                        report.errors += 1;
+                        report.escalated.push(op.operation_id);
+                        continue;
+                    };
+                    Some(tok)
+                }
+                AuthorizationOpKind::Void => None,
+            };
+
+            if !inquiry_allowed(op.requested_ms, row.inquiry_attempts, now_ms, policy) {
+                report.errors += 1;
+                report.escalated.push(op.operation_id);
+                continue;
+            }
+
+            sqlx::query(
+                "UPDATE baskrel_payments.authorization_operations
+                 SET inquiry_attempts = inquiry_attempts + 1,
+                     last_inquired_ms = $2
+                 WHERE operation_id = $1::text::numeric",
+            )
+            .bind(&row.operation_id)
+            .bind(now_ms)
+            .execute(&mut **tx)
+            .await?;
+
+            claimed.push((op, row.parent_txn_number, token));
+        }
+
+        Ok::<_, Error>((claimed, report))
+    })
+    .await?;
+
     let mut ready = Vec::new();
-    for (op, parent_txn_number) in ops {
+    for (op, parent_txn_number, token) in claimed {
         let operation = match op.kind {
             AuthorizationOpKind::Authorize => GatewayOperation::Authorize,
             AuthorizationOpKind::Void => GatewayOperation::Void,
         };
         let request = StatusInquiryRequest {
+            attempt_id: op.operation_id,
             account: op.account.clone(),
             operation,
             provider_order_id: op.provider_order_id.clone(),
             parent_txn_number,
             amount: Some(op.amount),
-            token: None,
+            token,
         };
         match gateway.inquire_status(request).await {
             Ok(StatusResult::Final(
@@ -387,7 +572,7 @@ where
     }
 
     for (op, outcome) in ready {
-        let applied = transaction(db, async |tx| match op.kind {
+        let applied = transaction(&mut *db, async |tx| match op.kind {
             AuthorizationOpKind::Authorize => {
                 resolve_authorize(tx, op.operation_id, currency_code, currency, &outcome)
                     .await
@@ -413,5 +598,6 @@ where
         }
     }
 
+    report.escalated.sort_unstable();
     Ok(report)
 }

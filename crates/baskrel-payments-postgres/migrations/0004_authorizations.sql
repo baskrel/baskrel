@@ -6,6 +6,8 @@ CREATE TABLE baskrel_payments.authorizations (
     account text NOT NULL CHECK (account ~ '[^[:space:]]'),
     currency text NOT NULL CHECK (currency ~ '[^[:space:]]'),
     authorized_minor bigint NOT NULL CHECK (authorized_minor > 0),
+    order_gross_minor bigint NOT NULL CHECK (order_gross_minor >= 0),
+    order_revision bigint NOT NULL CHECK (order_revision >= 0),
     provider_order_id text NOT NULL CHECK (
         provider_order_id <> ''
         AND lower(provider_order_id) <> 'null'
@@ -37,7 +39,8 @@ CREATE TABLE baskrel_payments.authorizations (
     CHECK ((status = 'captured') = (captured_payment_id IS NOT NULL)),
     CHECK ((status = 'captured') = (captured_minor IS NOT NULL)),
     CHECK ((status = 'voided') = (voided_ms IS NOT NULL)),
-    CHECK (void_provider_txn_number IS NULL OR status = 'voided')
+    CHECK (void_provider_txn_number IS NULL OR status = 'voided'),
+    CHECK (void_provider_txn_number IS NULL OR void_provider_txn_number <> provider_txn_number)
 );
 
 CREATE INDEX open_authorizations_by_account_expiry
@@ -60,6 +63,8 @@ CREATE TABLE baskrel_payments.authorization_operations (
     account text NOT NULL CHECK (account ~ '[^[:space:]]'),
     currency text NOT NULL CHECK (currency ~ '[^[:space:]]'),
     amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+    order_gross_minor bigint CHECK (order_gross_minor IS NULL OR order_gross_minor >= 0),
+    order_revision bigint CHECK (order_revision IS NULL OR order_revision >= 0),
     provider_order_id text NOT NULL CHECK (
         provider_order_id <> ''
         AND lower(provider_order_id) <> 'null'
@@ -70,6 +75,7 @@ CREATE TABLE baskrel_payments.authorization_operations (
     expires_ms bigint,
     status text NOT NULL CHECK (status IN ('pending', 'approved', 'declined')),
     occurred_ms bigint CHECK (occurred_ms IS NULL OR occurred_ms >= 0),
+    decline_code text,
     provider_txn_number text CHECK (
         provider_txn_number IS NULL
         OR (
@@ -79,11 +85,23 @@ CREATE TABLE baskrel_payments.authorization_operations (
             AND provider_txn_number !~ '[[:space:]]'
         )
     ),
+    inquiry_attempts integer NOT NULL DEFAULT 0 CHECK (inquiry_attempts >= 0),
+    last_inquired_ms bigint CHECK (last_inquired_ms IS NULL OR last_inquired_ms >= 0),
     CHECK ((kind = 'void') = (authorization_id IS NOT NULL)),
     CHECK ((kind = 'authorize') = (expires_ms IS NOT NULL)),
+    CHECK ((kind = 'authorize') = (order_gross_minor IS NOT NULL)),
+    CHECK ((kind = 'authorize') = (order_revision IS NOT NULL)),
     CHECK (expires_ms IS NULL OR expires_ms > requested_ms),
-    CHECK ((status = 'approved') = (occurred_ms IS NOT NULL)),
+    CHECK ((status = 'pending') = (occurred_ms IS NULL)),
+    CHECK (decline_code IS NULL OR status = 'declined'),
     CHECK ((status = 'approved') = (provider_txn_number IS NOT NULL))
+);
+
+CREATE TABLE baskrel_payments.attempt_inquiries (
+    payment_id numeric(20,0) PRIMARY KEY REFERENCES baskrel_payments.attempts(payment_id),
+    requested_ms bigint NOT NULL CHECK (requested_ms >= 0),
+    inquiry_attempts integer NOT NULL DEFAULT 0 CHECK (inquiry_attempts >= 0),
+    last_inquired_ms bigint CHECK (last_inquired_ms IS NULL OR last_inquired_ms >= 0)
 );
 
 CREATE UNIQUE INDEX one_pending_void_per_auth
