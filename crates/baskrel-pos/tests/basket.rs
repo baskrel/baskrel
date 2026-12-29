@@ -280,3 +280,50 @@ fn manual_line_and_cart_discount_overrides_require_audit_and_park_cycle() {
     assert_eq!(basket.status(), BasketStatus::Discarded);
     assert_eq!(basket.resume(), Err(Error::InvalidState));
 }
+
+#[test]
+fn remove_line_clears_over_budget_cart_override_and_preserves_fitting_one() {
+    let item1 = MemoryLookup.lookup(1, "012345678905").unwrap().unwrap();
+    let item2 = item1.clone();
+    let mut basket = CounterBasket::new(3, 1, 10).unwrap();
+    basket.add_line(catalog_line(1, item1, 1)).unwrap(); // discountable base = 1000
+    basket.add_line(catalog_line(2, item2, 1)).unwrap(); // discountable base = 1000
+    basket.add_line(custom_line(3, false, false)).unwrap(); // non-discountable base = 500
+
+    let cart_override = ManualDiscountOverride {
+        target: DiscountTarget::Cart,
+        amount_minor: 600,
+        reason: "Bundle adjustment".to_owned(),
+        authorized_by: 99,
+        at_ms: 2_000,
+    };
+    basket.set_manual_override(cart_override.clone()).unwrap();
+
+    // Removing the non-discountable line leaves discountable base = 2000 >= 600.
+    basket.remove_line(3).unwrap();
+    assert_eq!(basket.manual_override(), Some(&cart_override));
+
+    // Removing line 2 leaves discountable base = 1000 >= 600 -> override preserved.
+    basket.remove_line(2).unwrap();
+    assert_eq!(basket.manual_override(), Some(&cart_override));
+
+    // Removing line 1 drops discountable base to 0 < 600 -> override cleared.
+    basket.remove_line(1).unwrap();
+    assert_eq!(basket.manual_override(), None);
+
+    // Also test partial drop: base = 1000 + 500 = 1500, override = 1200; removing 500 clears it.
+    let item3 = MemoryLookup.lookup(1, "012345678905").unwrap().unwrap();
+    basket.add_line(catalog_line(10, item3, 1)).unwrap(); // 1000
+    basket.add_line(custom_line(11, true, false)).unwrap(); // discountable 500
+    basket
+        .set_manual_override(ManualDiscountOverride {
+            target: DiscountTarget::Cart,
+            amount_minor: 1_200,
+            reason: "Large adjustment".to_owned(),
+            authorized_by: 99,
+            at_ms: 2_500,
+        })
+        .unwrap();
+    basket.remove_line(11).unwrap();
+    assert_eq!(basket.manual_override(), None);
+}

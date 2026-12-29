@@ -282,11 +282,28 @@ impl CounterBasket {
             .iter()
             .position(|line| line.line_id == line_id)
             .ok_or(Error::Invalid)?;
+        let clear_override = match self
+            .manual_override
+            .as_ref()
+            .map(|o| (o.target, o.amount_minor))
+        {
+            Some((DiscountTarget::Line { line_id: target }, _)) => target == line_id,
+            Some((DiscountTarget::Cart, amount_minor)) => {
+                let remaining_discountable = self
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, line)| *i != index && line.is_discountable())
+                    .try_fold(0_i64, |acc, (_, line)| {
+                        acc.checked_add(line.base_minor()?)
+                            .ok_or(Error::Arithmetic(ArithmeticError::Overflow))
+                    })?;
+                remaining_discountable < amount_minor
+            }
+            None => false,
+        };
         let removed = self.lines.remove(index);
-        if matches!(
-            self.manual_override.as_ref().map(|o| o.target),
-            Some(DiscountTarget::Line { line_id: target }) if target == line_id
-        ) {
+        if clear_override {
             self.manual_override = None;
         }
         Ok(removed)
@@ -417,6 +434,12 @@ pub struct PosQuote<C, U> {
 }
 
 /// Quote an active counter basket through `baskrel_cart::quote`.
+///
+/// - Coupons apply only to eligible `BasketLineKind::Catalog` lines, matching
+///   `baskrel_coupons::Line` requiring positive product and variant identifiers.
+/// - Callers must construct `ctx.spend` from authoritative eligible basket totals.
+/// - Supplying `coupon: Some(_)` when `basket.coupon_id()` is `None` is supported
+///   for quote previews (provided no manual override is set).
 pub fn quote_basket<'a, C: Copy + Eq, U: Copy + Eq + From<i64>>(
     basket: &CounterBasket,
     currency: C,

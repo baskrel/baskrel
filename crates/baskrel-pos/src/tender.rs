@@ -278,6 +278,11 @@ pub fn plan_split_settlement(
                 rounding_applied = true;
             }
             (applied, rounded_due, change, candidate_delta)
+        } else if entry.amount_minor > remaining_exact_due {
+            return Err(Error::InsufficientTender);
+        } else if entry.amount_minor == remaining_exact_due {
+            remaining_exact_due = 0;
+            (entry.amount_minor, entry.amount_minor, 0, 0)
         } else {
             if entry.amount_minor == 0 {
                 return Err(Error::InvalidTender);

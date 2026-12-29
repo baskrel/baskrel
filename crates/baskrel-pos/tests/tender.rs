@@ -206,6 +206,79 @@ fn split_tender_and_cash_rounding_preserve_exact_order_gross() {
     assert_eq!(two_cent.change_minor, 0);
     assert!(two_cent.is_fully_settled);
 
+    // Sub-rounded cash tender (1004 between exact 1003 and rounded 1005) fails closed.
+    let no_change_catalog = TenderCatalog::new(vec![TenderSpec {
+        code: "cash".to_owned(),
+        kind: TenderKind::Cash,
+        label: "Cash".to_owned(),
+        accepts_change: false,
+        cash_rounding_eligible: true,
+        reclassifiable: true,
+        refund_priority: 30,
+        enabled: true,
+    }])
+    .unwrap();
+    for cat in [&catalog, &no_change_catalog] {
+        assert_eq!(
+            plan_split_settlement(
+                1_003,
+                &[TenderSplitEntry {
+                    tender_code: "cash".to_owned(),
+                    amount_minor: 1_004,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 1,
+                }],
+                cat,
+                nickel,
+            ),
+            Err(Error::InsufficientTender)
+        );
+    }
+    assert_eq!(
+        plan_split_settlement(
+            1_003,
+            &[
+                TenderSplitEntry {
+                    tender_code: "cash".to_owned(),
+                    amount_minor: 1_004,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 1,
+                },
+                TenderSplitEntry {
+                    tender_code: "cash".to_owned(),
+                    amount_minor: 1,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 2,
+                },
+            ],
+            &catalog,
+            nickel,
+        ),
+        Err(Error::InsufficientTender)
+    );
+    let exact_penny = plan_split_settlement(
+        1_003,
+        &[TenderSplitEntry {
+            tender_code: "cash".to_owned(),
+            amount_minor: 1_003,
+            external_ref: None,
+            gift_card_digest: None,
+            payment_id: 1,
+        }],
+        &no_change_catalog,
+        nickel,
+    )
+    .unwrap();
+    assert_eq!(exact_penny.exact_cash_applied_minor, 1_003);
+    assert_eq!(exact_penny.cash_rounding_delta_minor, 0);
+    assert_eq!(exact_penny.cash_collected_minor, 1_003);
+    assert_eq!(exact_penny.change_minor, 0);
+    assert_eq!(exact_penny.remaining_due_minor, 0);
+    assert!(exact_penny.is_fully_settled);
+
     // Partial split (400 card on 1000 gross).
     let partial = plan_split_settlement(
         1_000,
