@@ -966,7 +966,7 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
         Err(AllocationError::Conflict)
     );
 
-    // Partial refund bounded by captured amount, with idempotent replay.
+    // Consecutive partial refunds report cumulative refunded_minor, including on retry.
     let refund_req = GiftCardRefundRequest {
         store: 1,
         order_id: 10,
@@ -992,9 +992,38 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
             replayed: false,
         }
     );
+    let second_refund = block_on(cards.refund_allocation(
+        &mut tx,
+        &GiftCardRefundRequest {
+            request_key: "order-10-gc-refund-2".to_string(),
+            item: GiftCardRefundItem {
+                refund_id: 2,
+                amount_minor: 100,
+                ..refund_req.item
+            },
+            ..refund_req.clone()
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        second_refund,
+        GiftCardRefundReceipt {
+            card_id: 101,
+            digest: d_a,
+            refund_id: 2,
+            refunded_minor: 250,
+            balance_minor: 850,
+            available_minor: 850,
+            replayed: false,
+        }
+    );
     assert_eq!(
         block_on(cards.refund_allocation(&mut tx, &refund_req)),
         Ok(GiftCardRefundReceipt {
+            refund_id: 1,
+            refunded_minor: 250,
+            balance_minor: 850,
+            available_minor: 850,
             replayed: true,
             ..refunded
         })
@@ -1003,10 +1032,10 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
         block_on(cards.refund_allocation(
             &mut tx,
             &GiftCardRefundRequest {
-                request_key: "order-10-gc-refund-2".to_string(),
+                request_key: "order-10-gc-refund-3".to_string(),
                 item: GiftCardRefundItem {
-                    refund_id: 2,
-                    amount_minor: 251,
+                    refund_id: 3,
+                    amount_minor: 151,
                     ..refund_req.item
                 },
                 ..refund_req.clone()
@@ -1036,7 +1065,7 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
     assert!(block_on(cards.reserve_allocations(&mut tx, &g_req_2)).is_ok());
     let released = block_on(cards.release_allocations(&mut tx, &g_tx_2)).unwrap();
     assert_eq!(released.allocations[0].state, State::Released);
-    assert_eq!(released.allocations[0].available_minor, 750);
+    assert_eq!(released.allocations[0].available_minor, 850);
     assert_eq!(
         block_on(cards.capture_allocations(&mut tx, &g_tx_2)),
         Err(AllocationError::Conflict)

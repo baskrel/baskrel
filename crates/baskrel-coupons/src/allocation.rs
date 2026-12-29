@@ -197,6 +197,8 @@ pub struct GiftCardRefundReceipt {
     pub card_id: u64,
     pub digest: [u8; 32],
     pub refund_id: u64,
+    /// Cumulative total restored against this card's allocation on the order,
+    /// including subsequent refunds when retrying an earlier `refund_id`.
     pub refunded_minor: i64,
     pub balance_minor: i64,
     pub available_minor: i64,
