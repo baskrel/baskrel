@@ -1,9 +1,9 @@
-use baskrel_emails::{Definition, Template, prepare};
+use baskrel_emails::{Definition, Template, prepare, preview};
 use baskrel_mail::{
     AuditOutcome, ClaimTokenLink, ConsentChecker, ConsentDecision, DeliveryAuditSummary,
     DenyAllMarketingConsent, DispatchMessage, Error, InvoiceDispatchTrigger, MailAttachment,
     MailCategory, OrderNotificationContext, OrderNotificationLine, OutboundMessage, RetryPolicy,
-    Sensitivity,
+    Sensitivity, safe_audit_code, safe_provider_message_id,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -579,4 +579,210 @@ async fn deny_all_marketing_consent_fails_closed() {
         .check_marketing_consent(1, "cust-1", "buyer@example.test", "promo")
         .await;
     assert!(matches!(decision, Ok(ConsentDecision::Denied { .. })));
+}
+
+#[test]
+fn from_rendered_rejects_disabled_preview() {
+    let mut sample = BTreeMap::new();
+    sample.insert("order_reference".to_owned(), "ORD-1".to_owned());
+    let template = Template {
+        enabled: false,
+        subject: "Order {{order_reference}}".to_owned(),
+        preheader: "Summary".to_owned(),
+        heading: "Order {{order_reference}}".to_owned(),
+        paragraphs: vec!["Hello".to_owned()],
+        action_label: None,
+        footer: "Thanks".to_owned(),
+        accent: [24, 90, 62],
+    };
+    let def = Definition {
+        key: "order.confirmed",
+        template: template.clone(),
+        sample,
+        action_url: None,
+        opt_in_label: None,
+        unsubscribe_url: None,
+    };
+    let rendered = preview(&def, &template).unwrap();
+    assert!(!rendered.enabled);
+    assert_eq!(
+        OutboundMessage::from_rendered(
+            "order:1:disabled",
+            "order.confirmed",
+            Sensitivity::Standard,
+            "orders@example.test",
+            "buyer@example.test",
+            None,
+            &rendered,
+        ),
+        Err(Error::InvalidField)
+    );
+}
+
+#[test]
+fn mime_content_type_canonicalizes_to_lowercase_and_matches_fingerprint() {
+    let mixed =
+        MailAttachment::new("INV-1.pdf", "Application/PDF", b"%PDF-1.7\n1".to_vec()).unwrap();
+    let lower = MailAttachment::pdf("INV-1.pdf", b"%PDF-1.7\n1".to_vec()).unwrap();
+    assert_eq!(mixed.content_type, "application/pdf");
+
+    let stored_mixed = MailAttachment::from_stored(
+        "INV-1.pdf",
+        "Application/PDF",
+        b"%PDF-1.7\n1".to_vec(),
+        lower.sha256,
+    )
+    .unwrap();
+    assert_eq!(stored_mixed.content_type, "application/pdf");
+
+    let mut msg_lower = base_message();
+    msg_lower.attachments.push(lower);
+    let mut msg_mutated = base_message();
+    let mut att_mutated =
+        MailAttachment::new("INV-1.pdf", "application/pdf", b"%PDF-1.7\n1".to_vec()).unwrap();
+    att_mutated.content_type = "Application/PDF".to_owned();
+    msg_mutated.attachments.push(att_mutated);
+    assert_eq!(
+        msg_lower.payload_fingerprint(),
+        msg_mutated.payload_fingerprint()
+    );
+}
+
+#[test]
+fn safe_audit_helpers_redact_provider_ids_and_error_codes_and_debug_is_metadata_only() {
+    // RedactedAudit hashes provider_message_id with sha256: prefix and maps empty to None.
+    let raw_id = "provider-secret-msg-123";
+    let hashed = safe_provider_message_id(Sensitivity::RedactedAudit, Some(raw_id)).unwrap();
+    assert!(hashed.starts_with("sha256:"));
+    assert_eq!(hashed.len(), 7 + 64);
+    assert!(!hashed.contains(raw_id));
+    assert_eq!(
+        hashed,
+        safe_provider_message_id(Sensitivity::RedactedAudit, Some(raw_id)).unwrap()
+    );
+    assert_eq!(
+        safe_provider_message_id(Sensitivity::RedactedAudit, Some("   ")),
+        None
+    );
+    assert_eq!(
+        safe_provider_message_id(Sensitivity::RedactedAudit, None),
+        None
+    );
+
+    // Standard trims, strips control chars incl. \0, caps to 256 chars, empty -> None.
+    assert_eq!(
+        safe_provider_message_id(Sensitivity::Standard, Some("  abc\0\r\ndef  ")).as_deref(),
+        Some("abcdef")
+    );
+    assert_eq!(
+        safe_provider_message_id(Sensitivity::Standard, Some("\0  \n")),
+        None
+    );
+    let long = "x".repeat(500);
+    assert_eq!(
+        safe_provider_message_id(Sensitivity::Standard, Some(&long))
+            .unwrap()
+            .len(),
+        256
+    );
+
+    // safe_audit_code blocks arbitrary provider text on RedactedAudit.
+    assert_eq!(
+        safe_audit_code(
+            Sensitivity::RedactedAudit,
+            AuditOutcome::Retried,
+            Some("SMTP 550 token=SECRET")
+        )
+        .as_deref(),
+        Some("transport_transient")
+    );
+    assert_eq!(
+        safe_audit_code(
+            Sensitivity::RedactedAudit,
+            AuditOutcome::Suppressed,
+            Some("user-secret-reason")
+        )
+        .as_deref(),
+        Some("consent_denied")
+    );
+    assert_eq!(
+        safe_audit_code(
+            Sensitivity::RedactedAudit,
+            AuditOutcome::DeadLetter,
+            Some("consent_unavailable")
+        )
+        .as_deref(),
+        Some("consent_unavailable")
+    );
+    assert_eq!(
+        safe_audit_code(Sensitivity::RedactedAudit, AuditOutcome::Sent, None),
+        None
+    );
+    assert_eq!(
+        safe_audit_code(
+            Sensitivity::Standard,
+            AuditOutcome::Retried,
+            Some("  rate\0limit  ")
+        )
+        .as_deref(),
+        Some("ratelimit")
+    );
+
+    let mut msg = base_message();
+    msg.idempotency_key = "order:CUSTOMER_PII_KEY".to_owned();
+    msg.from_email = "sender-secret@example.test".to_owned();
+    msg.to_email = "buyer-secret@example.test".to_owned();
+    msg.reply_to = Some("reply-secret@example.test".to_owned());
+    msg.consent_subject = Some("consent-secret-42".to_owned());
+    msg.subject = "Order subject sentinel".to_owned();
+    msg.text_body = "Body text sentinel".to_owned();
+    msg.html_body = Some("<p>HTML sentinel</p>".to_owned());
+    let summary = DeliveryAuditSummary::from_message(
+        &msg,
+        AuditOutcome::Retried,
+        Some("raw-provider-code-sentinel".to_owned()),
+    );
+    let redacted_msg = OutboundMessage {
+        sensitivity: Sensitivity::RedactedAudit,
+        ..msg.clone()
+    };
+    let redacted_summary = DeliveryAuditSummary::from_message(
+        &redacted_msg,
+        AuditOutcome::Retried,
+        Some("raw-provider-code-sentinel".to_owned()),
+    );
+    assert_eq!(
+        redacted_summary.error_code.as_deref(),
+        Some("transport_transient")
+    );
+
+    let dispatch = DispatchMessage {
+        store: 9,
+        outbox_id: 12,
+        attempt: 2,
+        message: msg.clone(),
+    };
+    for debug in [
+        format!("{msg:?}"),
+        format!("{dispatch:?}"),
+        format!("{summary:?}"),
+        format!("{redacted_summary:?}"),
+    ] {
+        for sentinel in [
+            "CUSTOMER_PII_KEY",
+            "sender-secret@example.test",
+            "buyer-secret@example.test",
+            "reply-secret@example.test",
+            "consent-secret-42",
+            "Order subject sentinel",
+            "Body text sentinel",
+            "HTML sentinel",
+            "raw-provider-code-sentinel",
+        ] {
+            assert!(
+                !debug.contains(sentinel),
+                "debug output leaked {sentinel}: {debug}"
+            );
+        }
+    }
 }

@@ -191,6 +191,9 @@ impl OutboundMessage {
         consent_subject: Option<String>,
         rendered: &Rendered,
     ) -> Result<Self, Error> {
+        if !rendered.enabled {
+            return Err(Error::InvalidField);
+        }
         let category = if rendered.unsubscribe_url.is_some() {
             MailCategory::Marketing
         } else {
@@ -277,7 +280,7 @@ impl OutboundMessage {
         hasher.update((self.attachments.len() as u64).to_be_bytes());
         for attachment in &self.attachments {
             hash_str(&mut hasher, &attachment.filename);
-            hash_str(&mut hasher, &attachment.content_type);
+            hash_str(&mut hasher, &attachment.content_type.to_ascii_lowercase());
             hasher.update((attachment.bytes.len() as u64).to_be_bytes());
             hasher.update(attachment.sha256);
         }
@@ -288,34 +291,21 @@ impl OutboundMessage {
 impl fmt::Debug for OutboundMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut ds = f.debug_struct("OutboundMessage");
-        ds.field("idempotency_key", &self.idempotency_key)
-            .field("event_key", &self.event_key)
-            .field("category", &self.category)
+        ds.field("category", &self.category)
             .field("sensitivity", &self.sensitivity)
-            .field("from_email", &self.from_email)
-            .field("to_email", &self.to_email)
-            .field("reply_to", &self.reply_to)
-            .field("consent_subject", &self.consent_subject);
+            .field("event_key", &self.event_key);
         match self.sensitivity {
-            Sensitivity::Standard => ds
-                .field("subject", &self.subject)
-                .field("text_body", &self.text_body)
-                .field("html_body", &self.html_body)
-                .field("unsubscribe_url", &self.unsubscribe_url)
-                .field("attachments", &self.attachments),
-            Sensitivity::RedactedAudit => {
-                let redacted_attachments = RedactedAttachments(self.attachments.len());
-                ds.field("subject", &"<redacted>")
-                    .field("text_body", &"<redacted>")
-                    .field("html_body", &self.html_body.as_ref().map(|_| "<redacted>"))
-                    .field(
-                        "unsubscribe_url",
-                        &self.unsubscribe_url.as_ref().map(|_| "<redacted>"),
-                    )
-                    .field("attachments", &redacted_attachments)
-            }
-        }
-        .finish()
+            Sensitivity::Standard => ds.field("idempotency_key_len", &self.idempotency_key.len()),
+            Sensitivity::RedactedAudit => ds.field("idempotency_key", &"<redacted>"),
+        };
+        ds.field("has_reply_to", &self.reply_to.is_some())
+            .field("has_consent_subject", &self.consent_subject.is_some())
+            .field("subject_len", &self.subject.len())
+            .field("text_body_len", &self.text_body.len())
+            .field("html_body_len", &self.html_body.as_ref().map(String::len))
+            .field("has_unsubscribe_url", &self.unsubscribe_url.is_some())
+            .field("attachment_count", &self.attachments.len())
+            .finish()
     }
 }
 
@@ -336,14 +326,6 @@ impl fmt::Debug for DispatchMessage {
             .field("attempt", &self.attempt)
             .field("message", &self.message)
             .finish()
-    }
-}
-
-struct RedactedAttachments(usize);
-
-impl fmt::Debug for RedactedAttachments {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{} redacted attachment(s)]", self.0)
     }
 }
 

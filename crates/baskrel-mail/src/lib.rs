@@ -12,7 +12,10 @@ pub use message::{
     ClaimTokenLink, DispatchMessage, MailAttachment, MailCategory, OutboundMessage, Sensitivity,
 };
 pub use order_context::{OrderNotificationContext, OrderNotificationLine};
-pub use policy::{AuditOutcome, DeliveryAuditSummary, InvoiceDispatchTrigger, RetryPolicy};
+pub use policy::{
+    AuditOutcome, DeliveryAuditSummary, InvoiceDispatchTrigger, RetryPolicy, safe_audit_code,
+    safe_provider_message_id,
+};
 pub use transport::{
     ConsentChecker, ConsentDecision, ConsentError, DeliveryReceipt, DenyAllMarketingConsent,
     MailTransport, TransportError,

@@ -1,13 +1,32 @@
 //! Retry backoff policy, invoice dispatch triggers, and redacted audit summaries.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{Error, MailCategory, OutboundMessage, Sensitivity};
 
 const MAX_STATUS_LEN: usize = 64;
 const MAX_SUBJECT_PREVIEW_CHARS: usize = 120;
+const MAX_ERROR_CODE_LEN: usize = 128;
+const MAX_PROVIDER_MESSAGE_ID_LEN: usize = 256;
+const SAFE_REDACTED_CODES: &[&str] = &[
+    "transport_transient",
+    "transport_permanent",
+    "transport_uncertain",
+    "transport_error",
+    "consent_denied",
+    "consent_transient",
+    "consent_unavailable",
+    "consent_error",
+    "missing_consent_subject",
+    "integrity_failed",
+    "max_attempts_exceeded",
+    "lease_lost",
+    "manual_requeue",
+];
 
 /// Exponential backoff and lease configuration for outbox workers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -143,7 +162,7 @@ impl AuditOutcome {
 }
 
 /// Durable, secret-free summary suitable for append-only delivery audit logs.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryAuditSummary {
     pub event_key: String,
     pub category: MailCategory,
@@ -158,9 +177,26 @@ pub struct DeliveryAuditSummary {
     pub error_code: Option<String>,
 }
 
+impl fmt::Debug for DeliveryAuditSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ds = f.debug_struct("DeliveryAuditSummary");
+        ds.field("event_key", &self.event_key)
+            .field("category", &self.category)
+            .field("sensitivity", &self.sensitivity)
+            .field("outcome", &self.outcome)
+            .field("has_subject_preview", &self.subject_preview.is_some())
+            .field("attachment_count", &self.attachment_count)
+            .field("has_error_code", &self.error_code.is_some());
+        if self.sensitivity == Sensitivity::RedactedAudit {
+            ds.field("error_code", &self.error_code);
+        }
+        ds.finish()
+    }
+}
+
 impl DeliveryAuditSummary {
     /// Constructs an audit summary, always setting `subject_preview` to `None`
-    /// for `Sensitivity::RedactedAudit` messages.
+    /// and restricting `error_code` to fixed safe tokens for `Sensitivity::RedactedAudit`.
     pub fn from_message(
         message: &OutboundMessage,
         outcome: AuditOutcome,
@@ -183,9 +219,95 @@ impl DeliveryAuditSummary {
             subject_preview,
             attachment_count: message.attachments.len(),
             attachment_sha256s: message.attachments.iter().map(|a| a.sha256).collect(),
-            error_code,
+            error_code: safe_audit_code(message.sensitivity, outcome, error_code.as_deref()),
         }
     }
+}
+
+/// Sanitizes or maps an audit error code according to message sensitivity.
+///
+/// For `Sensitivity::RedactedAudit`, arbitrary provider strings are never retained
+/// and are replaced with fixed controlled outcome codes.
+pub fn safe_audit_code(
+    sensitivity: Sensitivity,
+    outcome: AuditOutcome,
+    raw_code: Option<&str>,
+) -> Option<String> {
+    let raw = raw_code?;
+    match sensitivity {
+        Sensitivity::Standard => {
+            let cleaned = strip_controls_and_trim(raw, MAX_ERROR_CODE_LEN);
+            if cleaned.is_empty() {
+                Some("unknown_error".to_owned())
+            } else {
+                Some(cleaned)
+            }
+        }
+        Sensitivity::RedactedAudit => {
+            let trimmed = raw.trim();
+            if let Some(&known) = SAFE_REDACTED_CODES.iter().find(|&&code| code == trimmed) {
+                Some(known.to_owned())
+            } else {
+                Some(fallback_redacted_code(outcome).to_owned())
+            }
+        }
+    }
+}
+
+/// Sanitizes or hashes a provider message identifier according to message sensitivity.
+///
+/// For `Sensitivity::Standard`, control characters (including NUL) are stripped,
+/// surrounding whitespace is trimmed, and the result is capped at 256 characters.
+/// For `Sensitivity::RedactedAudit`, non-empty identifiers are replaced with a
+/// deterministic `sha256:<hex>` tag.
+pub fn safe_provider_message_id(sensitivity: Sensitivity, raw_id: Option<&str>) -> Option<String> {
+    let raw = raw_id?;
+    match sensitivity {
+        Sensitivity::Standard => {
+            let cleaned = strip_controls_and_trim(raw, MAX_PROVIDER_MESSAGE_ID_LEN);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        Sensitivity::RedactedAudit => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let digest: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+                Some(format!("sha256:{}", encode_hex(&digest)))
+            }
+        }
+    }
+}
+
+fn fallback_redacted_code(outcome: AuditOutcome) -> &'static str {
+    match outcome {
+        AuditOutcome::Enqueued => "enqueued",
+        AuditOutcome::Sent => "sent",
+        AuditOutcome::Retried => "transport_transient",
+        AuditOutcome::Suppressed => "consent_denied",
+        AuditOutcome::DeadLetter => "transport_permanent",
+        AuditOutcome::IntegrityFailed => "integrity_failed",
+        AuditOutcome::LeaseLost => "lease_lost",
+    }
+}
+
+fn strip_controls_and_trim(raw: &str, max_chars: usize) -> String {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    stripped.trim().chars().take(max_chars).collect()
+}
+
+fn encode_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
 }
 
 fn normalize_status(raw: &str) -> Option<String> {
