@@ -7,6 +7,23 @@ use baskrel_postgres::transaction;
 use baskrel_values::Quantity;
 use sqlx::{Connection, PgConnection, migrate::Migrator, postgres::PgConnectOptions};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unique_db_name(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("{prefix}_{}_{}_{seq}", std::process::id(), nanos);
+    assert!(
+        name.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    );
+    name
+}
 
 type History = Vec<(String, i64, String, i64, Option<i64>)>;
 
@@ -376,13 +393,12 @@ async fn corrections_and_reservations_wait_for_each_other_and_recheck() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn upgrade_keeps_existing_balances_history_and_holds() {
     let mut admin = PgConnection::connect_with(&options()).await.unwrap();
-    for sql in [
-        "DROP DATABASE IF EXISTS baskrel_inventory_upgrade",
-        "CREATE DATABASE baskrel_inventory_upgrade",
-    ] {
-        sqlx::query(sql).execute(&mut admin).await.unwrap();
-    }
-    let mut db = PgConnection::connect_with(&options().database("baskrel_inventory_upgrade"))
+    let db_name = unique_db_name("baskrel_inv_upg");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut db = PgConnection::connect_with(&options().database(&db_name))
         .await
         .unwrap();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
@@ -434,4 +450,11 @@ async fn upgrade_keeps_existing_balances_history_and_holds() {
         .await
         .unwrap();
     assert_eq!(seen, 3);
+    db.close().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {db_name}"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
 }

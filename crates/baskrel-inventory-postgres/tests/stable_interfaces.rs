@@ -2,6 +2,23 @@
 //! Migrations are read from disk, so this crate needs no other adapter.
 use sqlx::{Connection, PgConnection, migrate::Migrator, postgres::PgConnectOptions};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unique_db_name(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("{prefix}_{}_{}_{seq}", std::process::id(), nanos);
+    assert!(
+        name.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    );
+    name
+}
 
 /// Backquoted items in one table cell.
 fn items(cell: &str) -> Vec<&str> {
@@ -14,13 +31,12 @@ async fn documented_columns_and_foreign_key_targets_exist_after_all_migrations()
     let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
     let options: PgConnectOptions = url.parse().unwrap();
     let mut admin = PgConnection::connect_with(&options).await.unwrap();
-    for sql in [
-        "DROP DATABASE IF EXISTS baskrel_stable_interfaces",
-        "CREATE DATABASE baskrel_stable_interfaces",
-    ] {
-        sqlx::query(sql).execute(&mut admin).await.unwrap();
-    }
-    let mut db = PgConnection::connect_with(&options.database("baskrel_stable_interfaces"))
+    let db_name = unique_db_name("baskrel_stable_if");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut db = PgConnection::connect_with(&options.database(&db_name))
         .await
         .unwrap();
 
@@ -94,4 +110,11 @@ async fn documented_columns_and_foreign_key_targets_exist_after_all_migrations()
         problems.is_empty(),
         "Stores rely on these. Restore them or plan a breaking release: {problems:#?}"
     );
+    db.close().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {db_name}"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
 }

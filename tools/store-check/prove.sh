@@ -94,7 +94,15 @@ differs new-data/counter-shop/order/1/quote
 differs new-data/counter-shop/sales
 
 echo "stock correction counted as a sale"
-mutate correction-as-sale crates/baskrel-inventory-postgres/migrations/0005_counts.sql \
+stock_history_migration=$(
+    git -C "$clone" grep -l 'CREATE OR REPLACE VIEW baskrel_inventory\.stock_history' \
+        "$candidate" -- 'crates/baskrel-inventory-postgres/migrations/*.sql' \
+    | sort | tail -n 1 | cut -d: -f2
+)
+if [[ -z $stock_history_migration ]]; then
+    stock_history_migration=crates/baskrel-inventory-postgres/migrations/0005_counts.sql
+fi
+mutate correction-as-sale "$stock_history_migration" \
     'SELECT request_key,location_id,variant_id,kind,on_hand-expected AS delta' \
     "SELECT request_key,location_id,variant_id,'capture' AS kind,on_hand-expected AS delta"
 run 1 "$old" HEAD
