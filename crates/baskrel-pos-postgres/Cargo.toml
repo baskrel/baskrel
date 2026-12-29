@@ -1,0 +1,32 @@
+[package]
+name = "baskrel-pos-postgres"
+description = "Transactional PostgreSQL POS sessions, baskets, split-tender checkout, returns, and Z-close archival"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-coupons = { path = "../baskrel-coupons" }
+baskrel-evidence-postgres = { path = "../baskrel-evidence-postgres" }
+baskrel-inventory = { path = "../baskrel-inventory" }
+baskrel-inventory-postgres = { path = "../baskrel-inventory-postgres" }
+baskrel-orders = { path = "../baskrel-orders" }
+baskrel-orders-postgres = { path = "../baskrel-orders-postgres", features = ["inventory", "payments"] }
+baskrel-payments-postgres = { path = "../baskrel-payments-postgres" }
+baskrel-pos = { path = "../baskrel-pos" }
+baskrel-postgres = { path = "../baskrel-postgres" }
+baskrel-reports = { path = "../baskrel-reports" }
+baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-access = { path = "../baskrel-access", features = ["persistence"] }
+baskrel-access-postgres = { path = "../baskrel-access-postgres" }
+baskrel-cart = { path = "../baskrel-cart" }
+baskrel-tax = { path = "../baskrel-tax" }
+tokio = { workspace = true, features = ["sync"] }

@@ -506,6 +506,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-pos-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-access",
+ "baskrel-access-postgres",
+ "baskrel-cart",
+ "baskrel-coupons",
+ "baskrel-evidence-postgres",
+ "baskrel-inventory",
+ "baskrel-inventory-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
+ "baskrel-payments-postgres",
+ "baskrel-pos",
+ "baskrel-postgres",
+ "baskrel-reports",
+ "baskrel-tax",
+ "baskrel-values",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-postgres"
 version = "0.44.0"
 dependencies = [
