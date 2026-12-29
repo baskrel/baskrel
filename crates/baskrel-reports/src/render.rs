@@ -6,7 +6,7 @@ use std::fmt::Write;
 #[cfg(test)]
 mod tests;
 
-fn number(out: &mut String, n: i64, kind: Kind) {
+pub(crate) fn number(out: &mut String, n: i64, kind: Kind) {
     if matches!(kind, Kind::Cents | Kind::BasisPoints) {
         if n < 0 {
             out.push('-');

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod close;
+pub mod digest;
 mod plan;
 pub mod render;
 use plan::Plan;

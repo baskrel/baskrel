@@ -549,6 +549,10 @@ dependencies = [
 name = "baskrel-reports-postgres"
 version = "0.44.0"
 dependencies = [
+ "baskrel-mail",
+ "baskrel-mail-postgres",
+ "baskrel-postgres",
+ "baskrel-reports",
  "serde",
  "serde_json",
  "sqlx",

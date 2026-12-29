@@ -6,6 +6,8 @@
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, Postgres, Transaction};
 
+pub mod digests;
+
 type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,8 @@ pub struct Published<T> {
 #[non_exhaustive]
 pub enum Error {
     Database(sqlx::Error),
+    #[cfg(feature = "mail")]
+    Mail(baskrel_mail_postgres::Error),
     Invalid,
     Conflict,
 }
@@ -37,6 +41,13 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+#[cfg(feature = "mail")]
+impl From<baskrel_mail_postgres::Error> for Error {
+    fn from(error: baskrel_mail_postgres::Error) -> Self {
+        Self::Mail(error)
+    }
+}
+
 pub async fn migrate(db: &mut PgConnection) -> Result<(), sqlx::migrate::MigrateError> {
     sqlx::migrate!()
         .dangerous_set_table_name("_baskrel_reports_migrations")
@@ -44,14 +55,14 @@ pub async fn migrate(db: &mut PgConnection) -> Result<(), sqlx::migrate::Migrate
         .await
 }
 
-fn positive(value: u64) -> Result<i64, Error> {
+pub(crate) fn positive(value: u64) -> Result<i64, Error> {
     if value == 0 {
         return Err(Error::Invalid);
     }
     i64::try_from(value).map_err(|_| Error::Invalid)
 }
 
-fn key(value: &str) -> Result<&str, Error> {
+pub(crate) fn key(value: &str) -> Result<&str, Error> {
     if !(1..=80).contains(&value.len())
         || !value.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
