@@ -336,6 +336,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-mail-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-invoices",
+ "baskrel-mail",
+ "baskrel-postgres",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-mcp"
 version = "0.44.0"
 dependencies = [
