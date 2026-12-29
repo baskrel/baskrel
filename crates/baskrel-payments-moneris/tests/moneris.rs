@@ -279,6 +279,20 @@ fn hosted_tokenization_url_and_postmessage_validation() {
             "expected rejection for payload: {bad_payload}"
         );
     }
+
+    for dup_payload in [
+        r#"{"responseCode":"940","responseCode":"001","dataKey":"ot-synth123"}"#,
+        r#"{"responseCode":"001","errorMessage":"failed","errorMessage":"","dataKey":"ot-synth123"}"#,
+        r#"{"responseCode":"001","dataKey":"ot-first123","dataKey":"ot-second456"}"#,
+        r#"{"responseCode":"001","dataKey":"ot-synth123","bin":"424242","bin":"510000"}"#,
+        r#"{"responseCode":"940","response\u0043ode":"001","dataKey":"ot-synth123"}"#,
+    ] {
+        assert_eq!(
+            parse_tokenization_message(expected_origin, expected_origin, dup_payload),
+            Err(Error::InvalidMessage),
+            "expected InvalidMessage for duplicate-key payload: {dup_payload}"
+        );
+    }
 }
 
 #[test]

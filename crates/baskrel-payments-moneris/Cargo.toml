@@ -12,5 +12,6 @@ repository.workspace = true
 baskrel-payments = { path = "../baskrel-payments" }
 baskrel-values = { path = "../baskrel-values" }
 http = "1"
+serde = { version = "1", default-features = false }
 serde_json = "1"
 url = "2"

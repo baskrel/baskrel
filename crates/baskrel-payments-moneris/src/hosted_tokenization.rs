@@ -1,8 +1,9 @@
 //! Canadian Moneris Hosted Tokenization URL builder and postMessage parser.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use url::Url;
 
@@ -165,9 +166,52 @@ fn has_success_code(value: &Value) -> bool {
     }
 }
 
+struct TokenizationMessage {
+    response_code: Option<Value>,
+    error_message: Option<Value>,
+    data_key: Option<String>,
+}
+
+struct TokenizationMessageVisitor;
+
+impl<'de> Visitor<'de> for TokenizationMessageVisitor {
+    type Value = TokenizationMessage;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a Hosted Tokenization JSON object with unique keys")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen = BTreeSet::new();
+        let mut message = TokenizationMessage {
+            response_code: None,
+            error_message: None,
+            data_key: None,
+        };
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                return Err(de::Error::custom("duplicate key"));
+            }
+            match key.as_str() {
+                "responseCode" => message.response_code = Some(map.next_value()?),
+                "errorMessage" => message.error_message = Some(map.next_value()?),
+                "dataKey" => message.data_key = Some(map.next_value()?),
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(message)
+    }
+}
+
 /// Validate a browser `postMessage` event from Hosted Tokenization and extract its token.
 ///
-/// Only accepts an exact HTTPS ASCII origin match and drops all unrelated JSON fields.
+/// Only accepts an exact HTTPS ASCII origin match, rejects duplicate top-level JSON keys,
+/// and drops all unrelated JSON fields.
 pub fn parse_tokenization_message(
     origin: &str,
     expected_origin: &str,
@@ -181,21 +225,24 @@ pub fn parse_tokenization_message(
     if payload.len() > MAX_MESSAGE_BYTES {
         return Err(Error::InvalidMessage);
     }
-    let parsed: Value = serde_json::from_str(payload).map_err(|_| Error::InvalidMessage)?;
-    let obj = parsed.as_object().ok_or(Error::InvalidMessage)?;
-    let code = obj.get("responseCode").ok_or(Error::InvalidMessage)?;
+    let mut deserializer = serde_json::Deserializer::from_str(payload);
+    let message = deserializer
+        .deserialize_map(TokenizationMessageVisitor)
+        .map_err(|_| Error::InvalidMessage)?;
+    deserializer.end().map_err(|_| Error::InvalidMessage)?;
+    let code = message
+        .response_code
+        .as_ref()
+        .ok_or(Error::InvalidMessage)?;
     if !has_success_code(code) {
         return Err(Error::InvalidMessage);
     }
-    if let Some(error_msg) = obj.get("errorMessage")
+    if let Some(error_msg) = message.error_message.as_ref()
         && !matches!(error_msg, Value::Null)
         && error_msg.as_str() != Some("")
     {
         return Err(Error::InvalidMessage);
     }
-    let raw_key = obj
-        .get("dataKey")
-        .and_then(Value::as_str)
-        .ok_or(Error::InvalidMessage)?;
+    let raw_key = message.data_key.ok_or(Error::InvalidMessage)?;
     TemporaryToken::new(raw_key)
 }

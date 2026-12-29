@@ -447,6 +447,7 @@ dependencies = [
  "baskrel-payments",
  "baskrel-values",
  "http",
+ "serde",
  "serde_json",
  "url",
 ]
