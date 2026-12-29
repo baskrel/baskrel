@@ -75,6 +75,14 @@ fn heading(out: &mut String, s: &Snapshot, t: &Template, copy: bool) {
 }
 
 fn item(out: &mut String, s: &Snapshot, t: &Template, line: &Item) {
+    if t.hide_prices {
+        out.push_str(&format!(
+            r#"<div class="wr-item"><div class="wr-pair"><bdi>{}</bdi><span>{}</span></div></div>"#,
+            escape(&line.label),
+            escape(&line.quantity)
+        ));
+        return;
+    }
     out.push_str(&format!(
         r#"<div class="wr-item"><bdi>{}</bdi><div class="wr-pair"><span>{} × {}{}</span><span>"#,
         escape(&line.label),
@@ -111,8 +119,9 @@ fn amount(out: &mut String, s: &Snapshot, label: &str, minor: i64) {
 pub fn fragment(s: &Snapshot, t: &Template, copy: bool) -> Result<String, Error> {
     t.validate()?;
     s.validate()?;
+    let mode = if t.hide_prices { " wr-gift" } else { "" };
     let mut out = format!(
-        r#"<div class="baskrel-receipt wr-paper-{} wr-font-{}">"#,
+        r#"<div class="baskrel-receipt wr-paper-{} wr-font-{}{mode}">"#,
         t.paper_mm, t.font_px
     );
     heading(&mut out, s, t, copy);
@@ -120,17 +129,21 @@ pub fn fragment(s: &Snapshot, t: &Template, copy: bool) -> Result<String, Error>
     for line in &s.items {
         item(&mut out, s, t, line)
     }
-    out.push_str(r#"</div><div class="wr-block">"#);
-    amount(&mut out, s, &t.subtotal_label, s.subtotal);
-    amounts(&mut out, s, &s.adjustments);
-    out.push_str(r#"<div class="wr-total">"#);
-    amount(&mut out, s, &t.total_label, s.total);
-    out.push_str(r#"</div></div><div class="wr-block">"#);
-    amounts(&mut out, s, &s.tenders);
-    if let Some(change) = &s.change {
-        amount(&mut out, s, &change.label, change.amount)
+    if t.hide_prices {
+        out.push_str("</div>");
+    } else {
+        out.push_str(r#"</div><div class="wr-block">"#);
+        amount(&mut out, s, &t.subtotal_label, s.subtotal);
+        amounts(&mut out, s, &s.adjustments);
+        out.push_str(r#"<div class="wr-total">"#);
+        amount(&mut out, s, &t.total_label, s.total);
+        out.push_str(r#"</div></div><div class="wr-block">"#);
+        amounts(&mut out, s, &s.tenders);
+        if let Some(change) = &s.change {
+            amount(&mut out, s, &change.label, change.amount)
+        }
+        out.push_str("</div>");
     }
-    out.push_str("</div>");
     center(&mut out, &t.footer);
     out.push_str("</div>");
     Ok(out)

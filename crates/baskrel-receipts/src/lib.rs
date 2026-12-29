@@ -36,6 +36,8 @@ pub struct Template {
     pub show_comparison: bool,
     pub paper_mm: u16,
     pub font_px: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_prices: bool,
 }
 
 /// Settled amounts use signed minor units in one two-decimal currency. No

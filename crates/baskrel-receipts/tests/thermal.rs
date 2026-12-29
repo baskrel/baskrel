@@ -1,4 +1,4 @@
-use baskrel_receipts::{Amount, Item, Snapshot, Template, fragment, render};
+use baskrel_receipts::{Amount, Error, Item, Snapshot, Template, fragment, render};
 
 fn layout() -> Template {
     Template {
@@ -18,6 +18,7 @@ fn layout() -> Template {
         show_logo: true,
         font_px: 11,
         paper_mm: 80,
+        hide_prices: false,
     }
 }
 fn row(label: &str, amount: i64) -> Amount {
@@ -154,4 +155,106 @@ fn no_template_or_data_value_can_create_active_markup_or_external_requests() {
     let mut json = serde_json::to_value(layout()).unwrap();
     json["items"] = serde_json::json!([]);
     assert!(serde_json::from_value::<Template>(json).is_err());
+}
+
+#[test]
+fn gift_receipt_hides_all_prices_and_keeps_validation_and_json_compat() {
+    let legacy = serde_json::json!({
+        "header": "Test store\nStore 12",
+        "footer": "Thanks! 🍭",
+        "subtotal_label": "Subtotal",
+        "total_label": "Total",
+        "cashier_label": "Cashier",
+        "register_label": "Till",
+        "reference_label": "Order",
+        "datetime_label": "Time",
+        "client_label": "Buyer",
+        "show_client": false,
+        "show_logo": true,
+        "show_cashier": false,
+        "show_register": false,
+        "show_comparison": true,
+        "paper_mm": 80,
+        "font_px": 11
+    });
+    let mut style: Template = serde_json::from_value(legacy).unwrap();
+    assert!(!style.hide_prices);
+    let reserialized = serde_json::to_value(&style).unwrap();
+    assert!(reserialized.get("hide_prices").is_none());
+
+    let mut sale = settled();
+    sale.items[0].regular_amount = Some(500);
+    let ordinary = fragment(&sale, &style, false).unwrap();
+    assert!(!ordinary.contains("wr-gift"));
+
+    style.hide_prices = true;
+    style.show_comparison = true;
+    assert_eq!(
+        serde_json::to_value(&style).unwrap().get("hide_prices"),
+        Some(&serde_json::json!(true))
+    );
+    let frag = fragment(&sale, &style, false).unwrap();
+    let doc = render(&sale, &style, true).unwrap();
+
+    assert!(frag.contains("wr-gift") && doc.contains("wr-gift"));
+    assert!(!frag.contains(&sale.copy_label));
+    for expected in [
+        "Pair",
+        "Loose",
+        "2",
+        "0.294 kg",
+        sale.merchant.as_str(),
+        sale.reference.as_str(),
+        sale.datetime.as_str(),
+        style.header.as_str(),
+        style.footer.as_str(),
+    ] {
+        assert!(frag.contains(expected), "missing {expected:?} in fragment");
+        assert!(doc.contains(expected), "missing {expected:?} in document");
+    }
+    assert!(doc.contains(&sale.copy_label));
+    assert!(frag.contains(
+        r#"<div class="wr-item"><div class="wr-pair"><bdi>Pair</bdi><span>2</span></div></div>"#
+    ));
+    assert!(
+        frag.contains(r#"<div class="wr-item"><div class="wr-pair"><bdi>Loose</bdi><span>0.294 kg</span></div></div>"#)
+    );
+    for forbidden in [
+        "$", "220", "2.20", "4.40", "5.00", "18.99", "/kg", "5.58", "9.98", "0.50", "10.48",
+        "3.00", "8.00", "0.52", "Tax", "Credit", "Cash", "Change", "<del>",
+    ] {
+        assert!(
+            !frag.contains(forbidden),
+            "unexpected {forbidden:?} in fragment"
+        );
+        assert!(
+            !doc.contains(forbidden),
+            "unexpected {forbidden:?} in document"
+        );
+    }
+
+    let mut unbalanced = sale.clone();
+    unbalanced.items[0].amount += 1;
+    assert_eq!(fragment(&unbalanced, &style, false), Err(Error::Unbalanced));
+
+    let mut escaped_style = style.clone();
+    escaped_style.header = "</style><script>x</script>".into();
+    let mut escaped_sale = sale.clone();
+    escaped_sale.items[0].label = "<img src=x onerror=alert(1)>".into();
+    escaped_sale.logo = None;
+    let escaped_doc = render(&escaped_sale, &escaped_style, false).unwrap();
+    assert!(!escaped_doc.contains("<script") && !escaped_doc.contains("<img"));
+    assert!(escaped_doc.contains("&lt;script&gt;") && escaped_doc.contains("&lt;img "));
+
+    for path in [
+        "//outside.invalid",
+        "/logo/../private",
+        "https://outside.invalid",
+    ] {
+        escaped_sale.logo = Some(path.into());
+        assert_eq!(
+            render(&escaped_sale, &style, false),
+            Err(Error::InvalidSnapshot)
+        );
+    }
 }
