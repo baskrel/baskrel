@@ -515,6 +515,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-sequences-postgres"
+version = "0.44.0"
+dependencies = [
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-shipping"
 version = "0.44.0"
 dependencies = [
