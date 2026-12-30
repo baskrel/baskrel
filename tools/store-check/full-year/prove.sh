@@ -104,19 +104,31 @@ mutate replay-double-capture crates/baskrel-inventory-postgres/src/lib.rs \
     }
     Ok(next.state)'
 run 1 "$candidate" HEAD
-differs existing-data/replayed/boreal-pantry/backoffice/inventory/on_hand
+python3 -I - "$scratch/report.json" <<'PY' || { cat "$scratch/stderr" "$scratch/report.json" >&2; echo "FAILED: replay-double-capture not caught" >&2; exit 1; }
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert report["ok"] is False, report
+violations = report.get("semantic_violations", [])
+assert any("new: unexpected state summary new-data/boreal-pantry/inventory_capture_replay_state" in v for v in violations) and any(
+    "new: unexpected state summary existing-data/boreal-pantry/inventory_capture_replay_state" in v for v in violations
+), report
+print("defect 2: caught via semantic verification:", [v for v in violations if "inventory_capture_replay_state" in v][:2])
+PY
 run 1 HEAD HEAD
 python3 -I - "$scratch/report.json" <<'PY' || { cat "$scratch/stderr" "$scratch/report.json" >&2; echo "FAILED: shared replay double-capture passed" >&2; exit 1; }
 import json, sys
 report = json.load(open(sys.argv[1]))
-effects = {e["observation"] for e in report["replay_effects"]}
-required = {
-    "new-data/replayed/boreal-pantry/backoffice/inventory/on_hand",
-    "new-data/replayed/boreal-pantry/inventory_capture_replay_state",
-}
-missing = required - effects
-assert not missing, f"missing replay_effects: {sorted(missing)} (got {sorted(effects)})"
-print("defect 2: shared replay effect caught:", sorted(required))
+assert report["ok"] is False, report
+violations = report.get("semantic_violations", [])
+required = [
+    "old: unexpected state summary new-data/boreal-pantry/inventory_capture_replay_state",
+    "new: unexpected state summary new-data/boreal-pantry/inventory_capture_replay_state",
+    "old: unexpected state summary existing-data/boreal-pantry/inventory_capture_replay_state",
+    "new: unexpected state summary existing-data/boreal-pantry/inventory_capture_replay_state",
+]
+missing = [r for r in required if not any(r in v for v in violations)]
+assert not missing, f"missing semantic_violations: {missing} (got {violations})"
+print("defect 2: shared replay effect caught via semantic verification:", required)
 PY
 
 echo "defect 3: mail worker skips consent check on marketing email"
