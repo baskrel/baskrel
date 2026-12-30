@@ -2,9 +2,11 @@
 
 use std::fmt;
 
-use baskrel_forms::{TriageStatus, ValidatedInquiry};
+use baskrel_forms::{AbuseChecker, AbuseContext, TriageStatus, ValidatedInquiry};
 use baskrel_mail::{MailCategory, OutboundMessage, Sensitivity};
 use baskrel_mail_postgres::enqueue;
+use baskrel_postgres::transaction;
+use sqlx::{Connection, PgConnection};
 
 use crate::store::{insert_or_lock_submission, require_read_committed, validate_idempotency_key};
 use crate::{Error, Tx, non_negative_timestamp, positive_i64};
@@ -61,6 +63,11 @@ fn build_outbound_message(
 }
 
 /// Atomically persist an inquiry and enqueue a `RedactedAudit` transactional staff email.
+///
+/// This helper assumes the caller has already run abuse checks outside the
+/// transaction. For the composed storefront workflow that enforces active
+/// transaction rejection and runs [`AbuseChecker`] before opening the
+/// transaction, use [`submit_checked_with_mail`].
 ///
 /// Lock order is strictly `baskrel_forms.submissions` -> `baskrel_mail.outbox`.
 /// Replaying enforces matching payload, matching `replayed` flag across both tables,
@@ -144,4 +151,61 @@ pub async fn submit_with_mail(
         outbox_id: mail_receipt.outbox_id,
         replayed: locked.replayed,
     })
+}
+
+async fn ensure_no_active_transaction(db: &mut PgConnection) -> Result<(), Error> {
+    if db.is_in_transaction() {
+        return Err(Error::ActiveTransaction);
+    }
+    match sqlx::raw_sql("SAVEPOINT _baskrel_forms_tx_guard")
+        .execute(&mut *db)
+        .await
+    {
+        Ok(_) => {
+            sqlx::raw_sql("RELEASE SAVEPOINT _baskrel_forms_tx_guard")
+                .execute(&mut *db)
+                .await?;
+            Err(Error::ActiveTransaction)
+        }
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("25P01") => Ok(()),
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("25P02") => {
+            Err(Error::ActiveTransaction)
+        }
+        Err(err) => Err(Error::Storage(err)),
+    }
+}
+
+/// Composed storefront inquiry workflow: reject active transactions, run
+/// `checker` strictly outside any database transaction, and then atomically
+/// persist the inquiry and enqueue its staff notification email via
+/// [`submit_with_mail`].
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_checked_with_mail<C: AbuseChecker>(
+    db: &mut PgConnection,
+    checker: &C,
+    abuse_ctx: &AbuseContext,
+    store: u64,
+    idempotency_key: &str,
+    inquiry: &ValidatedInquiry,
+    forwarding: &ForwardingConfig,
+    now_ms: i64,
+) -> Result<SubmitWithMailReceipt, Error> {
+    ensure_no_active_transaction(db).await?;
+    if abuse_ctx.store != store || abuse_ctx.kind != inquiry.kind() {
+        return Err(Error::Invalid);
+    }
+    checker.check(abuse_ctx).await?;
+    transaction(db, async |tx| {
+        submit_with_mail(
+            tx,
+            store,
+            idempotency_key,
+            abuse_ctx.client_key_digest,
+            inquiry,
+            forwarding,
+            now_ms,
+        )
+        .await
+    })
+    .await
 }

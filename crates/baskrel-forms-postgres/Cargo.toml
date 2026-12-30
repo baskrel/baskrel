@@ -10,12 +10,13 @@ repository.workspace = true
 
 [features]
 default = []
-mail = ["dep:baskrel-mail", "dep:baskrel-mail-postgres"]
+mail = ["dep:baskrel-mail", "dep:baskrel-mail-postgres", "dep:baskrel-postgres"]
 
 [dependencies]
 baskrel-forms = { path = "../baskrel-forms" }
 baskrel-mail = { path = "../baskrel-mail", optional = true }
 baskrel-mail-postgres = { path = "../baskrel-mail-postgres", optional = true }
+baskrel-postgres = { path = "../baskrel-postgres", optional = true }
 serde_json = "1"
 sqlx.workspace = true
 

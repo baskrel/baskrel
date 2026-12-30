@@ -241,7 +241,11 @@ pub(crate) async fn insert_or_lock_submission(
     })
 }
 
-/// Persist a validated inquiry submission inside the caller's `READ COMMITTED` transaction.
+/// Lower-level storage-only inquiry insert inside the caller's `READ COMMITTED` transaction.
+///
+/// This function does **not** run an `AbuseChecker` and does **not** enqueue a
+/// staff notification email. For the composed storefront workflow, use
+/// `submit_checked_with_mail` (feature `mail`).
 ///
 /// Replaying the same `(store, idempotency_key)` with an identical payload digest returns
 /// `replayed: true`. Mismatched payloads or rows originally created with `submit_with_mail`

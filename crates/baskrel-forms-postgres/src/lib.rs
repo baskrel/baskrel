@@ -11,7 +11,9 @@ mod mail_forward;
 mod store;
 
 #[cfg(feature = "mail")]
-pub use mail_forward::{ForwardingConfig, SubmitWithMailReceipt, submit_with_mail};
+pub use mail_forward::{
+    ForwardingConfig, SubmitWithMailReceipt, submit_checked_with_mail, submit_with_mail,
+};
 pub use store::{StoredSubmission, SubmitReceipt, list, load, submit, transition_status};
 
 pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
@@ -24,6 +26,7 @@ pub enum Error {
     Missing,
     Conflict,
     Isolation,
+    ActiveTransaction,
     Form(baskrel_forms::Error),
     #[cfg(feature = "mail")]
     Mail(baskrel_mail_postgres::Error),
@@ -37,6 +40,7 @@ impl fmt::Display for Error {
             Self::Missing => f.write_str("inquiry submission not found"),
             Self::Conflict => f.write_str("inquiry submission conflict"),
             Self::Isolation => f.write_str("inquiry mutations require READ COMMITTED isolation"),
+            Self::ActiveTransaction => f.write_str("must not run inside an active transaction"),
             Self::Form(err) => write!(f, "inquiry form error: {err}"),
             #[cfg(feature = "mail")]
             Self::Mail(err) => write!(f, "inquiry mail error: {err}"),
@@ -52,7 +56,11 @@ impl std::error::Error for Error {
             #[cfg(feature = "mail")]
             Self::Mail(err) => Some(err),
             Self::Storage(err) => Some(err),
-            Self::Invalid | Self::Missing | Self::Conflict | Self::Isolation => None,
+            Self::Invalid
+            | Self::Missing
+            | Self::Conflict
+            | Self::Isolation
+            | Self::ActiveTransaction => None,
         }
     }
 }

@@ -645,4 +645,151 @@ mod mail_tests {
         assert!(matches!(err, Error::Isolation), "got {err:?}");
         tx.rollback().await.unwrap();
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn submit_checked_with_mail_enforces_tx_guard_and_runs_abuse_checker_outside_tx() {
+        use baskrel_forms::{
+            AbuseChecker, AbuseContext, DenyAllAbuseChecker, FormKind, HoneypotAndTimingGuard,
+        };
+        use baskrel_forms_postgres::submit_checked_with_mail;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TxCheckGuard {
+            called: Arc<AtomicBool>,
+        }
+
+        impl AbuseChecker for TxCheckGuard {
+            async fn check(&self, ctx: &AbuseContext) -> Result<(), baskrel_forms::Error> {
+                self.called.store(true, Ordering::SeqCst);
+                if ctx.honeypot_triggered {
+                    return Err(baskrel_forms::Error::AbuseRejected);
+                }
+                Ok(())
+            }
+        }
+
+        let mut db = connect_fresh_with_mail().await;
+        let inquiry = sample_contact();
+        let fwd = ForwardingConfig {
+            from_email: "noreply@store.example".to_owned(),
+            staff_to_email: "staff@store.example".to_owned(),
+        };
+        let ctx = AbuseContext {
+            store: 13,
+            kind: FormKind::Contact,
+            client_key_digest: [5u8; 32],
+            now_ms: 5_000,
+            honeypot_triggered: false,
+            submission_elapsed_ms: Some(1_500),
+        };
+
+        // Active SQLx transaction rejected.
+        {
+            let mut tx = db.begin().await.unwrap();
+            let err = submit_checked_with_mail(
+                &mut tx,
+                &HoneypotAndTimingGuard {
+                    min_elapsed_ms: 500,
+                },
+                &ctx,
+                13,
+                "chk-tx-sqlx",
+                &inquiry,
+                &fwd,
+                5_000,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::ActiveTransaction), "got {err:?}");
+            tx.rollback().await.unwrap();
+        }
+
+        // Raw SQL BEGIN transaction rejected.
+        sqlx::raw_sql("BEGIN").execute(&mut db).await.unwrap();
+        let err = submit_checked_with_mail(
+            &mut db,
+            &HoneypotAndTimingGuard {
+                min_elapsed_ms: 500,
+            },
+            &ctx,
+            13,
+            "chk-tx-raw",
+            &inquiry,
+            &fwd,
+            5_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::ActiveTransaction), "got {err:?}");
+        sqlx::raw_sql("ROLLBACK").execute(&mut db).await.unwrap();
+
+        // DenyAllAbuseChecker blocks without inserting submission or outbox rows.
+        let err = submit_checked_with_mail(
+            &mut db,
+            &DenyAllAbuseChecker,
+            &ctx,
+            13,
+            "chk-denied",
+            &inquiry,
+            &fwd,
+            5_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Form(baskrel_forms::Error::AbuseRejected)),
+            "got {err:?}"
+        );
+        let sub_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM baskrel_forms.submissions WHERE store = 13")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        let outbox_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM baskrel_mail.outbox WHERE store = 13")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(sub_count, 0);
+        assert_eq!(outbox_count, 0);
+
+        // Passing checker commits submission and outbox atomically.
+        let called = Arc::new(AtomicBool::new(false));
+        let receipt = submit_checked_with_mail(
+            &mut db,
+            &TxCheckGuard {
+                called: called.clone(),
+            },
+            &ctx,
+            13,
+            "chk-pass",
+            &inquiry,
+            &fwd,
+            5_000,
+        )
+        .await
+        .unwrap();
+        assert!(called.load(Ordering::SeqCst));
+        assert!(!receipt.replayed);
+
+        let replay = submit_checked_with_mail(
+            &mut db,
+            &HoneypotAndTimingGuard {
+                min_elapsed_ms: 500,
+            },
+            &ctx,
+            13,
+            "chk-pass",
+            &inquiry,
+            &fwd,
+            5_100,
+        )
+        .await
+        .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.submission_id, receipt.submission_id);
+        assert_eq!(replay.outbox_id, receipt.outbox_id);
+    }
 }
