@@ -2,10 +2,12 @@
 //! Use trusted configured origins. Never pass unpublished copy or private prices.
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod crawl;
 pub mod editorial;
 mod graph;
 mod html;
+pub mod preview;
 pub mod redirects;
 pub mod safe_regex;
 pub mod schema;
@@ -88,7 +90,7 @@ pub struct HeadOptions {
     pub faq: Vec<schema::FaqItem>,
 }
 
-const MAX_META_KEYWORDS_CHARS: usize = 500;
+pub(crate) const MAX_META_KEYWORDS_CHARS: usize = 500;
 
 /// Validate an absolute HTTPS URL without credentials, fragments, whitespace, or control chars.
 pub fn validate_https_origin(raw: &str) -> Result<(), Error> {

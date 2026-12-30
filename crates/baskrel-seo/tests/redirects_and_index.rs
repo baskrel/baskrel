@@ -606,6 +606,7 @@ fn editorial_overrides_merge_and_render_robots_safely() {
         primary_category: Some("drinkware".into()),
         canonical_url_override: Some("https://shop.example/products/artisan-mug".into()),
         og_image_override: Some("https://images.example/new.webp".into()),
+        ..EditorialOverride::for_path("/products/mug")
     };
 
     let (merged, applied_robots) = apply_editorial(&base, &entry).unwrap();
