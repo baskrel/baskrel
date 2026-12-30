@@ -7,6 +7,24 @@ use crate::Error;
 const MAX_TIER_LEN: usize = 64;
 const MAX_METHOD_LEN: usize = 32;
 
+fn validate_tier(tier: &str) -> Result<(), Error> {
+    let bytes = tier.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_TIER_LEN {
+        return Err(Error::Invalid);
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(Error::Invalid);
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 fn validate_slug(value: &str, max_len: usize) -> Result<(), Error> {
     if value.is_empty()
         || value.len() > max_len
@@ -44,7 +62,7 @@ impl PaymentTierPolicy {
         allowed_methods: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<Self, Error> {
         let tier = tier.into();
-        validate_slug(&tier, MAX_TIER_LEN)?;
+        validate_tier(&tier)?;
         let mut methods = BTreeSet::new();
         for method in allowed_methods {
             let method = method.into();
@@ -61,21 +79,30 @@ impl PaymentTierPolicy {
 
 /// Declarative fail-closed payment method eligibility policy indexed by tier key.
 ///
-/// Unknown tiers, unlisted standings, empty allowlists, and non-matching candidates
-/// all return [`Error::Unavailable`].
+/// Only [`AccountStanding::Active`] is permitted in `allowed_standings` and during
+/// resolution. Unknown tiers, non-`Active` standings, empty allowlists, and
+/// non-matching candidates all return [`Error::Unavailable`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaymentEligibilityPolicy {
     tiers: BTreeMap<String, PaymentTierPolicy>,
 }
 
 impl PaymentEligibilityPolicy {
-    /// Validate tier rules and reject invalid keys, invalid method codes, or duplicate tiers.
+    /// Validate tier rules and reject invalid keys, invalid method codes,
+    /// non-`Active` standings, or duplicate tiers.
     pub fn new(rules: impl IntoIterator<Item = PaymentTierPolicy>) -> Result<Self, Error> {
         let mut tiers = BTreeMap::new();
         for rule in rules {
-            validate_slug(&rule.tier, MAX_TIER_LEN)?;
+            validate_tier(&rule.tier)?;
             for method in &rule.allowed_methods {
                 validate_slug(method, MAX_METHOD_LEN)?;
+            }
+            if rule
+                .allowed_standings
+                .iter()
+                .any(|&standing| standing != AccountStanding::Active)
+            {
+                return Err(Error::Invalid);
             }
             if tiers.contains_key(&rule.tier) {
                 return Err(Error::Invalid);
@@ -91,7 +118,7 @@ impl PaymentEligibilityPolicy {
         standing: AccountStanding,
     ) -> Result<&PaymentTierPolicy, Error> {
         let rule = self.tiers.get(tier).ok_or(Error::Unavailable)?;
-        if !rule.allowed_standings.contains(&standing) {
+        if standing != AccountStanding::Active || !rule.allowed_standings.contains(&standing) {
             return Err(Error::Unavailable);
         }
         Ok(rule)

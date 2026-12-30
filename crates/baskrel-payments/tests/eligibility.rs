@@ -132,23 +132,42 @@ fn non_active_standings_fail_closed_under_active_only() {
 }
 
 #[test]
-fn explicit_standing_allowlist_permits_only_listed_standings() {
-    let rule = PaymentTierPolicy {
-        tier: String::from("b2b"),
-        allowed_methods: BTreeSet::from([String::from("invoice"), String::from("eft")]),
-        allowed_standings: BTreeSet::from([AccountStanding::Active, AccountStanding::Pending]),
-    };
-    let policy = PaymentEligibilityPolicy::new([rule]).unwrap();
+fn non_active_standings_rejected_in_policy_and_fail_closed_at_query_time() {
+    for bad_standing in [
+        AccountStanding::Pending,
+        AccountStanding::Disapproved,
+        AccountStanding::Blocked,
+        AccountStanding::Unknown,
+    ] {
+        let rule = PaymentTierPolicy {
+            tier: String::from("b2b"),
+            allowed_methods: BTreeSet::from([String::from("invoice"), String::from("eft")]),
+            allowed_standings: BTreeSet::from([AccountStanding::Active, bad_standing]),
+        };
+        assert_eq!(PaymentEligibilityPolicy::new([rule]), Err(Error::Invalid));
 
-    for standing in [AccountStanding::Active, AccountStanding::Pending] {
+        let only_bad = PaymentTierPolicy {
+            tier: String::from("b2b"),
+            allowed_methods: BTreeSet::from([String::from("invoice")]),
+            allowed_standings: BTreeSet::from([bad_standing]),
+        };
         assert_eq!(
-            policy.filter_methods("b2b", standing, &["invoice"]),
-            Ok(vec![String::from("invoice")])
+            PaymentEligibilityPolicy::new([only_bad]),
+            Err(Error::Invalid)
         );
-        assert_eq!(policy.check_method("b2b", standing, "eft"), Ok(()));
     }
 
+    let policy =
+        PaymentEligibilityPolicy::new([
+            PaymentTierPolicy::active_only("b2b", ["invoice", "eft"]).unwrap()
+        ])
+        .unwrap();
+    assert_eq!(
+        policy.filter_methods("b2b", AccountStanding::Active, &["invoice"]),
+        Ok(vec![String::from("invoice")])
+    );
     for standing in [
+        AccountStanding::Pending,
         AccountStanding::Disapproved,
         AccountStanding::Blocked,
         AccountStanding::Unknown,
@@ -172,8 +191,17 @@ fn invalid_policy_inputs_rejected() {
     let over_max_method = "m".repeat(33);
 
     assert!(PaymentTierPolicy::active_only(max_tier, [max_method.as_str()]).is_ok());
+    assert!(PaymentTierPolicy::active_only("wholesale.gold", ["card"]).is_ok());
 
-    for bad_tier in ["", "Retail", "has space", "bad.dot", over_max_tier.as_str()] {
+    for bad_tier in [
+        "",
+        ".bad",
+        "-bad",
+        "_bad",
+        "Retail",
+        "has space",
+        over_max_tier.as_str(),
+    ] {
         assert_eq!(
             PaymentTierPolicy::active_only(bad_tier, ["card"]),
             Err(Error::Invalid)

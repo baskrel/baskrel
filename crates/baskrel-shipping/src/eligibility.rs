@@ -8,11 +8,17 @@ use crate::{Error, Offer, Rate, Request};
 const MAX_TIER_LEN: usize = 64;
 
 fn validate_tier(tier: &str) -> Result<(), Error> {
-    if tier.is_empty()
-        || tier.len() > MAX_TIER_LEN
-        || !tier
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    let bytes = tier.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_TIER_LEN {
+        return Err(Error::Invalid);
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(Error::Invalid);
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(Error::Invalid);
     }
@@ -67,21 +73,30 @@ impl TierPolicy {
 
 /// Declarative fail-closed shipping eligibility policy indexed by tier key.
 ///
-/// Unknown tiers, unlisted standings, empty allowlists, and non-matching offer sets
-/// all return [`Error::Unavailable`].
+/// Only [`AccountStanding::Active`] is permitted in `allowed_standings` and during
+/// resolution. Unknown tiers, non-`Active` standings, empty allowlists, and
+/// non-matching offer sets all return [`Error::Unavailable`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShippingEligibilityPolicy {
     tiers: BTreeMap<String, TierPolicy>,
 }
 
 impl ShippingEligibilityPolicy {
-    /// Validate tier rules and reject invalid keys, zero service IDs, or duplicate tiers.
+    /// Validate tier rules and reject invalid keys, zero service IDs, non-`Active`
+    /// standings, or duplicate tiers.
     pub fn new(rules: impl IntoIterator<Item = TierPolicy>) -> Result<Self, Error> {
         let mut tiers = BTreeMap::new();
         for rule in rules {
             validate_tier(&rule.tier)?;
             for &service in &rule.allowed_services {
                 validate_service(service)?;
+            }
+            if rule
+                .allowed_standings
+                .iter()
+                .any(|&standing| standing != AccountStanding::Active)
+            {
+                return Err(Error::Invalid);
             }
             if tiers.contains_key(&rule.tier) {
                 return Err(Error::Invalid);
@@ -93,7 +108,7 @@ impl ShippingEligibilityPolicy {
 
     fn resolve_rule(&self, tier: &str, standing: AccountStanding) -> Result<&TierPolicy, Error> {
         let rule = self.tiers.get(tier).ok_or(Error::Unavailable)?;
-        if !rule.allowed_standings.contains(&standing) {
+        if standing != AccountStanding::Active || !rule.allowed_standings.contains(&standing) {
             return Err(Error::Unavailable);
         }
         Ok(rule)

@@ -172,24 +172,41 @@ fn non_active_standings_fail_closed_under_active_only() {
 }
 
 #[test]
-fn explicit_standing_allowlist_permits_only_listed_standings() {
-    let rule = TierPolicy {
-        tier: String::from("b2b"),
-        allowed_services: BTreeSet::from([10, 20]),
-        allowed_standings: BTreeSet::from([AccountStanding::Active, AccountStanding::Pending]),
-    };
-    let policy = ShippingEligibilityPolicy::new([rule]).unwrap();
-    let input = [offer(10, 500)];
+fn non_active_standings_rejected_in_policy_and_fail_closed_at_query_time() {
+    for bad_standing in [
+        AccountStanding::Pending,
+        AccountStanding::Disapproved,
+        AccountStanding::Blocked,
+        AccountStanding::Unknown,
+    ] {
+        let rule = TierPolicy {
+            tier: String::from("b2b"),
+            allowed_services: BTreeSet::from([10, 20]),
+            allowed_standings: BTreeSet::from([AccountStanding::Active, bad_standing]),
+        };
+        assert_eq!(ShippingEligibilityPolicy::new([rule]), Err(Error::Invalid));
 
-    for standing in [AccountStanding::Active, AccountStanding::Pending] {
+        let only_bad = TierPolicy {
+            tier: String::from("b2b"),
+            allowed_services: BTreeSet::from([10]),
+            allowed_standings: BTreeSet::from([bad_standing]),
+        };
         assert_eq!(
-            policy.filter_offers("b2b", standing, &input),
-            Ok(vec![offer(10, 500)])
+            ShippingEligibilityPolicy::new([only_bad]),
+            Err(Error::Invalid)
         );
-        assert_eq!(policy.check_service("b2b", standing, 20), Ok(()));
     }
 
+    let policy =
+        ShippingEligibilityPolicy::new([TierPolicy::active_only("b2b", [10, 20]).unwrap()])
+            .unwrap();
+    let input = [offer(10, 500)];
+    assert_eq!(
+        policy.filter_offers("b2b", AccountStanding::Active, &input),
+        Ok(vec![offer(10, 500)])
+    );
     for standing in [
+        AccountStanding::Pending,
         AccountStanding::Disapproved,
         AccountStanding::Blocked,
         AccountStanding::Unknown,
@@ -211,8 +228,17 @@ fn invalid_policy_inputs_rejected() {
     let over_max_tier = "a".repeat(65);
 
     assert!(TierPolicy::active_only(max_tier, [1]).is_ok());
+    assert!(TierPolicy::active_only("wholesale.gold", [1]).is_ok());
 
-    for bad_tier in ["", "Retail", "has space", "bad.dot", over_max_tier.as_str()] {
+    for bad_tier in [
+        "",
+        ".bad",
+        "-bad",
+        "_bad",
+        "Retail",
+        "has space",
+        over_max_tier.as_str(),
+    ] {
         assert_eq!(TierPolicy::active_only(bad_tier, [1]), Err(Error::Invalid));
         let raw = TierPolicy {
             tier: String::from(bad_tier),
