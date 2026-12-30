@@ -3,6 +3,7 @@ pub mod clock;
 pub mod cluster;
 pub mod effects;
 pub mod scenario;
+pub mod web;
 
 use baskrel_orders_postgres::Currency;
 use baskrel_values::Money;
