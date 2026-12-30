@@ -782,10 +782,14 @@ dependencies = [
 name = "baskrel-seo-postgres"
 version = "0.44.0"
 dependencies = [
+ "baskrel-access",
+ "baskrel-mcp",
  "baskrel-postgres",
+ "baskrel-previews",
  "baskrel-seo",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sqlx",
  "tokio",
 ]

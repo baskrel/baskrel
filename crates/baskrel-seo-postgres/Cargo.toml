@@ -8,10 +8,17 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+mcp = ["dep:baskrel-access", "dep:baskrel-mcp", "dep:baskrel-previews", "dep:sha2"]
+
 [dependencies]
+baskrel-access = { path = "../baskrel-access", optional = true }
+baskrel-mcp = { path = "../baskrel-mcp", optional = true }
+baskrel-previews = { path = "../baskrel-previews", optional = true }
 baskrel-seo = { path = "../baskrel-seo" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = { version = "0.11", optional = true }
 sqlx.workspace = true
 
 [dev-dependencies]

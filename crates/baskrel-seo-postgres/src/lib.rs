@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "mcp")]
+pub mod mcp;
+
 use std::fmt;
 
 use baskrel_seo::editorial::{
