@@ -1,14 +1,17 @@
 use baskrel_catalog::CatalogError;
-use baskrel_catalog::bundle::{AllowedChild, BundleDefinition, BundlePick, BundleSelection};
+use baskrel_catalog::bundle::{
+    AllowedChild, BundleCatalog, BundleDefinition, BundlePick, BundleSelection,
+};
 use baskrel_catalog::options::{
     OptionChoice, OptionGroup, OptionScope, ProductFeeOverride, SelectionMode,
 };
 use baskrel_catalog_postgres::{
-    AttachmentRecord, BoundOptionSelection, CATEGORY_TAXONOMY, Error, ProductInput, ProductStatus,
-    TaxonomyTermInput, VariantInput, VariantStatus, assign_product_term, expand_bundle_from_db,
-    load_bundle, load_option_group, load_order_line_attachments, migrate, resolve_and_bind_options,
-    upsert_bundle, upsert_option_group, upsert_product, upsert_product_fee_override,
-    upsert_taxonomy_term, upsert_variant,
+    AttachmentRecord, BoundOptionSelection, CATEGORY_TAXONOMY, Error, PgBundleCatalog,
+    ProductInput, ProductStatus, TaxonomyTermInput, VariantInput, VariantStatus,
+    assign_product_term, expand_bundle_from_db, load_bundle, load_option_group,
+    load_order_line_attachments, migrate, resolve_and_bind_options, upsert_bundle,
+    upsert_option_group, upsert_product, upsert_product_fee_override, upsert_taxonomy_term,
+    upsert_variant,
 };
 use baskrel_media_store::MediaDigest;
 use baskrel_postgres::transaction;
@@ -212,6 +215,48 @@ async fn pick_n_bundle_upsert_load_expand_and_isolation() {
     ));
 
     // Deactivate at rev 1 -> rev 2; expansion now rejects inactive bundle.
+    // First confirm PgBundleCatalog filters active + matching currency.
+    let catalog = PgBundleCatalog;
+    let active_def = transaction(&mut db, async |tx| {
+        catalog
+            .load_bundle_definition(tx, store, 10, CAD)
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await
+    .unwrap();
+    assert!(active_def.is_some());
+    assert_eq!(active_def.unwrap().parent_variant_id, 10);
+    let wrong_currency = transaction(&mut db, async |tx| {
+        catalog
+            .load_bundle_definition(tx, store, 10, *b"USD")
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await
+    .unwrap();
+    assert_eq!(wrong_currency, None);
+    let missing_bundle = transaction(&mut db, async |tx| {
+        catalog
+            .load_bundle_definition(tx, store, 999, CAD)
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await
+    .unwrap();
+    assert_eq!(missing_bundle, None);
+    let bad_currency = transaction(&mut db, async |tx| {
+        catalog
+            .load_bundle_definition(tx, store, 10, *b"cad")
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await;
+    assert!(matches!(
+        bad_currency,
+        Err(Error::Catalog(CatalogError::CurrencyMismatch))
+    ));
+
     let deactivated = transaction(&mut db, async |tx| {
         upsert_bundle(tx, store, &def, false, Some(1), 5, 2_000).await
     })
@@ -219,6 +264,15 @@ async fn pick_n_bundle_upsert_load_expand_and_isolation() {
     .unwrap();
     assert_eq!(deactivated.revision, 2);
     assert!(!deactivated.active);
+    let inactive_def = transaction(&mut db, async |tx| {
+        catalog
+            .load_bundle_definition(tx, store, 10, CAD)
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await
+    .unwrap();
+    assert_eq!(inactive_def, None);
 
     let inactive_err = transaction(&mut db, async |tx| {
         expand_bundle_from_db(
@@ -1048,4 +1102,191 @@ async fn option_bindings_exact_set_replay_concurrency_and_u64_line_id() {
     .await
     .unwrap();
     assert_eq!(winning.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn resolve_and_bind_options_never_observes_torn_group_and_override_snapshot() {
+    let mut setup = connect().await;
+    let mut writer_db = connect().await;
+    let mut reader_db = connect().await;
+    let store = 20_040;
+
+    transaction(&mut setup, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &ProductInput {
+                product_id: 1,
+                slug: "torn-check".into(),
+                title: "Torn Check".into(),
+                status: ProductStatus::Published,
+                tax_class: "standard".into(),
+            },
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        upsert_option_group(
+            tx,
+            store,
+            &OptionGroup {
+                id: 701,
+                scope: OptionScope::Product(1),
+                name: "Wrap".into(),
+                required: false,
+                mode: SelectionMode::Single,
+                choices: vec![OptionChoice {
+                    id: 1,
+                    label: "Standard".into(),
+                    default_fee_minor: 500,
+                    requires_attachment: false,
+                    allowed_media_types: vec![],
+                }],
+            },
+            true,
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Uncommitted writer inserts required group 702 and zeroes override on group 701.
+    let mut writer_tx = writer_db.begin().await.unwrap();
+    let req_group = OptionGroup {
+        id: 702,
+        scope: OptionScope::Product(1),
+        name: "Required Note".into(),
+        required: true,
+        mode: SelectionMode::Single,
+        choices: vec![OptionChoice {
+            id: 1,
+            label: "Card".into(),
+            default_fee_minor: 0,
+            requires_attachment: false,
+            allowed_media_types: vec![],
+        }],
+    };
+    upsert_option_group(&mut writer_tx, store, &req_group, true, None, 1, 1_100)
+        .await
+        .unwrap();
+    upsert_product_fee_override(
+        &mut writer_tx,
+        store,
+        ProductFeeOverride {
+            product_id: 1,
+            group_id: 701,
+            choice_id: 1,
+            fee_minor: 0,
+        },
+        None,
+        1,
+        1_100,
+    )
+    .await
+    .unwrap();
+
+    let sel_a = BoundOptionSelection {
+        group_id: 701,
+        choice_ids: vec![1],
+        attachment: None,
+    };
+
+    // Before commit, reader must see old state: group 701 fee = 500 and no required group 702.
+    let before = transaction(&mut reader_db, async |tx| {
+        resolve_and_bind_options(
+            tx,
+            store,
+            900,
+            1,
+            1,
+            CAD,
+            std::slice::from_ref(&sel_a),
+            1_200,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(before.fee_addons.len(), 1);
+    assert_eq!(before.fee_addons[0].fee, Money::from_minor(500, CAD));
+    writer_tx.commit().await.unwrap();
+
+    // Concurrent toggling between (B inactive, A override = 500) and (B active, A override = 0)
+    // must never expose A's zeroed override without B being required.
+    let mut b_rev = 1_u64;
+    let mut o_rev = 1_u64;
+    let writer = async {
+        for step in 0..40 {
+            let new_state = step % 2 == 1;
+            transaction(&mut writer_db, async |tx| {
+                let b = upsert_option_group(
+                    tx,
+                    store,
+                    &req_group,
+                    new_state,
+                    Some(b_rev),
+                    1,
+                    2_000 + step,
+                )
+                .await?;
+                let o = upsert_product_fee_override(
+                    tx,
+                    store,
+                    ProductFeeOverride {
+                        product_id: 1,
+                        group_id: 701,
+                        choice_id: 1,
+                        fee_minor: if new_state { 0 } else { 500 },
+                    },
+                    Some(o_rev),
+                    1,
+                    2_000 + step,
+                )
+                .await?;
+                b_rev = b.revision;
+                o_rev = o.revision;
+                Ok::<_, Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let reader = async {
+        for idx in 0..80_i64 {
+            let res = transaction(&mut reader_db, async |tx| {
+                resolve_and_bind_options(
+                    tx,
+                    store,
+                    901 + idx,
+                    1,
+                    1,
+                    CAD,
+                    std::slice::from_ref(&sel_a),
+                    3_000 + idx,
+                )
+                .await
+            })
+            .await;
+            match res {
+                Ok(resolved) => assert_eq!(
+                    resolved
+                        .fee_addons
+                        .iter()
+                        .map(|a| a.fee.minor)
+                        .collect::<Vec<_>>(),
+                    vec![500],
+                    "torn snapshot observed: saw zeroed override on A without required group B"
+                ),
+                Err(Error::Catalog(CatalogError::MissingRequiredOption)) => {}
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+    };
+    tokio::join!(writer, reader);
 }

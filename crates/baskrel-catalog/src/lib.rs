@@ -21,6 +21,7 @@ pub enum CatalogError {
     MissingAttachment,
     UnexpectedAttachment,
     DisallowedMediaType,
+    Unavailable,
     Arithmetic,
 }
 

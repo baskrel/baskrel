@@ -124,14 +124,30 @@ struct OptionChoiceJson {
     allowed_media_types: Vec<String>,
 }
 
-#[derive(sqlx::FromRow)]
-struct OptionChoiceRow {
+#[derive(serde::Deserialize)]
+struct OptionGroupWithChoicesJson {
+    store: i64,
+    group_id: i64,
+    scope_kind: String,
+    scope_id: i64,
+    name: String,
+    required: bool,
+    selection_mode: String,
+    min_choices: Option<i32>,
+    max_choices: Option<i32>,
+    active: bool,
+    revision: i64,
+    updated_by: i64,
+    updated_at_ms: i64,
+    choices: Vec<OptionChoiceJson>,
+}
+
+#[derive(serde::Deserialize)]
+struct FeeOverrideJson {
+    product_id: i64,
     group_id: i64,
     choice_id: i64,
-    label: String,
-    default_fee_minor: i64,
-    requires_attachment: bool,
-    allowed_media_types: String,
+    fee_minor: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -275,18 +291,6 @@ fn decode_group_row(
         revision: to_positive_u64(row.revision)?,
         updated_by: to_positive_u64(row.updated_by)?,
         updated_at_ms: row.updated_at_ms,
-    })
-}
-
-fn decode_choice_row(row: OptionChoiceRow) -> Result<OptionChoice, Error> {
-    let allowed_media_types: Vec<String> =
-        serde_json::from_str(&row.allowed_media_types).map_err(|_| Error::Invalid)?;
-    Ok(OptionChoice {
-        id: require_positive_i64(row.choice_id)?,
-        label: row.label,
-        default_fee_minor: row.default_fee_minor,
-        requires_attachment: row.requires_attachment,
-        allowed_media_types,
     })
 }
 
@@ -770,75 +774,127 @@ async fn load_applicable_groups_and_overrides(
     store_i64: i64,
     product_id: i64,
 ) -> Result<(Vec<OptionGroup>, Vec<ProductFeeOverride>), Error> {
-    let group_rows = sqlx::query_as::<_, OptionGroupRow>(
-        "SELECT store, group_id, scope_kind, scope_id, name, required, selection_mode,
-                min_choices, max_choices, active, revision, updated_by, updated_at_ms
-         FROM baskrel_catalog.option_groups
-         WHERE store = $1
-           AND active
-           AND (
-               (scope_kind = 'product' AND scope_id = $2)
-               OR (scope_kind = $3 AND scope_id IN (
-                   SELECT tt.term_id
-                   FROM baskrel_catalog.product_terms pt
-                   JOIN baskrel_catalog.taxonomy_terms tt
-                     ON tt.store = pt.store AND tt.term_id = pt.term_id
-                   WHERE pt.store = $1 AND pt.product_id = $2 AND tt.taxonomy = $3
-               ))
-           )
-         ORDER BY group_id ASC
-         FOR SHARE",
+    // Load applicable active groups, their choices, and matching product fee overrides
+    // in ONE single SQL statement so READ COMMITTED sees a single consistent MVCC snapshot
+    // without FOR SHARE lock skew against concurrent group+override mutations.
+    let (groups_json, overrides_json): (String, String) = sqlx::query_as(
+        "WITH applicable_groups AS (
+             SELECT g.store, g.group_id, g.scope_kind, g.scope_id, g.name, g.required,
+                    g.selection_mode, g.min_choices, g.max_choices, g.active, g.revision,
+                    g.updated_by, g.updated_at_ms
+               FROM baskrel_catalog.option_groups g
+              WHERE g.store = $1
+                AND g.active
+                AND (
+                    (g.scope_kind = 'product' AND g.scope_id = $2)
+                    OR (g.scope_kind = $3 AND g.scope_id IN (
+                        SELECT tt.term_id
+                          FROM baskrel_catalog.product_terms pt
+                          JOIN baskrel_catalog.taxonomy_terms tt
+                            ON tt.store = pt.store AND tt.term_id = pt.term_id
+                         WHERE pt.store = $1 AND pt.product_id = $2 AND tt.taxonomy = $3
+                    ))
+                )
+              ORDER BY g.group_id ASC
+         )
+         SELECT
+             COALESCE((
+                 SELECT jsonb_agg(
+                     jsonb_build_object(
+                         'store', g.store,
+                         'group_id', g.group_id,
+                         'scope_kind', g.scope_kind,
+                         'scope_id', g.scope_id,
+                         'name', g.name,
+                         'required', g.required,
+                         'selection_mode', g.selection_mode,
+                         'min_choices', g.min_choices,
+                         'max_choices', g.max_choices,
+                         'active', g.active,
+                         'revision', g.revision,
+                         'updated_by', g.updated_by,
+                         'updated_at_ms', g.updated_at_ms,
+                         'choices', COALESCE((
+                             SELECT jsonb_agg(
+                                 jsonb_build_object(
+                                     'choice_id', c.choice_id,
+                                     'label', c.label,
+                                     'default_fee_minor', c.default_fee_minor,
+                                     'requires_attachment', c.requires_attachment,
+                                     'allowed_media_types', c.allowed_media_types
+                                 )
+                                 ORDER BY c.position ASC
+                             )
+                             FROM baskrel_catalog.option_choices c
+                             WHERE c.store = g.store AND c.group_id = g.group_id
+                         ), '[]'::jsonb)
+                     )
+                     ORDER BY g.group_id ASC
+                 )
+                 FROM applicable_groups g
+             ), '[]'::jsonb)::text AS groups_json,
+             COALESCE((
+                 SELECT jsonb_agg(
+                     jsonb_build_object(
+                         'product_id', o.product_id,
+                         'group_id', o.group_id,
+                         'choice_id', o.choice_id,
+                         'fee_minor', o.fee_minor
+                     )
+                     ORDER BY o.group_id ASC, o.choice_id ASC
+                 )
+                 FROM baskrel_catalog.product_option_fee_overrides o
+                 WHERE o.store = $1
+                   AND o.product_id = $2
+                   AND o.group_id IN (SELECT g.group_id FROM applicable_groups g)
+             ), '[]'::jsonb)::text AS overrides_json",
     )
     .bind(store_i64)
     .bind(product_id)
     .bind(CATEGORY_TAXONOMY)
-    .fetch_all(&mut **tx)
+    .fetch_one(&mut **tx)
     .await?;
-    if group_rows.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let group_ids: Vec<i64> = group_rows.iter().map(|g| g.group_id).collect();
-    let choice_rows = sqlx::query_as::<_, OptionChoiceRow>(
-        "SELECT group_id, choice_id, label, default_fee_minor,
-                requires_attachment, allowed_media_types::text
-         FROM baskrel_catalog.option_choices
-         WHERE store = $1 AND group_id = ANY($2)
-         ORDER BY group_id ASC, position ASC",
-    )
-    .bind(store_i64)
-    .bind(&group_ids)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut by_group: BTreeMap<i64, Vec<OptionChoice>> = BTreeMap::new();
-    for cr in choice_rows {
-        let gid = cr.group_id;
-        by_group
-            .entry(gid)
-            .or_default()
-            .push(decode_choice_row(cr)?);
-    }
-    let groups = group_rows
+
+    let group_items: Vec<OptionGroupWithChoicesJson> =
+        serde_json::from_str(&groups_json).map_err(|_| Error::Invalid)?;
+    let groups = group_items
         .into_iter()
-        .map(|row| {
-            let gid = row.group_id;
-            let choices = by_group.remove(&gid).unwrap_or_default();
-            Ok(decode_group_row(row, choices)?.group)
+        .map(|g| {
+            let choices = g
+                .choices
+                .into_iter()
+                .map(|c| {
+                    Ok(OptionChoice {
+                        id: require_positive_i64(c.choice_id)?,
+                        label: c.label,
+                        default_fee_minor: c.default_fee_minor,
+                        requires_attachment: c.requires_attachment,
+                        allowed_media_types: c.allowed_media_types,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let group_row = OptionGroupRow {
+                store: g.store,
+                group_id: g.group_id,
+                scope_kind: g.scope_kind,
+                scope_id: g.scope_id,
+                name: g.name,
+                required: g.required,
+                selection_mode: g.selection_mode,
+                min_choices: g.min_choices,
+                max_choices: g.max_choices,
+                active: g.active,
+                revision: g.revision,
+                updated_by: g.updated_by,
+                updated_at_ms: g.updated_at_ms,
+            };
+            Ok(decode_group_row(group_row, choices)?.group)
         })
         .collect::<Result<Vec<_>, Error>>()?;
 
-    let override_rows = sqlx::query_as::<_, FeeOverrideRow>(
-        "SELECT store, product_id, group_id, choice_id, fee_minor,
-                revision, updated_by, updated_at_ms
-         FROM baskrel_catalog.product_option_fee_overrides
-         WHERE store = $1 AND product_id = $2 AND group_id = ANY($3)
-         ORDER BY group_id ASC, choice_id ASC",
-    )
-    .bind(store_i64)
-    .bind(product_id)
-    .bind(&group_ids)
-    .fetch_all(&mut **tx)
-    .await?;
-    let overrides = override_rows
+    let override_items: Vec<FeeOverrideJson> =
+        serde_json::from_str(&overrides_json).map_err(|_| Error::Invalid)?;
+    let overrides = override_items
         .into_iter()
         .map(|r| ProductFeeOverride {
             product_id: r.product_id,

@@ -5,10 +5,15 @@ use crate::{
 };
 use baskrel_catalog::CatalogError;
 use baskrel_catalog::bundle::{
-    AllowedChild, BundleDefinition, BundleSelection, ExpandedBundle, expand_bundle,
+    AllowedChild, BundleCatalog, BundleDefinition, BundleSelection, ExpandedBundle, expand_bundle,
 };
 use baskrel_values::Money;
+use sqlx::{Postgres, Transaction};
 use std::collections::BTreeSet;
+
+/// PostgreSQL adapter implementing `BundleCatalog` inside the caller's transaction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PgBundleCatalog;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredBundle {
@@ -262,6 +267,39 @@ pub async fn upsert_bundle(
     })
 }
 
+fn decode_bundle_with_children(row: BundleWithChildrenRow) -> Result<StoredBundle, Error> {
+    let children: Vec<BundleChildRow> =
+        serde_json::from_str(&row.children_json).map_err(|_| Error::Invalid)?;
+    let allowed_children = children
+        .into_iter()
+        .map(|c| {
+            Ok(AllowedChild {
+                variant_id: c.child_variant_id,
+                location_id: c.location_id,
+                unit_quantity_thousandths: c.unit_quantity_thousandths,
+                max_per_bundle: u32::try_from(c.max_per_bundle).map_err(|_| Error::Invalid)?,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let definition = BundleDefinition {
+        parent_variant_id: row.parent_variant_id,
+        min_slots: u32::try_from(row.min_slots).map_err(|_| Error::Invalid)?,
+        max_slots: u32::try_from(row.max_slots).map_err(|_| Error::Invalid)?,
+        fixed_price: Money::from_minor(row.fixed_price_minor, to_currency(&row.currency)?),
+        tax_class: row.tax_class,
+        allowed_children,
+    };
+    validate_bundle_definition(&definition)?;
+    Ok(StoredBundle {
+        store: to_positive_u64(row.store)?,
+        definition,
+        active: row.active,
+        revision: to_positive_u64(row.revision)?,
+        updated_by: to_positive_u64(row.updated_by)?,
+        updated_at_ms: row.updated_at_ms,
+    })
+}
+
 pub async fn load_bundle(
     tx: &mut Tx<'_>,
     store: u64,
@@ -292,39 +330,66 @@ pub async fn load_bundle(
     .bind(parent_variant_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let children: Vec<BundleChildRow> =
-        serde_json::from_str(&row.children_json).map_err(|_| Error::Invalid)?;
-    let allowed_children = children
-        .into_iter()
-        .map(|c| {
-            Ok(AllowedChild {
-                variant_id: c.child_variant_id,
-                location_id: c.location_id,
-                unit_quantity_thousandths: c.unit_quantity_thousandths,
-                max_per_bundle: u32::try_from(c.max_per_bundle).map_err(|_| Error::Invalid)?,
+    row.map(decode_bundle_with_children).transpose()
+}
+
+pub(crate) async fn load_bundle_by_parent(
+    tx: &mut Tx<'_>,
+    store: u64,
+    parent_variant_id: i64,
+    currency: [u8; 3],
+) -> Result<Option<BundleDefinition<[u8; 3]>>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(parent_variant_id)?;
+    let row = sqlx::query_as::<_, BundleWithChildrenRow>(
+        "SELECT b.store, b.parent_variant_id, b.min_slots, b.max_slots, b.currency,
+                b.fixed_price_minor, b.tax_class, b.active, b.revision, b.updated_by, b.updated_at_ms,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        jsonb_build_object(
+                            'child_variant_id', c.child_variant_id,
+                            'location_id', c.location_id,
+                            'unit_quantity_thousandths', c.unit_quantity_thousandths,
+                            'max_per_bundle', c.max_per_bundle
+                        )
+                        ORDER BY c.location_id ASC, c.child_variant_id ASC
+                    )
+                    FROM baskrel_catalog.bundle_children c
+                    WHERE c.store = b.store AND c.parent_variant_id = b.parent_variant_id
+                ), '[]'::jsonb)::text AS children_json
+         FROM baskrel_catalog.bundles b
+         WHERE b.store = $1 AND b.parent_variant_id = $2 AND b.active = true AND b.currency = $3",
+    )
+    .bind(store_i64)
+    .bind(parent_variant_id)
+    .bind(currency.as_slice())
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|r| Ok(decode_bundle_with_children(r)?.definition))
+        .transpose()
+}
+
+impl BundleCatalog<Transaction<'_, Postgres>> for PgBundleCatalog {
+    async fn load_bundle_definition(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        store: u64,
+        parent_variant_id: u64,
+        currency: [u8; 3],
+    ) -> Result<Option<BundleDefinition<[u8; 3]>>, CatalogError> {
+        let parent_i64 =
+            to_positive_i64(parent_variant_id).map_err(|_| CatalogError::InvalidBundle)?;
+        if !currency.iter().all(u8::is_ascii_uppercase) {
+            return Err(CatalogError::CurrencyMismatch);
+        }
+        load_bundle_by_parent(tx, store, parent_i64, currency)
+            .await
+            .map_err(|err| match err {
+                Error::Catalog(c) => c,
+                Error::Invalid => CatalogError::InvalidBundle,
+                _ => CatalogError::Unavailable,
             })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let definition = BundleDefinition {
-        parent_variant_id: row.parent_variant_id,
-        min_slots: u32::try_from(row.min_slots).map_err(|_| Error::Invalid)?,
-        max_slots: u32::try_from(row.max_slots).map_err(|_| Error::Invalid)?,
-        fixed_price: Money::from_minor(row.fixed_price_minor, to_currency(&row.currency)?),
-        tax_class: row.tax_class,
-        allowed_children,
-    };
-    validate_bundle_definition(&definition)?;
-    Ok(Some(StoredBundle {
-        store: to_positive_u64(row.store)?,
-        definition,
-        active: row.active,
-        revision: to_positive_u64(row.revision)?,
-        updated_by: to_positive_u64(row.updated_by)?,
-        updated_at_ms: row.updated_at_ms,
-    }))
+    }
 }
 
 pub async fn expand_bundle_from_db(

@@ -173,3 +173,30 @@ pub fn validate_whole_bundle_return(
     }
     Ok(())
 }
+
+/// Caller-transaction port for loading active Pick-N bundle definitions.
+pub trait BundleCatalog<Tx> {
+    fn load_bundle_definition(
+        &self,
+        tx: &mut Tx,
+        store: u64,
+        parent_variant_id: u64,
+        currency: [u8; 3],
+    ) -> impl Future<Output = Result<Option<BundleDefinition<[u8; 3]>>, CatalogError>> + Send;
+}
+
+/// Fail-closed default bundle catalog for deployments without a bundle adapter.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DenyAllBundles;
+
+impl<Tx: Send> BundleCatalog<Tx> for DenyAllBundles {
+    async fn load_bundle_definition(
+        &self,
+        _tx: &mut Tx,
+        _store: u64,
+        _parent_variant_id: u64,
+        _currency: [u8; 3],
+    ) -> Result<Option<BundleDefinition<[u8; 3]>>, CatalogError> {
+        Err(CatalogError::Unavailable)
+    }
+}

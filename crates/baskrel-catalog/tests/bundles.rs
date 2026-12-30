@@ -288,3 +288,18 @@ fn whole_bundle_return_rejects_partial_or_already_reduced_quantities() {
         );
     }
 }
+
+#[test]
+fn deny_all_bundles_fails_closed_with_unavailable() {
+    use baskrel_catalog::bundle::{BundleCatalog, DenyAllBundles};
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    let mut tx = ();
+    let fut = DenyAllBundles.load_bundle_definition(&mut tx, 1, 10, *b"CAD");
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(result) = pin!(fut).poll(&mut cx) else {
+        panic!("expected ready future");
+    };
+    assert_eq!(result, Err(CatalogError::Unavailable));
+}

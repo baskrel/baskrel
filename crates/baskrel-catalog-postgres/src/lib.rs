@@ -16,7 +16,9 @@ pub mod mcp;
 pub mod options_store;
 pub mod products;
 
-pub use bundles::{StoredBundle, expand_bundle_from_db, load_bundle, upsert_bundle};
+pub use bundles::{
+    PgBundleCatalog, StoredBundle, expand_bundle_from_db, load_bundle, upsert_bundle,
+};
 pub use gallery_store::{apply_gallery_edit, create_gallery, load_gallery};
 pub use options_store::{
     AttachmentRecord, BoundOptionSelection, StoredAttachment, StoredFeeOverride, StoredOptionGroup,
