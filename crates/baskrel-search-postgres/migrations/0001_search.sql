@@ -53,3 +53,12 @@ CREATE TABLE baskrel_search.document_attributes (
 
 CREATE INDEX document_attributes_store_key_value_idx
     ON baskrel_search.document_attributes (store, attr_key, attr_value, doc_id);
+
+CREATE TABLE baskrel_search.document_revisions (
+    store bigint NOT NULL CHECK (store > 0),
+    doc_id bigint NOT NULL CHECK (doc_id > 0),
+    revision bigint NOT NULL CHECK (revision > 0),
+    deleted boolean NOT NULL DEFAULT false,
+    updated_at_ms bigint NOT NULL,
+    PRIMARY KEY (store, doc_id)
+);

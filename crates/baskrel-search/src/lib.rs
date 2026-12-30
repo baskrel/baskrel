@@ -262,8 +262,8 @@ pub fn validate_facet_key(raw: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Fold diacritics via NFD, lowercase, and emit ASCII alphanumeric tokens
-/// separated by single spaces.
+/// Fold diacritics via NFD, map common non-NFD Latin letters (`œ`, `æ`, `ß`, `ø`, `ł`),
+/// lowercase, and emit ASCII alphanumeric tokens separated by single spaces.
 pub fn normalize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_token = false;
@@ -277,7 +277,22 @@ pub fn normalize_text(input: &str) -> String {
             if is_combining_mark(lower) {
                 continue;
             }
-            if lower.is_ascii_alphanumeric() {
+            let mapped = match lower {
+                'œ' | 'Œ' => Some("oe"),
+                'æ' | 'Æ' => Some("ae"),
+                'ß' | 'ẞ' => Some("ss"),
+                'ø' | 'Ø' => Some("o"),
+                'ł' | 'Ł' => Some("l"),
+                _ => None,
+            };
+            if let Some(ascii) = mapped {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push_str(ascii);
+                in_token = true;
+            } else if lower.is_ascii_alphanumeric() {
                 if pending_space {
                     out.push(' ');
                     pending_space = false;

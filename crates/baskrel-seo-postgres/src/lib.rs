@@ -230,48 +230,89 @@ pub async fn load_redirects(
     rows.iter().map(decode_redirect).collect()
 }
 
+const MAX_HIT_RECORD_ATTEMPTS: usize = 4;
+
+async fn resolve_redirect_with_meta(
+    tx: &mut Tx<'_>,
+    store: u64,
+    path: &str,
+) -> Result<Option<(ResolvedRedirect, StoredRedirect)>, Error> {
+    let stored = load_redirects(tx, store, false).await?;
+    let rules: Vec<RedirectRule> = stored.iter().map(|s| s.rule.clone()).collect();
+    let compiled = CompiledRedirectSet::new(&rules)?;
+    let Some(resolved) = compiled.resolve(path)? else {
+        return Ok(None);
+    };
+    let matched = stored
+        .into_iter()
+        .find(|s| s.rule.id == resolved.rule_id)
+        .ok_or(Error::Invalid)?;
+    Ok(Some((resolved, matched)))
+}
+
 /// Resolve `path` against the store's enabled redirects without modifying hit counters.
 pub async fn resolve_redirect(
     tx: &mut Tx<'_>,
     store: u64,
     path: &str,
 ) -> Result<Option<ResolvedRedirect>, Error> {
-    let stored = load_redirects(tx, store, false).await?;
-    let rules: Vec<RedirectRule> = stored.into_iter().map(|s| s.rule).collect();
-    let compiled = CompiledRedirectSet::new(&rules)?;
-    Ok(compiled.resolve(path)?)
+    Ok(resolve_redirect_with_meta(tx, store, path)
+        .await?
+        .map(|(resolved, _)| resolved))
 }
 
 /// Resolve `path` against enabled redirects, incrementing `hit_count` and advancing
-/// `last_hit_ms` monotonically when a rule matches.
+/// `last_hit_ms` monotonically only when the persisted rule still matches the resolved revision.
+///
+/// Retries up to 4 times if a concurrent mutation changes or deletes the matched rule.
 pub async fn resolve_and_record_hit(
     tx: &mut Tx<'_>,
     store: u64,
     path: &str,
     now_ms: i64,
 ) -> Result<Option<ResolvedRedirect>, Error> {
-    let Some(resolved) = resolve_redirect(tx, store, path).await? else {
-        return Ok(None);
-    };
     let store_i = positive_i64(store)?;
-    let rule_id_i = positive_i64(resolved.rule_id)?;
+    for _ in 0..MAX_HIT_RECORD_ATTEMPTS {
+        let Some((resolved, matched)) = resolve_redirect_with_meta(tx, store, path).await? else {
+            return Ok(None);
+        };
+        let rule_id_i = positive_i64(matched.rule.id)?;
+        let rev_i = positive_i64(matched.revision)?;
+        let kind_str = kind_to_str(matched.rule.kind);
+        let status_i = i32::from(matched.rule.status.code());
 
-    sqlx::query(
-        "UPDATE baskrel_seo.redirects
-         SET hit_count = hit_count + 1,
-             last_hit_ms = CASE
-                 WHEN last_hit_ms IS NULL THEN $3
-                 ELSE GREATEST(last_hit_ms, $3)
-             END
-         WHERE store = $1 AND id = $2",
-    )
-    .bind(store_i)
-    .bind(rule_id_i)
-    .bind(now_ms)
-    .execute(&mut **tx)
-    .await?;
+        let done = sqlx::query(
+            "UPDATE baskrel_seo.redirects
+             SET hit_count = hit_count + 1,
+                 last_hit_ms = CASE
+                     WHEN last_hit_ms IS NULL THEN $8
+                     ELSE GREATEST(last_hit_ms, $8)
+                 END
+             WHERE store = $1
+               AND id = $2
+               AND revision = $3
+               AND enabled = true
+               AND kind = $4
+               AND pattern = $5
+               AND status = $6
+               AND target IS NOT DISTINCT FROM $7",
+        )
+        .bind(store_i)
+        .bind(rule_id_i)
+        .bind(rev_i)
+        .bind(kind_str)
+        .bind(&matched.rule.pattern)
+        .bind(status_i)
+        .bind(matched.rule.target.as_deref())
+        .bind(now_ms)
+        .execute(&mut **tx)
+        .await?;
 
-    Ok(Some(resolved))
+        if done.rows_affected() == 1 {
+            return Ok(Some(resolved));
+        }
+    }
+    Err(Error::Conflict)
 }
 
 /// Insert (`expected_revision == 0`) or update an editorial SEO override with optimistic locking.

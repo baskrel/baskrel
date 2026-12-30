@@ -109,6 +109,11 @@ impl SearchQuery {
             query_tokens(text)?;
         }
         self.facets.validate()?;
+        if matches!(self.sort, SortOrder::PriceAsc | SortOrder::PriceDesc)
+            && self.facets.currency.is_none()
+        {
+            return Err(Error::InvalidFacet);
+        }
         if let Some(threshold) = self.fuzzy_threshold
             && (!threshold.is_finite() || threshold <= 0.0 || threshold > 1.0)
         {

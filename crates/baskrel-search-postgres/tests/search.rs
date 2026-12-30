@@ -457,6 +457,23 @@ async fn extension_free_fts_trigram_facets_visibility_and_revision_monotonicity(
 
     let mut q_sort = SearchQuery::storefront_default(1);
     q_sort.sort = SortOrder::PriceDesc;
+    let err_no_curr_desc =
+        transaction::<_, Error>(&mut db, async |tx| search(tx, &q_sort, &ext).await).await;
+    assert!(matches!(
+        err_no_curr_desc,
+        Err(Error::Invalid(baskrel_search::Error::InvalidFacet))
+    ));
+    q_sort.sort = SortOrder::PriceAsc;
+    let err_no_curr_asc =
+        transaction::<_, Error>(&mut db, async |tx| search(tx, &q_sort, &ext).await).await;
+    assert!(matches!(
+        err_no_curr_asc,
+        Err(Error::Invalid(baskrel_search::Error::InvalidFacet))
+    ));
+
+    // Price sorts filter strictly to the requested currency (excluding USD doc 13).
+    q_sort.facets.currency = Some(*b"CAD");
+    q_sort.sort = SortOrder::PriceDesc;
     let by_price_desc =
         transaction::<_, Error>(&mut db, async |tx| search(tx, &q_sort, &ext).await)
             .await
@@ -467,9 +484,22 @@ async fn extension_free_fts_trigram_facets_visibility_and_revision_monotonicity(
             .iter()
             .map(|h| h.doc_id)
             .collect::<Vec<_>>(),
-        vec![11, 12, 13, 10]
+        vec![11, 12, 10]
+    );
+    q_sort.sort = SortOrder::PriceAsc;
+    let by_price_asc = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_sort, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        by_price_asc
+            .hits
+            .iter()
+            .map(|h| h.doc_id)
+            .collect::<Vec<_>>(),
+        vec![10, 12, 11]
     );
 
+    q_sort.facets.currency = None;
     q_sort.sort = SortOrder::TitleAsc;
     let by_title = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_sort, &ext).await)
         .await
@@ -479,9 +509,9 @@ async fn extension_free_fts_trigram_facets_visibility_and_revision_monotonicity(
         vec![10, 11, 13, 12]
     );
 
-    // Delete removes document and cascades document_attributes.
+    // Delete with revision tombstone removes document and cascades document_attributes.
     let (deleted_first, deleted_second) = transaction::<_, Error>(&mut db, async |tx| {
-        Ok((delete(tx, 1, 10).await?, delete(tx, 1, 10).await?))
+        Ok((delete(tx, 1, 10, 4).await?, delete(tx, 1, 10, 4).await?))
     })
     .await
     .unwrap();
@@ -540,7 +570,7 @@ async fn custom_extension_schema_works_for_non_superuser_with_empty_search_path(
         .await
         .unwrap();
     sqlx::query(
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON baskrel_search.documents, baskrel_search.document_attributes TO search_reader",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON baskrel_search.documents, baskrel_search.document_attributes, baskrel_search.document_revisions TO search_reader",
     )
     .execute(&mut admin)
     .await
@@ -715,7 +745,7 @@ async fn store_isolation_and_no_cross_schema_dependencies() {
     );
 
     // Deleting store 2 doc_id 1 must not affect store 1 doc_id 1.
-    let deleted = transaction::<_, Error>(&mut db, async |tx| delete(tx, 2, 1).await)
+    let deleted = transaction::<_, Error>(&mut db, async |tx| delete(tx, 2, 1, 2).await)
         .await
         .unwrap();
     assert!(deleted);
@@ -799,13 +829,30 @@ async fn malformed_query_syntax_and_injection_inputs_stay_safe() {
         .unwrap();
     assert_eq!(syntax_res.total, 1);
 
-    // Punctuation-only query normalizes to empty token list and returns storefront docs safely.
-    let mut q_punct = SearchQuery::storefront_default(1);
-    q_punct.text = Some("& | ! ( )".to_owned());
-    let punct_res = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_punct, &ext).await)
-        .await
-        .unwrap();
-    assert_eq!(punct_res.total, 1);
+    // Non-empty query normalizing to zero tokens returns empty hits & empty facets
+    // instead of scanning the catalog.
+    for raw in ["& | ! ( )", "!!!", "©®"] {
+        let mut q_punct = SearchQuery::storefront_default(1);
+        q_punct.text = Some(raw.to_owned());
+        let punct_res =
+            transaction::<_, Error>(&mut db, async |tx| search(tx, &q_punct, &ext).await)
+                .await
+                .unwrap();
+        assert_eq!(punct_res.total, 0, "query={raw:?}");
+        assert!(punct_res.hits.is_empty(), "query={raw:?}");
+        assert!(punct_res.facets.categories.is_empty(), "query={raw:?}");
+    }
+
+    // Intentionally empty (None / whitespace-only) still browses storefront docs.
+    for raw in [None, Some("   ")] {
+        let mut q_browse = SearchQuery::storefront_default(1);
+        q_browse.text = raw.map(str::to_owned);
+        let browse_res =
+            transaction::<_, Error>(&mut db, async |tx| search(tx, &q_browse, &ext).await)
+                .await
+                .unwrap();
+        assert_eq!(browse_res.total, 1, "query={raw:?}");
+    }
 
     // SQL injection payload is treated strictly as data; table remains intact.
     let mut q_inj = SearchQuery::storefront_default(1);
@@ -820,6 +867,38 @@ async fn malformed_query_syntax_and_injection_inputs_stay_safe() {
         .await
         .unwrap();
     assert_eq!(still_there, 1);
+
+    // Non-NFD Latin folding works end-to-end through PostgreSQL indexing and querying.
+    let latin_doc = doc(
+        1,
+        2,
+        1,
+        Some("LAT-1"),
+        "Bœuf Bourguignon & Cœur",
+        "Served with smørrebrød ø",
+        Visibility::Public,
+        Availability::InStock,
+        Some((2100, *b"CAD")),
+        &["bistro"],
+        &[],
+        &[],
+        200,
+    );
+    transaction::<_, Error>(&mut db, async |tx| {
+        upsert(tx, &latin_doc, Dictionary::French, &ext).await
+    })
+    .await
+    .unwrap();
+    for term in ["boeuf", "coeur", "o"] {
+        let mut q_latin = SearchQuery::storefront_default(1);
+        q_latin.dictionary = Dictionary::French;
+        q_latin.text = Some(term.to_owned());
+        let res = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_latin, &ext).await)
+            .await
+            .unwrap();
+        assert_eq!(res.total, 1, "term={term}");
+        assert_eq!(res.hits[0].doc_id, 2, "term={term}");
+    }
 
     // Mixed-currency price filter never matches CAD documents; price without currency fails.
     let mut q_usd = SearchQuery::storefront_default(1);
@@ -947,4 +1026,201 @@ async fn concurrent_initial_upserts_serialize_under_read_committed() {
     .await
     .unwrap();
     assert_eq!(final_title, "Second Revision");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn reserved_keyword_extension_schema_and_custom_regconfig_work_under_pg_catalog() {
+    let (_, mut db) = connect_isolated("search_reserved_schema").await;
+    install_extensions(&mut db, "order").await.unwrap();
+    sqlx::query("SET search_path = pg_catalog")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    let ext = ExtensionConfig::with_schema("order").unwrap();
+    let item = doc(
+        1,
+        1,
+        1,
+        None,
+        "Crème Brûlée",
+        "Pâtisserie",
+        Visibility::Public,
+        Availability::InStock,
+        Some((900, *b"CAD")),
+        &[],
+        &[],
+        &[],
+        10,
+    );
+    transaction::<_, Error>(&mut db, async |tx| {
+        upsert(tx, &item, Dictionary::French, &ext).await
+    })
+    .await
+    .unwrap();
+
+    let mut q = SearchQuery::storefront_default(1);
+    q.dictionary = Dictionary::French;
+    q.text = Some("patisserie".to_owned());
+    let res = transaction::<_, Error>(&mut db, async |tx| search(tx, &q, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(res.total, 1);
+    assert_eq!(res.hits[0].doc_id, 1);
+
+    // Custom regconfig named after a SQL reserved keyword resolves cleanly when quoted
+    // (unqualified custom regconfigs resolve through the session search_path).
+    sqlx::query("CREATE TEXT SEARCH CONFIGURATION public.\"order\" (COPY = pg_catalog.simple)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("SET search_path = public, pg_catalog")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let mut item_v2 = item;
+    item_v2.revision = 2;
+    transaction::<_, Error>(&mut db, async |tx| {
+        upsert(tx, &item_v2, Dictionary::Custom("order".to_owned()), &ext).await
+    })
+    .await
+    .unwrap();
+
+    q.dictionary = Dictionary::Custom("order".to_owned());
+    let res_custom = transaction::<_, Error>(&mut db, async |tx| search(tx, &q, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(res_custom.total, 1);
+    assert_eq!(res_custom.hits[0].doc_id, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn delete_tombstones_block_stale_and_current_upserts_and_serialize_concurrency() {
+    let (db_url, mut db1) = connect_isolated("search_tombstones").await;
+    let mut db2 = PgConnection::connect(&db_url).await.unwrap();
+    let mut observer = PgConnection::connect(&db_url).await.unwrap();
+    let ext = ExtensionConfig::default();
+
+    let v = |rev: u64, title: &str| {
+        doc(
+            5,
+            77,
+            rev,
+            None,
+            title,
+            "Body",
+            Visibility::Public,
+            Availability::InStock,
+            Some((500, *b"CAD")),
+            &[],
+            &[],
+            &[],
+            rev as i64 * 10,
+        )
+    };
+
+    transaction::<_, Error>(&mut db1, async |tx| {
+        assert_eq!(
+            upsert(tx, &v(2, "Rev2"), Dictionary::Simple, &ext).await?,
+            UpsertOutcome::Applied { revision: 2 }
+        );
+        assert!(!delete(tx, 5, 77, 1).await?);
+        assert!(!delete(tx, 5, 77, 2).await?);
+        assert!(delete(tx, 5, 77, 3).await?);
+        assert!(!delete(tx, 5, 77, 3).await?);
+        assert_eq!(
+            upsert(tx, &v(1, "Rev1"), Dictionary::Simple, &ext).await?,
+            UpsertOutcome::Stale {
+                current_revision: 3
+            }
+        );
+        assert_eq!(
+            upsert(tx, &v(2, "Rev2Again"), Dictionary::Simple, &ext).await?,
+            UpsertOutcome::Stale {
+                current_revision: 3
+            }
+        );
+        assert_eq!(
+            upsert(tx, &v(3, "Rev3"), Dictionary::Simple, &ext).await?,
+            UpsertOutcome::AlreadyCurrent { revision: 3 }
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Document must remain absent after stale and AlreadyCurrent upserts.
+    let count_after_tombstone: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_search.documents WHERE store = 5 AND doc_id = 77",
+    )
+    .fetch_one(&mut db1)
+    .await
+    .unwrap();
+    assert_eq!(count_after_tombstone, 0);
+
+    // Higher revision 4 resurrects the document cleanly.
+    transaction::<_, Error>(&mut db1, async |tx| {
+        assert_eq!(
+            upsert(tx, &v(4, "Rev4"), Dictionary::Simple, &ext).await?,
+            UpsertOutcome::Applied { revision: 4 }
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Concurrent delete(rev 6) blocks upsert(rev 5) until commit, leaving doc absent.
+    let mut tx1 = db1.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx1)
+        .await
+        .unwrap();
+    assert!(delete(&mut tx1, 5, 77, 6).await.unwrap());
+
+    let rev5 = v(5, "Rev5");
+    let handle2 = tokio::spawn(async move {
+        transaction::<_, Error>(&mut db2, async |tx2| {
+            upsert(tx2, &rev5, Dictionary::Simple, &ext).await
+        })
+        .await
+    });
+    let mut saw_lock_wait = false;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_stat_activity
+                WHERE datname = current_database()
+                  AND wait_event_type = 'Lock'
+                  AND state = 'active'
+            )",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        if waiting {
+            saw_lock_wait = true;
+            break;
+        }
+    }
+    assert!(saw_lock_wait, "expected upsert to block on tombstone lock");
+    tx1.commit().await.unwrap();
+
+    let race_out = handle2.await.unwrap().unwrap();
+    assert_eq!(
+        race_out,
+        UpsertOutcome::Stale {
+            current_revision: 6
+        }
+    );
+    let final_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_search.documents WHERE store = 5 AND doc_id = 77",
+    )
+    .fetch_one(&mut db1)
+    .await
+    .unwrap();
+    assert_eq!(final_count, 0);
 }

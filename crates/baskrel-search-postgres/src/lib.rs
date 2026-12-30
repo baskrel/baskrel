@@ -170,8 +170,9 @@ pub async fn probe_extensions(
 
 /// Upsert a document inside a caller-managed transaction with monotonic revision control.
 ///
-/// Concurrent initial inserts serialize via `INSERT ... ON CONFLICT DO NOTHING`
-/// followed by `SELECT ... FOR UPDATE` under `READ COMMITTED`.
+/// Both `upsert` and `delete` serialize on `baskrel_search.document_revisions`
+/// via `SELECT ... FOR UPDATE` and `INSERT ... ON CONFLICT DO NOTHING` under
+/// `READ COMMITTED`, preventing stale upserts from resurrecting deleted documents.
 pub async fn upsert(
     tx: &mut Tx<'_>,
     doc: &SearchDocument,
@@ -202,7 +203,7 @@ pub async fn upsert(
     for _ in 0..MAX_UPSERT_ATTEMPTS {
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT revision
-             FROM baskrel_search.documents
+             FROM baskrel_search.document_revisions
              WHERE store = $1 AND doc_id = $2
              FOR UPDATE",
         )
@@ -222,28 +223,51 @@ pub async fn upsert(
                 return Ok(UpsertOutcome::AlreadyCurrent { revision: current });
             }
 
-            let update_sql = format!(
-                "UPDATE baskrel_search.documents
+            sqlx::query(
+                "UPDATE baskrel_search.document_revisions
                  SET revision = $3,
-                     sku = $4,
-                     title = $5,
-                     body = $6,
-                     visibility = $7,
-                     availability = $8,
-                     price_cents = $9,
-                     currency = $10,
-                     categories = $11,
-                     tags = $12,
-                     normalized_text = $13,
-                     trigrams = $14,
-                     dictionary = $15,
-                     search_vector = {},
-                     updated_at_ms = $17
+                     deleted = false,
+                     updated_at_ms = $4
                  WHERE store = $1 AND doc_id = $2",
+            )
+            .bind(store)
+            .bind(doc_id)
+            .bind(revision)
+            .bind(doc.updated_at_ms)
+            .execute(&mut **tx)
+            .await?;
+
+            // Use ON CONFLICT DO UPDATE because a previously deleted document is absent from `documents`.
+            let upsert_doc_sql = format!(
+                "INSERT INTO baskrel_search.documents (
+                     store, doc_id, revision, sku, title, body, visibility, availability,
+                     price_cents, currency, categories, tags, normalized_text, trigrams,
+                     dictionary, search_vector, updated_at_ms
+                 ) VALUES (
+                     $1, $2, $3, $4, $5, $6, $7, $8,
+                     $9, $10, $11, $12, $13, $14,
+                     $15, {}, $17
+                 )
+                 ON CONFLICT (store, doc_id) DO UPDATE SET
+                     revision = EXCLUDED.revision,
+                     sku = EXCLUDED.sku,
+                     title = EXCLUDED.title,
+                     body = EXCLUDED.body,
+                     visibility = EXCLUDED.visibility,
+                     availability = EXCLUDED.availability,
+                     price_cents = EXCLUDED.price_cents,
+                     currency = EXCLUDED.currency,
+                     categories = EXCLUDED.categories,
+                     tags = EXCLUDED.tags,
+                     normalized_text = EXCLUDED.normalized_text,
+                     trigrams = EXCLUDED.trigrams,
+                     dictionary = EXCLUDED.dictionary,
+                     search_vector = EXCLUDED.search_vector,
+                     updated_at_ms = EXCLUDED.updated_at_ms",
                 upsert_vector_sql(&regconfig, ext_schema, 16)
             );
             // SAFETY: `regconfig` and `ext_schema` are validated identifiers only; all data is bound.
-            sqlx::query(AssertSqlSafe(update_sql))
+            sqlx::query(AssertSqlSafe(upsert_doc_sql))
                 .bind(store)
                 .bind(doc_id)
                 .bind(revision)
@@ -278,43 +302,55 @@ pub async fn upsert(
             });
         }
 
-        let insert_sql = format!(
-            "INSERT INTO baskrel_search.documents (
-                 store, doc_id, revision, sku, title, body, visibility, availability,
-                 price_cents, currency, categories, tags, normalized_text, trigrams,
-                 dictionary, search_vector, updated_at_ms
-             ) VALUES (
-                 $1, $2, $3, $4, $5, $6, $7, $8,
-                 $9, $10, $11, $12, $13, $14,
-                 $15, {}, $17
-             )
+        let inserted_rev: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO baskrel_search.document_revisions (
+                 store, doc_id, revision, deleted, updated_at_ms
+             ) VALUES ($1, $2, $3, false, $4)
              ON CONFLICT (store, doc_id) DO NOTHING
              RETURNING revision",
-            upsert_vector_sql(&regconfig, ext_schema, 16)
-        );
-        // SAFETY: `regconfig` and `ext_schema` are validated identifiers only; all data is bound.
-        let inserted: Option<i64> = sqlx::query_scalar(AssertSqlSafe(insert_sql))
-            .bind(store)
-            .bind(doc_id)
-            .bind(revision)
-            .bind(doc.sku.as_deref())
-            .bind(&doc.title)
-            .bind(&doc.body)
-            .bind(doc.visibility.as_str())
-            .bind(doc.availability.as_str())
-            .bind(doc.price_cents)
-            .bind(currency.as_deref())
-            .bind(&categories)
-            .bind(&tags)
-            .bind(&normalized)
-            .bind(&doc_trigrams)
-            .bind(dict_name)
-            .bind(vector_input)
-            .bind(doc.updated_at_ms)
-            .fetch_optional(&mut **tx)
-            .await?;
+        )
+        .bind(store)
+        .bind(doc_id)
+        .bind(revision)
+        .bind(doc.updated_at_ms)
+        .fetch_optional(&mut **tx)
+        .await?;
 
-        if inserted.is_some() {
+        if inserted_rev.is_some() {
+            let insert_sql = format!(
+                "INSERT INTO baskrel_search.documents (
+                     store, doc_id, revision, sku, title, body, visibility, availability,
+                     price_cents, currency, categories, tags, normalized_text, trigrams,
+                     dictionary, search_vector, updated_at_ms
+                 ) VALUES (
+                     $1, $2, $3, $4, $5, $6, $7, $8,
+                     $9, $10, $11, $12, $13, $14,
+                     $15, {}, $17
+                 )",
+                upsert_vector_sql(&regconfig, ext_schema, 16)
+            );
+            // SAFETY: `regconfig` and `ext_schema` are validated identifiers only; all data is bound.
+            sqlx::query(AssertSqlSafe(insert_sql))
+                .bind(store)
+                .bind(doc_id)
+                .bind(revision)
+                .bind(doc.sku.as_deref())
+                .bind(&doc.title)
+                .bind(&doc.body)
+                .bind(doc.visibility.as_str())
+                .bind(doc.availability.as_str())
+                .bind(doc.price_cents)
+                .bind(currency.as_deref())
+                .bind(&categories)
+                .bind(&tags)
+                .bind(&normalized)
+                .bind(&doc_trigrams)
+                .bind(dict_name)
+                .bind(vector_input)
+                .bind(doc.updated_at_ms)
+                .execute(&mut **tx)
+                .await?;
+
             insert_attributes(tx, store, doc_id, &attr_keys, &attr_values).await?;
             return Ok(UpsertOutcome::Applied {
                 revision: doc.revision,
@@ -325,16 +361,83 @@ pub async fn upsert(
     Err(Error::InvalidState)
 }
 
-/// Delete a document (and cascade its attributes) within a single store.
-pub async fn delete(tx: &mut Tx<'_>, store: u64, doc_id: u64) -> Result<bool, Error> {
+/// Delete a document (and cascade its attributes) within a single store using a
+/// persistent monotonic revision tombstone in `baskrel_search.document_revisions`.
+pub async fn delete(
+    tx: &mut Tx<'_>,
+    store: u64,
+    doc_id: u64,
+    revision: u64,
+) -> Result<bool, Error> {
     let store = positive_i64(store)?;
     let doc_id = positive_i64(doc_id)?;
-    let done = sqlx::query("DELETE FROM baskrel_search.documents WHERE store = $1 AND doc_id = $2")
+    let revision_i = positive_i64(revision)?;
+
+    for _ in 0..MAX_UPSERT_ATTEMPTS {
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT revision
+             FROM baskrel_search.document_revisions
+             WHERE store = $1 AND doc_id = $2
+             FOR UPDATE",
+        )
         .bind(store)
         .bind(doc_id)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
-    Ok(done.rows_affected() > 0)
+
+        if let Some(existing_revision) = existing {
+            let current = parse_positive_u64(existing_revision)?;
+            if revision <= current {
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE baskrel_search.document_revisions
+                 SET revision = $3,
+                     deleted = true
+                 WHERE store = $1 AND doc_id = $2",
+            )
+            .bind(store)
+            .bind(doc_id)
+            .bind(revision_i)
+            .execute(&mut **tx)
+            .await?;
+
+            let done = sqlx::query(
+                "DELETE FROM baskrel_search.documents WHERE store = $1 AND doc_id = $2",
+            )
+            .bind(store)
+            .bind(doc_id)
+            .execute(&mut **tx)
+            .await?;
+            return Ok(done.rows_affected() > 0);
+        }
+
+        let inserted_rev: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO baskrel_search.document_revisions (
+                 store, doc_id, revision, deleted, updated_at_ms
+             ) VALUES ($1, $2, $3, true, 0)
+             ON CONFLICT (store, doc_id) DO NOTHING
+             RETURNING revision",
+        )
+        .bind(store)
+        .bind(doc_id)
+        .bind(revision_i)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        if inserted_rev.is_some() {
+            let done = sqlx::query(
+                "DELETE FROM baskrel_search.documents WHERE store = $1 AND doc_id = $2",
+            )
+            .bind(store)
+            .bind(doc_id)
+            .execute(&mut **tx)
+            .await?;
+            return Ok(done.rows_affected() > 0);
+        }
+    }
+
+    Err(Error::InvalidState)
 }
 
 /// Execute a store-scoped search returning hits, total count, and exact facet buckets
@@ -349,12 +452,19 @@ pub async fn search(
     let regconfig = regconfig_sql(&query.dictionary)?;
     let ext_schema = validated_and_probed_schema(tx, extensions).await?;
 
+    let has_non_empty_text = query
+        .text
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty());
     let tokens = query
         .text
         .as_deref()
         .map(query_tokens)
         .transpose()?
         .unwrap_or_default();
+    if has_non_empty_text && tokens.is_empty() {
+        return Ok(SearchResult::default());
+    }
     let has_text = !tokens.is_empty();
     let norm_q = tokens.join(" ");
     let tsquery_expr = tokens.join(" & ");
@@ -509,7 +619,7 @@ fn push_text_ctes(
         Some(schema) => {
             // SAFETY: `regconfig` and `schema` are validated identifiers only.
             qb.push(format!(
-                "pg_catalog.to_tsquery({regconfig}, \"{schema}\".unaccent('{schema}.unaccent'::pg_catalog.regdictionary, "
+                "pg_catalog.to_tsquery({regconfig}, \"{schema}\".unaccent('\"{schema}\".unaccent'::pg_catalog.regdictionary, "
             ));
             qb.push_bind(tsquery_expr.to_owned());
             qb.push(")) AS tsq");
@@ -848,7 +958,7 @@ fn flatten_attributes(
 fn upsert_vector_sql(regconfig: &str, ext_schema: Option<&str>, param_idx: usize) -> String {
     match ext_schema {
         Some(schema) => format!(
-            "pg_catalog.to_tsvector({regconfig}, \"{schema}\".unaccent('{schema}.unaccent'::pg_catalog.regdictionary, ${param_idx}))"
+            "pg_catalog.to_tsvector({regconfig}, \"{schema}\".unaccent('\"{schema}\".unaccent'::pg_catalog.regdictionary, ${param_idx}))"
         ),
         None => format!("pg_catalog.to_tsvector({regconfig}, ${param_idx})"),
     }
@@ -875,7 +985,7 @@ fn regconfig_sql(dictionary: &Dictionary) -> Result<String, Error> {
         "simple" | "english" | "french" | "spanish" | "german" => {
             format!("'pg_catalog.{name}'::pg_catalog.regconfig")
         }
-        custom => format!("'{custom}'::pg_catalog.regconfig"),
+        custom => format!("'\"{custom}\"'::pg_catalog.regconfig"),
     };
     Ok(sql)
 }

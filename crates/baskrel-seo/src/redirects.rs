@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use url::Origin;
+use url::{Origin, Url};
 
 use crate::safe_regex::{MAX_INPUT_LEN, SafeRegex};
 use crate::{Error, origin};
@@ -134,7 +134,9 @@ impl RedirectRule {
                     regex.validate_replacement(target)?;
                 } else {
                     validate_target(target)?;
-                    if self.kind == RedirectKind::Exact && target == self.pattern {
+                    if self.kind == RedirectKind::Exact
+                        && is_self_redirect(&self.pattern, target, None)
+                    {
                         return Err(Error::RedirectLoop);
                     }
                 }
@@ -172,17 +174,35 @@ pub struct CompiledRedirectSet {
     exact: Vec<ExactEntry>,
     prefix: Vec<ExactEntry>,
     regex: Vec<RegexEntry>,
+    site_origin: Option<Origin>,
 }
 
 impl CompiledRedirectSet {
     /// Validate every rule and compile enabled rules in precedence order.
     pub fn new(rules: &[RedirectRule]) -> Result<Self, Error> {
+        Self::compile(rules, None)
+    }
+
+    /// Validate every rule against canonical HTTPS `site_origin` so same-origin
+    /// absolute redirect targets are checked for self-redirect loops too.
+    pub fn with_origin(rules: &[RedirectRule], site_origin: &str) -> Result<Self, Error> {
+        let parsed = origin(site_origin)?;
+        Self::compile(rules, Some(parsed))
+    }
+
+    fn compile(rules: &[RedirectRule], site_origin: Option<Origin>) -> Result<Self, Error> {
         let mut exact = Vec::new();
         let mut prefix = Vec::new();
         let mut regex = Vec::new();
 
         for rule in rules {
             rule.validate()?;
+            if rule.kind == RedirectKind::Exact
+                && let Some(target) = rule.target.as_deref()
+                && is_self_redirect(&rule.pattern, target, site_origin.as_ref())
+            {
+                return Err(Error::RedirectLoop);
+            }
             if !rule.enabled {
                 continue;
             }
@@ -226,6 +246,7 @@ impl CompiledRedirectSet {
             exact,
             prefix,
             regex,
+            site_origin,
         })
     }
 
@@ -241,6 +262,7 @@ impl CompiledRedirectSet {
                 RedirectKind::Exact,
                 path,
                 None,
+                self.site_origin.as_ref(),
             );
         }
 
@@ -252,6 +274,7 @@ impl CompiledRedirectSet {
                 RedirectKind::Prefix,
                 path,
                 None,
+                self.site_origin.as_ref(),
             );
         }
 
@@ -276,6 +299,7 @@ impl CompiledRedirectSet {
                             RedirectKind::Regex,
                             path,
                             rule.expected_origin.as_ref(),
+                            self.site_origin.as_ref(),
                         );
                     }
                 }
@@ -287,6 +311,40 @@ impl CompiledRedirectSet {
     }
 }
 
+fn normalize_path_and_query(raw: &str) -> Option<(String, Option<String>)> {
+    let base = Url::parse("https://loop-check.invalid/").ok()?;
+    let parsed = base.join(raw).ok()?;
+    if parsed.origin() != base.origin() {
+        return None;
+    }
+    Some((parsed.path().to_owned(), parsed.query().map(str::to_owned)))
+}
+
+fn is_self_redirect(input_path: &str, target: &str, site_origin: Option<&Origin>) -> bool {
+    if target == input_path {
+        return true;
+    }
+    let Some(input_key) = normalize_path_and_query(input_path) else {
+        return false;
+    };
+    if target.starts_with('/') {
+        return normalize_path_and_query(target).as_ref() == Some(&input_key);
+    }
+    let Some(site) = site_origin else {
+        return false;
+    };
+    let Ok(target_url) = Url::parse(target) else {
+        return false;
+    };
+    if &target_url.origin() != site {
+        return false;
+    }
+    (
+        target_url.path().to_owned(),
+        target_url.query().map(str::to_owned),
+    ) == input_key
+}
+
 fn finalize(
     rule_id: u64,
     status: RedirectStatus,
@@ -294,6 +352,7 @@ fn finalize(
     kind: RedirectKind,
     input_path: &str,
     expected_origin: Option<&Origin>,
+    site_origin: Option<&Origin>,
 ) -> Result<Option<ResolvedRedirect>, Error> {
     match (status, location) {
         (RedirectStatus::Gone, None) => Ok(Some(ResolvedRedirect {
@@ -309,7 +368,7 @@ fn finalize(
             {
                 return Err(Error::Redirect);
             }
-            if loc == input_path {
+            if is_self_redirect(input_path, &loc, site_origin) {
                 return Err(Error::RedirectLoop);
             }
             Ok(Some(ResolvedRedirect {

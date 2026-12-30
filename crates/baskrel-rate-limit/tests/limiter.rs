@@ -270,3 +270,45 @@ fn checkout_limiter_counts_ip_even_when_session_rotates_and_rejects_negative_clo
         Error::InvalidConfig
     );
 }
+
+#[test]
+fn retry_after_ms_is_readonly_and_checkout_limiter_returns_max_wait() {
+    let mut limiter = SlidingWindowLimiter::new(policy(2, 1_000, 8)).unwrap();
+    let key = LimitKey::from_session("sess-ro").unwrap();
+    assert_eq!(
+        limiter.retry_after_ms(&key, -1),
+        Err(Error::ClockRegression)
+    );
+    assert_eq!(limiter.retry_after_ms(&key, 0).unwrap(), 0);
+    assert_eq!(limiter.metrics().total_checked, 0);
+    assert_eq!(limiter.metrics().active_buckets, 0);
+
+    assert!(matches!(
+        limiter.check_and_record(&key, 0).unwrap(),
+        Decision::Allowed { remaining: 1, .. }
+    ));
+    assert_eq!(limiter.retry_after_ms(&key, 0).unwrap(), 0);
+    assert!(matches!(
+        limiter.check_and_record(&key, 0).unwrap(),
+        Decision::Allowed { remaining: 0, .. }
+    ));
+    // Read-only query reports 1500ms without recording a check or incrementing denied metrics.
+    assert_eq!(limiter.retry_after_ms(&key, 0).unwrap(), 1_500);
+    assert_eq!(limiter.metrics().total_checked, 2);
+    assert_eq!(limiter.metrics().total_denied, 0);
+
+    // IP policy 2 / 1000ms, session policy 1 / 100ms, two attempts at t = 0:
+    // 2nd attempt is denied by session (200ms) while IP now needs 1500ms -> returns max (1500ms).
+    let mut checkout = CheckoutLimiter::new(policy(2, 1_000, 8), policy(1, 100, 8)).unwrap();
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88));
+    assert!(matches!(
+        checkout.check_checkout(ip, Some("sess-x"), 0).unwrap(),
+        Decision::Allowed { .. }
+    ));
+    assert_eq!(
+        checkout.check_checkout(ip, Some("sess-x"), 0).unwrap(),
+        Decision::Denied {
+            retry_after_ms: 1_500,
+        }
+    );
+}

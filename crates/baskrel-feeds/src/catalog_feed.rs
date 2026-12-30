@@ -1,7 +1,7 @@
 //! Deterministic catalog feed generation and drift-free job scheduling.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -221,15 +221,11 @@ pub fn generate_feed(format: FeedFormat, items: &[FeedItem]) -> Result<String, E
         ordered.insert(item.id.as_str(), (item, formatted_price));
     }
 
-    let payload = match format {
+    match format {
         FeedFormat::Csv => render_csv(&ordered),
-        FeedFormat::Xml => render_xml(&ordered)?,
-        FeedFormat::JsonApi => render_json_api(&ordered)?,
-    };
-    if payload.len() > MAX_FEED_BYTES {
-        return Err(Error::LimitExceeded);
+        FeedFormat::Xml => render_xml(&ordered),
+        FeedFormat::JsonApi => render_json_api(&ordered),
     }
-    Ok(payload)
 }
 
 fn validate_item(item: &FeedItem) -> Result<String, Error> {
@@ -254,7 +250,11 @@ fn validate_feed_text(raw: &str, max_len: usize, require_non_empty: bool) -> Res
 }
 
 fn validate_https_url(raw: &str) -> Result<(), Error> {
-    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\u{FFFE}' | '\u{FFFF}'))
+    {
         return Err(Error::InvalidUrl);
     }
     let parsed = Url::parse(raw).map_err(|_| Error::InvalidUrl)?;
@@ -265,6 +265,13 @@ fn validate_https_url(raw: &str) -> Result<(), Error> {
         || parsed.fragment().is_some()
     {
         return Err(Error::InvalidUrl);
+    }
+    // Also reject empty `@` userinfo (e.g. `https://@example.com/item`), which `url` parses with empty username/password.
+    if let Some(rest) = raw.get(8..) {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if rest[..authority_end].contains('@') {
+            return Err(Error::InvalidUrl);
+        }
     }
     Ok(())
 }
@@ -296,13 +303,86 @@ fn escape_csv_cell(raw: &str) -> String {
     out
 }
 
-fn render_csv(ordered: &BTreeMap<&str, (&FeedItem, String)>) -> String {
-    let mut out =
-        String::from("id,title,description,url,image_url,price,currency,availability\r\n");
+struct BoundedString {
+    buf: String,
+    max_bytes: usize,
+}
+
+impl BoundedString {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: String::new(),
+            max_bytes,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) -> Result<(), Error> {
+        if s.len() > self.max_bytes.saturating_sub(self.buf.len()) {
+            return Err(Error::LimitExceeded);
+        }
+        self.buf.push_str(s);
+        Ok(())
+    }
+
+    fn push(&mut self, ch: char) -> Result<(), Error> {
+        if ch.len_utf8() > self.max_bytes.saturating_sub(self.buf.len()) {
+            return Err(Error::LimitExceeded);
+        }
+        self.buf.push(ch);
+        Ok(())
+    }
+
+    fn into_string(self) -> String {
+        self.buf
+    }
+}
+
+struct BoundedBytes {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl BoundedBytes {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            exceeded: false,
+        }
+    }
+}
+
+impl io::Write for BoundedBytes {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.max_bytes.saturating_sub(self.buf.len()) {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "feed byte limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn render_csv(ordered: &BTreeMap<&str, (&FeedItem, String)>) -> Result<String, Error> {
+    let mut out = BoundedString::new(MAX_FEED_BYTES);
+    out.push_str("id,title,description,url,image_url,price,currency,availability\r\n")?;
+    let mut seen_csv_ids = BTreeSet::new();
     for (item, price) in ordered.values() {
+        let escaped_id = escape_csv_cell(&item.id);
+        if !seen_csv_ids.insert(escaped_id.clone()) {
+            return Err(Error::DuplicateItem);
+        }
         let image_url = item.image_url.as_deref().unwrap_or("");
-        let cells = [
-            item.id.as_str(),
+        out.push_str(&escaped_id)?;
+        for cell in [
             item.title.as_str(),
             item.description.as_str(),
             item.url.as_str(),
@@ -310,16 +390,13 @@ fn render_csv(ordered: &BTreeMap<&str, (&FeedItem, String)>) -> String {
             price.as_str(),
             item.currency.as_str(),
             item.availability.as_str(),
-        ];
-        for (idx, cell) in cells.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push_str(&escape_csv_cell(cell));
+        ] {
+            out.push(',')?;
+            out.push_str(&escape_csv_cell(cell))?;
         }
-        out.push_str("\r\n");
+        out.push_str("\r\n")?;
     }
-    out
+    Ok(out.into_string())
 }
 
 fn escape_xml(raw: &str) -> Result<String, Error> {
@@ -340,36 +417,34 @@ fn escape_xml(raw: &str) -> Result<String, Error> {
     Ok(out)
 }
 
+fn push_xml_tag(out: &mut BoundedString, tag: &str, value: &str) -> Result<(), Error> {
+    out.push_str("    <")?;
+    out.push_str(tag)?;
+    out.push('>')?;
+    out.push_str(value)?;
+    out.push_str("</")?;
+    out.push_str(tag)?;
+    out.push_str(">\n")
+}
+
 fn render_xml(ordered: &BTreeMap<&str, (&FeedItem, String)>) -> Result<String, Error> {
-    let mut out =
-        String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed format=\"xml\">\n");
+    let mut out = BoundedString::new(MAX_FEED_BYTES);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed format=\"xml\">\n")?;
     for (item, price) in ordered.values() {
-        let _ = writeln!(&mut out, "  <item>");
-        let _ = writeln!(&mut out, "    <id>{}</id>", escape_xml(&item.id)?);
-        let _ = writeln!(&mut out, "    <title>{}</title>", escape_xml(&item.title)?);
-        let _ = writeln!(
-            &mut out,
-            "    <description>{}</description>",
-            escape_xml(&item.description)?
-        );
-        let _ = writeln!(&mut out, "    <link>{}</link>", escape_xml(&item.url)?);
+        out.push_str("  <item>\n")?;
+        push_xml_tag(&mut out, "id", &escape_xml(&item.id)?)?;
+        push_xml_tag(&mut out, "title", &escape_xml(&item.title)?)?;
+        push_xml_tag(&mut out, "description", &escape_xml(&item.description)?)?;
+        push_xml_tag(&mut out, "link", &escape_xml(&item.url)?)?;
         if let Some(image_url) = &item.image_url {
-            let _ = writeln!(
-                &mut out,
-                "    <image_link>{}</image_link>",
-                escape_xml(image_url)?
-            );
+            push_xml_tag(&mut out, "image_link", &escape_xml(image_url)?)?;
         }
-        let _ = writeln!(&mut out, "    <price>{}</price>", escape_xml(price)?);
-        let _ = writeln!(
-            &mut out,
-            "    <availability>{}</availability>",
-            item.availability.as_str()
-        );
-        let _ = writeln!(&mut out, "  </item>");
+        push_xml_tag(&mut out, "price", &escape_xml(price)?)?;
+        push_xml_tag(&mut out, "availability", item.availability.as_str())?;
+        out.push_str("  </item>\n")?;
     }
-    out.push_str("</feed>\n");
-    Ok(out)
+    out.push_str("</feed>\n")?;
+    Ok(out.into_string())
 }
 
 #[derive(Serialize)]
@@ -417,7 +492,15 @@ fn render_json_api(ordered: &BTreeMap<&str, (&FeedItem, String)>) -> Result<Stri
             },
         })
         .collect();
-    serde_json::to_string(&JsonApiDocument { data }).map_err(|_| Error::InvalidFormat)
+    let mut writer = BoundedBytes::new(MAX_FEED_BYTES);
+    if serde_json::to_writer(&mut writer, &JsonApiDocument { data }).is_err() {
+        return if writer.exceeded {
+            Err(Error::LimitExceeded)
+        } else {
+            Err(Error::InvalidFormat)
+        };
+    }
+    String::from_utf8(writer.buf).map_err(|_| Error::InvalidFormat)
 }
 
 fn compute_job_id(

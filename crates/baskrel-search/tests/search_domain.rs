@@ -41,6 +41,12 @@ fn normalize_and_trigrams_fold_diacritics_deterministically() {
         normalize_text("Éclairs Café — Crème Brûlée!"),
         "eclairs cafe creme brulee"
     );
+    assert_eq!(normalize_text("bœuf Œuvre"), "boeuf oeuvre");
+    assert_eq!(normalize_text("cœur CŒUR"), "coeur coeur");
+    assert_eq!(
+        normalize_text("æon ÆTHER ß ẞ ø Ø ł Ł"),
+        "aeon aether ss ss o o l l"
+    );
     assert_eq!(normalize_text("  ---  !!!  "), "");
     assert_eq!(normalize_text("SKU-1042\tLot #7"), "sku 1042 lot 7");
 
@@ -298,6 +304,14 @@ fn storefront_default_hides_non_public_and_rejects_mixed_currency_price_filter()
     q.facets.min_price_cents = Some(500);
     q.facets.max_price_cents = Some(1500);
     assert_eq!(q.validate(), Ok(()));
+
+    for sort in [SortOrder::PriceAsc, SortOrder::PriceDesc] {
+        let mut q = default.clone();
+        q.sort = sort;
+        assert_eq!(q.validate(), Err(Error::InvalidFacet), "{sort:?}");
+        q.facets.currency = Some(*b"CAD");
+        assert_eq!(q.validate(), Ok(()), "{sort:?}");
+    }
 
     for bad_threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.2, 1.5] {
         let mut q = default.clone();

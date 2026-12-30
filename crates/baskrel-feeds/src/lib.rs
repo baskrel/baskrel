@@ -41,7 +41,9 @@ impl std::error::Error for Error {}
 pub(crate) fn validate_identifier(raw: &str, err: Error) -> Result<(), Error> {
     if raw.is_empty()
         || raw.len() > MAX_IDENTIFIER_LEN
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\u{FFFE}' | '\u{FFFF}'))
     {
         return Err(err);
     }

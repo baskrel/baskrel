@@ -283,3 +283,86 @@ fn catalog_feed_escapes_csv_formulas_xml_controls_and_produces_deterministic_job
         .unwrap();
     assert_ne!(job_one.job_id, job_next.job_id);
 }
+
+#[test]
+fn analytics_consent_debug_redacts_email_addresses() {
+    let matching = AnalyticsConsent::Granted {
+        latest_record: Some(consent_record(
+            "secret-match@example.com",
+            ConsentStatus::OptedIn,
+        )),
+        expected_email: Some("secret-match@example.com".to_string()),
+    };
+    let matching_dbg = format!("{matching:?}");
+    assert!(!matching_dbg.contains("secret-match@example.com"));
+    assert!(matching_dbg.contains("<redacted>"));
+
+    let mismatched = AnalyticsConsent::Granted {
+        latest_record: Some(consent_record(
+            "record-side@example.com",
+            ConsentStatus::OptedIn,
+        )),
+        expected_email: Some("expected-side@example.com".to_string()),
+    };
+    let mismatched_dbg = format!("{mismatched:?}");
+    assert!(!mismatched_dbg.contains("record-side@example.com"));
+    assert!(!mismatched_dbg.contains("expected-side@example.com"));
+}
+
+#[test]
+fn feeds_reject_empty_userinfo_noncharacters_csv_id_collisions_and_oversized_payloads() {
+    // Empty `@` userinfo rejected in authority (both lowercase and uppercase scheme).
+    for bad_url in [
+        "https://@example.com/item",
+        "HTTPS://@example.com/item",
+        "https://user@example.com/item",
+    ] {
+        let mut item = sample_item("u-at", "Item", "desc");
+        item.url = bad_url.to_string();
+        assert_eq!(
+            generate_feed(FeedFormat::Csv, &[item]),
+            Err(Error::InvalidUrl),
+            "url={bad_url}"
+        );
+    }
+
+    // Unicode noncharacters U+FFFE and U+FFFF rejected consistently across CSV, JSON:API, XML.
+    for bad_ch in ['\u{FFFE}', '\u{FFFF}'] {
+        for fmt in [FeedFormat::Csv, FeedFormat::Xml, FeedFormat::JsonApi] {
+            let bad_id = sample_item(&format!("id{bad_ch}x"), "Title", "Desc");
+            assert!(
+                generate_feed(fmt, &[bad_id]).is_err(),
+                "expected id rejection for {bad_ch:?} in {fmt:?}"
+            );
+            let mut bad_url = sample_item("ok-id", "Title", "Desc");
+            bad_url.url = format!("https://shop.example/p/{bad_ch}");
+            assert!(
+                generate_feed(fmt, &[bad_url]).is_err(),
+                "expected url rejection for {bad_ch:?} in {fmt:?}"
+            );
+        }
+    }
+
+    // CSV post-escaping ID collision (`-blue` vs `'-blue`) rejected with DuplicateItem.
+    let colliding = vec![
+        sample_item("-blue", "First", "desc"),
+        sample_item("'-blue", "Second", "desc"),
+    ];
+    assert_eq!(
+        generate_feed(FeedFormat::Csv, &colliding),
+        Err(Error::DuplicateItem)
+    );
+
+    // Streaming MAX_FEED_BYTES enforcement rejects oversized CSV, XML, and JSON:API feeds.
+    let big_desc = "a".repeat(4_000);
+    let oversized: Vec<FeedItem> = (0..4_400)
+        .map(|i| sample_item(&format!("item-{i:05}"), "Title", &big_desc))
+        .collect();
+    for fmt in [FeedFormat::Csv, FeedFormat::Xml, FeedFormat::JsonApi] {
+        assert_eq!(
+            generate_feed(fmt, &oversized),
+            Err(Error::LimitExceeded),
+            "format={fmt:?}"
+        );
+    }
+}

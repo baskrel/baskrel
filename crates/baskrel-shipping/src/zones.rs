@@ -261,8 +261,9 @@ impl ZoneTable {
     }
 
     /// Resolve `destination` using precedence: `MatchKind` rank (`PostalExact` > longer
-    /// `PostalPrefix` > `Region` > `Country`), `region.is_some()` descending, `priority`
-    /// ascending, and `zone` ID ascending.
+    /// `PostalPrefix` > `Region` > `Country`), `priority` ascending, and `zone` ID ascending.
+    ///
+    /// Rule `region` acts strictly as an eligibility condition, not a ranking bonus.
     pub fn resolve(&self, destination: &Destination) -> Result<ZoneResolution, Error> {
         let normalized = destination.normalize()?;
         let mut best = None;
@@ -273,7 +274,6 @@ impl ZoneTable {
             };
             let rank = (
                 matched.rank(),
-                entry.key.region.is_some(),
                 Reverse(entry.priority),
                 Reverse(entry.zone_id),
             );

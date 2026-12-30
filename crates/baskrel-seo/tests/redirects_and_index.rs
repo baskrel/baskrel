@@ -384,6 +384,115 @@ fn redirect_precedence_exact_then_longest_prefix_then_regex_and_loop_guard() {
     .unwrap();
     assert_eq!(prefix_loop.resolve("/same"), Err(Error::RedirectLoop));
 
+    // Fragment-stripped and dot-segment normalized self-redirects are rejected.
+    for (from, to) in [
+        ("/products", "/products#details"),
+        ("/a/./b", "/a/b"),
+        ("/a/c/../b", "/a/b"),
+        ("/products?page=2", "/products?page=2#top"),
+    ] {
+        let exact = rule(
+            1,
+            from,
+            RedirectKind::Exact,
+            RedirectStatus::MovedPermanently,
+            Some(to),
+            1,
+            true,
+        );
+        assert_eq!(
+            exact.validate(),
+            Err(Error::RedirectLoop),
+            "expected loop for {from} -> {to}"
+        );
+    }
+    // Distinct query string is not a self-redirect loop.
+    assert!(
+        rule(
+            1,
+            "/products",
+            RedirectKind::Exact,
+            RedirectStatus::Found,
+            Some("/products?page=2"),
+            1,
+            true,
+        )
+        .validate()
+        .is_ok()
+    );
+
+    // Same-origin absolute HTTPS self-redirects are caught when CompiledRedirectSet::with_origin is used.
+    assert_eq!(
+        CompiledRedirectSet::with_origin(
+            &[rule(
+                1,
+                "/products",
+                RedirectKind::Exact,
+                RedirectStatus::MovedPermanently,
+                Some("https://shop.example/products"),
+                1,
+                true,
+            )],
+            "https://shop.example/",
+        )
+        .unwrap_err(),
+        Error::RedirectLoop
+    );
+    let with_origin_regex = CompiledRedirectSet::with_origin(
+        &[
+            rule(
+                1,
+                r"^/go/(.+)$",
+                RedirectKind::Regex,
+                RedirectStatus::MovedPermanently,
+                Some("https://shop.example/go/$1"),
+                1,
+                true,
+            ),
+            rule(
+                2,
+                r"^/ext/(.+)$",
+                RedirectKind::Regex,
+                RedirectStatus::Found,
+                Some("https://other.example/ext/$1"),
+                2,
+                true,
+            ),
+            rule(
+                3,
+                r"^/frag/(.+)$",
+                RedirectKind::Regex,
+                RedirectStatus::Found,
+                Some("/frag/$1#top"),
+                3,
+                true,
+            ),
+        ],
+        "https://shop.example/",
+    )
+    .unwrap();
+    assert_eq!(
+        with_origin_regex.resolve("/go/item"),
+        Err(Error::RedirectLoop)
+    );
+    assert_eq!(
+        with_origin_regex.resolve("/frag/item"),
+        Err(Error::RedirectLoop)
+    );
+    assert_eq!(
+        with_origin_regex
+            .resolve("/ext/item")
+            .unwrap()
+            .unwrap()
+            .location
+            .as_deref(),
+        Some("https://other.example/ext/item")
+    );
+    assert_eq!(
+        CompiledRedirectSet::with_origin(&[], "http://shop.example/").unwrap_err(),
+        Error::Url
+    );
+
     // Unsafe targets rejected.
     for bad_target in [
         "//evil.example",

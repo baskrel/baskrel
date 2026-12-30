@@ -445,3 +445,77 @@ async fn editorial_override_crud_revision_and_rollback() {
     .await;
     assert!(bad_gone.is_err());
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn resolve_and_record_hit_retries_on_concurrent_rule_change() {
+    let (db_url, mut db1) = connect_isolated("seo_hit_race").await;
+    let mut db2 = PgConnection::connect(&db_url).await.unwrap();
+    let mut observer = PgConnection::connect(&db_url).await.unwrap();
+
+    let v1 = rule(
+        10,
+        "/race",
+        RedirectKind::Exact,
+        RedirectStatus::MovedPermanently,
+        Some("/v1"),
+        1,
+        true,
+    );
+    transaction::<_, Error>(&mut db1, async |tx| {
+        upsert_redirect(tx, 1, &v1, 0, 1_000).await
+    })
+    .await
+    .unwrap();
+
+    // Hold row lock in tx1 and modify target to /v2 (revision 2).
+    let mut tx1 = db1.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx1)
+        .await
+        .unwrap();
+    let mut v2 = v1.clone();
+    v2.target = Some("/v2".into());
+    let updated = upsert_redirect(&mut tx1, 1, &v2, 1, 2_000).await.unwrap();
+    assert_eq!(updated.revision, 2);
+
+    // Concurrently resolve_and_record_hit sees v1 before tx1 commits, blocks on UPDATE,
+    // then must reload and return v2 rather than returning stale /v1.
+    let handle2 = tokio::spawn(async move {
+        transaction::<_, Error>(&mut db2, async |tx2| {
+            resolve_and_record_hit(tx2, 1, "/race", 3_000).await
+        })
+        .await
+    });
+    let mut saw_lock_wait = false;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_stat_activity
+                WHERE datname = current_database()
+                  AND wait_event_type = 'Lock'
+                  AND state = 'active'
+            )",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        if waiting {
+            saw_lock_wait = true;
+            break;
+        }
+    }
+    assert!(saw_lock_wait, "expected hit UPDATE to block on row lock");
+    tx1.commit().await.unwrap();
+
+    let resolved = handle2.await.unwrap().unwrap().unwrap();
+    assert_eq!(resolved.location.as_deref(), Some("/v2"));
+    let loaded = transaction::<_, Error>(&mut db1, async |tx| load_redirects(tx, 1, true).await)
+        .await
+        .unwrap();
+    assert_eq!(loaded[0].revision, 2);
+    assert_eq!(loaded[0].hit_count, 1);
+    assert_eq!(loaded[0].last_hit_ms, Some(3_000));
+}

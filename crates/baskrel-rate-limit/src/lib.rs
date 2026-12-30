@@ -304,6 +304,38 @@ impl SlidingWindowLimiter {
         })
     }
 
+    /// Computes the wait time in milliseconds until another request for `key`
+    /// would be admitted at `now_ms`, without mutating buckets or metrics.
+    /// Returns `Ok(0)` if another request would be allowed immediately.
+    pub fn retry_after_ms(&self, key: &LimitKey, now_ms: i64) -> Result<u64, Error> {
+        let now = validate_clock(now_ms)?;
+        let Some(existing) = self.buckets.get(key) else {
+            return Ok(0);
+        };
+        let mut bucket = *existing;
+        let window_ms = self.policy.window_ms;
+        let elapsed = advance_window(&mut bucket, now, window_ms);
+        let w = u128::from(window_ms);
+        let e = u128::from(elapsed);
+        let prev = u128::from(bucket.prev_count);
+        let curr = u128::from(bucket.curr_count);
+        let max = u128::from(self.policy.max_requests);
+        let max_weighted = max * w;
+        let projected = prev * (w - e) + (curr + 1) * w;
+        if projected <= max_weighted {
+            return Ok(0);
+        }
+        Ok(compute_retry_after_ms(
+            prev,
+            curr,
+            max,
+            w,
+            e,
+            projected,
+            max_weighted,
+        ))
+    }
+
     /// Returns a snapshot of audit counters and current active bucket count.
     pub fn metrics(&self) -> AuditMetrics {
         AuditMetrics {
@@ -406,7 +438,14 @@ impl CheckoutLimiter {
             reset_after_ms: ip_reset,
         } = ip_decision
         else {
-            return Ok(ip_decision);
+            let ip_wait = self.ip_limiter.retry_after_ms(&ip_key, now_ms)?;
+            let session_wait = match session_key.as_ref() {
+                Some(sk) => self.session_limiter.retry_after_ms(sk, now_ms)?,
+                None => 0,
+            };
+            return Ok(Decision::Denied {
+                retry_after_ms: ip_wait.max(session_wait),
+            });
         };
 
         let Some(session_key) = session_key else {
@@ -423,7 +462,14 @@ impl CheckoutLimiter {
                 remaining: ip_remaining.min(session_remaining),
                 reset_after_ms: ip_reset.max(session_reset),
             }),
-            denied @ Decision::Denied { .. } => Ok(denied),
+            Decision::Denied {
+                retry_after_ms: session_wait,
+            } => {
+                let ip_wait = self.ip_limiter.retry_after_ms(&ip_key, now_ms)?;
+                Ok(Decision::Denied {
+                    retry_after_ms: ip_wait.max(session_wait),
+                })
+            }
         }
     }
 

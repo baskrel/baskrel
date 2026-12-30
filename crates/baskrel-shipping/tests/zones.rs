@@ -171,7 +171,8 @@ fn postal_exact_beats_prefix_beats_region_beats_country_regardless_of_priority()
         Err(Error::Unavailable)
     );
 
-    // Equal MatchKind rank breaks ties by region.is_some() desc, priority asc, then zone id asc.
+    // Equal MatchKind rank breaks ties strictly by priority asc, then zone id asc
+    // (region scoping is an eligibility condition, not a ranking bonus).
     let tie_table = ZoneTable::new([
         Zone {
             id: 20,
@@ -184,17 +185,17 @@ fn postal_exact_beats_prefix_beats_region_beats_country_regardless_of_priority()
             rules: vec![rule("CA", Some("QC"), Some("H2X*"))],
         },
         Zone {
-            id: 50,
+            id: 10,
             priority: 1,
             rules: vec![rule("CA", Some("ON"), Some("H2X*"))],
         },
     ])
     .unwrap();
-    // QC-scoped rule beats country-wide rule despite higher priority and id.
+    // Lower priority (1) beats higher priority (99) even when the higher-priority rule is region-scoped.
     assert_eq!(
         tie_table.resolve(&dest("CA", Some("QC"), Some("H2X9Z9"))),
         Ok(ZoneResolution {
-            zone: 30,
+            zone: 20,
             matched: MatchKind::PostalPrefix { len: 3 },
         })
     );
@@ -213,11 +214,11 @@ fn postal_exact_beats_prefix_beats_region_beats_country_regardless_of_priority()
             matched: MatchKind::PostalPrefix { len: 3 },
         })
     );
-    // Region-scoped ON rule beats country-wide rule.
+    // Equal priority (1) tie-breaks by lower zone_id (10 beats 20).
     assert_eq!(
         tie_table.resolve(&dest("CA", Some("ON"), Some("H2X9Z9"))),
         Ok(ZoneResolution {
-            zone: 50,
+            zone: 10,
             matched: MatchKind::PostalPrefix { len: 3 },
         })
     );

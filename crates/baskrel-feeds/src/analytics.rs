@@ -1,5 +1,7 @@
 //! Consent-gated analytics event validation and fail-closed dispatch.
 
+use std::fmt;
+
 use baskrel_marketing::{ConsentRecord, evaluate_consent};
 use serde::{Deserialize, Serialize};
 
@@ -40,13 +42,32 @@ pub struct AnalyticsEvent {
 }
 
 /// Consent context checked before emitting any analytics event.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum AnalyticsConsent {
     Denied,
     Granted {
         latest_record: Option<ConsentRecord>,
         expected_email: Option<String>,
     },
+}
+
+impl fmt::Debug for AnalyticsConsent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Denied => f.write_str("Denied"),
+            Self::Granted {
+                latest_record,
+                expected_email,
+            } => f
+                .debug_struct("Granted")
+                .field("latest_record", latest_record)
+                .field(
+                    "expected_email",
+                    &expected_email.as_ref().map(|_| "<redacted>"),
+                )
+                .finish(),
+        }
+    }
 }
 
 /// Destination sink for consented analytics events.
