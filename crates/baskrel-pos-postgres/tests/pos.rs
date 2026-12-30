@@ -12471,8 +12471,8 @@ async fn fix_pass_4_regressions() {
     }
 }
 
-fn shirt_basket(store: u64) -> CounterBasket {
-    let mut basket = CounterBasket::new(1, store, 1).unwrap();
+fn shirt_basket(store: u64, basket_id: u64) -> CounterBasket {
+    let mut basket = CounterBasket::new(basket_id, store, 1).unwrap();
     for (id, size) in [(7, "S"), (8, "M")] {
         let mut line = catalog_line(id, 4101, 1200, 1);
         if let BasketLineKind::Catalog {
@@ -12509,7 +12509,7 @@ async fn parked_sizes_are_distinct() {
     register_device(&mut tx, &register_cfg(store, 1))
         .await
         .unwrap();
-    let basket = shirt_basket(store);
+    let basket = shirt_basket(store, 1);
     save_basket(&mut tx, &basket, None).await.unwrap();
     park_basket(&mut tx, store, 1).await.unwrap();
     let mut resumed = resume_basket(&mut tx, store, 1).await.unwrap();
@@ -12763,12 +12763,12 @@ async fn counter_replay_cannot_swap_sizes() {
         stock::load_opening(
             tx,
             &[
-                Quantity::from_thousandths(4000, key),
+                Quantity::from_thousandths(10_000, key),
                 Quantity::from_thousandths(1000, plain),
             ],
         )
         .await?;
-        let mut basket = shirt_basket(store);
+        let mut basket = shirt_basket(store, 1);
         basket.set_customer(Some(123), Some(vec!["member".into()]))?;
         basket.set_coupon(42)?;
         save_basket(tx, &basket, None).await?;
@@ -12778,16 +12778,49 @@ async fn counter_replay_cannot_swap_sizes() {
     .await
     .unwrap();
 
-    let mut direct = shirt_basket(store);
+    let mut mixed = Vec::new();
+    for id in [2, 3, 4] {
+        let mut basket = shirt_basket(store, id);
+        basket.add_line(custom_line(9, 500, 1)).unwrap();
+        if id == 2 {
+            basket
+                .set_customer(Some(123), Some(vec!["member".into()]))
+                .unwrap();
+            basket.set_coupon(42).unwrap();
+        } else if id == 4 {
+            basket
+                .set_manual_override(ManualDiscountOverride {
+                    target: DiscountTarget::Cart,
+                    amount_minor: 200,
+                    authorized_by: 7,
+                    at_ms: now,
+                    reason: "Private override note".into(),
+                })
+                .unwrap();
+        }
+        mixed.push(
+            transaction(&mut db, async |tx| {
+                save_basket(tx, &basket, None).await?;
+                park_basket(tx, store, id).await?;
+                resume_basket(tx, store, id).await
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    let mut direct = shirt_basket(store, 1);
     direct.add_line(custom_line(9, 500, 1)).unwrap();
     direct
         .add_line(catalog_line(u64::MAX, 4201, 1200, 1))
         .unwrap();
     for (basket, basket_id, order_id, request_key) in [
         (&parked, Some(1), 194_101, "parked-shirts"),
+        (&mixed[0], Some(2), 194_104, "discounted-mixed-shirts"),
+        (&mixed[1], Some(3), 194_105, "mixed-shirts"),
+        (&mixed[2], Some(4), 194_106, "overridden-mixed-shirts"),
         (&direct, None, 194_102, "direct-shirts"),
     ] {
-        let coupon_rule = basket_id.map(|_| (&rule, &ctx));
+        let coupon_rule = basket.coupon_id().map(|_| (&rule, &ctx));
         let quote = quote_basket::<Cad, i64>(
             basket,
             Cad,
@@ -12839,8 +12872,8 @@ async fn counter_replay_cannot_swap_sizes() {
             bundle_lines: &[],
             stock_expires_ms: now + 600_000,
             shortfall_overrides: &[],
-            coupon: basket_id.map(|_| CouponCommitSpec {
-                coupon_id: 42,
+            coupon: basket.coupon_id().map(|coupon_id| CouponCommitSpec {
+                coupon_id,
                 customer_id: Some(123),
                 expected_rule_revision: Some(1),
             }),
@@ -12853,6 +12886,28 @@ async fn counter_replay_cannot_swap_sizes() {
             stamp,
             request_key,
         };
+        let permit = || {
+            basket.manual_override().map(|ov| {
+                mint_permit(
+                    store,
+                    7,
+                    PosCommand {
+                        permission: PosPermission::ManualDiscountOverride,
+                        store,
+                        register_id: 1,
+                        session_id: 1,
+                        expected_revision: basket.revision(),
+                        order_id: Some(order_id as u64),
+                        amount_minor: Some(ov.amount_minor),
+                        effect: Some(PosCommandEffect::ManualOverride {
+                            target: ov.target,
+                            amount_minor: ov.amount_minor,
+                            currency: *b"CAD",
+                        }),
+                    },
+                )
+            })
+        };
         let commit = async |db: &mut PgConnection,
                             request: &CommitSaleRequest<'_, Cad, i64>,
                             lines: &orders::LineChoices| {
@@ -12864,7 +12919,7 @@ async fn counter_replay_cannot_swap_sizes() {
                     &coupons,
                     &cards,
                     &DenyAllBundles,
-                    NO_PERMIT,
+                    permit(),
                 )
                 .await
             })
@@ -12949,7 +13004,7 @@ async fn counter_replay_cannot_swap_sizes() {
                 &coupons,
                 &cards,
                 &DenyAllBundles,
-                NO_PERMIT,
+                permit(),
             )
             .await
         })
@@ -12978,11 +13033,39 @@ async fn counter_replay_cannot_swap_sizes() {
                 .unwrap(),
             req.line_metadata
         );
-        if basket_id.is_some() {
-            assert_eq!(gross, 2160);
-            check_shirt_report(&original_order, gross);
-            sqlx::query("DELETE FROM baskrel_pos.baskets WHERE store_id=$1")
+        if let Some(id) = basket_id {
+            if id == 1 {
+                assert_eq!(gross, 2160);
+                check_shirt_report(&original_order, gross);
+            } else {
+                let evidence: Option<String> = sqlx::query_scalar("SELECT basket_terms::text FROM baskrel_pos.sales WHERE store_id=$1 AND order_id=$2")
+                    .bind(store as i64).bind(order_id).fetch_one(&mut *tx).await.unwrap();
+                if id != 3 {
+                    let evidence = evidence.unwrap();
+                    assert!(
+                        !evidence.contains("4101"),
+                        "duplicated the accepted variant"
+                    );
+                    for private in [
+                        "Private override note",
+                        "Gift wrap",
+                        "Gift Wrap",
+                        "WRAP",
+                        "Item 4101",
+                        "Product 4101",
+                    ] {
+                        assert!(
+                            !evidence.contains(private),
+                            "receipt text leaked into replay evidence"
+                        );
+                    }
+                } else {
+                    assert!(evidence.is_none());
+                }
+            }
+            sqlx::query("DELETE FROM baskrel_pos.baskets WHERE store_id=$1 AND basket_id=$2")
                 .bind(store as i64)
+                .bind(id as i64)
                 .execute(&mut *tx)
                 .await
                 .unwrap();
@@ -13013,6 +13096,25 @@ async fn counter_replay_cannot_swap_sizes() {
             .await
             .is_err()
         );
+        if basket.manual_override().is_some() {
+            let denied = transaction(&mut db, async |tx| {
+                commit_selected_sale(
+                    tx,
+                    &req,
+                    &reviewed,
+                    &coupons,
+                    &cards,
+                    &DenyAllBundles,
+                    NO_PERMIT,
+                )
+                .await
+            })
+            .await;
+            assert!(matches!(
+                denied,
+                Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+            ));
+        }
         let retry = commit(&mut db, &req, &reviewed).await.unwrap();
         assert!(retry.replayed && retry.order_replayed && retry.stock_replayed == Some(true));
         assert_eq!(retry.order_revision, receipt.order_revision);

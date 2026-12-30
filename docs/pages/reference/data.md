@@ -272,7 +272,7 @@ Created by `baskrel-payments-postgres`.
 
 ## baskrel_pos
 
-Created by `baskrel-pos-postgres`. Migration 0003 adds nullable JSONB columns. `basket_lines.selection` stores a configured line’s complete values, product and revision. `sales.basket_terms` keeps versioned line and discount inputs for configured basket retries, including customer roles when a coupon applies. Restrict access to these fields. Read receipt choices from `baskrel_orders.line_choices`.
+Created by `baskrel-pos-postgres`. Migration 0003 adds nullable JSONB columns. `basket_lines.selection` stores a configured line’s complete values, product and revision. For configured basket retries, `sales.basket_terms` stores either coupon inputs (eligible line IDs in order, plain product and variant IDs, categories, sale flags and customer roles) or the manual override target, amount and authorizer. It stays null without a coupon or manual override. Receipt text and override reasons stay out of this column. Restrict access to these fields. Read receipt choices from `baskrel_orders.line_choices`.
 
 | Table | Columns |
 | --- | --- |
