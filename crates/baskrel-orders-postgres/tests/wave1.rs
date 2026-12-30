@@ -1695,3 +1695,207 @@ async fn request_authorize_locks_order_snapshots_terms_and_checks_replay_and_con
         Err(Error::Payment(pay::Error::OverCaptureLimit))
     ));
 }
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn request_refund_seeds_attempt_inquiry_requested_ms_and_expires_on_late_poll() {
+    use std::sync::Mutex;
+
+    use baskrel_orders::payments::{Attempt, Outcome, Resolution};
+    use baskrel_orders_postgres::reconcile;
+    use baskrel_payments::ProviderReference;
+    use baskrel_payments::gateway::{
+        AuthorizeRequest, CaptureRequest, GatewayError, GatewayOutcome, PaymentGateway,
+        RefundRequest, StatusInquiryRequest, StatusResult, VoidRequest,
+    };
+    use baskrel_payments_postgres::worker::{PaymentInquiryPolicy, poll_pending_attempts};
+
+    struct CountingGateway {
+        calls: Mutex<Vec<u64>>,
+    }
+
+    impl PaymentGateway<Cad> for CountingGateway {
+        async fn authorize(
+            &self,
+            _request: AuthorizeRequest<Cad>,
+        ) -> Result<GatewayOutcome, GatewayError> {
+            unreachable!("worker must only call inquire_status")
+        }
+
+        async fn capture(
+            &self,
+            _request: CaptureRequest<Cad>,
+        ) -> Result<GatewayOutcome, GatewayError> {
+            unreachable!("worker must only call inquire_status")
+        }
+
+        async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+            unreachable!("worker must only call inquire_status")
+        }
+
+        async fn refund(
+            &self,
+            _request: RefundRequest<Cad>,
+        ) -> Result<GatewayOutcome, GatewayError> {
+            unreachable!("worker must only call inquire_status")
+        }
+
+        async fn inquire_status(
+            &self,
+            request: StatusInquiryRequest<Cad>,
+        ) -> Result<StatusResult, GatewayError> {
+            self.calls.lock().unwrap().push(request.attempt_id);
+            Ok(StatusResult::PendingOrUnknown)
+        }
+    }
+
+    let mut db = connect().await;
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+
+    let order_id = 94401;
+    let capture_id = 9440101u64;
+    let refund_id = 9440102u64;
+    let account = "wave1-refund-seed/shop";
+    let accepted = quote(
+        &[Line {
+            id: 1,
+            kind: Kind::Product {
+                unit_price: cad(2_000).per(1),
+                quantity: qty(1_000),
+                eligible: false,
+            },
+            treatment: Treatment::ZeroRated,
+        }],
+        Promotion::None,
+        RoundAt::Line,
+    )
+    .unwrap();
+    let order = Order::new(accepted, stamp(10)).unwrap();
+    let capture_attempt = Attempt {
+        id: capture_id,
+        account: account.into(),
+        amount: cad(2_000),
+    };
+    let refund_attempt = Attempt {
+        id: refund_id,
+        account: account.into(),
+        amount: cad(2_000),
+    };
+
+    transaction(&mut db, async |tx| {
+        accept(tx, order_id, &order).await?;
+        apply(
+            tx,
+            order_id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::RequestCapture(capture_attempt.clone()),
+            },
+        )
+        .await?;
+        reconcile::<Cad, i64>(
+            tx,
+            order_id,
+            2,
+            stamp(30),
+            Resolution {
+                attempt: capture_attempt,
+                occurred_ms: 30,
+                outcome: Outcome::Captured {
+                    reference: ProviderReference::new("ord-94401", "cap-9440101")
+                        .unwrap()
+                        .encode(),
+                },
+            },
+        )
+        .await?;
+        apply(
+            tx,
+            order_id,
+            Cad,
+            Command {
+                id: 3,
+                expected: 2,
+                stamp: stamp(40),
+                action: Action::<Cad, i64>::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+        apply(
+            tx,
+            order_id,
+            Cad,
+            Command {
+                id: 4,
+                expected: 3,
+                stamp: stamp(1_000),
+                action: Action::<Cad, i64>::RequestRefund {
+                    capture_id,
+                    attempt: refund_attempt,
+                },
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    let seeded_before: Option<(i64, i32)> = sqlx::query_as(
+        "SELECT requested_ms, inquiry_attempts
+         FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(refund_id.to_string())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+
+    let gateway = CountingGateway {
+        calls: Mutex::new(Vec::new()),
+    };
+    let (candidates, report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        Cad,
+        121_001,
+        PaymentInquiryPolicy::moneris_default(),
+    )
+    .await
+    .unwrap();
+
+    let after: Option<(i64, i32)> = sqlx::query_as(
+        "SELECT requested_ms, inquiry_attempts
+         FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(refund_id.to_string())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    let calls = gateway.calls.lock().unwrap().clone();
+
+    assert_eq!(
+        (
+            seeded_before,
+            after,
+            calls,
+            candidates.len(),
+            report.errors,
+            report.escalated,
+        ),
+        (
+            Some((1_000, 0)),
+            Some((1_000, 0)),
+            Vec::<u64>::new(),
+            0,
+            1,
+            vec![refund_id],
+        )
+    );
+}

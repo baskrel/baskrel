@@ -10,7 +10,7 @@ use baskrel_payments::gateway::{
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Money;
-use sqlx::{Connection, FromRow, PgConnection};
+use sqlx::{Connection, FromRow, PgConnection, Postgres, Transaction};
 
 use crate::Error;
 use crate::authorizations::{
@@ -206,6 +206,37 @@ fn classify_attempt_ref(
     }
 }
 
+async fn has_prior_declined_same_amount_refund(
+    tx: &mut Transaction<'_, Postgres>,
+    payment_id_str: &str,
+    account: &str,
+    currency: &str,
+    capture_id_str: &str,
+    amount_minor: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM baskrel_payments.attempts prev
+             WHERE prev.account = $1
+               AND prev.currency = $2
+               AND prev.capture_id = $3::text::numeric
+               AND prev.amount_minor = $4
+               AND prev.payment_id <> $5::text::numeric
+               AND prev.resolved_revision IS NOT NULL
+               AND prev.provider_reference IS NULL
+         )",
+    )
+    .bind(account)
+    .bind(currency)
+    .bind(capture_id_str)
+    .bind(amount_minor)
+    .bind(payment_id_str)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(Into::into)
+}
+
 async fn claim_attempt(
     db: &mut PgConnection,
     payment_id: u64,
@@ -214,8 +245,12 @@ async fn claim_attempt(
 ) -> Result<ClaimOutcome, Error> {
     let payment_id_str = payment_id.to_string();
     transaction(db, async |tx| {
-        let still_pending: Option<bool> = sqlx::query_scalar(
-            "SELECT resolved_revision IS NULL
+        let row: Option<(bool, String, String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT resolved_revision IS NULL,
+                    account,
+                    currency,
+                    capture_id::text,
+                    amount_minor
              FROM baskrel_payments.attempts
              WHERE payment_id = $1::text::numeric
              FOR UPDATE",
@@ -223,8 +258,26 @@ async fn claim_attempt(
         .bind(&payment_id_str)
         .fetch_optional(&mut **tx)
         .await?;
-        if still_pending != Some(true) {
+        let Some((true, account, currency, capture_id, amount_minor)) = row else {
             return Ok::<_, Error>(ClaimOutcome::Resolved);
+        };
+
+        // Fail closed for repeat identical-amount refunds after a prior decline on the
+        // same capture: providers without a wire-level refund attempt-ID field cannot
+        // prove whether a status-inquiry result belongs to the prior declined refund or
+        // this retry. Escalate before creating or burning attempt_inquiries budget.
+        if let Some(capture_id) = capture_id
+            && has_prior_declined_same_amount_refund(
+                tx,
+                &payment_id_str,
+                &account,
+                &currency,
+                &capture_id,
+                amount_minor,
+            )
+            .await?
+        {
+            return Ok(ClaimOutcome::Escalated);
         }
 
         sqlx::query(
@@ -317,11 +370,14 @@ async fn claim_authorization_op(
 /// Rejects callers with an active transaction on `db`, reads unresolved
 /// candidates without holding locks, durably claims each eligible attempt in
 /// its own short transaction according to `policy` immediately before
-/// dispatching its network I/O (skipping attempts resolved concurrently),
-/// executes every `gateway.inquire_status` call outside any database
-/// transaction, validates every approved outcome (rejecting echoed parent
-/// transaction numbers and duplicate provider references), and returns only
-/// verified final candidates.
+/// dispatching its network I/O (skipping attempts resolved concurrently and
+/// failing closed on repeat identical-amount refunds after a prior decline on
+/// the same capture, because providers without a wire-level refund attempt-ID
+/// field cannot distinguish the retry from the declined attempt), executes
+/// every `gateway.inquire_status` call outside any database transaction,
+/// validates every approved outcome (rejecting echoed parent transaction
+/// numbers and duplicate provider references), and returns only verified final
+/// candidates.
 pub async fn poll_pending_attempts<C, G>(
     db: &mut PgConnection,
     gateway: &G,

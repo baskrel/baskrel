@@ -32,6 +32,28 @@ pub async fn start<C: Copy>(
     start_payment(tx, order, revision, code, Kind::Capture, a).await
 }
 
+/// Seed durable status-inquiry tracking at commit time for a newly started payment attempt.
+///
+/// Rejects `payment_id == 0` or `requested_ms < 0` with [`Error::Invalid`].
+pub async fn seed_attempt_inquiry(
+    tx: &mut Tx<'_>,
+    payment_id: u64,
+    requested_ms: i64,
+) -> Result<(), Error> {
+    if payment_id == 0 || requested_ms < 0 {
+        return Err(Error::Invalid);
+    }
+    sqlx::query(
+        "INSERT INTO baskrel_payments.attempt_inquiries (payment_id, requested_ms, inquiry_attempts)
+         VALUES ($1::text::numeric, $2, 0)",
+    )
+    .bind(payment_id.to_string())
+    .bind(requested_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Reserve the refund capacity by locking the original capture before
 /// recording a pending attempt. Confirmed totals remain unchanged.
 pub async fn start_payment<C: Copy>(

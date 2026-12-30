@@ -7,7 +7,7 @@ use baskrel_values::Money;
 use sqlx::{FromRow, PgConnection, Postgres, Transaction};
 
 use crate::Error;
-use crate::recovery::start_payment;
+use crate::recovery::{seed_attempt_inquiry, start_payment};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -660,14 +660,7 @@ pub async fn start_capture_from_authorization<C: Copy + Eq>(
     .bind(authorization_id.to_string())
     .execute(&mut **tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO baskrel_payments.attempt_inquiries (payment_id, requested_ms, inquiry_attempts)
-         VALUES ($1::text::numeric, $2, 0)",
-    )
-    .bind(attempt.id.to_string())
-    .bind(now_ms)
-    .execute(&mut **tx)
-    .await?;
+    seed_attempt_inquiry(tx, attempt.id, now_ms).await?;
     Ok(())
 }
 

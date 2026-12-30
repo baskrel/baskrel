@@ -16,7 +16,7 @@ pub use authorizations::{
 };
 pub use recovery::{
     load_attempt, load_payment_attempt, load_payment_resolution, load_resolution, resolve,
-    resolve_payment, start, start_payment, unresolved,
+    resolve_payment, seed_attempt_inquiry, start, start_payment, unresolved,
 };
 
 fn kind(capture: Option<String>) -> Result<Kind, Error> {

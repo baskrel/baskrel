@@ -16,8 +16,8 @@ use baskrel_payments_postgres::worker::{
 use baskrel_payments_postgres::{
     Error, authorization_for_payment, expiring_authorizations, load_authorization,
     mark_expired_authorizations, migrate, resolve_authorize, resolve_payment,
-    resolve_void_authorization, start_authorize, start_capture_from_authorization, start_payment,
-    start_void_authorization,
+    resolve_void_authorization, seed_attempt_inquiry, start_authorize,
+    start_capture_from_authorization, start_payment, start_void_authorization,
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Money;
@@ -2645,4 +2645,470 @@ async fn reconcile_pending_authorization_ops_skips_concurrently_resolved_op_with
     .await
     .unwrap();
     assert_eq!(op2_attempts, 0, "resolved op must not burn inquiry budget");
+}
+
+struct QueueAttemptGateway {
+    responses: Mutex<HashMap<u64, VecDeque<Result<StatusResult, GatewayError>>>>,
+    calls: Mutex<Vec<u64>>,
+}
+
+impl PaymentGateway<u8> for QueueAttemptGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        self.calls.lock().unwrap().push(request.attempt_id);
+        self.responses
+            .lock()
+            .unwrap()
+            .get_mut(&request.attempt_id)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or(Ok(StatusResult::PendingOrUnknown))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn poll_pending_attempts_escalates_repeat_identical_amount_refund_after_prior_decline() {
+    let mut db = database().await;
+    let account = "worker-repeat-refund/shop";
+
+    let order1 = 58401i64;
+    let cap1 = 58401u64;
+    let r1 = 58402u64;
+    let r2 = 58403u64;
+    let r2_unseeded = 58404u64;
+    let r3 = 58405u64;
+
+    let order2 = 58411i64;
+    let cap2 = 58411u64;
+    let a1 = 58412u64;
+    let r4 = 58413u64;
+
+    // Seed capture C on order1, declined refund R1 (200), and pending repeat refund R2 (200).
+    transaction(&mut db, async |tx| {
+        let cap = Attempt {
+            id: cap1,
+            account: account.into(),
+            amount: cad(1_000),
+        };
+        start_payment(tx, order1, 1, "CAD", Kind::Capture, &cap).await?;
+        resolve_payment(
+            tx,
+            order1,
+            2,
+            "CAD",
+            Kind::Capture,
+            &Resolution {
+                attempt: cap,
+                occurred_ms: 100,
+                outcome: Outcome::Captured {
+                    reference: pref("ord-58401", "cap-58401").encode(),
+                },
+            },
+        )
+        .await?;
+        let r1_attempt = Attempt {
+            id: r1,
+            account: account.into(),
+            amount: cad(200),
+        };
+        start_payment(
+            tx,
+            order1,
+            3,
+            "CAD",
+            Kind::Refund { capture_id: cap1 },
+            &r1_attempt,
+        )
+        .await?;
+        resolve_payment(
+            tx,
+            order1,
+            4,
+            "CAD",
+            Kind::Refund { capture_id: cap1 },
+            &Resolution {
+                attempt: r1_attempt,
+                occurred_ms: 150,
+                outcome: Outcome::Declined,
+            },
+        )
+        .await?;
+        start_payment(
+            tx,
+            order1,
+            5,
+            "CAD",
+            Kind::Refund { capture_id: cap1 },
+            &Attempt {
+                id: r2,
+                account: account.into(),
+                amount: cad(200),
+            },
+        )
+        .await?;
+        assert!(matches!(
+            seed_attempt_inquiry(tx, 0, 200).await,
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            seed_attempt_inquiry(tx, r2, -1).await,
+            Err(Error::Invalid)
+        ));
+        seed_attempt_inquiry(tx, r2, 200).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let mut responses = HashMap::new();
+    responses.insert(
+        r2,
+        VecDeque::from([Ok(StatusResult::Final(GatewayOutcome::Declined {
+            code: Some("declined".into()),
+            occurred_ms: 250,
+        }))]),
+    );
+    responses.insert(
+        r2_unseeded,
+        VecDeque::from([Ok(StatusResult::Final(GatewayOutcome::Approved {
+            provider_ref: pref("ord-58401", "ref-58404"),
+            occurred_ms: 260,
+        }))]),
+    );
+    responses.insert(
+        r3,
+        VecDeque::from([Ok(StatusResult::Final(GatewayOutcome::Approved {
+            provider_ref: pref("ord-58401", "ref-58405"),
+            occurred_ms: 270,
+        }))]),
+    );
+    let a1_ref = pref("ord-58411", "ref-58412");
+    responses.insert(
+        r4,
+        VecDeque::from([
+            Ok(StatusResult::Final(GatewayOutcome::Approved {
+                provider_ref: a1_ref.clone(),
+                occurred_ms: 280,
+            })),
+            Ok(StatusResult::Final(GatewayOutcome::Approved {
+                provider_ref: pref("ord-58411", "ref-58413"),
+                occurred_ms: 290,
+            })),
+        ]),
+    );
+    let gateway = QueueAttemptGateway {
+        responses: Mutex::new(responses),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    // R2 (same 200 minor after prior declined R1) must escalate with 0 HTTP calls and 0 budget used.
+    let (candidates, report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await
+    .unwrap();
+    let r2_attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(r2.to_string())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            candidates.len(),
+            report.errors,
+            report.escalated,
+            gateway.calls.lock().unwrap().clone(),
+            r2_attempts,
+        ),
+        (0, 1, vec![r2], Vec::<u64>::new(), Some(0))
+    );
+
+    // Resolve R2 declined, then verify an unseeded repeat 200 refund also escalates without creating an inquiry row.
+    gateway.calls.lock().unwrap().clear();
+    transaction(&mut db, async |tx| {
+        resolve_payment(
+            tx,
+            order1,
+            6,
+            "CAD",
+            Kind::Refund { capture_id: cap1 },
+            &Resolution {
+                attempt: Attempt {
+                    id: r2,
+                    account: account.into(),
+                    amount: cad(200),
+                },
+                occurred_ms: 250,
+                outcome: Outcome::Declined,
+            },
+        )
+        .await?;
+        start_payment(
+            tx,
+            order1,
+            7,
+            "CAD",
+            Kind::Refund { capture_id: cap1 },
+            &Attempt {
+                id: r2_unseeded,
+                account: account.into(),
+                amount: cad(200),
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let (candidates, report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        310,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await
+    .unwrap();
+    let r2_unseeded_attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(r2_unseeded.to_string())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    assert!(candidates.is_empty());
+    assert_eq!(report.errors, 1);
+    assert_eq!(report.escalated, vec![r2_unseeded]);
+    assert!(gateway.calls.lock().unwrap().is_empty());
+    assert_eq!(r2_unseeded_attempts, None);
+
+    // Resolve R2_unseeded declined, then R3 for a different amount (150) on capture C polls cleanly to Approved.
+    gateway.calls.lock().unwrap().clear();
+    transaction(&mut db, async |tx| {
+        resolve_payment(
+            tx,
+            order1,
+            8,
+            "CAD",
+            Kind::Refund { capture_id: cap1 },
+            &Resolution {
+                attempt: Attempt {
+                    id: r2_unseeded,
+                    account: account.into(),
+                    amount: cad(200),
+                },
+                occurred_ms: 260,
+                outcome: Outcome::Declined,
+            },
+        )
+        .await?;
+        start_payment(
+            tx,
+            order1,
+            9,
+            "CAD",
+            Kind::Refund { capture_id: cap1 },
+            &Attempt {
+                id: r3,
+                account: account.into(),
+                amount: cad(150),
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let (candidates, report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        320,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.approved, 1);
+    assert_eq!(report.errors, 0);
+    assert!(report.escalated.is_empty());
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].pending.payment_id, r3);
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![r3]);
+
+    // Resolve R3 so only order2's R4 is polled next.
+    transaction(&mut db, async |tx| {
+        resolve_payment(
+            tx,
+            order1,
+            10,
+            "CAD",
+            Kind::Refund { capture_id: cap1 },
+            &Resolution {
+                attempt: Attempt {
+                    id: r3,
+                    account: account.into(),
+                    amount: cad(150),
+                },
+                occurred_ms: 270,
+                outcome: Outcome::Refunded {
+                    reference: pref("ord-58401", "ref-58405").encode(),
+                },
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    // On capture C2, prior *approved* refund A1 (200) must NOT trigger prior-declined ambiguity:
+    // replaying A1's approval ref still escalates via duplicate_in_db after dispatching HTTP,
+    // and a distinct approval ref polls cleanly to Approved.
+    gateway.calls.lock().unwrap().clear();
+    transaction(&mut db, async |tx| {
+        let cap = Attempt {
+            id: cap2,
+            account: account.into(),
+            amount: cad(1_000),
+        };
+        start_payment(tx, order2, 1, "CAD", Kind::Capture, &cap).await?;
+        resolve_payment(
+            tx,
+            order2,
+            2,
+            "CAD",
+            Kind::Capture,
+            &Resolution {
+                attempt: cap,
+                occurred_ms: 100,
+                outcome: Outcome::Captured {
+                    reference: pref("ord-58411", "cap-58411").encode(),
+                },
+            },
+        )
+        .await?;
+        let approved_refund = Attempt {
+            id: a1,
+            account: account.into(),
+            amount: cad(200),
+        };
+        start_payment(
+            tx,
+            order2,
+            3,
+            "CAD",
+            Kind::Refund { capture_id: cap2 },
+            &approved_refund,
+        )
+        .await?;
+        resolve_payment(
+            tx,
+            order2,
+            4,
+            "CAD",
+            Kind::Refund { capture_id: cap2 },
+            &Resolution {
+                attempt: approved_refund,
+                occurred_ms: 150,
+                outcome: Outcome::Refunded {
+                    reference: a1_ref.encode(),
+                },
+            },
+        )
+        .await?;
+        start_payment(
+            tx,
+            order2,
+            5,
+            "CAD",
+            Kind::Refund { capture_id: cap2 },
+            &Attempt {
+                id: r4,
+                account: account.into(),
+                amount: cad(200),
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    let (dup_candidates, dup_report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        330,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await
+    .unwrap();
+    let r4_attempts_after_dup: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(r4.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert!(dup_candidates.is_empty());
+    assert_eq!(dup_report.errors, 1);
+    assert_eq!(dup_report.escalated, vec![r4]);
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![r4]);
+    assert_eq!(r4_attempts_after_dup, 1);
+
+    gateway.calls.lock().unwrap().clear();
+    let (ok_candidates, ok_report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        340,
+        PaymentInquiryPolicy {
+            max_inquiries: 2,
+            max_age_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_report.approved, 1);
+    assert_eq!(ok_report.errors, 0);
+    assert!(ok_report.escalated.is_empty());
+    assert_eq!(ok_candidates.len(), 1);
+    assert_eq!(ok_candidates[0].pending.payment_id, r4);
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![r4]);
 }

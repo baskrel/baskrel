@@ -319,6 +319,11 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
             )
             .await
             .map_err(Error::Payment)?;
+            if matches!(kind, Kind::Refund { .. }) {
+                baskrel_payments_postgres::seed_attempt_inquiry(tx, request.id, event.stamp.at_ms)
+                    .await
+                    .map_err(Error::Payment)?;
+            }
             let name = match kind {
                 Kind::Capture => "request_capture",
                 Kind::Refund { .. } => "request_refund",
