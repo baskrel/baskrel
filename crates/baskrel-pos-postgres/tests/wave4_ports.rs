@@ -432,6 +432,7 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
     let sess_b = 102;
     let actor = 7;
     let variant = 41_001_i64;
+    let race_variant_b = 41_002_i64;
     let now_ms = db_now_ms(&mut db).await;
     let now_sec = now_ms.div_euclid(1_000);
     let rates = rate_std();
@@ -442,10 +443,16 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
     transaction(&mut db, async |tx| {
         stock::load_opening(
             tx,
-            &[Quantity::from_thousandths(
-                10_000,
-                StockKey { location, variant },
-            )],
+            &[
+                Quantity::from_thousandths(10_000, StockKey { location, variant }),
+                Quantity::from_thousandths(
+                    10_000,
+                    StockKey {
+                        location,
+                        variant: race_variant_b,
+                    },
+                ),
+            ],
         )
         .await
         .unwrap();
@@ -783,7 +790,8 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
     assert!(replay_aborted_commit.replayed);
     assert_eq!(replay_aborted_commit.coupon_replayed, Some(true));
 
-    // 4. Concurrent usage-limit=1 race across two registers lets strictly 1 sale win.
+    // 4. Concurrent usage-limit=1 race across two registers on distinct variants
+    //    collides directly on baskrel_coupons.rules FOR UPDATE and lets strictly 1 sale win.
     let mut b_race_a = CounterBasket::new(3, store, reg_a).unwrap();
     b_race_a
         .add_line(catalog_line(1, variant as u64, 1_000, 1))
@@ -791,9 +799,19 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
     b_race_a.set_coupon(stored_race.rule.id).unwrap();
     let mut b_race_b = CounterBasket::new(4, store, reg_b).unwrap();
     b_race_b
-        .add_line(catalog_line(1, variant as u64, 1_000, 1))
+        .add_line(catalog_line(1, race_variant_b as u64, 1_000, 1))
         .unwrap();
     b_race_b.set_coupon(stored_race.rule.id).unwrap();
+    let stock_lines_b = [StockLine {
+        line_id: 1,
+        stock: Quantity::from_thousandths(
+            1_000,
+            StockKey {
+                location,
+                variant: race_variant_b,
+            },
+        ),
+    }];
     transaction(&mut db, async |tx| {
         save_basket(tx, &b_race_a, None).await?;
         save_basket(tx, &b_race_b, None).await?;
@@ -909,7 +927,7 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
                         order: &ord_race_b,
                         line_metadata: &meta_race_b,
                         channel: "pos",
-                        stock_lines: &stock_lines,
+                        stock_lines: &stock_lines_b,
                         stock_expires_ms,
                         shortfall_overrides: &[],
                         coupon: Some(CouponCommitSpec {
@@ -1945,8 +1963,13 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
     );
 
     let web_won = match (&web_res, &pos_res) {
-        (Ok(()), Err(Error::Stock(_))) => true,
-        (Err(_), Ok(_)) => false,
+        (
+            Ok(()),
+            Err(Error::Stock(stock::Error::Inventory(baskrel_inventory::Error::Shortage))),
+        ) => true,
+        (Err(Error::Stock(stock::Error::Inventory(baskrel_inventory::Error::Shortage))), Ok(_)) => {
+            false
+        }
         other => panic!("expected strictly 1 stock-contention winner, got {other:?}"),
     };
 
@@ -1980,7 +2003,10 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
         })
         .await
         .unwrap_err();
-        assert!(matches!(second_err, stock::Error::Inventory(_)));
+        assert!(matches!(
+            second_err,
+            stock::Error::Inventory(baskrel_inventory::Error::Shortage)
+        ));
         let b_held_rows: i64 = sqlx::query_scalar(
             "SELECT coalesce(sum(l.remaining), 0)::bigint
              FROM baskrel_inventory.claim_lines l
