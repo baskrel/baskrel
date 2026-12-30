@@ -282,6 +282,24 @@ pub struct Receipt<T> {
     pub replayed: bool,
 }
 
+/// Lock an unused claim and all requested balances for a reviewed checkout.
+/// Returns one balance per distinct key in Demand order. This makes no hold.
+/// The caller must check policy and commit any promises in this transaction.
+pub async fn lock_new_demand(
+    tx: &mut Transaction<'_, Postgres>,
+    claim: &str,
+    channel: &str,
+    wanted: &[Quantity<Key>],
+) -> Result<Vec<Balance<Key>>, Error> {
+    let demand = Demand::new(wanted)?;
+    if lock_request(tx, claim).await?.is_some() {
+        return Err(Error::KeyConflict);
+    }
+    let positions = lock_positions(tx, claim, &demand, channel).await?;
+    positions.check_sale()?;
+    Ok(positions.balances)
+}
+
 /// Identical retries report current state. A new attempt needs a fresh key.
 pub async fn reserve(
     tx: &mut Transaction<'_, Postgres>,

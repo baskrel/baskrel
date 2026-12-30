@@ -20,6 +20,10 @@ pub use metadata::{
 };
 mod notes;
 pub use notes::{append_note, list_notes};
+#[cfg(feature = "inventory")]
+mod promises;
+#[cfg(feature = "inventory")]
+pub use promises::{Promise, load_promises, reserve_reviewed};
 pub mod quote;
 #[cfg(feature = "inventory")]
 mod returns;

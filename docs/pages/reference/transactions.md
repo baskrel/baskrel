@@ -20,7 +20,7 @@ The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel
 | Feature selection | Available operations |
 | --- | --- |
 | Neither | `accept`, `accept_selected`, `line_history`, `load`, `apply` and `apply_selected` for orders without payment history or coupled inventory changes. |
-| `inventory` | Adds `increase`, `increase_selected`, `substitute`, `substitute_selected`, `cancel`, `return_line` and `return_bundle_line`. |
+| `inventory` | Adds [`reserve_reviewed` and `load_promises`](../how-to/products/backorders.md#keep-the-reviewed-split-by-line), `increase`, `increase_selected`, `substitute`, `substitute_selected`, `cancel`, `return_line` and `return_bundle_line`. |
 | `payments` | Adds `request_authorize`, `request_capture_from_authorization`, `reconcile` and `reconcile_refund`. Required for reading payment history. |
 | `inventory` and `payments` together | Also adds `unpaid_candidates` and `cancel_if_unpaid` for [timed cancellation](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). |
 

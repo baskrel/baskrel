@@ -1034,3 +1034,366 @@ async fn added_selection_belongs_to_creation_revision() {
     let legacy_replay = transaction(&mut db, async |tx| apply(tx, id, Cash::A, add()).await).await;
     assert!(matches!(legacy_replay, Err(Error::Conflict)));
 }
+
+#[cfg(feature = "inventory")]
+mod promises {
+    use super::*;
+    use baskrel_inventory_postgres::{self as stock, Key};
+    use baskrel_orders_postgres::{
+        Promise, load_promises, load_stock_components, reserve_reviewed,
+    };
+
+    fn immediate(line_id: u64, key: Key) -> Promise {
+        Promise {
+            line_id,
+            key,
+            now: 1000,
+            later: 0,
+            obligation: None,
+        }
+    }
+
+    fn owed(line_id: u64, key: Key, obligation: &str) -> Promise {
+        Promise {
+            line_id,
+            key,
+            now: 0,
+            later: 1000,
+            obligation: Some(obligation.into()),
+        }
+    }
+
+    async fn checkout(
+        db: &mut PgConnection,
+        id: i64,
+        claim: &str,
+        lines: &[Promise],
+    ) -> Result<(), Error> {
+        let products = [shirt_line(7), shirt_line(8)];
+        let quote = quote(&products[..lines.len()], Promotion::None, RoundAt::Line).unwrap();
+        let order = Order::new(quote, stamp(10)).unwrap();
+        let choices = [(7, Some(shirt("S"))), (8, Some(shirt("M")))]
+            .into_iter()
+            .take(lines.len())
+            .collect();
+        transaction(db, async |tx| {
+            accept_selected(tx, id, &order, &choices).await?;
+            reserve_reviewed(tx, id, claim, "web", i64::MAX, lines).await
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn the_deferred_size_is_part_of_the_receipt() {
+        let mut a = db().await;
+        let mut b = db().await;
+        stock::migrate(&mut a).await.unwrap();
+        let key = Key {
+            location: 22420,
+            variant: 4101,
+        };
+        let last = Key {
+            location: 22421,
+            ..key
+        };
+        transaction(&mut a, async |tx| {
+            stock::load_opening(
+                tx,
+                &[key, last].map(|k| Quantity::from_thousandths(1000, k)),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+        let lines = [immediate(7, key), owed(8, key, "promise-red-m")];
+        let strict = checkout(&mut a, 22420, "promise-red", &lines).await;
+        assert!(matches!(
+            strict,
+            Err(Error::Stock(stock::Error::Inventory(
+                baskrel_inventory::Error::Shortage
+            )))
+        ));
+        transaction(&mut a, async |tx| {
+            stock::set_backorder_allowed(tx, key, "web", true).await
+        })
+        .await
+        .unwrap();
+        let converted = checkout(
+            &mut a,
+            22420,
+            "promise-red",
+            &[
+                immediate(7, key),
+                Promise {
+                    later: 2000,
+                    ..lines[1].clone()
+                },
+            ],
+        )
+        .await;
+        checkout(&mut a, 22420, "promise-red", &lines)
+            .await
+            .unwrap();
+        let reversed = [owed(7, key, "promise-red-m"), immediate(8, key)];
+        let changed_split = checkout(&mut a, 22420, "promise-red", &reversed).await;
+        assert!(strict.is_err() && changed_split.is_err() && converted.is_err());
+        let saved = transaction(&mut a, async |tx| {
+            let components = load_stock_components(tx, 22420, 0).await?;
+            assert_eq!(
+                components
+                    .iter()
+                    .map(|c| (c.line_id, c.quantity_thousandths))
+                    .collect::<Vec<_>>(),
+                [(7, 1000), (8, 1000)]
+            );
+            let held = stock::reservation_snapshot(tx, "promise-red")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.demand, [Quantity::from_thousandths(1000, key)]);
+            load_promises(tx, 22420).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .map(|p| (p.line_id, p.now, p.later))
+                .collect::<Vec<_>>(),
+            [(7, 1000, 0), (8, 0, 1000)]
+        );
+
+        checkout(
+            &mut a,
+            22421,
+            "promise-all-later",
+            &[owed(7, key, "promise-red-s")],
+        )
+        .await
+        .unwrap();
+        let allocated_obligation = transaction(&mut a, async |tx| {
+            assert!(
+                stock::reservation_snapshot(tx, "promise-all-later")
+                    .await?
+                    .is_none()
+            );
+            let delivery = Quantity::from_thousandths(500, key);
+            stock::correct(
+                tx,
+                "promise-delivery",
+                stock::Correction {
+                    expected_on_hand: 1000,
+                    on_hand: Quantity::from_thousandths(1500, key),
+                    reason: "promise-delivery",
+                },
+            )
+            .await?;
+            let allocated =
+                stock::allocate_restock_to_obligations(tx, "promise-delivery", delivery).await?;
+            let [(obligation, units)] = allocated.value.as_slice() else {
+                panic!()
+            };
+            assert_eq!(*units, delivery);
+            let cancelled = stock::cancel_obligation(tx, obligation, 1, key, delivery).await?;
+            assert_eq!(cancelled.value.remaining()?.thousandths, 0);
+            stock::set_backorder_allowed(tx, key, "web", false).await?;
+            Ok::<_, stock::Error>(obligation.clone())
+        })
+        .await
+        .unwrap();
+        assert_eq!(allocated_obligation, saved[1].obligation.clone().unwrap());
+        checkout(&mut b, 22420, "promise-red", &lines)
+            .await
+            .unwrap();
+
+        let strict_lines = [immediate(7, last)];
+        let (one, two) = tokio::join!(
+            checkout(&mut a, 22422, "promise-last-a", &strict_lines),
+            checkout(&mut b, 22423, "promise-last-b", &strict_lines)
+        );
+        let successful_strict_claims = [one, two].into_iter().filter(Result::is_ok).count();
+        assert_eq!(successful_strict_claims, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn deferred_lines_need_the_selected_variant_and_fresh_obligations() {
+        let mut a = db().await;
+        stock::migrate(&mut a).await.unwrap();
+        let key = Key {
+            location: 22424,
+            variant: 4101,
+        };
+        let wrong = Key {
+            variant: 4102,
+            ..key
+        };
+        transaction(&mut a, async |tx| {
+            stock::load_opening(tx, &[key, wrong].map(|k| Quantity::from_thousandths(0, k)))
+                .await?;
+            for unit in [key, wrong] {
+                stock::set_backorder_allowed(tx, unit, "web", true).await?;
+            }
+            stock::record_obligation(
+                tx,
+                "promise-foreign",
+                "web",
+                Quantity::from_thousandths(1000, key),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+        for lines in [
+            vec![owed(7, wrong, "promise-new")],
+            vec![Promise {
+                obligation: None,
+                ..owed(7, key, "unused")
+            }],
+            vec![owed(7, key, "promise-same"), owed(8, key, "promise-same")],
+            vec![owed(7, key, "promise-foreign")],
+            vec![immediate(7, key)],
+        ] {
+            let result = checkout(&mut a, 22424, "promise-checked", &lines).await;
+            assert!(
+                matches!(result, Err(Error::Invalid | Error::Conflict)),
+                "{lines:?}: {result:?}"
+            );
+        }
+        let lines = [owed(8, key, "promise-two"), owed(7, key, "promise-one")];
+        checkout(&mut a, 22424, "promise-checked", &lines)
+            .await
+            .unwrap();
+        let saved = transaction(&mut a, async |tx| load_promises(tx, 22424).await)
+            .await
+            .unwrap();
+        assert_eq!(saved, [lines[1].clone(), lines[0].clone()]);
+        checkout(&mut a, 22424, "promise-checked", &saved)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn a_fully_deferred_order_owns_its_claim_and_cannot_release_another_hold() {
+        let mut a = db().await;
+        stock::migrate(&mut a).await.unwrap();
+        let key = Key {
+            location: 22425,
+            variant: 4101,
+        };
+        let available = Key {
+            location: 22426,
+            ..key
+        };
+        transaction(&mut a, async |tx| {
+            stock::load_opening(
+                tx,
+                &[
+                    Quantity::from_thousandths(0, key),
+                    Quantity::from_thousandths(2000, available),
+                ],
+            )
+            .await?;
+            stock::set_backorder_allowed(tx, key, "web", true).await?;
+            stock::reserve(
+                tx,
+                "promise-unrelated",
+                "web",
+                i64::MAX,
+                &[Quantity::from_thousandths(1000, available)],
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let deferred = [owed(7, key, "promise-shirt-wait")];
+        checkout(&mut a, 22425, "promise-wait", &deferred)
+            .await
+            .unwrap();
+        let wrong = transaction(&mut a, async |tx| {
+            baskrel_orders_postgres::cancel(
+                tx,
+                22425,
+                Cash::A,
+                "promise-unrelated",
+                0,
+                command(1, 0, Action::Cancel(Reason::CustomerRequest)),
+            )
+            .await
+        })
+        .await;
+        assert!(matches!(wrong, Err(Error::Conflict)), "{wrong:?}");
+        for (claim, channel, expiry) in [
+            ("promise-other", "web", i64::MAX),
+            ("promise-wait", "counter", i64::MAX),
+            ("promise-wait", "web", 1),
+        ] {
+            let retry = transaction(&mut a, async |tx| {
+                reserve_reviewed(tx, 22425, claim, channel, expiry, &deferred).await
+            })
+            .await;
+            assert!(matches!(retry, Err(Error::Conflict)));
+        }
+        let stolen = checkout(&mut a, 22426, "promise-wait", &[immediate(7, available)]).await;
+        assert!(matches!(stolen, Err(Error::Conflict)), "{stolen:?}");
+        let taken = checkout(
+            &mut a,
+            22426,
+            "promise-unrelated",
+            &[immediate(7, available)],
+        )
+        .await;
+        assert!(matches!(
+            taken,
+            Err(Error::Stock(stock::Error::KeyConflict))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn first_promises_cannot_reopen_previously_allocated_or_edited_orders() {
+        use baskrel_orders_postgres::{StockComponent, save_stock_components_classified};
+        let mut a = db().await;
+        stock::migrate(&mut a).await.unwrap();
+        let key = Key {
+            location: 22427,
+            variant: 4101,
+        };
+        let order = shirts();
+        let lines = [immediate(7, key), immediate(u64::MAX, key)];
+        let components = lines.each_ref().map(|line| StockComponent {
+            line_id: line.line_id,
+            location_id: key.location,
+            variant_id: key.variant,
+            quantity_thousandths: 1000,
+        });
+        transaction(&mut a, async |tx| {
+            stock::load_opening(tx, &[Quantity::from_thousandths(2000, key)])
+                .await
+                .unwrap();
+            accept(tx, 22427, &order).await?;
+            save_stock_components_classified(tx, 22427, 0, &components, &[]).await?;
+            accept(tx, 22428, &order).await?;
+            apply(
+                tx,
+                22428,
+                Cash::A,
+                command(1, 0, Action::Cancel(Reason::CustomerRequest)),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        for id in [22427, 22428] {
+            let result = transaction(&mut a, async |tx| {
+                reserve_reviewed(tx, id, "promise-preexisting", "web", i64::MAX, &lines).await
+            })
+            .await;
+            assert!(matches!(result, Err(Error::Conflict)), "{result:?}");
+        }
+    }
+}

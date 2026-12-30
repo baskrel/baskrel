@@ -14,7 +14,9 @@ A store can narrow the offer further. In the [stock tutorial](../tutorials/stock
 
 The rule in the tutorial changes the answer on screen. It creates no claim on that mug. An online checkout that relied only on the physical count could still sell it.
 
-Even a fresh availability result can go stale between a click and order acceptance. Two customers can see the same mug, and an existing hold’s expiry time says nothing about when the next sale will happen. The store needs to enforce channel policy again and reserve the requested quantities under lock. With the PostgreSQL adapters it can commit the reservation and order together. A shortage then leaves neither a partial reservation nor an accepted order.
+Even a fresh availability result can go stale between a click and order acceptance. Two customers can see the same mug, and an existing hold’s expiry time says nothing about when the next sale will happen. The store must recheck channel policy and available quantities under lock. With the PostgreSQL adapters, strict checkout rolls back the entire order and reservation on a shortage.
+
+If the channel [allows backorders](../how-to/products/backorders.md#keep-the-reviewed-split-by-line), `reserve_reviewed` can accept the order when the available quantity matches the split the shopper approved. It holds the available units and records a separate obligation for each line with units still owed. If the shopper agreed to wait for every unit and none are available, the order has obligations and no physical hold.
 
 ## What happens at the deadline
 
