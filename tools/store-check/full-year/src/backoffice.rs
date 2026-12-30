@@ -1541,10 +1541,10 @@ pub async fn run(
         )
         .map_err(text)?;
         let gross = m_order.totals().gross;
-        accept_order(&mut tx, ord_id, &m_order)
+        let inserted = accept_order(&mut tx, ord_id, &m_order)
             .await
             .map_err(text)?;
-        apply_order(
+        let pay_receipt = apply_order(
             &mut tx,
             ord_id,
             Cad,
@@ -1564,7 +1564,7 @@ pub async fn run(
         )
         .await
         .map_err(text)?;
-        apply_order(
+        let complete_receipt = apply_order(
             &mut tx,
             ord_id,
             Cad,
@@ -1580,6 +1580,12 @@ pub async fn run(
         )
         .await
         .map_err(text)?;
+        if !inserted || pay_receipt.replayed || complete_receipt.replayed {
+            return Err(format!(
+                "expected fresh monthly order {month:02} receipts, got inserted={inserted} pay_replayed={} complete_replayed={}",
+                pay_receipt.replayed, complete_receipt.replayed
+            ));
+        }
     }
     tx.commit().await.map_err(text)?;
 
@@ -1857,7 +1863,10 @@ pub async fn observe(
                         NoteVisibility::Internal => "internal",
                         NoteVisibility::CustomerVisible => "customer_visible",
                     },
-                    "body": n.body,
+                    "actor": n.stamp.actor,
+                    "at_ms": n.stamp.at_ms,
+                    "body_len": n.body.len(),
+                    "body_sha256": hex_encode(&sha256_bytes(n.body.as_bytes())),
                 }))
                 .collect::<Vec<_>>()
         ),
@@ -2137,12 +2146,12 @@ pub async fn replay(
                     notes_inserted = true;
                 }
             }
-            tx.commit().await.map_err(text)?;
             if inserted || notes_inserted {
                 return Err(format!(
                     "back-office accept/notes replay disagreed: inserted={inserted}, notes_inserted={notes_inserted}"
                 ));
             }
+            tx.commit().await.map_err(text)?;
             Ok(json!({ "inserted": inserted || notes_inserted }))
         })
         .await?
@@ -2151,9 +2160,24 @@ pub async fn replay(
     }
 
     let res_key = state.stock_reservation_key.clone();
+    let bo_lease_exp = stock_expiry_ms(scenario);
     if let Some(val) = recorder
         .run(db, "bo/inventory_adjust", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
+            let res_replay = reserve_stock(
+                &mut tx,
+                &res_key,
+                BO_CHANNEL,
+                bo_lease_exp,
+                &[Quantity::from_thousandths(units(BO_PRODUCT_QTY), stock_key)],
+            )
+            .await
+            .map_err(text)?;
+            if !res_replay.replayed || res_replay.value != StockState::Captured {
+                return Err(format!(
+                    "expected replayed Captured back-office reservation, got {res_replay:?}"
+                ));
+            }
             let res_state = reservation_state(&mut tx, &res_key).await.map_err(text)?;
             if res_state != Some(StockState::Captured) {
                 return Err(format!(
@@ -2173,8 +2197,11 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            if !adj_receipt.replayed {
+                return Err("expected replayed back-office stock adjustment".to_owned());
+            }
             tx.commit().await.map_err(text)?;
-            Ok(json!({ "replayed": adj_receipt.replayed }))
+            Ok(json!({ "replayed": res_replay.replayed && adj_receipt.replayed }))
         })
         .await?
     {
@@ -2370,6 +2397,12 @@ pub async fn replay(
                 )
                 .await
                 .map_err(text)?;
+                if inserted || !pay.replayed || !complete.replayed {
+                    return Err(format!(
+                        "monthly order {month:02} replay disagreed: inserted={inserted} pay={} complete={}",
+                        pay.replayed, complete.replayed
+                    ));
+                }
                 tx.commit().await.map_err(text)?;
                 Ok(json!({
                     "replayed": !inserted && pay.replayed && complete.replayed,
@@ -2465,12 +2498,25 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            if outbox_report.claimed != 0 || outbox_report.sent != 0 {
+            if outbox_report.claimed != 0
+                || outbox_report.sent != 0
+                || outbox_report.suppressed != 0
+                || outbox_report.retried != 0
+                || outbox_report.dead_lettered != 0
+                || outbox_report.lease_lost != 0
+            {
                 return Err(format!(
                     "expected zero outbox activity on replay, got {outbox_report:?}"
                 ));
             }
-            Ok(json!({ "claimed": outbox_report.claimed, "sent": outbox_report.sent }))
+            Ok(json!({
+                "claimed": outbox_report.claimed,
+                "sent": outbox_report.sent,
+                "suppressed": outbox_report.suppressed,
+                "retried": outbox_report.retried,
+                "dead_lettered": outbox_report.dead_lettered,
+                "lease_lost": outbox_report.lease_lost,
+            }))
         })
         .await?
     {
