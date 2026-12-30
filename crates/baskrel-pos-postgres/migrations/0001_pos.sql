@@ -249,6 +249,25 @@ CREATE TABLE baskrel_pos.return_receipts (
     FOREIGN KEY (store_id, register_id, session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id)
 );
 
+CREATE TABLE baskrel_pos.abort_receipts (
+    store_id bigint NOT NULL CHECK (store_id > 0),
+    request_key text NOT NULL CHECK (btrim(request_key) <> '' AND octet_length(request_key) <= 128),
+    order_id bigint NOT NULL CHECK (order_id > 0),
+    session_id bigint NOT NULL CHECK (session_id > 0),
+    register_id bigint NOT NULL CHECK (register_id > 0),
+    order_revision bigint NOT NULL CHECK (order_revision >= 0),
+    final_order_revision bigint NOT NULL CHECK (final_order_revision >= order_revision),
+    reason text NOT NULL CHECK (btrim(reason) <> ''),
+    refunds_json jsonb NOT NULL CHECK (jsonb_typeof(refunds_json) = 'array'),
+    variance_ids_json jsonb NOT NULL CHECK (jsonb_typeof(variance_ids_json) = 'array'),
+    post_close boolean NOT NULL,
+    at_ms bigint NOT NULL CHECK (at_ms >= 0),
+    PRIMARY KEY (store_id, request_key),
+    UNIQUE (store_id, order_id),
+    FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales,
+    FOREIGN KEY (store_id, register_id, session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id)
+);
+
 CREATE TABLE baskrel_pos.sale_tenders (
     store_id bigint NOT NULL CHECK (store_id > 0),
     order_id bigint NOT NULL CHECK (order_id > 0),
@@ -259,6 +278,7 @@ CREATE TABLE baskrel_pos.sale_tenders (
     status text NOT NULL CHECK (status IN ('held', 'captured', 'released')),
     tender_code text NOT NULL CHECK (tender_code ~ '^[a-z0-9_-]{1,32}$'),
     tender_kind text NOT NULL CHECK (tender_kind IN ('cash', 'external_terminal', 'gift_card', 'promo', 'manual_other')),
+    cash_rounding_eligible boolean NOT NULL DEFAULT false,
     tendered_minor bigint NOT NULL CHECK (tendered_minor >= 0),
     applied_minor bigint NOT NULL CHECK (applied_minor > 0),
     change_minor bigint NOT NULL DEFAULT 0 CHECK (change_minor >= 0),
@@ -317,6 +337,7 @@ CREATE TABLE baskrel_pos.tender_reclassifications (
     to_tender_code text NOT NULL CHECK (to_tender_code ~ '^[a-z0-9_-]{1,32}$'),
     amount_minor bigint NOT NULL CHECK (amount_minor > 0),
     reason text NOT NULL CHECK (btrim(reason) <> ''),
+    post_close boolean NOT NULL DEFAULT false,
     actor bigint NOT NULL CHECK (actor > 0),
     at_ms bigint NOT NULL CHECK (at_ms >= 0),
     request_key text NOT NULL CHECK (btrim(request_key) <> '' AND octet_length(request_key) <= 128),
@@ -334,7 +355,7 @@ CREATE TABLE baskrel_pos.post_close_variances (
     session_id bigint NOT NULL CHECK (session_id > 0),
     order_id bigint CHECK (order_id IS NULL OR order_id > 0),
     tender_code text CHECK (tender_code IS NULL OR tender_code ~ '^[a-z0-9_-]{1,32}$'),
-    delta_minor bigint NOT NULL CHECK (delta_minor <> 0),
+    delta_minor bigint NOT NULL CHECK (delta_minor <> 0 OR (order_id IS NOT NULL AND tender_code IS NOT NULL)),
     reason text NOT NULL CHECK (btrim(reason) <> ''),
     recorded_by bigint NOT NULL CHECK (recorded_by > 0),
     at_ms bigint NOT NULL CHECK (at_ms >= 0),

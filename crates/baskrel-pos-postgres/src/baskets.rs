@@ -1,7 +1,7 @@
 //! Counter basket persistence and park/resume/discard lifecycle.
 //! Parking never reserves inventory or touches coupon usage.
 
-use crate::{Error, Tx, parse_u64_text, positive_i64, require_read_committed};
+use crate::{Error, Tx, is_unique_violation, parse_u64_text, positive_i64, require_read_committed};
 use baskrel_pos::basket::{
     BasketLine, BasketLineKind, BasketStatus, CounterBasket, ManualDiscountOverride,
 };
@@ -187,8 +187,21 @@ async fn load_basket_inner(
     Ok((basket, revision, status))
 }
 
-/// Insert or replace an active counter basket without reserving stock or coupon usage.
-pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), Error> {
+/// Insert or replace an active counter basket using optimistic revision control
+/// without reserving stock or coupon usage.
+///
+/// - `expected_revision == None`: create a new basket row expecting none to exist,
+///   persisting `basket.revision()`. Returns [`Error::Conflict`] if the row already exists.
+/// - `expected_revision == Some(expected)`: update an existing active basket whose
+///   stored revision equals `expected` (else [`Error::Stale`]), requiring
+///   `basket.revision() > expected` (else [`Error::Stale`]).
+///
+/// Returns the persisted revision.
+pub async fn save_basket(
+    tx: &mut Tx<'_>,
+    basket: &CounterBasket,
+    expected_revision: Option<u64>,
+) -> Result<u64, Error> {
     require_read_committed(tx).await?;
     if basket.status() != BasketStatus::Active {
         return Err(Error::Pos(baskrel_pos::Error::InvalidState));
@@ -196,6 +209,8 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
     let store_id = positive_i64(basket.store())?;
     let basket_id = positive_i64(basket.basket_id())?;
     let register_id = positive_i64(basket.register_id())?;
+    let new_rev_u64 = basket.revision();
+    let new_rev_i64 = i64::try_from(new_rev_u64).map_err(|_| Error::Invalid)?;
     let coupon_id = basket.coupon_id().map(positive_i64).transpose()?;
     let override_json = basket
         .manual_override()
@@ -209,24 +224,29 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
         .transpose()
         .map_err(|_| Error::Invalid)?;
 
-    let existing: Option<(i64, String, i64)> = sqlx::query_as(
-        "SELECT register_id, status, revision FROM baskrel_pos.baskets
-         WHERE store_id = $1 AND basket_id = $2
-         FOR UPDATE",
-    )
-    .bind(store_id)
-    .bind(basket_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-
-    if let Some((ereg, status, revision)) = existing {
+    if let Some(expected) = expected_revision {
+        let existing: Option<(i64, String, i64)> = sqlx::query_as(
+            "SELECT register_id, status, revision FROM baskrel_pos.baskets
+             WHERE store_id = $1 AND basket_id = $2
+             FOR UPDATE",
+        )
+        .bind(store_id)
+        .bind(basket_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((ereg, status, revision)) = existing else {
+            return Err(Error::NotFound);
+        };
         if ereg != register_id {
             return Err(Error::Conflict);
         }
         if status != "active" {
             return Err(Error::Pos(baskrel_pos::Error::InvalidState));
         }
-        let next_rev = revision.checked_add(1).ok_or(Error::Invalid)?;
+        let current_rev = u64::try_from(revision).map_err(|_| Error::Invalid)?;
+        if current_rev != expected || new_rev_u64 <= expected {
+            return Err(Error::Stale);
+        }
         sqlx::query(
             "UPDATE baskrel_pos.baskets
              SET revision = $3,
@@ -238,7 +258,7 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
         )
         .bind(store_id)
         .bind(basket_id)
-        .bind(next_rev)
+        .bind(new_rev_i64)
         .bind(coupon_id)
         .bind(override_json)
         .bind(customer_id)
@@ -255,17 +275,25 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
             "INSERT INTO baskrel_pos.baskets
              (store_id, basket_id, register_id, status, revision, coupon_id,
               manual_override_json, customer_id, customer_roles)
-             VALUES ($1, $2, $3, 'active', 0, $4, $5::text::jsonb, $6, $7::text::jsonb)",
+             VALUES ($1, $2, $3, 'active', $4, $5, $6::text::jsonb, $7, $8::text::jsonb)",
         )
         .bind(store_id)
         .bind(basket_id)
         .bind(register_id)
+        .bind(new_rev_i64)
         .bind(coupon_id)
         .bind(override_json)
         .bind(customer_id)
         .bind(customer_roles_json)
         .execute(&mut **tx)
-        .await?;
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                Error::Conflict
+            } else {
+                Error::Database(err)
+            }
+        })?;
     }
 
     for (idx, line) in basket.lines().iter().enumerate() {
@@ -367,7 +395,7 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
         .execute(&mut **tx)
         .await?;
     }
-    Ok(())
+    Ok(new_rev_u64)
 }
 
 /// Load a persisted counter basket under `READ COMMITTED`.
@@ -394,7 +422,8 @@ async fn transition_basket(
     let basket_id = positive_i64(basket_id)?;
     let (mut basket, revision, _) = load_basket_inner(tx, store_id, basket_id, true).await?;
     apply_fn(&mut basket)?;
-    let next_rev = revision.checked_add(1).ok_or(Error::Invalid)?;
+    let _ = revision;
+    let next_rev = i64::try_from(basket.revision()).map_err(|_| Error::Invalid)?;
     sqlx::query(
         "UPDATE baskrel_pos.baskets SET status = $3, revision = $4
          WHERE store_id = $1 AND basket_id = $2",

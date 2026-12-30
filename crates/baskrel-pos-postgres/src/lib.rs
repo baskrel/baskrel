@@ -6,6 +6,7 @@
 use sqlx::{PgConnection, Postgres, Transaction};
 use std::fmt;
 
+pub mod authority;
 pub mod baskets;
 pub mod checkout;
 pub mod reconcile;

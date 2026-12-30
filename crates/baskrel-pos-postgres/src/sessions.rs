@@ -1,13 +1,13 @@
 //! Register devices, open/close sessions, operator shifts, cash movements, and
 //! immutable post-close variances.
 
+use crate::authority::PosPermit;
 use crate::{
     Error, Tx, currency_str, is_unique_violation, parse_currency_bytes, positive_i64,
     require_read_committed, validate_request_key, validate_tender_code,
 };
-use baskrel_access::Authorized;
 use baskrel_pos::authority::{
-    OperatorShift, PosCommand, PosCommandEffect, PosPermission, verify_authorized_actor,
+    OperatorShift, PosCommandEffect, PosPermission, verify_authorized_actor,
 };
 use baskrel_pos::session::{
     CashMovement, CashMovementKind, PostCloseVariance, RegisterConfig, RegisterSession,
@@ -270,7 +270,22 @@ pub(crate) async fn insert_post_close_variance_locked(
     tender_code: Option<&str>,
     request_key: &str,
 ) -> Result<PostCloseVariance, Error> {
-    variance.validate()?;
+    if variance.delta_minor == 0 {
+        if order_id.is_none()
+            || tender_code.is_none()
+            || variance.id == 0
+            || variance.store == 0
+            || variance.register_id == 0
+            || variance.session_id == 0
+            || variance.recorded_by == 0
+            || variance.at_ms < 0
+            || variance.reason.trim().is_empty()
+        {
+            return Err(Error::Pos(baskrel_pos::Error::Invalid));
+        }
+    } else {
+        variance.validate()?;
+    }
     validate_request_key(request_key, 128)?;
     if let Some(code) = tender_code {
         validate_tender_code(code)?;
@@ -820,17 +835,17 @@ pub async fn close_session(
 /// Append an immutable post-close variance row against an already-closed session
 /// after consuming a fresh confirmed `RecordPostCloseVariance` permit whose terms
 /// match the variance exactly.
-pub async fn record_post_close_variance(
+pub async fn record_post_close_variance<P: PosPermit>(
     tx: &mut Tx<'_>,
     variance: &PostCloseVariance,
     currency: [u8; 3],
     order_id: Option<u64>,
     tender_code: Option<&str>,
     request_key: &str,
-    permit: Authorized<PosCommand>,
+    permit: P,
 ) -> Result<PostCloseVariance, Error> {
     variance.validate()?;
-    let (permit_actor, cmd) = permit.into_parts();
+    let (permit_actor, cmd) = permit.into_pos_parts();
     verify_authorized_actor(permit_actor, &cmd)?;
     let expected_effect = PosCommandEffect::PostCloseVariance {
         order_id,

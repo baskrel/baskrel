@@ -63,6 +63,32 @@ struct ReclassSource {
     from_tender_code: String,
     to_tender_code: String,
     amount_minor: i64,
+    reason: String,
+    at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct VarianceSource {
+    variance_id: i64,
+    order_id: Option<i64>,
+    tender_code: Option<String>,
+    delta_minor: i64,
+    reason: String,
+    at_ms: i64,
+}
+
+#[derive(Serialize)]
+struct VarianceEvidenceFacts<'a> {
+    id: u64,
+    store: u64,
+    register_id: u64,
+    session_id: u64,
+    order_id: Option<i64>,
+    tender_code: Option<&'a str>,
+    delta_minor: i64,
+    reason: &'a str,
+    recorded_by: u64,
+    at_ms: i64,
 }
 
 #[derive(Serialize)]
@@ -74,6 +100,7 @@ struct CloseSource<'a> {
     gross_sales_minor: i64,
     tenders: &'a [TenderBucketTotal],
     reclassifications: &'a [ReclassSource],
+    post_close_variances: &'a [VarianceSource],
     post_close_variance_minor: i64,
     has_post_close_variance: bool,
 }
@@ -97,13 +124,35 @@ fn checked_sub_assign(total: &mut i64, value: i64) -> Result<(), Error> {
     Ok(())
 }
 
+async fn has_post_close_reclassification<'t>(
+    tx: &mut Transaction<'t, Postgres>,
+    store_id: i64,
+    session_id: i64,
+) -> Result<bool, Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM baskrel_pos.tender_reclassifications r
+             JOIN baskrel_pos.sale_tenders t
+               ON t.store_id = r.store_id AND t.order_id = r.order_id AND t.payment_id = r.payment_id
+             WHERE r.store_id = $1 AND t.session_id = $2 AND r.post_close
+         )",
+    )
+    .bind(store_id)
+    .bind(session_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}
+
 async fn load_post_close_variance_summary<'t>(
     tx: &mut Transaction<'t, Postgres>,
     store_id: i64,
     session_id: i64,
-) -> Result<(i64, bool), Error> {
-    let deltas: Vec<i64> = sqlx::query_scalar(
-        "SELECT delta_minor
+) -> Result<(Vec<VarianceSource>, i64, bool), Error> {
+    type Row = (i64, Option<i64>, Option<String>, i64, String, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT variance_id, order_id, tender_code, delta_minor, reason, at_ms
          FROM baskrel_pos.post_close_variances
          WHERE store_id = $1 AND session_id = $2
          ORDER BY variance_id",
@@ -112,12 +161,22 @@ async fn load_post_close_variance_summary<'t>(
     .bind(session_id)
     .fetch_all(&mut **tx)
     .await?;
-    let has_any = !deltas.is_empty();
     let mut total = 0_i64;
-    for delta in deltas {
-        checked_add_assign(&mut total, delta)?;
+    let mut variances = Vec::with_capacity(rows.len());
+    for (variance_id, order_id, tender_code, delta_minor, reason, at_ms) in rows {
+        checked_add_assign(&mut total, delta_minor)?;
+        variances.push(VarianceSource {
+            variance_id,
+            order_id,
+            tender_code,
+            delta_minor,
+            reason,
+            at_ms,
+        });
     }
-    Ok((total, has_any))
+    let has_post_close_reclass = has_post_close_reclassification(tx, store_id, session_id).await?;
+    let has_any = !variances.is_empty() || has_post_close_reclass;
+    Ok((variances, total, has_any))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,11 +270,13 @@ async fn compute_close_review<'t>(
         }
     }
 
-    // Apply append-only tender reclassifications for completed sales in this session
-    // without mutating sale_tenders or baskrel_payments.events.
-    let reclass_rows: Vec<(i64, i64, String, String, String, i64)> = sqlx::query_as(
+    // Apply pre-close append-only tender reclassifications for completed sales in this session
+    // without mutating sale_tenders or baskrel_payments.events. Post-close corrections are
+    // excluded from the frozen tender buckets and instead flag has_post_close_variance.
+    type ReclassRow = (i64, i64, String, String, String, i64, String, i64);
+    let reclass_rows: Vec<ReclassRow> = sqlx::query_as(
         "SELECT r.reclassification_id, r.order_id, r.payment_id::text,
-                r.from_tender_code, r.to_tender_code, r.amount_minor
+                r.from_tender_code, r.to_tender_code, r.amount_minor, r.reason, r.at_ms
          FROM baskrel_pos.tender_reclassifications r
          JOIN baskrel_pos.sale_tenders t
            ON t.store_id = r.store_id AND t.order_id = r.order_id AND t.payment_id = r.payment_id
@@ -227,6 +288,7 @@ async fn compute_close_review<'t>(
            AND t.direction = 'capture'
            AND t.status = 'captured'
            AND NOT t.post_close
+           AND NOT r.post_close
          ORDER BY r.reclassification_id",
     )
     .bind(store_id)
@@ -235,8 +297,16 @@ async fn compute_close_review<'t>(
     .await?;
 
     let mut reclassifications = Vec::with_capacity(reclass_rows.len());
-    for (reclassification_id, order_id, payment_id, from_code, to_code, amount_minor) in
-        reclass_rows
+    for (
+        reclassification_id,
+        order_id,
+        payment_id,
+        from_code,
+        to_code,
+        amount_minor,
+        reason,
+        at_ms,
+    ) in reclass_rows
     {
         let from_entry = buckets.get_mut(&from_code).ok_or(Error::Conflict)?;
         if from_entry.0 < amount_minor {
@@ -252,6 +322,8 @@ async fn compute_close_review<'t>(
             from_tender_code: from_code,
             to_tender_code: to_code,
             amount_minor,
+            reason,
+            at_ms,
         });
     }
 
@@ -268,7 +340,7 @@ async fn compute_close_review<'t>(
         });
     }
 
-    let (post_close_variance_minor, has_post_close_variance) =
+    let (post_close_variances, post_close_variance_minor, has_post_close_variance) =
         load_post_close_variance_summary(tx, store_id, session_id).await?;
 
     let summary = RegisterCloseSummary {
@@ -308,6 +380,7 @@ async fn compute_close_review<'t>(
         gross_sales_minor,
         tenders: &summary.tenders,
         reclassifications: &reclassifications,
+        post_close_variances: &post_close_variances,
         post_close_variance_minor,
         has_post_close_variance,
     };
@@ -459,7 +532,6 @@ pub async fn append_variance_evidence<'t>(
     document: Vec<u8>,
 ) -> Result<(), Error> {
     require_read_committed(tx).await?;
-    variance.validate()?;
     if document.is_empty() {
         return Err(Error::Invalid);
     }
@@ -469,8 +541,9 @@ pub async fn append_variance_evidence<'t>(
     let session_id = positive_i64(variance.session_id)?;
     let recorded_by = positive_i64(variance.recorded_by)?;
 
-    let row: Option<(i64, i64, i64, String, i64, i64)> = sqlx::query_as(
-        "SELECT register_id, session_id, delta_minor, reason, recorded_by, at_ms
+    type VarRow = (i64, i64, Option<i64>, Option<String>, i64, String, i64, i64);
+    let row: Option<VarRow> = sqlx::query_as(
+        "SELECT register_id, session_id, order_id, tender_code, delta_minor, reason, recorded_by, at_ms
          FROM baskrel_pos.post_close_variances
          WHERE store_id = $1 AND variance_id = $2",
     )
@@ -478,9 +551,16 @@ pub async fn append_variance_evidence<'t>(
     .bind(variance_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((ereg, esess, edelta, ereason, erec, eat)) = row else {
+    let Some((ereg, esess, eorder_id, etender_code, edelta, ereason, erec, eat)) = row else {
         return Err(Error::NotFound);
     };
+    if variance.delta_minor == 0 {
+        if eorder_id.is_none() || etender_code.is_none() || variance.reason.trim().is_empty() {
+            return Err(Error::Pos(baskrel_pos::Error::Invalid));
+        }
+    } else {
+        variance.validate()?;
+    }
     if (ereg, esess, edelta, ereason.as_str(), erec, eat)
         != (
             register_id,
@@ -494,7 +574,19 @@ pub async fn append_variance_evidence<'t>(
         return Err(Error::Conflict);
     }
 
-    let facts = serde_json::to_vec(variance).map_err(|_| Error::Invalid)?;
+    let facts = serde_json::to_vec(&VarianceEvidenceFacts {
+        id: variance.id,
+        store: variance.store,
+        register_id: variance.register_id,
+        session_id: variance.session_id,
+        order_id: eorder_id,
+        tender_code: etender_code.as_deref(),
+        delta_minor: variance.delta_minor,
+        reason: &variance.reason,
+        recorded_by: variance.recorded_by,
+        at_ms: variance.at_ms,
+    })
+    .map_err(|_| Error::Invalid)?;
     evidence::insert(
         tx,
         evidence::Key::RegisterVariance {
@@ -595,7 +687,7 @@ pub async fn build_reconciliation<'t>(
             return Err(Error::Conflict);
         }
 
-        let (variance_sum, has_variance) =
+        let (_variances, variance_sum, has_variance) =
             load_post_close_variance_summary(tx, store_id, session_id).await?;
         verified_summary.post_close_variance_minor = variance_sum;
         verified_summary.has_post_close_variance = has_variance;
