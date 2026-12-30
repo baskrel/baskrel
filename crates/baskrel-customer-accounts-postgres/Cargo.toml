@@ -1,0 +1,31 @@
+[package]
+name = "baskrel-customer-accounts-postgres"
+description = "Auth-agnostic PostgreSQL persistence for customer accounts, approval gates, tiers, profile fields, and optional MCP tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+mcp = ["dep:baskrel-access", "dep:baskrel-mcp"]
+customer = ["dep:baskrel-customer-postgres"]
+
+[dependencies]
+baskrel-access = { path = "../baskrel-access", optional = true }
+baskrel-customer-postgres = { path = "../baskrel-customer-postgres", optional = true }
+baskrel-mcp = { path = "../baskrel-mcp", optional = true }
+baskrel-postgres = { path = "../baskrel-postgres" }
+serde_json = "1"
+sha2 = "0.11"
+sqlx.workspace = true
+
+[dev-dependencies]
+base64 = "0.22"
+baskrel-companies = { path = "../baskrel-companies" }
+baskrel-companies-postgres = { path = "../baskrel-companies-postgres" }
+baskrel-oauth = { path = "../baskrel-oauth" }
+http = "1"
+tokio.workspace = true

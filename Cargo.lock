@@ -299,6 +299,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-customer-accounts-postgres"
+version = "0.44.0"
+dependencies = [
+ "base64 0.22.1",
+ "baskrel-access",
+ "baskrel-companies",
+ "baskrel-companies-postgres",
+ "baskrel-customer-postgres",
+ "baskrel-mcp",
+ "baskrel-oauth",
+ "baskrel-postgres",
+ "http",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-customer-postgres"
 version = "0.44.0"
 dependencies = [
