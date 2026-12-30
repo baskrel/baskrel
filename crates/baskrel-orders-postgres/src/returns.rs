@@ -1,7 +1,7 @@
 //! Compose a completed order return with its inventory disposition in one transaction.
 use super::stock_links::check_prior_links;
 use super::{
-    Command, Currency, Error, Receipt, StockComponent, Tx, load, load_stock_components,
+    Command, Currency, Error, Receipt, StockComponent, Tx, load_backfilled, load_stock_components,
     revisions::{
         apply_locked, check_replay, ensure_ordinary_return_allowed, quote_revision_and_quantity,
     },
@@ -52,7 +52,7 @@ pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     let Action::Return { line_id, quantity } = command.action else {
         return Err(Error::Invalid);
     };
-    let order = load(tx, id, currency).await?;
+    let order = load_backfilled(tx, id, currency).await?;
     let line_kind = order.line_kind(line_id)?;
     if !line_kind.capabilities().stock_bearing {
         return Err(Error::Invalid);
@@ -245,7 +245,7 @@ pub async fn return_bundle_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64
     let Action::Return { line_id, quantity } = command.action else {
         return Err(Error::Invalid);
     };
-    let order = load(tx, id, currency).await?;
+    let order = load_backfilled(tx, id, currency).await?;
     let line_kind = order.line_kind(line_id)?;
     if !line_kind.capabilities().stock_bearing {
         return Err(Error::Invalid);

@@ -92,7 +92,13 @@ async fn seed_completed_bundle_order(
 ) {
     let order = bundle_order(bundle_qty);
     transaction(db, async |tx| {
-        accept(tx, order_id, &order).await?;
+        accept(
+            tx,
+            order_id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components_classified(tx, order_id, 0, components, &[1]).await?;
         stock::load_opening(tx, stock_lines).await.unwrap();
         stock::reserve(tx, key, "web", i64::MAX, stock_lines)
@@ -591,7 +597,13 @@ async fn standalone_and_bundle_sharing_child_sku_leaves_standalone_captured() {
     assert_eq!(order.totals().gross, cad(0));
 
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components_classified(
             tx,
             id,
@@ -805,7 +817,13 @@ async fn partial_bundle_return_and_added_bundle_line_invariants() {
     };
     let order_red = bundle_order(2_000);
     transaction(&mut db, async |tx| {
-        accept(tx, id_red, &order_red).await?;
+        accept(
+            tx,
+            id_red,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order_red,
+        )
+        .await?;
         save_stock_components_classified(
             tx,
             id_red,
@@ -938,7 +956,13 @@ async fn partial_bundle_return_and_added_bundle_line_invariants() {
     )
     .unwrap();
     transaction(&mut db, async |tx| {
-        accept(tx, id_add, &base_zero).await?;
+        accept(
+            tx,
+            id_add,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &base_zero,
+        )
+        .await?;
         let add_receipt = apply(
             tx,
             id_add,
@@ -1042,7 +1066,13 @@ async fn single_component_marked_bundle_blocks_non_bundle_returns_and_restocks_c
     };
     let order = bundle_order(2_000);
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         // Marking a line before it has stock components must fail.
         assert!(matches!(
             mark_bundle_lines(tx, id, 0, &[1]).await,
@@ -1283,7 +1313,13 @@ async fn load_bundle_lines_sorts_numerically_not_lexically() {
     let order = Order::new(accepted, stamp(10)).unwrap();
 
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components(
             tx,
             id,
@@ -1324,7 +1360,13 @@ async fn unmarked_single_component_with_mismatched_qty_blocks_return_line_and_di
     };
     let order = bundle_order(2_000);
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         // Intentionally use plain save_stock_components without mark_bundle_lines.
         save_stock_components(
             tx,
@@ -1426,7 +1468,13 @@ async fn bundle_declarations_are_immutable_and_reject_post_revision_classificati
         quantity_thousandths: 1_000,
     }];
     transaction(&mut db, async |tx| {
-        accept(tx, id_empty, &order).await?;
+        accept(
+            tx,
+            id_empty,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components(tx, id_empty, 0, &comp).await?;
         // Empty declaration is persisted immutably.
         mark_bundle_lines(tx, id_empty, 0, &[]).await?;
@@ -1451,7 +1499,13 @@ async fn bundle_declarations_are_immutable_and_reject_post_revision_classificati
         quantity_thousandths: 2_000,
     }];
     transaction(&mut db, async |tx| {
-        accept(tx, id_post, &post_order).await?;
+        accept(
+            tx,
+            id_post,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &post_order,
+        )
+        .await?;
         save_stock_components(tx, id_post, 0, &post_comp).await?;
         apply(
             tx,
@@ -1502,7 +1556,13 @@ async fn bundle_declarations_are_immutable_and_reject_post_revision_classificati
         quantity_thousandths: 4_000,
     }];
     transaction(&mut db, async |tx| {
-        accept(tx, id_cls, &cls_order).await?;
+        accept(
+            tx,
+            id_cls,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &cls_order,
+        )
+        .await?;
         assert!(matches!(
             save_stock_components_classified(tx, id_cls, 0, &[], &[1]).await,
             Err(Error::Invalid)
@@ -1533,7 +1593,13 @@ async fn bundle_declarations_are_immutable_and_reject_post_revision_classificati
         quantity_thousandths: 2_000,
     }];
     transaction(&mut db, async |tx| {
-        accept(tx, id_cls_empty, &cls_order).await?;
+        accept(
+            tx,
+            id_cls_empty,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &cls_order,
+        )
+        .await?;
         save_stock_components_classified(tx, id_cls_empty, 0, &cls_empty_comp, &[]).await?;
         assert!(matches!(
             save_stock_components_classified(tx, id_cls_empty, 0, &cls_empty_comp, &[1]).await,
@@ -1561,7 +1627,13 @@ async fn p5_replay_recovers_historical_ordinary_return_before_fresh_guards() {
     };
     let order = bundle_order(2_000);
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         let holds = [Quantity::from_thousandths(2_000, child)];
         stock::load_opening(tx, &holds).await.unwrap();
         stock::reserve(tx, key, "web", i64::MAX, &holds)
@@ -1750,7 +1822,13 @@ async fn p4_legacy_save_stock_components_rejects_declared_empty_or_post_revision
         quantity_thousandths: 2_000,
     }];
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components_classified(tx, id, 0, &[], &[]).await?;
         // Exact replay of empty mapping against empty declaration remains idempotent.
         save_stock_components(tx, id, 0, &[]).await?;
@@ -1799,7 +1877,13 @@ async fn p4_legacy_save_stock_components_rejects_declared_empty_or_post_revision
         quantity_thousandths: 2_000,
     }];
     transaction(&mut db, async |tx| {
-        accept(tx, id_undeclared, &order).await?;
+        accept(
+            tx,
+            id_undeclared,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         apply(
             tx,
             id_undeclared,
@@ -1834,7 +1918,13 @@ async fn c1_equal_qty_unclassified_component_blocks_fresh_ordinary_returns() {
     };
     let order = bundle_order(2_000);
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components(
             tx,
             id,
@@ -1924,7 +2014,13 @@ async fn c1_equal_qty_unclassified_component_blocks_fresh_ordinary_returns() {
         variant: 93,
     };
     transaction(&mut db, async |tx| {
-        accept(tx, id_ok, &order).await?;
+        accept(
+            tx,
+            id_ok,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components_classified(
             tx,
             id_ok,
@@ -2099,7 +2195,13 @@ async fn l2_backfill_standalone_declaration_allows_return_and_rejects_ambiguous(
         variant: 101,
     };
     transaction(&mut db, async |tx| {
-        accept(tx, id_ok, &order).await?;
+        accept(
+            tx,
+            id_ok,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components(
             tx,
             id_ok,
@@ -2175,7 +2277,13 @@ async fn l2_backfill_standalone_declaration_allows_return_and_rejects_ambiguous(
     // Multi-component sale rejected by backfill_standalone_declaration.
     let id_multi = 95132;
     transaction(&mut db, async |tx| {
-        accept(tx, id_multi, &order).await?;
+        accept(
+            tx,
+            id_multi,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components(
             tx,
             id_multi,
@@ -2208,7 +2316,13 @@ async fn l2_backfill_standalone_declaration_allows_return_and_rejects_ambiguous(
     // Unequal-quantity single-component sale rejected by backfill_standalone_declaration.
     let id_unequal = 95133;
     transaction(&mut db, async |tx| {
-        accept(tx, id_unequal, &order).await?;
+        accept(
+            tx,
+            id_unequal,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components(
             tx,
             id_unequal,
@@ -2233,7 +2347,13 @@ async fn l2_backfill_standalone_declaration_allows_return_and_rejects_ambiguous(
     // Already declared non-empty bundle sale conflicts.
     let id_bundle = 95134;
     transaction(&mut db, async |tx| {
-        accept(tx, id_bundle, &order).await?;
+        accept(
+            tx,
+            id_bundle,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components_classified(
             tx,
             id_bundle,
@@ -2280,7 +2400,13 @@ async fn m7_legacy_save_stock_components_allows_empty_retry_and_add_quote_mappin
     .unwrap();
 
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components(tx, id, 0, &[]).await?;
         let rev1 = apply(
             tx,

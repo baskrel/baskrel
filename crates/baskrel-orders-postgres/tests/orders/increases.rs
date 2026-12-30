@@ -295,7 +295,14 @@ async fn custom_line_cannot_satisfy_stock_bearing_check_for_increase() {
     .unwrap();
     let q = Quantity::from_thousandths(1000, mapping(id)(1, 31));
     transaction(&mut db, async |tx| {
-        orders::accept(tx, id, &order).await.unwrap();
+        orders::accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await
+        .unwrap();
         stock::reserve(tx, key, "web", i64::MAX, &[q]).await
     })
     .await

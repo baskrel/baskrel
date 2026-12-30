@@ -24,7 +24,14 @@ async fn held(id: i64, key: &str) -> PgConnection {
     .await
     .unwrap();
     transaction(&mut db, async |tx| {
-        accept(tx, id, &basket(1000)).await.unwrap();
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &basket(1000),
+        )
+        .await
+        .unwrap();
         stock::reserve(tx, key, "web", i64::MAX, &[qty(id, 375), qty(id, 1000)]).await
     })
     .await
@@ -325,17 +332,17 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     };
     transaction(&mut db, async |tx| {
         assert!(
-            unpaid_candidates(tx, Cash::A, due - 1, timeout, id - 1, 4)
+            unpaid_candidates(tx, 1, Cash::A, due - 1, timeout, id - 1, 4)
                 .await?
                 .is_empty()
         );
         assert!(
-            cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due - 1))
+            cancel_if_unpaid(tx, 1, id, Cash::A, key, 0, timeout, sweep(due - 1))
                 .await?
                 .is_none()
         );
         assert_eq!(
-            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 4).await?,
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id - 1, 4).await?,
             [id, id + 1, id + 2, id + 3]
         );
         Ok::<_, Error>(())
@@ -395,7 +402,7 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
 
     for (offset, request) in (1..).zip(others) {
         let result = transaction(&mut db, async |tx| {
-            cancel_if_unpaid(tx, id + offset, Cash::A, request, 0, timeout, sweep(due)).await
+            cancel_if_unpaid(tx, 1, id + offset, Cash::A, request, 0, timeout, sweep(due)).await
         })
         .await
         .unwrap();
@@ -416,15 +423,15 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     .unwrap();
     let result = transaction(&mut db, async |tx| {
         assert_eq!(
-            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 1).await?,
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id - 1, 1).await?,
             [id]
         );
         assert!(
-            unpaid_candidates(tx, Cash::A, due, timeout, id, 3)
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id, 3)
                 .await?
                 .is_empty()
         );
-        cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due)).await
+        cancel_if_unpaid(tx, 1, id, Cash::A, key, 0, timeout, sweep(due)).await
     })
     .await
     .unwrap()
@@ -432,11 +439,11 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     assert_eq!(result.state, State::Released);
     let replay = transaction(&mut db, async |tx| {
         assert!(
-            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 4)
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id - 1, 4)
                 .await?
                 .is_empty()
         );
-        cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due)).await
+        cancel_if_unpaid(tx, 1, id, Cash::A, key, 0, timeout, sweep(due)).await
     })
     .await
     .unwrap()
@@ -444,4 +451,134 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     assert!(replay.replayed);
     assert_eq!(reload(&mut db, id).await.status(), Status::Cancelled);
     assert_eq!(state(&mut db, key).await, "released");
+
+    // Cross-store cancel_if_unpaid MUST fail closed BEFORE the replay fallback
+    let cross_store = transaction(&mut db, async |tx| {
+        cancel_if_unpaid(tx, 2, id, Cash::A, key, 0, timeout, sweep(due)).await
+    })
+    .await;
+    assert!(matches!(cross_store, Err(Error::Invalid)));
+}
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unpaid_candidates_enforces_store_scope_zero_gross_and_global_backfill_guard() {
+    use baskrel_orders_postgres::{
+        OrderMeta, cancel_if_unpaid, rebuild_order_summary, unpaid_candidates,
+    };
+
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("set BASKREL_TEST_DATABASE_URL");
+    let mut admin = PgConnection::connect(&url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(
+        "DROP DATABASE IF EXISTS baskrel_unpaid_scope",
+    ))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe("CREATE DATABASE baskrel_unpaid_scope"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.unwrap();
+
+    let db_url = url.replacen("/postgres?", "/baskrel_unpaid_scope?", 1);
+    let mut conn = PgConnection::connect(&db_url).await.unwrap();
+    baskrel_orders_postgres::migrate(&mut conn).await.unwrap();
+    stock::migrate(&mut conn).await.unwrap();
+    baskrel_payments_postgres::migrate(&mut conn).await.unwrap();
+
+    let zero_order = Order::new(
+        baskrel_cart::quote(
+            &[baskrel_cart::Line {
+                id: 1,
+                kind: baskrel_cart::Kind::Product {
+                    unit_price: Money::from_minor(0, Cash::A).per(9_i64),
+                    quantity: Quantity::from_thousandths(1000, 9_i64),
+                    eligible: true,
+                },
+                treatment: baskrel_tax::Treatment::ZeroRated,
+            }],
+            baskrel_cart::Promotion::None,
+            baskrel_tax::RoundAt::Line,
+        )
+        .unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+
+    transaction(&mut conn, async |tx| {
+        accept(tx, 700_001, &OrderMeta::for_store(10), &basket(1000)).await?;
+        accept(tx, 700_002, &OrderMeta::for_store(20), &basket(1000)).await?;
+        accept(tx, 700_003, &OrderMeta::for_store(10), &zero_order).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let timeout = 60_000;
+    let due = 10 + timeout;
+    // Store 10 sees only 700_001 (excludes store 20's 700_002 and zero-gross 700_003)
+    assert_eq!(
+        transaction(&mut conn, async |tx| {
+            unpaid_candidates(tx, 10, Cash::A, due, timeout, 0, 10).await
+        })
+        .await
+        .unwrap(),
+        vec![700_001]
+    );
+    assert_eq!(
+        transaction(&mut conn, async |tx| {
+            unpaid_candidates(tx, 20, Cash::A, due, timeout, 0, 10).await
+        })
+        .await
+        .unwrap(),
+        vec![700_002]
+    );
+
+    // Mark 700_002 as an unbackfilled legacy row (placeholder store_id = 1)
+    sqlx::query(
+        "UPDATE baskrel_orders.orders SET store_id = 1, summary_revision = -1 WHERE order_id = $1",
+    )
+    .bind(700_002_i64)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let sweep_cmd = Command {
+        id: 91,
+        expected: 0,
+        stamp: stamp(due),
+        action: Action::<Cash, i64>::Cancel(Reason::Correction),
+    };
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            unpaid_candidates(tx, 20, Cash::A, due, timeout, 0, 10).await
+        })
+        .await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            cancel_if_unpaid(tx, 20, 700_002, Cash::A, "k-700002", 0, timeout, sweep_cmd).await
+        })
+        .await,
+        Err(Error::Invalid)
+    ));
+
+    // After backfill, store 20 sees 700_002 again
+    transaction(&mut conn, async |tx| {
+        rebuild_order_summary::<Cash, i64>(tx, 700_002, Cash::A, Some(&OrderMeta::for_store(20)))
+            .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        transaction(&mut conn, async |tx| {
+            unpaid_candidates(tx, 20, Cash::A, due, timeout, 0, 10).await
+        })
+        .await
+        .unwrap(),
+        vec![700_002]
+    );
 }

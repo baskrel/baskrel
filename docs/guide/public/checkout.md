@@ -48,7 +48,11 @@ A lost connection after payment can leave a shopper unsure whether to try again.
 
 ## Which unpaid orders will be cancelled today?
 
-Your store can schedule a check for unpaid orders. With a 30-minute limit, an order accepted at 10:00 becomes eligible at 10:30. The store chooses which orders the policy covers. The check skips partial payments, unresolved payment attempts and open authorizations. Cancellation releases the remaining stock hold. An expired hold stays expired.
+Your store can schedule a store-scoped check for unpaid orders. With a 30-minute limit, an order accepted at 10:00 becomes eligible at 10:30. The store chooses which orders the policy covers. The check skips partial payments, unresolved payment attempts and open authorizations. Cancellation releases the remaining stock hold. An expired hold stays expired.
+
+## Which orders are still open from last week?
+
+A store using Core’s PostgreSQL order adapter can list and filter its orders and counter sales by store, status, date range, customer ID, channel, balance state, pending payment flag, order ID or order number prefix with keyset pagination. To find open orders from last week, query the store’s open status over last week’s UTC millisecond boundaries and step through each page cursor until none remains. Orders store no buyer name, email or address in Core; join those from the store application by order or customer ID.
 
 ## Correct an order
 

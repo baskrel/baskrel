@@ -354,7 +354,18 @@ async fn send(
 ) -> Value {
     let (id, hold) = (shop.order_id(purchase), shop.hold(purchase));
     match what {
-        "accept" => outcome(transaction(db, async |tx| accept(tx, id, order).await).await),
+        "accept" => outcome(
+            transaction(db, async |tx| {
+                accept(
+                    tx,
+                    id,
+                    &baskrel_orders_postgres::OrderMeta::for_store(1),
+                    order,
+                )
+                .await
+            })
+            .await,
+        ),
         "reserve" => {
             let demand = shop.demand(purchase);
             outcome(

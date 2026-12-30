@@ -22,7 +22,7 @@ An account is exempt from approval, pending, approved, disapproved or unknown. I
 
 ## Profiles
 
-A profile is a set of text fields that you define, such as a display name or phone number. There is no built-in billing or shipping address, and online orders carry no customer ID. So Core can't list "my orders". Your application has to keep its own link from customer to order ID.
+A profile is a set of text fields that you define, such as a display name or phone number. There is no built-in billing or shipping address. In Core’s PostgreSQL orders adapter, `accept` can store an optional opaque `customer_id` in `OrderMeta`, and `list_orders` can filter one store’s orders by `customer_id` with keyset pagination. Your application still authenticates the buyer, renders the account history page and handles guest order tracking; the starter Storefront has no customer accounts or account order history.
 
 Editing a profile address does not change [marketing consent](../how-to/operations/preferences.md#change-the-recipient-address).
 
@@ -31,7 +31,7 @@ Editing a profile address does not change [marketing consent](../how-to/operatio
 | My account area | In a Core shop |
 | --- | --- |
 | Dashboard, account details, log out | Your pages |
-| Orders and order again | Your application keeps the customer-to-order link |
+| Orders and order again | Core’s `list_orders` filters a store’s orders by optional `customer_id` (`OrderMeta`); your pages check buyer identity and implement order again (the starter Storefront has no account history) |
 | Addresses | Profile fields or your own records |
 | Payment methods | Your payment provider |
 | Downloads | Not supported |

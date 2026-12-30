@@ -18,17 +18,17 @@ Core has **one built-in dataset**, `register_close_reconciliation`, which compar
 
 | WooCommerce report | In Baskrel | What you still supply or lack |
 | --- | --- | --- |
-| Revenue | Your own dataset, one fact per order. Core orders give `totals()` (net, tax, gross), `net_captured()` and a history of credits. | No ready revenue dataset and no call that lists orders by date. |
-| Orders | Same facts, shown without grouping. | No order list or search. Core loads one order by ID. |
+| Revenue | Your own dataset, one fact per order. Core orders give `Order::summary()`, `totals()` (net, tax, gross), `net_captured()` and a history of credits, and `baskrel_orders_postgres::list_orders` pages a store's orders by acceptance-date range, status and balance. | No built-in revenue report dataset (and the starter Storefront has no reports). |
+| Orders | Same facts, shown without grouping. `baskrel_orders_postgres::list_orders`, `get_order_summary` and `get_order_summary_by_number` support store-scoped listing, filtering, number search and keyset pagination. | No built-in orders report dataset or staff export UI. |
 | Products | Your own dataset, one fact per order line. See the [worked example](../how-to/operations/reports.md#report-on-products-and-tax-from-accepted-orders). | No ready dataset. Keep each line's SKU yourself, or with `save_line_metadata` in `baskrel-orders-postgres`. |
 | Variations | Same line facts, keyed by variant SKU. | Same as Products. |
 | Categories | Add a category column from your own mapping. | A product in two categories appears twice if you emit two facts, and totals then count it twice. |
 | Coupons | Your own dataset over orders that used a coupon. | No ready dataset. An order's quote records the discount, not the coupon code. |
 | Taxes | One fact per line and tax component, grouped by rate revision. | No ready dataset. Use the [saved code](../how-to/selling/tax.md#show-each-tax-on-an-order) when available. Older records may have only the revision ID. |
 | Stock | `location_availability` returns every stock balance at one location. | Use [`low_stock`](../how-to/products/availability.md#find-items-to-reorder) for the reorder list. Add SKUs and names from the catalogue. |
-| Customers | Your own dataset, if your store records who placed each order. | An accepted order carries no customer ID. |
+| Customers | Your own dataset over orders filtered by optional opaque `customer_id` (`OrderMeta` and `list_orders`). | No built-in customer spend dataset; personal contact details stay in your application, and the starter Storefront has no customer accounts or reports. |
 | Downloads | None. | Core has no downloadable products. |
-| Order attribution | None. | Orders record no channel, source or campaign. `AnalyticsEvent` has a path but no source fields. |
+| Order attribution | Optional opaque sales `channel` (such as `"web"` or `"pos"`) on `OrderMeta`, filterable via `list_orders`. | Orders record no marketing source, medium or campaign. `AnalyticsEvent` has a path but no source fields. |
 | Register and tender totals | `register_close_reconciliation`. | Your store supplies the day's completed-order totals. |
 
 ## Choose a report

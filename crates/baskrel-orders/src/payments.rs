@@ -46,6 +46,28 @@ impl<C: Copy + Eq> Ledger<C> {
         self.net
     }
 
+    /// Exact sum of all confirmed captures in the order currency.
+    pub fn captured(&self) -> Result<Money<C>, PaymentError> {
+        self.entries
+            .iter()
+            .filter(|p| p.kind == Kind::Capture)
+            .try_fold(Money::from_minor(0, self.net.currency), |acc, p| {
+                acc.checked_add(p.amount)
+            })
+            .map_err(PaymentError::Arithmetic)
+    }
+
+    /// Exact sum of all confirmed refunds in the order currency.
+    pub fn refunded(&self) -> Result<Money<C>, PaymentError> {
+        self.entries
+            .iter()
+            .filter(|p| matches!(p.kind, Kind::Refund { .. }))
+            .try_fold(Money::from_minor(0, self.net.currency), |acc, p| {
+                acc.checked_add(p.amount)
+            })
+            .map_err(PaymentError::Arithmetic)
+    }
+
     pub fn entries(&self) -> &[Payment<C>] {
         &self.entries
     }

@@ -228,7 +228,7 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 
 | Table | Columns |
 | --- | --- |
-| `orders` | `order_id`, `currency`, `actor`, `accepted_ms`, `revision` |
+| `orders` | `order_id`, `currency`, `actor`, `accepted_ms`, `revision`, `store_id`, `customer_id`, `order_number`, `channel`, `summary_revision`, `status`, `updated_ms`, `completed_ms`, `cancelled_ms`, `net_minor`, `tax_minor`, `gross_minor`, `captured_minor`, `refunded_minor`, `net_captured_minor`, `balance_minor`, `has_pending_capture`, `has_pending_refund`, `line_count` |
 | `quotes` | `order_id`, `revision`, `line_count`, `component_count`, `rounding`, `coupon`, `tier_minimum`, `basis_points`, `spend_basis`, `spend_scaled`, `merchandise`, `discount`, `shipping`, `fees`, `net`, `tax`, `gross`, `per_line_scaled`, `per_line_settled` |
 | `quote_lines` | `order_id`, `revision`, `line_index`, `line_id`, `kind`, `price`, `unit`, `thousandths`, `eligible`, `base_scaled`, `reduction_scaled`, `discount`, `tax_status`, `net`, `tax`, `gross`, `returnable` |
 | `quote_components` | `order_id`, `revision`, `line_index`, `component_index`, `rate_id`, `ppm`, `compound`, `amount`, `rate_code` |

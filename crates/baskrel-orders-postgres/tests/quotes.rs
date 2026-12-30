@@ -63,8 +63,14 @@ async fn create_order(
     id: i64,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT INTO baskrel_orders.orders(order_id,currency,actor,accepted_ms)
-                VALUES ($1,'AAA',1,10)",
+        "INSERT INTO baskrel_orders.orders(
+            order_id, currency, actor, accepted_ms, revision,
+            store_id, summary_revision, status, updated_ms,
+            net_minor, tax_minor, gross_minor, captured_minor, refunded_minor,
+            net_captured_minor, balance_minor, has_pending_capture, has_pending_refund,
+            line_count
+        )
+        VALUES ($1, 'AAA', 1, 10, 0, 1, 0, 'open', 10, 0, 0, 0, 0, 0, 0, 0, false, false, 1)",
     )
     .bind(id)
     .execute(&mut **tx)

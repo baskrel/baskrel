@@ -78,7 +78,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Point of sale | [Split-payment sales](../how-to/selling/pos.md) and [register close](../how-to/selling/register-close.md) | Core |
 | Invoices and packing slips | [PDF invoices](../how-to/operations/invoices.md) and [packing slips](../how-to/operations/packing-slips.md) | Core |
 | Bank transfer, cheque and cash on delivery | [Record the money when it arrives](../how-to/selling/payments.md#record-money-received-another-way). There is no checkout choice. [Tracked](https://github.com/baskrel/baskrel/issues/50) | Not included |
-| Order list and search | Core loads one order by its ID. [Tracked](https://github.com/baskrel/baskrel/issues/54) | Not included |
+| Order list and search | [Store-scoped order and counter-sale listing, filtering, number search and keyset pagination](selling/order-actions.md#loading-and-listing-orders) | Core |
 | Payment link for an order | None. [Tracked](https://github.com/baskrel/baskrel/issues/52) | Not included |
 | Refund of any amount | Refunds follow a return, reduction or charge credit by design. | Not included |
 | Automatic cancellation of unpaid orders | [Cancel unpaid orders after a timeout](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). Your store schedules the checks. | Core |
@@ -89,7 +89,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | WooCommerce | Baskrel | Provided by |
 | --- | --- | --- |
 | Customer accounts | [Account approval and profiles](../how-to/operations/accounts.md). You supply customer sign-in. | Core |
-| Customer order history | Your application keeps the link from customer to order. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Not included |
+| Customer order history | Core’s `baskrel_orders_postgres::list_orders` filters a store’s orders by optional opaque `customer_id` (`OrderMeta`); buyer pages, guest email tracking and starter Storefront account history remain separate. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Core (query) / Store |
 | Billing and shipping addresses | None. [Tracked](https://github.com/baskrel/baskrel/issues/68) | Not included |
 | B2B accounts | [Company baskets and membership](../how-to/operations/companies.md) | Core |
 | Staff roles | [Staff permissions](../how-to/operations/staff-access.md) | Core |
@@ -98,7 +98,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Abandoned-cart reminders | [Scheduled reminders](../how-to/operations/marketing.md) | Core |
 | Product feeds | [CSV, XML and JSON:API exports](../how-to/operations/feeds.md) | Core |
 | Analytics reports | A report engine. [Your application supplies the rows](../explanation/reports.md). [Ready-made sales reports](https://github.com/baskrel/baskrel/issues/73) are tracked. | Core |
-| Order attribution | None. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
+| Order attribution | Core’s `OrderMeta` and `list_orders` store and filter an optional sales `channel`; marketing source, medium and campaign attribution are not included. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
 
 ## Site and development
 

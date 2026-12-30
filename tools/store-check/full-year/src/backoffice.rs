@@ -1257,9 +1257,14 @@ pub async fn run(
     .await
     .map_err(text)?;
 
-    let inserted = accept_order(&mut tx, BO_ORDER_ID, &order_initial)
-        .await
-        .map_err(text)?;
+    let inserted = accept_order(
+        &mut tx,
+        BO_ORDER_ID,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order_initial,
+    )
+    .await
+    .map_err(text)?;
     if !inserted {
         return Err("expected fresh back-office order insert".to_owned());
     }
@@ -1543,9 +1548,14 @@ pub async fn run(
         )
         .map_err(text)?;
         let gross = m_order.totals().gross;
-        let inserted = accept_order(&mut tx, ord_id, &m_order)
-            .await
-            .map_err(text)?;
+        let inserted = accept_order(
+            &mut tx,
+            ord_id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &m_order,
+        )
+        .await
+        .map_err(text)?;
         let pay_receipt = apply_order(
             &mut tx,
             ord_id,
@@ -2133,7 +2143,7 @@ pub async fn replay(
     if let Some(val) = recorder
         .run(db, "bo/order_accept_and_notes", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
-            let inserted = accept_order(&mut tx, BO_ORDER_ID, &order_initial)
+            let inserted = accept_order(&mut tx, BO_ORDER_ID, &baskrel_orders_postgres::OrderMeta::for_store(1), &order_initial)
                 .await
                 .map_err(text)?;
             save_line_metadata(&mut tx, BO_ORDER_ID, 0, &metadata)
@@ -2363,7 +2373,7 @@ pub async fn replay(
                 .map_err(text)?;
                 let gross = m_order.totals().gross;
                 let mut tx = db.begin().await.map_err(text)?;
-                let inserted = accept_order(&mut tx, ord_id, &m_order)
+                let inserted = accept_order(&mut tx, ord_id, &baskrel_orders_postgres::OrderMeta::for_store(1), &m_order)
                     .await
                     .map_err(text)?;
                 let pay = apply_order(

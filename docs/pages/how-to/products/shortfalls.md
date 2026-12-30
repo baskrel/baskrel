@@ -34,7 +34,7 @@ let overrides = [ShortfallOverride {
 }];
 ```
 
-Set `stock_lines` to `&stock_lines`, `shortfall_overrides` to `&overrides` and `bundle_lines` to `&[]` in the reviewed `CommitSaleRequest`. Keep a stable sale request key, here `sale-70001`. Call `commit_sale` in a [READ COMMITTED transaction](../../reference/transactions.md) and propagate errors so the transaction rolls back.
+Set `stock_lines` to `&stock_lines`, `shortfall_overrides` to `&overrides`, `bundle_lines` to `&[]` and optional `order_number` (or `None`) in the reviewed `CommitSaleRequest`. Keep a stable sale request key, here `sale-70001`. Call `commit_sale` in a [READ COMMITTED transaction](../../reference/transactions.md) and propagate errors so the transaction rolls back.
 
 POS calls `capture_counter_shortfall` internally for `sale-70001:line:1`. Calling it separately risks recording a second sale. Issue the receipt once the transaction commits.
 

@@ -65,15 +65,27 @@ async fn acceptance_keeps_terms_and_rejects_identity_or_currency_conflicts() {
     let mut a = db().await;
     let order = basket(1000);
     assert!(
-        transaction(&mut a, async |tx| accept(tx, 10001, &order).await)
-            .await
-            .unwrap()
+        transaction(&mut a, async |tx| accept(
+            tx,
+            10001,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order
+        )
+        .await)
+        .await
+        .unwrap()
     );
     let mut b = db().await;
     assert!(
-        !transaction(&mut b, async |tx| accept(tx, 10001, &order).await)
-            .await
-            .unwrap()
+        !transaction(&mut b, async |tx| accept(
+            tx,
+            10001,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order
+        )
+        .await)
+        .await
+        .unwrap()
     );
     let reloaded: Order<Cash, i64> = transaction(&mut b, async |tx| load(tx, 10001, Cash::A).await)
         .await
@@ -81,7 +93,14 @@ async fn acceptance_keeps_terms_and_rejects_identity_or_currency_conflicts() {
     assert_eq!(reloaded.original(), order.original());
     assert_eq!(reloaded.accepted(), order.accepted());
     assert!(matches!(
-        transaction(&mut b, async |tx| accept(tx, 10001, &basket(999)).await).await,
+        transaction(&mut b, async |tx| accept(
+            tx,
+            10001,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &basket(999)
+        )
+        .await)
+        .await,
         Err(Error::Conflict)
     ));
     assert!(matches!(
@@ -115,7 +134,13 @@ async fn an_edit_replays_its_receipt_after_later_edits_and_rejects_a_changed_com
     let mut a = db().await;
     let order = basket(1000);
     transaction(&mut a, async |tx| {
-        accept(tx, 10002, &order).await?;
+        accept(
+            tx,
+            10002,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         let r = apply(tx, 10002, Cash::A, command(7, 0, reduce(125))).await?;
         assert_eq!(
             r,
@@ -194,9 +219,17 @@ async fn generated_edits_and_delayed_retries_reload_like_uninterrupted_orders() 
             i64::from(seed >> 8) % limit
         };
         let mut order = basket(1 + draw(5000));
-        transaction(&mut writer, async |tx| accept(tx, id, &order).await)
+        transaction(&mut writer, async |tx| {
+            accept(
+                tx,
+                id,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order,
+            )
             .await
-            .unwrap();
+        })
+        .await
+        .unwrap();
         let mut remaining = [375, 1000];
         let cancel = 3 + draw(4);
         for step in 0..=cancel {
@@ -254,7 +287,13 @@ async fn a_substitution_restores_its_own_price_and_replay_checks_stored_totals()
         reason: Reason::CustomerRequest,
     };
     transaction(&mut a, async |tx| {
-        accept(tx, 10003, &basket(1000)).await?;
+        accept(
+            tx,
+            10003,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &basket(1000),
+        )
+        .await?;
         apply(tx, 10003, Cash::A, command(1, 0, add.clone())).await
     })
     .await
@@ -322,7 +361,13 @@ async fn settlement_reloads_confirmed_tenders_refunds_and_original_completion_ti
         },
     ];
     transaction(&mut a, async |tx| {
-        accept(tx, 10004, &basket(1000)).await?;
+        accept(
+            tx,
+            10004,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &basket(1000),
+        )
+        .await?;
         for (i, event) in events.iter().enumerate() {
             apply(
                 tx,
@@ -383,7 +428,13 @@ mod recovery {
         let mut a = db().await;
         baskrel_payments_postgres::migrate(&mut a).await.unwrap();
         transaction(&mut a, async |tx| {
-            accept(tx, id, &basket(1000)).await?;
+            accept(
+                tx,
+                id,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &basket(1000),
+            )
+            .await?;
             apply(
                 tx,
                 id,
@@ -738,7 +789,17 @@ async fn sell(
     order: &Order<Cash, i64>,
     lines: &LineChoices,
 ) -> Result<bool, Error> {
-    transaction(db, async |tx| accept_selected(tx, id, order, lines).await).await
+    transaction(db, async |tx| {
+        accept_selected(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            order,
+            lines,
+        )
+        .await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -771,9 +832,17 @@ async fn selected_replay_checks_tax_codes_and_sizes() {
     };
 
     assert!(sell(&mut db, 39002, &original, &lines).await.unwrap());
-    transaction(&mut db, async |tx| accept(tx, 39003, &shirts()).await)
+    transaction(&mut db, async |tx| {
+        accept(
+            tx,
+            39003,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &shirts(),
+        )
         .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert!(!add(&mut db, &original, &lines).await.unwrap().replayed);
     assert!(!sell(&mut db, 39002, &original, &lines).await.unwrap());
     assert!(add(&mut db, &original, &lines).await.unwrap().replayed);
@@ -836,16 +905,33 @@ async fn same_price_size_swap_is_a_conflict() {
     let changed = [(7, Some(medium.clone())), (u64::MAX, Some(small.clone()))].into();
     let swapped = sell(&mut a, 22410, &order, &changed).await;
     assert!(matches!(swapped, Err(Error::Conflict)));
-    let legacy_retry = transaction(&mut a, async |tx| accept(tx, 22410, &order).await).await;
+    let legacy_retry = transaction(&mut a, async |tx| {
+        accept(
+            tx,
+            22410,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await
+    })
+    .await;
     assert!(matches!(legacy_retry, Err(Error::Conflict)));
     let history = transaction(&mut a, async |tx| line_history(tx, 22410, 1).await)
         .await
         .unwrap();
     assert_eq!(history, vec![(0, 7, small), (0, u64::MAX, medium)]);
 
-    transaction(&mut a, async |tx| accept(tx, 22411, &order).await)
+    transaction(&mut a, async |tx| {
+        accept(
+            tx,
+            22411,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
         .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert!(matches!(
         sell(&mut a, 22411, &order, &original).await,
         Err(Error::Conflict)
@@ -914,9 +1000,15 @@ async fn only_merchandise_is_classified_and_custom_is_plain() {
     assert!(matches!(result, Err(Error::Invalid)), "{result:?}");
     assert!(sell(&mut a, 22412, &order, &classified).await.unwrap());
     assert!(
-        !transaction(&mut a, async |tx| accept(tx, 22412, &order).await)
-            .await
-            .unwrap()
+        !transaction(&mut a, async |tx| accept(
+            tx,
+            22412,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order
+        )
+        .await)
+        .await
+        .unwrap()
     );
 }
 
@@ -1159,7 +1251,14 @@ mod promises {
             .take(lines.len())
             .collect();
         transaction(db, async |tx| {
-            accept_selected(tx, id, &order, &choices).await?;
+            accept_selected(
+                tx,
+                id,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order,
+                &choices,
+            )
+            .await?;
             reserve_reviewed(tx, id, claim, "web", i64::MAX, lines).await
         })
         .await
@@ -1466,9 +1565,21 @@ mod promises {
             stock::load_opening(tx, &[Quantity::from_thousandths(2000, key)])
                 .await
                 .unwrap();
-            accept(tx, 22427, &order).await?;
+            accept(
+                tx,
+                22427,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order,
+            )
+            .await?;
             save_stock_components_classified(tx, 22427, 0, &components, &[]).await?;
-            accept(tx, 22428, &order).await?;
+            accept(
+                tx,
+                22428,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order,
+            )
+            .await?;
             apply(
                 tx,
                 22428,
@@ -1523,7 +1634,14 @@ T39,,,standard,taxable,20,,base,50000,false,1
         stamp(10),
     )
     .unwrap();
-    accept(&mut tx, 39001, &order).await.unwrap();
+    accept(
+        &mut tx,
+        39001,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
 
     let current = resolve(&mut db, &place, "standard", 20).await.unwrap();
@@ -1545,7 +1663,14 @@ T39,,,standard,taxable,20,,base,50000,false,1
     retry.lines[0].assessment.components[1].rate.code = Some("OTHER".into());
     let changed = Order::new(retry, stamp(10)).unwrap();
     assert!(matches!(
-        transaction(&mut db, async |tx| accept(tx, 39001, &changed).await).await,
+        transaction(&mut db, async |tx| accept(
+            tx,
+            39001,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &changed
+        )
+        .await)
+        .await,
         Err(Error::Conflict)
     ));
 
@@ -1555,9 +1680,15 @@ T39,,,standard,taxable,20,,base,50000,false,1
         .await
         .unwrap();
     assert!(
-        !transaction(&mut db, async |tx| accept(tx, 39001, &order).await)
-            .await
-            .unwrap()
+        !transaction(&mut db, async |tx| accept(
+            tx,
+            39001,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order
+        )
+        .await)
+        .await
+        .unwrap()
     );
     let legacy: Order<Cash, i64> = transaction(&mut db, async |tx| load(tx, 39001, Cash::A).await)
         .await
