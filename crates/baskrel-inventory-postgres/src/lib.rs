@@ -442,6 +442,29 @@ pub async fn reservation_snapshot(
         }))
 }
 
+/// Lock a reservation row and all of its original and remaining balance rows in
+/// canonical sorted [`Key`] order without mutating state.
+///
+/// Multi-adapter callers (such as POS returns) invoke this strictly before
+/// acquiring downstream session locks so concurrent multi-item returns share
+/// the canonical `orders -> inventory -> pos.sessions` lock order.
+pub async fn lock_reservation_balances(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+) -> Result<Option<State>, Error> {
+    let Some(claim) = lock_request(tx, key).await? else {
+        return Ok(None);
+    };
+    let mut keys: Vec<Key> = claim.demand.lines().iter().map(|q| q.unit).collect();
+    if let Some(remaining) = &claim.remaining {
+        keys.extend(remaining.lines().iter().map(|q| q.unit));
+    }
+    keys.sort();
+    keys.dedup();
+    let _ = lock_keys(tx, key, keys, &claim.demand, &claim.channel).await?;
+    Ok(Some(claim.lease.state))
+}
+
 /// Inspect a reservation's current lifecycle state under `READ COMMITTED`
 /// locking without attempting a transition (so replay checks can accept
 /// post-capture terminal states such as [`State::Restocked`]).
