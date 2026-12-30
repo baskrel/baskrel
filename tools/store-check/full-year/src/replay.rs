@@ -55,7 +55,7 @@ async fn retry_step(
 ) -> Outcome<()> {
     let mut before_rows = stored_rows(db).await?;
     let before_effects = EffectsCheckpoint::capture(effects);
-    let results = command(db).await?;
+    let outcome = command(db).await;
     let mut after_rows = stored_rows(db).await?;
     let after_effects = EffectsCheckpoint::capture(effects);
 
@@ -86,15 +86,17 @@ async fn retry_step(
         record(seen, key, Value::Object(before_state))?;
     }
 
-    let mut summary = serde_json::Map::new();
-    for (name, value) in results {
-        summary.insert(name, value);
-    }
-    record(
-        seen,
-        format!("{SHOP_PREFIX}replay_results/{step}"),
-        Value::Object(summary),
-    )
+    let summary = match outcome {
+        Ok(results) => {
+            let mut map = serde_json::Map::new();
+            for (name, value) in results {
+                map.insert(name, value);
+            }
+            Value::Object(map)
+        }
+        Err(error) => json!({ "refused": error }),
+    };
+    record(seen, format!("{SHOP_PREFIX}replay_results/{step}"), summary)
 }
 
 struct ReplayStates {

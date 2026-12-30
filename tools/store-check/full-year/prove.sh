@@ -118,8 +118,7 @@ mutate mail-skip-consent crates/baskrel-mail-postgres/src/worker.rs \
             error_code: "missing_consent_subject".to_owned(),
         }));
     };' \
-    '    let _ = (claimed, message, policy, consent, now_ms);
-    if true {
+    '    if true {
         return Ok(None);
     }
     let Some(consent_subject) = message.consent_subject.as_deref() else {

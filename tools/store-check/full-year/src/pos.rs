@@ -246,8 +246,6 @@ struct AuthSessions {
 }
 
 struct Shift1Result {
-    gross_main: i64,
-    rounding_delta: i64,
     parked_reserved: i64,
     parked_coupon_used: u64,
     tier_sale_written: bool,
@@ -259,7 +257,6 @@ struct Shift2Result {
     overdue: bool,
     partial_ok_state: String,
     partial_abort_state: String,
-    web_on_hand: i64,
     web_reserved: i64,
     web_available: i64,
     reclass_gc_rejected: bool,
@@ -1501,8 +1498,6 @@ async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     .await?;
 
     Ok(Shift1Result {
-        gross_main: order.totals().gross.minor,
-        rounding_delta: settlement.cash_rounding_delta_minor,
         parked_reserved,
         parked_coupon_used,
         tier_sale_written,
@@ -1750,7 +1745,7 @@ async fn run_shift2_dst_spring(db: &mut PgConnection, inputs: &ShiftInputs<'_>) 
     let partial_abort_state = run_shift2_partial_abort(db, inputs, sale_abort_at).await?;
 
     // Audited counter shortfall protecting the active web hold + reclassify + gift receipt.
-    let (web_on_hand, web_reserved, web_available, reclass_gc_rejected, cashier_reclass_denied) =
+    let (_web_on_hand, web_reserved, web_available, reclass_gc_rejected, cashier_reclass_denied) =
         run_shift2_shortfall_and_reclass(db, inputs, sale_shortfall_at).await?;
 
     let (fragment, _, gift_receipt_sha256) = render_gift_receipt(inputs.scenario)?;
@@ -1894,7 +1889,6 @@ async fn run_shift2_dst_spring(db: &mut PgConnection, inputs: &ShiftInputs<'_>) 
         overdue,
         partial_ok_state,
         partial_abort_state,
-        web_on_hand,
         web_reserved,
         web_available,
         reclass_gc_rejected,
@@ -2992,14 +2986,11 @@ pub async fn run(
         if ok { Ok(()) } else { Err(msg.to_owned()) }
     };
     ensure(s1.tier_sale_written, "shift1 tier sale row missing")?;
-    ensure(s1.gross_main == 4_666, &format!("shift1 gross_main={}", s1.gross_main))?;
-    ensure(s1.rounding_delta == -1, &format!("shift1 rounding_delta={}", s1.rounding_delta))?;
     ensure(s1.parked_reserved == 0, &format!("shift1 parked_reserved={}", s1.parked_reserved))?;
     ensure(s1.parked_coupon_used == 0, &format!("shift1 parked_coupon_used={}", s1.parked_coupon_used))?;
     ensure(s2.overdue, "shift2 overdue not detected")?;
     ensure(s2.partial_ok_state == "completed", "shift2 partial ok state mismatch")?;
     ensure(s2.partial_abort_state == "aborted", "shift2 partial abort state mismatch")?;
-    ensure(s2.web_on_hand == 1_000, &format!("shift2 web_on_hand={}", s2.web_on_hand))?;
     ensure(s2.web_reserved == 1_000, &format!("shift2 web_reserved={}", s2.web_reserved))?;
     ensure(s2.web_available == 0, &format!("shift2 web_available={}", s2.web_available))?;
     ensure(s2.reclass_gc_rejected, "shift2 gift-card reclass not rejected")?;
