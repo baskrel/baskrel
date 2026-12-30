@@ -253,6 +253,31 @@ pub async fn list_tier_schedules_for_companies(
         .collect()
 }
 
+async fn list_tier_schedules_for_company_currency(
+    tx: &mut Tx<'_>,
+    store: u64,
+    company_id: u64,
+    currency: [u8; 3],
+) -> Result<Vec<TierDiscountRule<[u8; 3]>>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    let company_id_i64 = to_positive_i64(company_id)?;
+    let rows = sqlx::query_as::<_, TierScheduleRow>(
+        "SELECT store, schedule_id, company_id, currency, priority, exclude_sale_items,
+                tiers_json::text, active, revision, updated_by, updated_at_ms
+         FROM baskrel_coupons.tier_schedules
+         WHERE store = $1 AND active AND company_id = $2 AND currency = $3
+         ORDER BY schedule_id ASC",
+    )
+    .bind(store_i64)
+    .bind(company_id_i64)
+    .bind(currency.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter()
+        .map(|row| Ok(row.into_stored()?.schedule))
+        .collect()
+}
+
 pub async fn select_buyer_tier_discount(
     tx: &mut Tx<'_>,
     store: u64,
@@ -266,7 +291,9 @@ pub async fn select_buyer_tier_discount(
     match purchase.scope().choice {
         Choice::Personal => Ok(None),
         Choice::Company(company_id) => {
-            let schedules = list_tier_schedules_for_companies(tx, store, &[company_id]).await?;
+            let schedules =
+                list_tier_schedules_for_company_currency(tx, store, company_id, spend.currency)
+                    .await?;
             Ok(select_best_tier(&schedules, &[company_id], spend, lines)?)
         }
     }

@@ -7,8 +7,8 @@ use baskrel_coupons_postgres::mcp::{
     CouponAction, CouponCommand, CouponPermission, CouponSnapshot, tools,
 };
 use baskrel_coupons_postgres::{
-    cleanup_expired_single_use, load_rule_by_code, load_rule_by_id, migrate, upsert_rule,
-    upsert_tier_schedule,
+    Error as StoreError, cleanup_expired_candidates, load_expired_cleanup_snapshot,
+    load_rule_by_code, load_rule_by_id, migrate, upsert_rule, upsert_tier_schedule,
 };
 use baskrel_mcp::{Error as McpError, Field, Registry, Staff};
 use baskrel_postgres::transaction;
@@ -50,12 +50,33 @@ async fn connect() -> PgConnection {
     db
 }
 
+#[test]
+fn coupon_permission_is_exhaustive() {
+    let classify = |perm: CouponPermission| match perm {
+        CouponPermission::Lookup
+        | CouponPermission::UpsertRule
+        | CouponPermission::UpsertTierSchedule => "routine",
+        CouponPermission::ConfirmUpsertRule
+        | CouponPermission::DeactivateRule
+        | CouponPermission::ConfirmUpsertTierSchedule
+        | CouponPermission::CleanupExpired => "confirm",
+    };
+    assert_eq!(classify(CouponPermission::Lookup), "routine");
+    assert_eq!(classify(CouponPermission::ConfirmUpsertRule), "confirm");
+    assert_eq!(
+        classify(CouponPermission::ConfirmUpsertTierSchedule),
+        "confirm"
+    );
+}
+
 fn setup_access(store: u64) -> (Directory, Session, Session, Session) {
     let all_perms = [
         CouponPermission::Lookup,
         CouponPermission::UpsertRule,
+        CouponPermission::ConfirmUpsertRule,
         CouponPermission::DeactivateRule,
         CouponPermission::UpsertTierSchedule,
+        CouponPermission::ConfirmUpsertTierSchedule,
         CouponPermission::CleanupExpired,
     ];
     let mut access = Access::bootstrap(store, 1, all_perms, 741, Device);
@@ -106,7 +127,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
 
     // Grant discovery matches assigned permissions only.
     let admin_tools = registry.list(staff(&mut access, admin)).unwrap();
-    assert_eq!(admin_tools["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(admin_tools["tools"].as_array().unwrap().len(), 7);
     let viewer_tools = registry.list(staff(&mut access, viewer)).unwrap();
     let viewer_names: Vec<&str> = viewer_tools["tools"]
         .as_array()
@@ -170,6 +191,8 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         store,
         rule: None,
         tier_schedule: None,
+        server_now_sec: 0,
+        expired_unreferenced_ids: Vec::new(),
     };
     let call = registry
         .begin(
@@ -220,6 +243,8 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         store,
         rule: Some(stored_rule.clone()),
         tier_schedule: None,
+        server_now_sec: 0,
+        expired_unreferenced_ids: Vec::new(),
     };
     let lookup_reply = registry
         .call(
@@ -318,6 +343,8 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         store,
         rule: None,
         tier_schedule: stored_tier,
+        server_now_sec: 0,
+        expired_unreferenced_ids: Vec::new(),
     };
 
     // Routine upsert_rule cannot deactivate an active rule (must use Confirm deactivate_rule).
@@ -340,7 +367,31 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         });
     assert!(matches!(deactivate_res, Err(McpError::InvalidArguments)));
 
-    // Routine upsert_tier_schedule cannot deactivate an active schedule.
+    // Routine upsert_rule cannot reactivate an inactive rule.
+    let mut inactive_rule_snapshot = lookup_snapshot.clone();
+    inactive_rule_snapshot.rule.as_mut().unwrap().active = false;
+    let reactivate_rule_res = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &json!({
+                "code": "save10",
+                "rule_json": rule_json,
+                "active": true,
+                "expected_revision": "1"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &inactive_rule_snapshot, |_| {
+            panic!("reactivation via upsert_rule must not execute")
+        });
+    assert!(matches!(
+        reactivate_rule_res,
+        Err(McpError::InvalidArguments)
+    ));
+
+    // Routine upsert_tier_schedule cannot deactivate, reactivate, set 100% bps, or reassign an active schedule's company.
     let deactivate_tier = json!({
         "schedule_json": schedule_json,
         "active": false,
@@ -362,12 +413,199 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         Err(McpError::InvalidArguments)
     ));
 
-    // Routine upsert_rule rejects high-impact edits: 100% discount, removed/raised limits, extended/removed expiry.
+    let mut inactive_tier_snapshot = tier_snapshot.clone();
+    inactive_tier_snapshot
+        .tier_schedule
+        .as_mut()
+        .unwrap()
+        .active = false;
+    let reactivate_tier_res = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_tier_schedule",
+            &json!({
+                "schedule_json": schedule_json,
+                "active": true,
+                "expected_revision": "1"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &inactive_tier_snapshot, |_| {
+            panic!("reactivation via upsert_tier_schedule must not execute")
+        });
+    assert!(matches!(
+        reactivate_tier_res,
+        Err(McpError::InvalidArguments)
+    ));
+
+    let base_tier_val: serde_json::Value = serde_json::from_str(&schedule_json).unwrap();
+    let mut full_rate_tier_new = base_tier_val.clone();
+    full_rate_tier_new["id"] = json!(802);
+    full_rate_tier_new["tiers"] = json!([{ "minimum_minor": 0, "basis_points": 10_000 }]);
+    let mut full_rate_tier_update = base_tier_val.clone();
+    full_rate_tier_update["tiers"] = json!([
+        { "minimum_minor": 0, "basis_points": 500 },
+        { "minimum_minor": 5000, "basis_points": 10_000 }
+    ]);
+    let mut reassigned_active_tier = base_tier_val.clone();
+    reassigned_active_tier["company_id"] = json!(99);
+
+    for (snapshot, expected_rev, active_flag, candidate) in [
+        (&empty_snapshot, "", true, full_rate_tier_new.clone()),
+        (&tier_snapshot, "1", true, full_rate_tier_update.clone()),
+        (&tier_snapshot, "1", true, reassigned_active_tier.clone()),
+    ] {
+        let args = json!({
+            "schedule_json": candidate.to_string(),
+            "active": active_flag,
+            "expected_revision": expected_rev
+        })
+        .to_string();
+        let res = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_tier_schedule",
+                &args,
+            )
+            .unwrap()
+            .complete(100, snapshot, |_| {
+                panic!("high-impact tier edit must not execute as Routine")
+            });
+        assert!(
+            matches!(res, Err(McpError::InvalidArguments)),
+            "expected rejection for tier {candidate}"
+        );
+    }
+
+    // Reassigning an inactive schedule without reactivating it stays Routine.
+    let reassigned_inactive_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_tier_schedule",
+            &json!({
+                "schedule_json": reassigned_active_tier.to_string(),
+                "active": false,
+                "expected_revision": "1"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &inactive_tier_snapshot, |_| {
+            Ok([("ok", Field::Flag(true))].into())
+        })
+        .unwrap();
+    assert_eq!(
+        reassigned_inactive_reply.result()["structuredContent"]["ok"],
+        true
+    );
+
+    // Confirm path allows full-rate tier schedule and active company reassignment.
+    for (snapshot, expected_rev, active_flag, candidate, expected_id) in [
+        (&empty_snapshot, "", true, full_rate_tier_new, 802_u64),
+        (&tier_snapshot, "1", true, reassigned_active_tier, 801_u64),
+        (&inactive_tier_snapshot, "1", true, base_tier_val, 801_u64),
+    ] {
+        let args = json!({
+            "schedule_json": candidate.to_string(),
+            "active": active_flag,
+            "expected_revision": expected_rev
+        })
+        .to_string();
+        let confirm_reply = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_tier_schedule_confirmed",
+                &args,
+            )
+            .unwrap()
+            .complete(100, snapshot, |_| {
+                panic!("Confirm tier upsert must not execute without confirmation")
+            })
+            .unwrap();
+        let challenge = confirm_reply.challenge().expect("confirm challenge");
+        let parsed_schedule = baskrel_coupons::tier::TierDiscountRule {
+            id: expected_id,
+            revision: candidate["revision"].as_u64().unwrap(),
+            company_id: candidate["company_id"].as_u64().unwrap(),
+            currency: *b"CAD",
+            priority: candidate["priority"].as_i64().unwrap() as i32,
+            tiers: candidate["tiers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    baskrel_pricing::Tier::new(
+                        t["minimum_minor"].as_i64().unwrap(),
+                        t["basis_points"].as_u64().unwrap() as u16,
+                    )
+                })
+                .collect(),
+            exclude_sale_items: candidate["exclude_sale_items"].as_bool().unwrap(),
+        };
+        let req = Request::Perform(CouponCommand {
+            store,
+            action: CouponAction::ConfirmUpsertTierSchedule {
+                schedule: parsed_schedule,
+                active: active_flag,
+                expected_revision: if expected_rev.is_empty() {
+                    None
+                } else {
+                    Some(expected_rev.parse().unwrap())
+                },
+            },
+        });
+        let Outcome::Permit(permit) = access
+            .confirm(admin, 100, challenge, &challenge, req)
+            .unwrap()
+        else {
+            panic!("expected permit for ConfirmUpsertTierSchedule");
+        };
+        let (_, cmd) = permit.into_parts();
+        assert!(matches!(
+            cmd.action,
+            CouponAction::ConfirmUpsertTierSchedule { .. }
+        ));
+    }
+
+    // Routine upsert_rule rejects high-impact edits: 100% discount, unguarded FixedCart/FixedProduct, StoreCredit, removed/raised limits, extended/removed expiry.
     let mut base_rule_val: serde_json::Value = serde_json::from_str(&rule_json).unwrap();
     let mut hundred_pct = base_rule_val.clone();
     hundred_pct["benefit"] = json!({ "Percent": 10_000 });
     let mut hundred_new = hundred_pct.clone();
     hundred_new["id"] = json!(702);
+
+    let mut fixed_cart_no_min = base_rule_val.clone();
+    fixed_cart_no_min["id"] = json!(703);
+    fixed_cart_no_min["benefit"] = json!({ "FixedCart": 500 });
+    fixed_cart_no_min["minimum"] = json!(null);
+
+    let mut fixed_cart_eq_min = fixed_cart_no_min.clone();
+    fixed_cart_eq_min["minimum"] = json!(500);
+
+    let mut fixed_cart_lt_min = fixed_cart_no_min.clone();
+    fixed_cart_lt_min["minimum"] = json!(499);
+
+    let mut fixed_cart_safe = fixed_cart_no_min.clone();
+    fixed_cart_safe["minimum"] = json!(501);
+
+    let mut fixed_product_no_min = base_rule_val.clone();
+    fixed_product_no_min["id"] = json!(704);
+    fixed_product_no_min["benefit"] = json!({ "FixedProduct": 200 });
+    fixed_product_no_min["minimum"] = json!(null);
+    fixed_product_no_min["cap"] = json!(1000);
+
+    let mut fixed_product_no_cap = fixed_product_no_min.clone();
+    fixed_product_no_cap["minimum"] = json!(500);
+    fixed_product_no_cap["cap"] = json!(null);
+
+    let mut fixed_product_safe = fixed_product_no_min.clone();
+    fixed_product_safe["minimum"] = json!(500);
+    fixed_product_safe["cap"] = json!(1000);
+
+    let mut store_credit = base_rule_val.clone();
+    store_credit["id"] = json!(705);
+    store_credit["benefit"] = json!("StoreCredit");
 
     let mut no_usage_limit = base_rule_val.clone();
     no_usage_limit["usage_limit"] = json!(null);
@@ -379,10 +617,16 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     removed_expiry["expires_at"] = json!(null);
 
     for (snapshot, expected_revision, candidate) in [
-        (&empty_snapshot, "", hundred_new),
+        (&empty_snapshot, "", hundred_new.clone()),
         (&lookup_snapshot, "1", hundred_pct),
+        (&empty_snapshot, "", fixed_cart_no_min.clone()),
+        (&empty_snapshot, "", fixed_cart_eq_min),
+        (&empty_snapshot, "", fixed_cart_lt_min),
+        (&empty_snapshot, "", fixed_product_no_min),
+        (&empty_snapshot, "", fixed_product_no_cap),
+        (&empty_snapshot, "", store_credit.clone()),
         (&lookup_snapshot, "1", no_usage_limit),
-        (&lookup_snapshot, "1", raised_usage_limit),
+        (&lookup_snapshot, "1", raised_usage_limit.clone()),
         (&lookup_snapshot, "1", extended_expiry),
         (&lookup_snapshot, "1", removed_expiry),
     ] {
@@ -403,6 +647,128 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
             matches!(res, Err(McpError::InvalidArguments)),
             "expected rejection for {candidate}"
         );
+    }
+
+    // Properly bounded FixedCart and FixedProduct rules remain Routine.
+    for safe_rule in [fixed_cart_safe, fixed_product_safe] {
+        let args = json!({
+            "code": "safe",
+            "rule_json": safe_rule.to_string(),
+            "active": true,
+            "expected_revision": ""
+        })
+        .to_string();
+        let reply = registry
+            .begin(staff(&mut access, admin), "coupons.upsert_rule", &args)
+            .unwrap()
+            .complete(100, &empty_snapshot, |_| {
+                Ok([("ok", Field::Flag(true))].into())
+            })
+            .unwrap();
+        assert_eq!(reply.result()["structuredContent"]["ok"], true);
+    }
+
+    // Confirm path allows high-impact rule creates, reactivations, and limit loosenings.
+    let mut confirm_hundred_rule =
+        baskrel_coupons::Rule::new(702, *b"CAD", baskrel_coupons::Benefit::Percent(10_000));
+    confirm_hundred_rule.usage_limit = Some(1);
+    confirm_hundred_rule.expires_at = Some(100);
+    let confirm_rule_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule_confirmed",
+            &json!({
+                "code": "comp100",
+                "rule_json": hundred_new.to_string(),
+                "active": true,
+                "expected_revision": ""
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &empty_snapshot, |_| {
+            panic!("ConfirmUpsertRule must not execute without confirmation")
+        })
+        .unwrap();
+    let confirm_rule_challenge = confirm_rule_reply.challenge().expect("confirm challenge");
+    let confirm_rule_req = Request::Perform(CouponCommand {
+        store,
+        action: CouponAction::ConfirmUpsertRule {
+            code: "COMP100".into(),
+            rule: Box::new(confirm_hundred_rule),
+            active: true,
+            expected_revision: None,
+        },
+    });
+    let Outcome::Permit(confirm_rule_permit) = access
+        .confirm(
+            admin,
+            100,
+            confirm_rule_challenge,
+            &confirm_rule_challenge,
+            confirm_rule_req,
+        )
+        .unwrap()
+    else {
+        panic!("expected permit for ConfirmUpsertRule");
+    };
+    let (who, confirmed_cmd) = confirm_rule_permit.into_parts();
+    let CouponAction::ConfirmUpsertRule {
+        code,
+        rule,
+        active,
+        expected_revision,
+    } = confirmed_cmd.action
+    else {
+        panic!("unexpected action");
+    };
+    let persisted_100 = transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            confirmed_cmd.store,
+            &code,
+            &rule,
+            active,
+            expected_revision,
+            who.person,
+            1_800,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(persisted_100.code, "COMP100");
+    // Remove temporary 702 before cleanup test so cleanup sees exact expected candidate [701].
+    sqlx::query("DELETE FROM baskrel_coupons.rules WHERE store = $1 AND coupon_id = 702")
+        .bind(store as i64)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    for (snapshot, expected_rev, active_flag, candidate) in [
+        (&empty_snapshot, "", true, fixed_cart_no_min),
+        (&empty_snapshot, "", true, store_credit),
+        (&inactive_rule_snapshot, "1", true, base_rule_val.clone()),
+        (&lookup_snapshot, "1", true, raised_usage_limit),
+    ] {
+        let reply = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_rule_confirmed",
+                &json!({
+                    "code": "save10",
+                    "rule_json": candidate.to_string(),
+                    "active": active_flag,
+                    "expected_revision": expected_rev
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .complete(100, snapshot, |_| {
+                panic!("ConfirmUpsertRule must return challenge")
+            })
+            .unwrap();
+        assert!(reply.challenge().is_some());
     }
 
     // Per-customer limit removal/raise is also rejected as high-impact.
@@ -510,15 +876,67 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         .active
     );
 
-    // Cleanup also requires Confirm and deletes the expired single-use rule 701 once confirmed.
+    // Cleanup rejects caller-supplied now_sec and binds server clock + exact candidate IDs.
+    let future_clock_err = registry.begin(
+        staff(&mut access, admin),
+        "coupons.cleanup_expired",
+        r#"{"now_sec":"9999999999","limit":10}"#,
+    );
+    assert!(matches!(future_clock_err, Err(McpError::InvalidArguments)));
+
+    // Insert an active single-use rule expiring in the future; it must never be deleted.
+    let db_now_sec: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    let mut active_rule =
+        baskrel_coupons::Rule::new(799, *b"CAD", baskrel_coupons::Benefit::Percent(500));
+    active_rule.usage_limit = Some(1);
+    active_rule.expires_at = Some(db_now_sec + 86_400);
+    transaction(&mut db, async |tx| {
+        upsert_rule(tx, store, "ACTIVE799", &active_rule, true, None, 1, 2_100).await
+    })
+    .await
+    .unwrap();
+
+    let (server_now_sec, expired_unreferenced_ids) = transaction(&mut db, async |tx| {
+        load_expired_cleanup_snapshot(tx, store, 10).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(expired_unreferenced_ids, vec![701]);
+
+    // Future cutoff is rejected by cleanup_expired_candidates as well.
+    let bad_cutoff = transaction(&mut db, async |tx| {
+        cleanup_expired_candidates(tx, store, db_now_sec + 86_400, &[799]).await
+    })
+    .await;
+    assert!(matches!(bad_cutoff, Err(StoreError::Invalid)));
+
+    // Even if tampered to list active rule 799, cleanup_expired_candidates skips non-expired rows.
+    let tampered_report = transaction(&mut db, async |tx| {
+        cleanup_expired_candidates(tx, store, server_now_sec, &[799]).await
+    })
+    .await
+    .unwrap();
+    assert!(tampered_report.deleted_ids.is_empty());
+
+    let cleanup_snapshot = CouponSnapshot {
+        store,
+        rule: None,
+        tier_schedule: None,
+        server_now_sec,
+        expired_unreferenced_ids,
+    };
     let cleanup_reply = registry
         .begin(
             staff(&mut access, admin),
             "coupons.cleanup_expired",
-            r#"{"now_sec":"100","limit":10}"#,
+            r#"{"limit":10}"#,
         )
         .unwrap()
-        .complete(100, &empty_snapshot, |_| {
+        .complete(100, &cleanup_snapshot, |_| {
             panic!("Confirm cleanup must not run without confirmation")
         })
         .unwrap();
@@ -526,8 +944,8 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     let cleanup_req = Request::Perform(CouponCommand {
         store,
         action: CouponAction::CleanupExpired {
-            now_sec: 100,
-            limit: 10,
+            cutoff_sec: server_now_sec,
+            candidate_ids: vec![701],
         },
     });
     let Outcome::Permit(cleanup_permit) = access
@@ -543,13 +961,23 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         panic!("expected permit");
     };
     let (_, cleanup_cmd) = cleanup_permit.into_parts();
-    let CouponAction::CleanupExpired { now_sec, limit } = cleanup_cmd.action else {
+    let CouponAction::CleanupExpired {
+        cutoff_sec,
+        candidate_ids,
+    } = cleanup_cmd.action
+    else {
         panic!("unexpected action");
     };
     let report = transaction(&mut db, async |tx| {
-        cleanup_expired_single_use(tx, store, now_sec, limit).await
+        cleanup_expired_candidates(tx, store, cutoff_sec, &candidate_ids).await
     })
     .await
     .unwrap();
     assert_eq!(report.deleted_ids, vec![701]);
+    assert!(
+        transaction(&mut db, async |tx| load_rule_by_id(tx, store, 799).await)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

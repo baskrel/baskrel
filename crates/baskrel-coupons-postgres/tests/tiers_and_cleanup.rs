@@ -268,6 +268,54 @@ async fn tier_schedule_optimistic_revision_and_buyer_selection() {
     })
     .await;
     assert!(matches!(cross_store, Err(Error::Invalid)));
+
+    // M5: Schedules in another currency for the same company do not cause InvalidEvidence.
+    let schedule_usd = TierDiscountRule {
+        id: 204,
+        revision: 1,
+        company_id: 50,
+        currency: *b"USD",
+        priority: 50,
+        tiers: vec![Tier::new(0, 2_000)],
+        exclude_sale_items: false,
+    };
+    transaction(&mut db, async |tx| {
+        upsert_tier_schedule(tx, store, &schedule_usd, true, None, 3, 2_600).await
+    })
+    .await
+    .unwrap();
+    let cad_quote = transaction(&mut db, async |tx| {
+        select_buyer_tier_discount(tx, store, &company, spend, &lines).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cad_quote.schedule_id, 202);
+    assert_eq!(
+        cad_quote.total,
+        ExactAmount::from(Money::from_minor(700, *b"CAD"))
+    );
+    let usd_spend = ExactAmount::from(Money::from_minor(10_000, *b"USD"));
+    let usd_lines = [Line {
+        id: 1,
+        product: 10,
+        variant: 10,
+        categories: None,
+        on_sale: Some(false),
+        quantity_thousandths: 1_000,
+        amount: usd_spend,
+    }];
+    let usd_quote = transaction(&mut db, async |tx| {
+        select_buyer_tier_discount(tx, store, &company, usd_spend, &usd_lines).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(usd_quote.schedule_id, 204);
+    assert_eq!(
+        usd_quote.total,
+        ExactAmount::from(Money::from_minor(2_000, *b"USD"))
+    );
 }
 
 #[tokio::test]
@@ -568,4 +616,82 @@ async fn cleanup_skips_locked_rule_and_survives_concurrent_reserve_without_fk_vi
             other => panic!("unexpected concurrent reserve outcome for {id}: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cleanup_does_not_starve_behind_older_referenced_expired_rule() {
+    let mut db = connect().await;
+    let store = 741_105;
+    let usage = PgCouponUsageStore;
+
+    let mut older_referenced = Rule::new(601, *b"CAD", Benefit::Percent(500));
+    older_referenced.usage_limit = Some(1);
+    older_referenced.expires_at = Some(50);
+
+    let mut newer_unreferenced = Rule::new(602, *b"CAD", Benefit::Percent(500));
+    newer_unreferenced.usage_limit = Some(1);
+    newer_unreferenced.expires_at = Some(90);
+
+    transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "OLD_REF",
+            &older_referenced,
+            true,
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        upsert_rule(
+            tx,
+            store,
+            "NEW_FREE",
+            &newer_unreferenced,
+            true,
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        usage
+            .reserve_usage(
+                tx,
+                &CouponUsageRequest {
+                    store,
+                    order_id: 601,
+                    coupon_id: 601,
+                    customer_id: Some(1),
+                    expected_rule_revision: Some(1),
+                    request_key: "ref-601".into(),
+                    at_ms: 40_000,
+                },
+            )
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+
+    let report = transaction(&mut db, async |tx| {
+        cleanup_expired_single_use(tx, store, 100, 1).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        report,
+        CleanupReport {
+            deleted_ids: vec![602],
+            retained_referenced: 1,
+        }
+    );
+    transaction(&mut db, async |tx| {
+        assert!(load_rule_by_id(tx, store, 601).await?.is_some());
+        assert!(load_rule_by_id(tx, store, 602).await?.is_none());
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
 }
