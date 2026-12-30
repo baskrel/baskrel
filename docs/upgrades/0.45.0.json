@@ -3,7 +3,7 @@
   "version": "0.45.0",
   "from": "0.44.0",
   "status": "unreleased",
-  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres. Adds an opt-in invoice itemized reconciliation check. Mail workers using PgConsentLedger suppress expired anniversary rewards on first delivery and retries, including after coupon cleanup.",
+  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres. Adds an opt-in invoice itemized reconciliation check. Mail workers using PgConsentLedger suppress expired anniversary rewards on first delivery and retries, including after coupon cleanup. Trade invoices keep a required FinalUnitPrice column visible even without discounts.",
   "api": {
     "added": [
       "baskrel-seo: Error::Schema (#[non_exhaustive])",
@@ -111,7 +111,7 @@
     },
     "reports": {
       "changed": true,
-      "review": "For otherwise eligible anniversary emails with expired or cleaned-up coupons, process_outbox with PgConsentLedger increments DeliveryReport.suppressed instead of DeliveryReport.sent. The delivery audit records Suppressed. Report database views and columns are unchanged."
+      "review": "For otherwise eligible anniversary emails with expired or cleaned-up coupons, process_outbox with PgConsentLedger increments DeliveryReport.suppressed instead of DeliveryReport.sent. The delivery audit records Suppressed. Trade PDFs now show the recorded unit price in a required FinalUnitPrice column when no line supplies a final price. Optional columns keep their existing behavior. Report database views and columns are unchanged."
     }
   },
   "config": "Adds serde (with derive) to baskrel-seo so SEO types, RobotsDirective, EditorialOverride, and SiteSeoSettings support JSON serialization. Adds serde (with derive) and serde_json to baskrel-seo-postgres, plus opt-in feature mcp (off by default, preserving --no-default-features) wiring workspace crates baskrel-access, baskrel-mcp, baskrel-previews, and optional sha2 0.11. Zero new external crates are added to Cargo.lock. PgConsentLedger needs read access to baskrel_marketing.triggers as well as consents.",
@@ -124,7 +124,7 @@
   ],
   "rollback": {
     "safe_after_migration": false,
-    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back. Older workers can send pending expired rewards. Already suppressed messages remain terminal."
+    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back. Older workers can send pending expired rewards. Already suppressed messages remain terminal. Older renderers can omit the required final unit price on full-price orders."
   },
   "actions": [
     "Back up the database before applying migrations and rehearse the upgrade on a disposable copy.",
@@ -135,6 +135,7 @@
     "If enabling optional feature mcp on baskrel-seo-postgres, register seo_tools() behind authorized staff profiles, grant SeoPermission::Read separately from Confirm-protected mutations (EditEditorial, ResetEditorial, ManageRedirects, EditSiteSettings), populate SeoSnapshot from locked store data (including live_paths and audited_routes), and treat all returned Field::Untrusted JSON payloads as untrusted text.",
     "Run scripts/check-store.sh against your previous revision and verify prices, tax, stock and orders remain unchanged. In a disposable queue, verify that expired anniversary rewards count as suppressed and that unrelated report totals stay the same.",
     "For itemized invoices, call Snapshot::itemized_reconciles before rendering and handle a false result; reconciles remains summary-only and rendering does not reconcile automatically.",
+    "If your trade invoice requires FinalUnitPrice, preview a full-price order and check the extra column fits the layout.",
     "Use PgConsentLedger with process_outbox for anniversary rewards. Verify the worker can read marketing triggers before resuming the queue. Custom ConsentChecker implementations must provide marketing_coupon_expiry in Unix seconds to enforce this deadline."
   ]
 }
