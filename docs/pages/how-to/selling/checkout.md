@@ -42,13 +42,14 @@ For a new purchase, call `lock(tx, &key, expected_version)`. Check owner, versio
 
 Call [`review_items`](../../reference/products/catalogue.md#read-offers-for-a-sale) on the complete basket. Keep the values and display order the buyer saw. A changed default alone leaves saved sizes intact. Ask for fresh review on a changed winner, missing choice or changed terms. Recheck channel, eligibility, prices, delivery and stock. Requote each line under the store’s promotion, tax and rounding rules. Two lines can split discounts and rounding differently from one combined line.
 
-Build `Order::new(quote, stamp)` and assign a stable order ID. Pass the pristine order to `baskrel_orders_postgres::accept` for plain merchandise. For configured products, call [`accept_selected`](../../reference/transactions.md#acceptance-and-revisions) with the reviewed choices and display labels. Branch on its result before creating any new claims.
+Build `Order::new(quote, stamp)` and assign a stable order ID. Pass `&OrderMeta` (with positive `store_id` and optional `customer_id`, unique-per-store `order_number` and `channel`) and the pristine order to `baskrel_orders_postgres::accept` for plain merchandise. For configured products, call [`accept_selected`](../../reference/transactions.md#acceptance-and-revisions) with `&OrderMeta`, the pristine order, and the reviewed choices and display labels. Branch on its result before creating any new claims.
 
 | Result | Next step |
 | --- | --- |
 | `Ok(true)` | Save the original line records below, link the reservation to this order and reserve any [coupon use](coupons.md) and [gift allocation](gift-cards.md) in the transaction. Follow the [order-first locking rules](../../reference/transactions.md). |
-| `Ok(false)` | The quote, choices and acceptance stamp [match the saved order](../../reference/transactions.md#acceptance-and-revisions). A retry cannot fill in a missing tax code. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
-| `Err(Error::Conflict)` | The order ID already identifies different terms or a different stamp. Roll back and investigate the identity collision. |
+| `Ok(false)` | The quote, `OrderMeta`, choices and acceptance stamp [match the saved order](../../reference/transactions.md#acceptance-and-revisions). A retry cannot fill in a missing tax code. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
+| `Err(Error::Invalid)` | The order ID is not positive, `OrderMeta` is invalid, the order already has history, the existing order is an un-backfilled legacy row (`summary_revision = -1`), or a retry supplies a different currency for that order ID. Roll back and fix the request or complete backfill first. |
+| `Err(Error::Conflict)` | For the same currency, the order ID already identifies different terms, `OrderMeta`, choices or stamp, or `(store_id, order_number)` is already taken by another order in the same store. Roll back and investigate the identity collision. |
 
 ### Preserve the original sale
 

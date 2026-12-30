@@ -48,11 +48,21 @@ A pending payment prevents another payment and completion. It can coexist with a
 | `LastItem` | `Reduce` would remove the last remaining quantity. |
 | `Payment(..)` | A [payment ledger rule](payment-states.md) refused the entry. |
 
-## Loading orders
+## Loading and listing orders
 
-The PostgreSQL adapter loads one order by ID with `load`. It has no function to list, search or filter orders, and no bulk action. To change several orders, apply one command to each, with its own command ID and expected revision.
+Use `Order::summary()` to derive the pure domain header summary (status, totals, captured, refunded, net captured, balance, pending payment flags, timestamps and line count).
 
-An order holds its prices, tax and history. It holds no buyer name, email or address. Keep those in your application, keyed by the order ID. Notes are stored separately. Fetch them with `baskrel_orders_postgres::list_notes`, which returns internal and customer-visible notes together, and [filter by visibility](../../how-to/selling/notes.md) before you show them to a buyer.
+The PostgreSQL adapter loads one full order by ID with `load` (which locks the row, replays revisions and—for backfilled rows with `summary_revision >= 0`—verifies the stored projection against `Order::summary()`, skipping projection verification on legacy `summary_revision = -1` rows until backfilled). To browse orders and counter sales without replaying history, use the store-scoped read-model functions:
+
+- `list_orders(tx, &filter)` lists, searches and filters orders and counter sales for one positive `store_id` with keyset pagination (`OrderFilter`, `OrderSort::{AcceptedDesc, AcceptedAsc}`, `OrderCursor`, page limit 1–200). `OrderFilter::for_store(store_id)` defaults to 50 rows ordered by `accepted_ms` then `order_id` descending (`OrderSort::AcceptedDesc`). Filters cover `status`, `customer_id`, `channel`, `currency`, `balance` (`BalanceFilter::{Due, Settled, Refund}`), `has_pending_payment` (pending captures or refunds only, excluding pending authorizations and voids), half-open `[accepted_from_ms, accepted_to_ms)` date ranges, `order_id` and exact or literal-prefix `order_number` (`OrderNumberQuery`).
+- `get_order_summary(tx, store_id, order_id)` and `get_order_summary_by_number(tx, store_id, order_number)` read one store-scoped summary row without replaying revisions.
+- `rebuild_order_summary::<_, i64>(tx, order_id, currency, meta)` replays an order under lock (supplying the unit type explicitly because Rust cannot infer it) to backfill a pre-0.45 legacy row (`summary_revision = -1`, passing `Some(&meta)` once) or repair a drifted summary row (`None` preserves existing metadata).
+
+“Which orders are still open from last week?” Call `list_orders` with `store_id`, `status: Some(OrderStatus::Open)`, `accepted_from_ms` and `accepted_to_ms` set to last week’s UTC millisecond boundaries in the store’s time zone, and step through `next_cursor` until it returns `None`.
+
+Core still has no bulk mutation. To change several orders, apply one command to each, with its own command ID and expected revision.
+
+An order stores opaque `store_id`, optional `customer_id`, unique-per-store `order_number` and optional `channel` alongside its prices, tax and history. It holds no buyer name, email or address—keep personal details in your application, keyed by `order_id` or `customer_id`. Notes are stored separately. Fetch them with `baskrel_orders_postgres::list_notes`, which returns internal and customer-visible notes together, and [filter by visibility](../../how-to/selling/notes.md) before you show them to a buyer.
 
 ## Recorded choices
 

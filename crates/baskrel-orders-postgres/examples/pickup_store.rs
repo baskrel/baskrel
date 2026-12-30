@@ -58,7 +58,16 @@ async fn seed(db: &mut PgConnection) {
     .await
     .unwrap();
     for (id, boxes, counter, _) in ORDERS {
-        assert!(accept(&mut tx, id, &box_order(boxes)).await.unwrap());
+        assert!(
+            accept(
+                &mut tx,
+                id,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &box_order(boxes)
+            )
+            .await
+            .unwrap()
+        );
         sqlx::query("INSERT INTO pickup.tickets(order_id, counter) VALUES ($1, $2)")
             .bind(id)
             .bind(counter)

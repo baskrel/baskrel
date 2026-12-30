@@ -1,7 +1,7 @@
 //! Add new terms to an existing SKU without rewriting the original quote.
 use super::stock_links::Edit;
 use super::{
-    Command, Currency, Error, LineChoices, Receipt, Tx, load,
+    Command, Currency, Error, LineChoices, Receipt, Tx, load_backfilled,
     revisions::{apply_locked, apply_stock_edit},
 };
 use baskrel_cart::Kind;
@@ -84,7 +84,7 @@ pub async fn increase<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     command: Command<C, U>,
     map: impl FnMut(u64, U) -> Key,
 ) -> Result<IncreaseReceipt, Error> {
-    let order = load(tx, id, currency).await?;
+    let order = load_backfilled(tx, id, currency).await?;
     let change = stock_change(&order, &command, stock_revision, map)?;
     let order = apply_locked(tx, id, order, command).await?;
     record_stock(tx, id, key, order, change).await
@@ -103,7 +103,7 @@ pub async fn increase_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i64>
     map: impl FnMut(u64, U) -> Key,
     lines: &LineChoices,
 ) -> Result<IncreaseReceipt, Error> {
-    let order = load(tx, id, currency).await?;
+    let order = load_backfilled(tx, id, currency).await?;
     let change = stock_change(&order, &command, stock_revision, map)?;
     let order = apply_stock_edit(tx, id, order, command, lines, change.add).await?;
     record_stock(tx, id, key, order, change).await

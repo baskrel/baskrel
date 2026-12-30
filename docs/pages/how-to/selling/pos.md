@@ -124,7 +124,7 @@ settled true
 
 ## Commit or recover the sale
 
-Use `commit_sale` for plain baskets. For a sale with choices, including one without a saved basket, use `commit_selected_sale`. Both take a `READ COMMITTED` transaction. Include the reviewed order, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key for retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
+Use `commit_sale` for plain baskets. For a sale with choices, including one without a saved basket, use `commit_selected_sale`. Both take a `READ COMMITTED` transaction. Include the reviewed order, a nonblank `channel` (trimmed to 1–64 bytes with no control characters, required even for sales without stock lines), optional `order_number`, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key, `channel` and `order_number` unchanged on retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
 
 If any line has a configured selection, `commit_selected_sale` requires a positive whole number of units on every product and custom line. It rejects shipping and fee lines. These checks apply to the entire order, even without a saved basket.
 
@@ -140,7 +140,7 @@ After a lost response, recheck authority and check for the original sale before 
 
 [Render a thermal receipt](../operations/receipts.md) from the committed sale. For configured lines, read `baskrel_orders_postgres::line_history` through the receipt revision. Match the original SKU and display labels by line ID and creation revision. Use that same line ID for returns. To email it, put the rendered HTML in a message's `html_body` and [queue the message](../operations/mail.md). Core does not send it on its own.
 
-To find an earlier sale, keep its order ID. Core loads an order by ID and has no list or search of past sales.
+Committed counter sales record their `store_id`, `customer_id`, `channel` and optional `order_number` in the order read model. To list or search past sales alongside online orders, use `baskrel_orders_postgres::list_orders` (filtering by `store_id`, `channel`, `customer_id`, `status`, date range or `order_number` prefix) or `get_order_summary_by_number`.
 
 Run the [cash and tender tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-pos/tests/tender.rs) and full-shift scenarios.
 

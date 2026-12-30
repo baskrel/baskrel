@@ -319,9 +319,15 @@ async fn checkout(
     let order = Order::new(sale.quote, stamp).map_err(adapter)?;
     // The locked session authenticated the original classifications. Revalidation above
     // checked every complete selection and SKU. Keep the display order the buyer saw.
-    if !orders::accept_selected(tx, id, &order, &reviewed.choices)
-        .await
-        .map_err(adapter)?
+    if !orders::accept_selected(
+        tx,
+        id,
+        &orders::OrderMeta::for_store(1),
+        &order,
+        &reviewed.choices,
+    )
+    .await
+    .map_err(adapter)?
     {
         return Err("order already exists without this receipt".into());
     }
@@ -718,9 +724,15 @@ async fn two_sizes_one_hold_and_an_exact_retry() -> Result<()> {
             },
         )
         .map_err(adapter)?;
-        orders::accept_selected(tx, current.order_id, &order, &current.choices)
-            .await
-            .map_err(adapter)?;
+        orders::accept_selected(
+            tx,
+            current.order_id,
+            &orders::OrderMeta::for_store(1),
+            &order,
+            &current.choices,
+        )
+        .await
+        .map_err(adapter)?;
         Ok::<_, Box<dyn Error>>(())
     })
     .await?;

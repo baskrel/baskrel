@@ -1468,9 +1468,14 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     .map_err(text)?;
     let blocked_order_gross = blocked_order.totals().gross;
     let mut tx = db.begin().await.map_err(text)?;
-    let accepted = accept_order(&mut tx, ORDER_BLOCKED_BUYER_READ, &blocked_order)
-        .await
-        .map_err(text)?;
+    let accepted = accept_order(
+        &mut tx,
+        ORDER_BLOCKED_BUYER_READ,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &blocked_order,
+    )
+    .await
+    .map_err(text)?;
     if !accepted {
         return Err("fresh blocked-buyer order acceptance unexpectedly replayed".to_owned());
     }
@@ -1759,9 +1764,14 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
             )
             .map_err(|_| err())?;
             let gross = order.totals().gross;
-            accept_order(tx, ORDER_REJECTED_SIGNUP, &order)
-                .await
-                .map_err(|_| err())?;
+            accept_order(
+                tx,
+                ORDER_REJECTED_SIGNUP,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order,
+            )
+            .await
+            .map_err(|_| err())?;
             let lease_exp = stock_expiry_ms(scenario);
             reserve_stock(
                 tx,
@@ -1944,9 +1954,14 @@ async fn run_guest_exact_order(
     )
     .map_err(text)?;
     let gross = order.totals().gross;
-    let guest_accepted = accept_order(&mut tx, ORDER_GUEST_EXACT, &order)
-        .await
-        .map_err(text)?;
+    let guest_accepted = accept_order(
+        &mut tx,
+        ORDER_GUEST_EXACT,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order,
+    )
+    .await
+    .map_err(text)?;
     save_line_metadata(
         &mut tx,
         ORDER_GUEST_EXACT,
@@ -2344,9 +2359,14 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     if revalidated.scope().choice != CompanyChoice::Company(COMPANY_ID) {
         return Err("revalidated company checkout resolved wrong scope".to_owned());
     }
-    let order_inserted = accept_order(&mut tx, ORDER_B2B_COUPON, &order)
-        .await
-        .map_err(text)?;
+    let order_inserted = accept_order(
+        &mut tx,
+        ORDER_B2B_COUPON,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order,
+    )
+    .await
+    .map_err(text)?;
     if !order_inserted {
         return Err("expected fresh B2B order acceptance".to_owned());
     }
@@ -2483,9 +2503,14 @@ async fn run_gift_card_issue_and_redeem(
         },
     )
     .map_err(text)?;
-    let accepted = accept_order(&mut tx, ORDER_GIFT_CARD_ISSUE, &issue_order)
-        .await
-        .map_err(text)?;
+    let accepted = accept_order(
+        &mut tx,
+        ORDER_GIFT_CARD_ISSUE,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &issue_order,
+    )
+    .await
+    .map_err(text)?;
     let pay_r = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_GIFT_CARD_ISSUE,
@@ -2640,9 +2665,14 @@ async fn run_gift_card_issue_and_redeem(
     )
     .map_err(text)?;
     // Canonical lock order: order -> reservation -> stock -> gift-card allocations -> payment -> complete.
-    let redeem_inserted = accept_order(&mut tx, ORDER_MULTI_GC_REDEEM, &redeem_order)
-        .await
-        .map_err(text)?;
+    let redeem_inserted = accept_order(
+        &mut tx,
+        ORDER_MULTI_GC_REDEEM,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &redeem_order,
+    )
+    .await
+    .map_err(text)?;
     if !redeem_inserted {
         return Err("expected fresh multi gift-card redemption order".to_owned());
     }
@@ -2792,9 +2822,14 @@ async fn run_over_capture_order(
     )
     .map_err(text)?;
     let auth_amount = order.totals().gross; // 2780 minor
-    let over_accepted = accept_order(&mut tx, ORDER_OVER_CAPTURE, &order)
-        .await
-        .map_err(text)?;
+    let over_accepted = accept_order(
+        &mut tx,
+        ORDER_OVER_CAPTURE,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order,
+    )
+    .await
+    .map_err(text)?;
     let provider_order_id = format!("bp-web-{ORDER_OVER_CAPTURE}");
     let auth_started = start_authorize(
         &mut tx,
@@ -3218,9 +3253,14 @@ async fn run_uncertain_capture_order(
     )
     .map_err(text)?;
     let gross = order.totals().gross;
-    let unc_accepted = accept_order(&mut tx, ORDER_UNCERTAIN_CAPTURE, &order)
-        .await
-        .map_err(text)?;
+    let unc_accepted = accept_order(
+        &mut tx,
+        ORDER_UNCERTAIN_CAPTURE,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order,
+    )
+    .await
+    .map_err(text)?;
     let provider_order_id = format!("bp-web-{ORDER_UNCERTAIN_CAPTURE}");
     let auth_started = start_authorize(
         &mut tx,
@@ -3482,9 +3522,14 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
         },
     )
     .map_err(text)?;
-    let bundle_accepted = accept_order(&mut tx, ORDER_BUNDLE_RETURN, &order)
-        .await
-        .map_err(text)?;
+    let bundle_accepted = accept_order(
+        &mut tx,
+        ORDER_BUNDLE_RETURN,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order,
+    )
+    .await
+    .map_err(text)?;
     let components: Vec<StockComponent> = expanded
         .components
         .iter()
@@ -3746,9 +3791,14 @@ async fn run_option_addon_order(
         },
     )
     .map_err(text)?;
-    let opt_accepted = accept_order(&mut tx, ORDER_OPTION_ADDON, &order)
-        .await
-        .map_err(text)?;
+    let opt_accepted = accept_order(
+        &mut tx,
+        ORDER_OPTION_ADDON,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order,
+    )
+    .await
+    .map_err(text)?;
     let resolved = resolve_and_bind_options(
         &mut tx,
         store,
@@ -3942,9 +3992,14 @@ async fn run_returns_and_credit_order(
     )
     .map_err(text)?;
     let gross = order.totals().gross;
-    let ret_accepted = accept_order(&mut tx, ORDER_RETURNS_CREDIT, &order)
-        .await
-        .map_err(text)?;
+    let ret_accepted = accept_order(
+        &mut tx,
+        ORDER_RETURNS_CREDIT,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order,
+    )
+    .await
+    .map_err(text)?;
     let res_key = format!("web-res-{ORDER_RETURNS_CREDIT}");
     let lease_exp = stock_expiry_ms(scenario);
     let ret_res = reserve_stock(
@@ -4392,9 +4447,14 @@ async fn run_backorder_lifecycle(
         },
     )
     .map_err(text)?;
-    let dep_accepted = accept_order(&mut tx, ORDER_BACKORDER_DEPLETE, &dep_order)
-        .await
-        .map_err(text)?;
+    let dep_accepted = accept_order(
+        &mut tx,
+        ORDER_BACKORDER_DEPLETE,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &dep_order,
+    )
+    .await
+    .map_err(text)?;
     let dep_res = reserve_stock(
         &mut tx,
         BACKORDER_DEPLETE_RES_KEY,
@@ -4504,12 +4564,22 @@ async fn run_backorder_lifecycle(
         },
     )
     .map_err(text)?;
-    let ord1_accepted = accept_order(&mut tx, ORDER_BACKORDER, &order1)
-        .await
-        .map_err(text)?;
-    let ord2_accepted = accept_order(&mut tx, ORDER_BACKORDER_2, &order2)
-        .await
-        .map_err(text)?;
+    let ord1_accepted = accept_order(
+        &mut tx,
+        ORDER_BACKORDER,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order1,
+    )
+    .await
+    .map_err(text)?;
+    let ord2_accepted = accept_order(
+        &mut tx,
+        ORDER_BACKORDER_2,
+        &baskrel_orders_postgres::OrderMeta::for_store(1),
+        &order2,
+    )
+    .await
+    .map_err(text)?;
     let bo1_rec = record_obligation(&mut tx, &state.backorder_request_key, WEB_CHANNEL, qty_1)
         .await
         .map_err(text)?;
@@ -6183,9 +6253,14 @@ pub async fn replay(
                 },
             )
             .map_err(text)?;
-            let inserted = accept_order(&mut tx, ORDER_GUEST_EXACT, &guest_order)
-                .await
-                .map_err(text)?;
+            let inserted = accept_order(
+                &mut tx,
+                ORDER_GUEST_EXACT,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &guest_order,
+            )
+            .await
+            .map_err(text)?;
             if inserted {
                 return Err("guest order replay unexpectedly inserted row".to_owned());
             }
@@ -6378,6 +6453,7 @@ pub async fn replay(
             let b2b_inserted = accept_order(
                 &mut tx,
                 ORDER_B2B_COUPON,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
                 &Order::new(existing_b2b.original().clone(), existing_b2b.accepted())
                     .map_err(text)?,
             )
@@ -6516,7 +6592,7 @@ pub async fn replay(
                 },
             )
             .map_err(text)?;
-            let inserted = accept_order(&mut tx, ORDER_GIFT_CARD_ISSUE, &issue_order)
+            let inserted = accept_order(&mut tx, ORDER_GIFT_CARD_ISSUE, &baskrel_orders_postgres::OrderMeta::for_store(1), &issue_order)
                 .await
                 .map_err(text)?;
             let cards: Vec<GiftCard> = gc_digests
@@ -6770,7 +6846,7 @@ pub async fn replay(
                 },
             )
             .map_err(text)?;
-            let redeem_inserted = accept_order(&mut tx, ORDER_MULTI_GC_REDEEM, &redeem_order)
+            let redeem_inserted = accept_order(&mut tx, ORDER_MULTI_GC_REDEEM, &baskrel_orders_postgres::OrderMeta::for_store(1), &redeem_order)
                 .await
                 .map_err(text)?;
             let redeem_stock_res = reserve_stock(

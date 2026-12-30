@@ -232,6 +232,7 @@ pub struct CommitSaleRequest<'a, C, U> {
     pub basket_id: Option<u64>,
     pub expected_basket_revision: Option<u64>,
     pub order_id: i64,
+    pub order_number: Option<&'a str>,
     pub order: &'a Order<C, U>,
     pub line_metadata: &'a [LineMetadata],
     pub channel: &'a str,
@@ -3311,9 +3312,7 @@ where
     if req.coupon.is_some_and(|c| c.customer_id == Some(0)) {
         return Err(Error::Invalid);
     }
-    if (!req.stock_lines.is_empty() || !req.bundle_lines.is_empty())
-        && req.channel.trim().is_empty()
-    {
+    if req.channel.trim().is_empty() {
         return Err(Error::Invalid);
     }
     if !req.shortfall_overrides.is_empty() && !req.bundle_lines.is_empty() {
@@ -3352,8 +3351,45 @@ where
     let gc_items = sorted_gift_card_items(req.entries, &plan)?;
     let order_id_u64 = u64::try_from(req.order_id).map_err(|_| Error::Invalid)?;
 
+    // Unlocked preview of the basket before Step 1 so canonical lock order
+    // (orders -> inventory -> pos.sessions -> pos.baskets) is preserved while
+    // populating OrderMeta.customer_id; re-verified against the locked basket at Step 3.
+    let preview_basket = if let Some(bid) = req.basket_id {
+        match baskets::load_basket(tx, req.store, bid).await {
+            Ok(b) => Some(b),
+            Err(Error::NotFound) => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    let provisional_customer_id = if let Some(preview) = preview_basket.as_ref() {
+        preview.customer_id()
+    } else if req.basket_id.is_some() {
+        let existing_customer: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT customer_id FROM baskrel_pos.sales WHERE store_id = $1 AND order_id = $2",
+        )
+        .bind(store_id)
+        .bind(req.order_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        existing_customer
+            .flatten()
+            .map(|id| u64::try_from(id).map_err(|_| Error::Invalid))
+            .transpose()?
+    } else {
+        None
+    }
+    .or_else(|| req.coupon.and_then(|c| c.customer_id));
+    let order_meta = orders::OrderMeta {
+        store_id: req.store,
+        customer_id: provisional_customer_id,
+        order_number: req.order_number.map(str::to_owned),
+        channel: Some(req.channel.trim().to_owned()),
+    };
+
     // 1. Lock/accept order header first.
-    let created = orders::accept_selected(tx, req.order_id, req.order, lines).await?;
+    let created = orders::accept_selected(tx, req.order_id, &order_meta, req.order, lines).await?;
     let order_replayed = !created;
 
     // Pre-check register location and basket catalog variants/locations strictly BEFORE
@@ -3366,18 +3402,15 @@ where
     {
         return Err(Error::Invalid);
     }
-    let preview_basket = if let Some(bid) = req.basket_id.filter(|_| created) {
-        let preview = baskets::load_basket(tx, req.store, bid).await?;
+    if created && req.basket_id.is_some() {
+        let preview = preview_basket.as_ref().ok_or(Error::NotFound)?;
         validate_basket_stock_variants(
-            &preview,
+            preview,
             req.stock_lines,
             req.bundle_lines,
             register_location_id,
         )?;
-        Some(preview)
-    } else {
-        None
-    };
+    }
 
     let (stock_comps, expanded_bundles) = if created {
         let expanded_bundles = if let Some(preview) = preview_basket.as_ref() {
@@ -3548,12 +3581,14 @@ where
         manual_override_permit,
     )?;
 
-    let expected_customer_id = basket_locked
+    let locked_customer_id = basket_locked
         .as_ref()
         .and_then(|(_, _, b)| b.customer_id)
-        .or_else(|| req.coupon.and_then(|c| c.customer_id))
-        .map(positive_i64)
-        .transpose()?;
+        .or_else(|| req.coupon.and_then(|c| c.customer_id));
+    if locked_customer_id != provisional_customer_id {
+        return Err(Error::Stale);
+    }
+    let expected_customer_id = locked_customer_id.map(positive_i64).transpose()?;
 
     let mut returned_settlement = plan.clone();
     if let Some(sale) = &existing_sale {

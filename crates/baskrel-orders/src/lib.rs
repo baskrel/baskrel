@@ -125,6 +125,26 @@ pub struct Totals<C> {
     pub gross: Money<C>,
 }
 
+/// Pure domain read-model projection derived from an order's accepted quote,
+/// revision history, and confirmed payment ledger.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Summary<C> {
+    pub revision: usize,
+    pub status: Status,
+    pub accepted: Stamp,
+    pub updated: Stamp,
+    pub completed_ms: Option<i64>,
+    pub cancelled_ms: Option<i64>,
+    pub totals: Totals<C>,
+    pub captured: Money<C>,
+    pub refunded: Money<C>,
+    pub net_captured: Money<C>,
+    pub balance: Balance<C>,
+    pub has_pending_capture: bool,
+    pub has_pending_refund: bool,
+    pub line_count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Adjustment<C, U> {
     pub line_id: u64,
@@ -484,6 +504,43 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
                 Balance::Due(Money::from_minor(gross.minor - net.minor, gross.currency))
             }
         }
+    }
+
+    /// Derive the exact header summary for this order without mutating state.
+    pub fn summary(&self) -> Result<Summary<C>, Error> {
+        let status = self.status();
+        let updated = self.history.last().map_or(self.accepted, |r| r.stamp);
+        let completed_ms = match status {
+            Status::Completed(stamp) => Some(stamp.at_ms),
+            Status::Open | Status::Cancelled => None,
+        };
+        let cancelled_ms = match status {
+            Status::Cancelled => self
+                .history
+                .iter()
+                .rev()
+                .find(|r| matches!(r.action, Action::Cancel(_)))
+                .map(|r| r.stamp.at_ms),
+            Status::Open | Status::Completed(_) => None,
+        };
+        let captured = self.ledger.captured().map_err(Error::Payment)?;
+        let refunded = self.ledger.refunded().map_err(Error::Payment)?;
+        Ok(Summary {
+            revision: self.history.len(),
+            status,
+            accepted: self.accepted,
+            updated,
+            completed_ms,
+            cancelled_ms,
+            totals: self.totals(),
+            captured,
+            refunded,
+            net_captured: self.ledger.net(),
+            balance: self.balance(),
+            has_pending_capture: self.pending_capture().is_some(),
+            has_pending_refund: self.pending_refund().is_some(),
+            line_count: self.lines().count(),
+        })
     }
     /// Reload and authorize the current revision before applying a command.
     /// Payment entries represent confirmed facts only. Replays append nothing.

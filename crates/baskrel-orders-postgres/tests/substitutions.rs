@@ -74,7 +74,14 @@ async fn held(id: i64, key: &str) -> PgConnection {
         },
     );
     transaction(&mut db, async |tx| {
-        orders::accept(tx, id, &order).await.unwrap();
+        orders::accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await
+        .unwrap();
         stock::reserve(tx, key, "web", i64::MAX, &[q]).await
     })
     .await
@@ -680,7 +687,14 @@ async fn substituting_a_custom_source_line_fails_and_leaves_product_reservation_
         },
     );
     transaction(&mut db, async |tx| {
-        orders::accept(tx, id, &order).await.unwrap();
+        orders::accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await
+        .unwrap();
         stock::reserve(tx, key, "web", i64::MAX, &[q]).await
     })
     .await
@@ -927,7 +941,13 @@ async fn selected_substitution_cannot_consume_stock_from_another_line() {
     let source = [component(id, 1, 31), component(id, 3, 32)];
     let amounts = [31, 32].map(|variant| Quantity::from_thousandths(1000, map(variant)));
     transaction(&mut db, async |tx| {
-        orders::accept(tx, id, &order).await?;
+        orders::accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         orders::save_stock_components_classified(tx, id, 0, &source, &[]).await?;
         stock::load_opening(tx, &[amounts[0], Quantity::from_thousandths(2000, map(32))])
             .await

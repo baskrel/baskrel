@@ -82,13 +82,13 @@ The total is $52.50. To apply a discount, pass a different `Promotion` to `quote
 
 ## Save the order and hold its stock
 
-Do both in one transaction, and save the order before reserving. Pass the order exactly as `Order::new` returned it. `accept` returns `Invalid` for an order that already has a payment or any other change, so record those after this step. This function needs the inventory PostgreSQL adapter and the order adapter with its `inventory` feature. It uses order 830 and two mugs stocked as variant 71 at location 3.
+Do both in one transaction, and save the order before reserving. If you want the order searchable by readable number, choose a store-unique `order_number` (trimmed, 1–128 bytes, no control characters) before calling `accept` and reuse the exact same `OrderMeta` on retries—accepted metadata is immutable. Pass the order exactly as `Order::new` returned it. `accept` returns `Invalid` for an order that already has a payment or any other change, so record those after this step. This function needs the inventory PostgreSQL adapter and the order adapter with its `inventory` feature. It uses order 830 and two mugs stocked as variant 71 at location 3.
 
 ```rust
 use baskrel_inventory_postgres::{Key, reserve};
 use baskrel_orders::Order;
 use baskrel_orders_postgres::{
-    Currency, Error, LineMetadata, StockComponent, accept, save_line_metadata,
+    Currency, Error, LineMetadata, OrderMeta, StockComponent, accept, save_line_metadata,
     save_stock_components_classified,
 };
 use baskrel_values::Quantity;
@@ -108,7 +108,13 @@ pub async fn save(
     order: &Order<Cad, i64>,
     expires_ms: i64,
 ) -> Result<(), Error> {
-    if !accept(tx, 830, order).await? {
+    let meta = OrderMeta {
+        store_id: 1,
+        customer_id: None,
+        order_number: Some("ORD-830".into()),
+        channel: Some("phone".into()),
+    };
+    if !accept(tx, 830, &meta, order).await? {
         return Ok(()); // An exact retry. The first call saved everything.
     }
     save_line_metadata(tx, 830, 0, &[LineMetadata {
@@ -139,13 +145,12 @@ The first call creates the order and the hold. Calling again with the same unpai
 
 ## Finish the paperwork
 
-Keep these in your application, keyed by the order ID:
+`OrderMeta` stores opaque `store_id`, optional `customer_id`, unique-per-store `order_number` and optional `channel` immutably at acceptance so the order can be listed and searched. Keep personal details and stock links in your application, keyed by the order ID:
 
 - the buyer’s name, contact details and delivery address
-- the link to a customer account, if there is one
 - the reservation key
 
-Core’s order stores none of them. Then, as needed, [assign a readable order number](../operations/numbering.md), [issue an invoice](../operations/invoices.md) and [send it by email](../operations/mail.md). Core has no payment link for an existing order. Collect payment through your own provider page, or record money only after it has arrived.
+Core’s order stores no personal data. Then, as needed, [assign an invoice or document number](../operations/numbering.md), [issue an invoice](../operations/invoices.md) and [send it by email](../operations/mail.md). Core has no payment link for an existing order. Collect payment through your own provider page, or record money only after it has arrived.
 
 ## If something fails
 

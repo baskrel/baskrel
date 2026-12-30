@@ -2,7 +2,7 @@
 //! resolves the trusted reservation and maps line units to physical stock.
 use super::stock_links::Edit;
 use super::{
-    Command, Currency, Error, LineChoices, Receipt, Tx, load,
+    Command, Currency, Error, LineChoices, Receipt, Tx, load_backfilled,
     revisions::{
         apply_locked, apply_stock_edit, ensure_ordinary_return_allowed, quote_revision_and_quantity,
     },
@@ -78,7 +78,7 @@ pub async fn substitute<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     command: Command<C, U>,
     map: impl FnMut(u64, U) -> Key,
 ) -> Result<SubstitutionReceipt, Error> {
-    let order = load(tx, id, currency).await?;
+    let order = load_backfilled(tx, id, currency).await?;
     let (_, change) = stock_change(&order, &command, stock_revision, map)?;
     let order = apply_locked(tx, id, order, command).await?;
     record_stock(tx, id, key, order, change).await
@@ -97,7 +97,7 @@ pub async fn substitute_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i6
     map: impl FnMut(u64, U) -> Key,
     lines: &LineChoices,
 ) -> Result<SubstitutionReceipt, Error> {
-    let order = load(tx, id, currency).await?;
+    let order = load_backfilled(tx, id, currency).await?;
     let (line, change) = stock_change(&order, &command, stock_revision, map)?;
     if order.history().len() == command.expected {
         let (revision, quantity) = quote_revision_and_quantity(&order, line)?;

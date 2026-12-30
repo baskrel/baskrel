@@ -96,7 +96,15 @@ async fn custom_only_order_per_line_and_line_metadata_round_trip() {
     ];
 
     transaction(&mut db, async |tx| {
-        assert!(accept(tx, 90001, &order).await?);
+        assert!(
+            accept(
+                tx,
+                90001,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order
+            )
+            .await?
+        );
         save_line_metadata(tx, 90001, 0, &metadata).await?;
         // Exact replay in reversed order succeeds idempotently.
         let reversed = vec![metadata[1].clone(), metadata[0].clone()];
@@ -226,7 +234,15 @@ async fn multi_component_stock_links_replay_and_conflict() {
     ];
 
     transaction(&mut db, async |tx| {
-        assert!(accept(tx, 90002, &order).await?);
+        assert!(
+            accept(
+                tx,
+                90002,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order
+            )
+            .await?
+        );
 
         // Non-stock-bearing lines (Custom, Shipping) and unknown line IDs are rejected as Invalid.
         for bad_line_id in [15, 20, 999] {
@@ -347,7 +363,15 @@ async fn append_only_order_notes_ordering_replay_and_conflict() {
     .unwrap();
 
     transaction(&mut db, async |tx| {
-        assert!(accept(tx, 90003, &order).await?);
+        assert!(
+            accept(
+                tx,
+                90003,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order
+            )
+            .await?
+        );
 
         // Insert out of order to confirm ORDER BY note_id numeric ordering.
         assert!(append_note(tx, 90003, &note_max).await?);
@@ -462,7 +486,15 @@ async fn per_line_settled_round_trips_and_rejects_mismatched_totals_on_save_and_
     .unwrap();
 
     transaction(&mut db, async |tx| {
-        assert!(accept(tx, 90004, &order).await?);
+        assert!(
+            accept(
+                tx,
+                90004,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &order
+            )
+            .await?
+        );
 
         // Save rejects mismatched per_line total vs sum of line reductions.
         let mut bad_total = quoted.clone();
