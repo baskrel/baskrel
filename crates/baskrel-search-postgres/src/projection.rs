@@ -12,7 +12,7 @@ use serde::Serialize;
 use sqlx::{AssertSqlSafe, types::Json};
 use std::collections::BTreeSet;
 
-const LIVE_BUILD: i64 = 1;
+pub(super) const LIVE_BUILD: i64 = 1;
 
 /// Replace the complete public product or withdraw it if no offers remain.
 /// Use a READ COMMITTED transaction and roll back on every error.

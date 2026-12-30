@@ -18,6 +18,10 @@ The shop can order categories, give each a description and thumbnail, and group 
 
 Check the saved choices in your shop. For example, a T-shirt might come in small and medium, with small selected by default. If medium comes in blue only, hide the red option when the shopper chooses medium. Check that each matching SKU is active, the product is published and the shop can sell it through this channel.
 
+## Why does product 41 appear for red but disappear for red XL in stock?
+
+In a shop using Core catalogue search, a red shirt might have small and medium in stock while a separate SKU owns red XL and has sold out. Filtering for red shows one product or two variants. Adding XL shows only the sold-out variant. Requiring stock removes it, even if blue XL is available. Check the selected SKU before promising stock.
+
 ## Show the exact format
 
 Choose a cover photo and arrange the rest of the gallery. Give a colour or size its own photo so the shopper can check a particular variation. Moving that image keeps its alternative text and variation assignment together.

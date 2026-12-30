@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use baskrel_catalog::choices::{Attribute, Prepared, VariantChoice};
 use baskrel_postgres::transaction;
-use baskrel_search::catalogue::{Context, Projection};
+use baskrel_search::catalogue::{CatalogueQuery, Context, Mode, Projection};
 use baskrel_search::{
-    Availability, Dictionary, FacetCount, FacetFilter, SearchDocument, SearchQuery, SortOrder,
-    Visibility,
+    Availability, Dictionary, FacetBuckets, FacetCount, FacetFilter, SearchDocument, SearchQuery,
+    SortOrder, Visibility,
 };
 use baskrel_search_postgres::{
     Error, ExtensionConfig, SearchPool, UpsertOutcome, delete, install_extensions, migrate,
@@ -1722,6 +1722,15 @@ async fn delete_tombstones_block_stale_and_current_upserts_and_serialize_concurr
     assert_eq!(final_count, 0);
 }
 
+fn axis(key: &str, values: &[&str]) -> Attribute {
+    Attribute {
+        key: key.into(),
+        values: values.iter().map(|s| s.to_string()).collect(),
+        default: None,
+        global: false,
+    }
+}
+
 fn shirt() -> (Context, SearchDocument, Vec<SearchDocument>, Prepared) {
     let context = Context {
         store: 1,
@@ -1756,12 +1765,6 @@ fn shirt() -> (Context, SearchDocument, Vec<SearchDocument>, Prepared) {
         price_cents: Some(900),
         availability: Availability::OutOfStock,
         ..wildcard.clone()
-    };
-    let axis = |key: &str, values: &[&str]| Attribute {
-        key: key.into(),
-        values: values.iter().map(|v| (*v).into()).collect(),
-        default: None,
-        global: false,
     };
     let choices = Prepared::new(
         41,
@@ -2039,4 +2042,366 @@ fn projection_preserves_choice_ownership() {
         .offers()
         .is_empty()
     );
+}
+
+async fn index_product(db: &mut PgConnection, projection: Projection) {
+    let mut tx = db.begin().await.unwrap();
+    publish(
+        &mut tx,
+        &projection,
+        Dictionary::Simple,
+        &ExtensionConfig::default(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn filters_observe_one_winning_group() {
+    let (url, mut db) = connect_isolated("search_winners").await;
+    let (context, shared, mut variants, choices) = shirt();
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let ext = ExtensionConfig::default();
+    let mut q = CatalogueQuery::storefront(context.clone());
+    variants[0].title = "Basic".into();
+    variants[1].updated_at_ms = 10;
+    let other = SearchDocument {
+        doc_id: 42,
+        title: "Hat".into(),
+        updated_at_ms: 8,
+        ..variants[0].clone()
+    };
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, other.clone(), vec![other], None).unwrap(),
+    )
+    .await;
+    let project = |context, generation, docs| {
+        Projection::from_catalogue(context, generation, shared.clone(), docs, Some(&choices))
+            .unwrap()
+    };
+    index_product(&mut db, project(context.clone(), 1, variants.clone())).await;
+    let hidden = Context {
+        channel: "shop".into(),
+        ..context
+    };
+    index_product(
+        &mut db,
+        project(hidden.clone(), 1, vec![variants[0].clone()]),
+    )
+    .await;
+
+    q.query.facets.attributes = attrs(&[("colour", &["red"])]);
+    let red_products = pool.catalogue(&q, &ext).await.unwrap();
+    q.mode = Mode::Variant;
+    let red_variants = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!((red_products.total, red_variants.total), (1, 2));
+    assert_eq!(red_products.hits[0].variant, 4101);
+    assert_eq!(red_products.hits[0].hit.title, "Shirt");
+    assert_eq!(red_products.hits[0].hit.doc_id, 41);
+    assert_eq!(red_products.hits[0].hit.updated_at_ms, 10);
+    assert_eq!(red_variants.hits[0].hit.doc_id, 4101);
+    assert_eq!(red_products.hits[0].hit.price_cents, Some(1200));
+    assert_eq!(red_variants.hits[0].hit.title, "Basic");
+
+    q.mode = Mode::Product;
+    q.query
+        .facets
+        .attributes
+        .insert("size".into(), set(&["XL"]));
+    let red_xl = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(red_xl.hits[0].variant, 4102);
+    assert_eq!(red_xl.hits[0].hit.availability, Availability::OutOfStock);
+    assert_eq!(red_xl.hits[0].hit.price_cents, Some(900));
+    let hidden_xl = pool
+        .catalogue(
+            &CatalogueQuery {
+                context: hidden,
+                ..q.clone()
+            },
+            &ext,
+        )
+        .await
+        .unwrap();
+    q.query.facets.availability.insert(Availability::InStock);
+    let red_xl_available = pool.catalogue(&q, &ext).await.unwrap();
+    q.query.facets.availability.clear();
+    q.query.facets.currency = Some(*b"TST");
+    q.query.facets.min_price_cents = Some(1000);
+    let wrong_price = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(
+        (red_xl_available.total, wrong_price.total, hidden_xl.total),
+        (0, 0, 0)
+    );
+
+    q.query.facets.attributes.clear();
+    q.query.limit = 1;
+    q.query.sort = SortOrder::UpdatedDesc;
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().hits[0].product, 42);
+    q.query.facets.min_price_cents = None;
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().hits[0].product, 41);
+    q.query.sort = SortOrder::TitleAsc;
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().hits[0].product, 42);
+    q.query.sort = SortOrder::PriceAsc;
+    let first_page = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!((first_page.total, first_page.hits[0].product), (2, 41));
+    q.query.offset = 3;
+    let past_end = pool.catalogue(&q, &ext).await.unwrap();
+    assert!(past_end.hits.is_empty());
+    assert_eq!(past_end.total, 2);
+    assert_eq!(past_end.facets, first_page.facets);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn catalogue_rejects_unsafe_scope_before_admission() {
+    let (url, mut db) = connect_isolated("search_catalogue_scope").await;
+    let ext = ExtensionConfig::default();
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let q = CatalogueQuery::storefront(shirt().0);
+    let mut tx = db.begin().await.unwrap();
+    set_search_limits(&mut tx, 1, 1, 250).await.unwrap();
+    assert!(matches!(pool.catalogue(&q, &ext).await, Err(Error::Busy)));
+    for edit in [
+        |q: &mut SearchQuery| q.include_hidden = true,
+        |q: &mut SearchQuery| q.include_archived = true,
+        |q: &mut SearchQuery| q.store = 2,
+        |q: &mut SearchQuery| q.facets.currency = Some(*b"USD"),
+        |q: &mut SearchQuery| q.limit = 201,
+        |q: &mut SearchQuery| q.text = Some("shirt".into()),
+    ] {
+        let mut invalid = q.clone();
+        edit(&mut invalid.query);
+        assert!(matches!(
+            pool.catalogue(&invalid, &ext).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    tx.rollback().await.unwrap();
+}
+
+type FacetIds = BTreeMap<String, BTreeSet<u64>>;
+
+fn counted(ids: FacetIds) -> Vec<FacetCount> {
+    let mut counts: Vec<_> = ids
+        .into_iter()
+        .map(|(value, ids)| FacetCount {
+            value,
+            count: ids.len() as u64,
+        })
+        .collect();
+    counts.sort_by_key(|c| (std::cmp::Reverse(c.count), c.value.clone()));
+    counts
+}
+
+fn enumerate(
+    selections: &[(u64, SearchDocument)],
+    q: &CatalogueQuery,
+) -> (Vec<(u64, u64)>, u64, FacetBuckets) {
+    let filter = &q.query.facets;
+    let mut cards = BTreeMap::new();
+    let mut categories = FacetIds::new();
+    let mut tags = FacetIds::new();
+    let mut availability = FacetIds::new();
+    let mut attributes = BTreeMap::<String, FacetIds>::new();
+    let preference = |d: &SearchDocument| {
+        let tier = match d.availability {
+            Availability::InStock => 0,
+            Availability::Backorder => 1,
+            Availability::OutOfStock => 2,
+        };
+        (tier, d.price_cents.is_none(), d.price_cents, d.doc_id)
+    };
+    for (product, d) in selections {
+        if !baskrel_search::matches_facets(d, filter) {
+            continue;
+        }
+        let id = if q.mode == Mode::Product {
+            *product
+        } else {
+            d.doc_id
+        };
+        let card = cards.entry(id).or_insert((*product, d));
+        if preference(d) < preference(card.1) {
+            card.1 = d;
+        }
+        for (values, allowed, counts) in [
+            (&d.categories, &filter.categories, &mut categories),
+            (&d.tags, &filter.tags, &mut tags),
+        ] {
+            for v in values {
+                if allowed.is_empty() || allowed.contains(v) {
+                    counts.entry(v.clone()).or_default().insert(id);
+                }
+            }
+        }
+        availability
+            .entry(d.availability.as_str().into())
+            .or_default()
+            .insert(id);
+        for (key, values) in &d.attributes {
+            for v in values {
+                if filter
+                    .attributes
+                    .get(key)
+                    .is_none_or(|allowed| allowed.contains(v))
+                {
+                    attributes
+                        .entry(key.clone())
+                        .or_default()
+                        .entry(v.clone())
+                        .or_default()
+                        .insert(id);
+                }
+            }
+        }
+    }
+    let page = cards
+        .values()
+        .skip(q.query.offset as usize)
+        .take(q.query.limit as usize)
+        .map(|(p, d)| (*p, d.doc_id))
+        .collect();
+    (
+        page,
+        cards.len() as u64,
+        FacetBuckets {
+            categories: counted(categories),
+            tags: counted(tags),
+            availability: counted(availability),
+            attributes: attributes
+                .into_iter()
+                .map(|(k, v)| (k, counted(v)))
+                .collect(),
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn enumerated_answers_match_both_modes() {
+    let (url, mut db) = connect_isolated("search_enumerated").await;
+    let (context, mut shared, _, _) = shirt();
+    shared.categories = set(&["clothing", "shirts"]);
+    shared.tags = set(&["summer", "new"]);
+    let mut seed = 0x00ba_5ea5u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 16
+    };
+    let mut selections = Vec::new();
+    let colours = ["red", "blue"];
+    let sizes = ["S", "M", "XL"];
+    for product in 1..=5 {
+        shared.doc_id = product;
+        let exception = (colours[next() as usize % 2], sizes[next() as usize % 3]);
+        let mut offers = Vec::new();
+        for i in 0..2 {
+            let price = [None, Some(900), Some(1200)][next() as usize % 3];
+            offers.push(SearchDocument {
+                doc_id: product * 100 + i,
+                price_cents: price,
+                currency: price.map(|_| context.currency),
+                availability: [
+                    Availability::Backorder,
+                    Availability::OutOfStock,
+                    Availability::InStock,
+                ][next() as usize % 3],
+                attributes: attrs(&[(
+                    "material",
+                    if i == 0 {
+                        &["linen", "cotton"]
+                    } else {
+                        &["wool"]
+                    },
+                )]),
+                ..shared.clone()
+            });
+        }
+        // Evaluate every complete selection directly, without consulting Prepared or its groups.
+        for colour in colours {
+            for size in sizes {
+                let mut winner = offers[usize::from((colour, size) == exception)].clone();
+                winner
+                    .attributes
+                    .extend(attrs(&[("colour", &[colour]), ("size", &[size])]));
+                selections.push((product, winner));
+            }
+        }
+        let choices = Prepared::new(
+            product as i64,
+            &[axis("colour", &colours), axis("size", &sizes)],
+            &[
+                VariantChoice {
+                    variant_id: offers[0].doc_id as i64,
+                    values: BTreeMap::new(),
+                },
+                VariantChoice {
+                    variant_id: offers[1].doc_id as i64,
+                    values: BTreeMap::from([
+                        ("colour".into(), exception.0.into()),
+                        ("size".into(), exception.1.into()),
+                    ]),
+                },
+            ],
+        )
+        .unwrap();
+        index_product(
+            &mut db,
+            Projection::from_catalogue(context.clone(), 1, shared.clone(), offers, Some(&choices))
+                .unwrap(),
+        )
+        .await;
+    }
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let mut q = CatalogueQuery::storefront(context);
+    q.query.limit = 2;
+    for filter in [
+        FacetFilter::default(),
+        FacetFilter {
+            currency: Some(*b"TST"),
+            ..Default::default()
+        },
+        FacetFilter {
+            attributes: attrs(&[
+                ("colour", &["red"]),
+                ("size", &["XL", "M"]),
+                ("material", &["linen"]),
+            ]),
+            categories: set(&["shirts"]),
+            tags: set(&["new"]),
+            ..Default::default()
+        },
+        FacetFilter {
+            attributes: attrs(&[("colour", &["blue", "red"]), ("size", &["S"])]),
+            availability: BTreeSet::from([Availability::InStock, Availability::Backorder]),
+            ..Default::default()
+        },
+        FacetFilter {
+            currency: Some(*b"TST"),
+            max_price_cents: Some(900),
+            ..Default::default()
+        },
+    ] {
+        q.query.facets = filter;
+        for mode in [Mode::Product, Mode::Variant] {
+            q.mode = mode;
+            for offset in (0..=10).step_by(2) {
+                q.query.offset = offset;
+                let expected = enumerate(&selections, &q);
+                let result = pool
+                    .catalogue(&q, &ExtensionConfig::default())
+                    .await
+                    .unwrap();
+                let actual_ids = result
+                    .hits
+                    .iter()
+                    .map(|h| (h.product, h.variant))
+                    .collect::<Vec<_>>();
+                assert_eq!((actual_ids, result.total, result.facets), expected);
+            }
+        }
+    }
 }

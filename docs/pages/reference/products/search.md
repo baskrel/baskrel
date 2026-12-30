@@ -57,6 +57,14 @@ Migration [0003_catalogue_index.sql](https://github.com/baskrel/baskrel/blob/mai
 
 Grant the publisher `USAGE` on `baskrel_search`, `SELECT`, `INSERT` and `UPDATE` on `product_revisions`, `SELECT`, `INSERT` and `DELETE` on `products`, and `INSERT` on `offers` and `offer_groups`. The application supplies the publication job and keeps withdrawals current.
 
+## Browse the public catalogue
+
+Give the dedicated search reader schema access and `SELECT` on `baskrel_search.search_limits`, `products`, `offers` and `offer_groups`. Pass a trusted context to `baskrel_search::catalogue::CatalogueQuery::storefront(context)`. Set structured filters on `q.query.facets` and call `pool.catalogue(&q, &extensions).await?` under the [same search limits](#store-search-limits). Leave `q.query.text` unset. Both `TextScope::All` (default) and `Shared` reject text. A different store or currency, hidden or archived access and invalid query limits also fail validation.
+
+`Mode::Product` returns one card per matching product. Set `q.mode = Mode::Variant` for one per matching variant. Each `CatalogueHit` carries both IDs and uses the requested identity as `hit.doc_id`. Totals and buckets count that identity once per value before pagination. Every filter must hold on one offer and one winning group. Selected categories, tags and attribute keys contribute only their selected values. A currency filter excludes unpriced offers. Price filters and price sorts require that explicit currency.
+
+Product cards use the shared title and display the SKU, price and availability of the best matching offer. Prefer in stock, then backorder, then sold out. Within each tier choose the lowest present price, then lowest variant ID. Unpriced offers come last in their tier. Variant cards show the variant title. Title order always uses the shared title. Other orders use the displayed price, newest matching update or best score (zero when browsing). Ties use ascending result ID. Resolve the shopper’s selection and recheck stock before adding to cart.
+
 ## Storefront query defaults
 
 `SearchQuery::storefront_default(store)` selects public documents across all availability states. It uses the simple dictionary, relevance order, no text or facet restriction, 20 results, zero offset and no fuzzy threshold.

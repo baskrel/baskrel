@@ -17,6 +17,7 @@ use baskrel_search::{
 };
 use sqlx::{AssertSqlSafe, Executor, PgConnection, Postgres, QueryBuilder, Row, Transaction};
 
+mod catalogue;
 mod limits;
 mod pool;
 mod projection;
@@ -657,7 +658,12 @@ async fn search_documents(
     );
 
     let rows = qb.build().fetch_all(&mut **tx).await?;
-    decode_search_result(rows)
+    let (hits, total, facets) = decode_search_result(rows, |_, hit| Ok(hit))?;
+    Ok(SearchResult {
+        hits,
+        total,
+        facets,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -823,9 +829,12 @@ fn push_facet_predicates(qb: &mut QueryBuilder<Postgres>, query: &SearchQuery) {
     }
 }
 
-fn decode_search_result(rows: Vec<sqlx::postgres::PgRow>) -> Result<SearchResult, Error> {
+fn decode_search_result<T>(
+    rows: Vec<sqlx::postgres::PgRow>,
+    map_hit: impl Fn(&sqlx::postgres::PgRow, SearchHit) -> Result<T, Error>,
+) -> Result<(Vec<T>, u64, FacetBuckets), Error> {
     let mut total = 0u64;
-    let mut hits_with_pos: Vec<(i64, SearchHit)> = Vec::new();
+    let mut hits_with_pos: Vec<(i64, T)> = Vec::new();
     let mut categories = Vec::new();
     let mut tags = Vec::new();
     let mut availability = Vec::new();
@@ -854,18 +863,22 @@ fn decode_search_result(rows: Vec<sqlx::postgres::PgRow>) -> Result<SearchResult
                 }
                 hits_with_pos.push((
                     sort_pos,
-                    SearchHit {
-                        doc_id: parse_positive_u64(doc_id_raw)?,
-                        sku: row.try_get("sku")?,
-                        title: row.try_get("title")?,
-                        visibility: Visibility::parse(&vis_raw).map_err(|_| Error::InvalidState)?,
-                        availability: Availability::parse(&avail_raw)
-                            .map_err(|_| Error::InvalidState)?,
-                        price_cents,
-                        currency,
-                        score: row.try_get("score")?,
-                        updated_at_ms: row.try_get("updated_at_ms")?,
-                    },
+                    map_hit(
+                        &row,
+                        SearchHit {
+                            doc_id: parse_positive_u64(doc_id_raw)?,
+                            sku: row.try_get("sku")?,
+                            title: row.try_get("title")?,
+                            visibility: Visibility::parse(&vis_raw)
+                                .map_err(|_| Error::InvalidState)?,
+                            availability: Availability::parse(&avail_raw)
+                                .map_err(|_| Error::InvalidState)?,
+                            price_cents,
+                            currency,
+                            score: row.try_get("score")?,
+                            updated_at_ms: row.try_get("updated_at_ms")?,
+                        },
+                    )?,
                 ));
             }
             "category" => categories.push(decode_facet_count(&row)?),
@@ -891,16 +904,16 @@ fn decode_search_result(rows: Vec<sqlx::postgres::PgRow>) -> Result<SearchResult
         sort_facet_counts(bucket);
     }
 
-    Ok(SearchResult {
+    Ok((
         hits,
         total,
-        facets: FacetBuckets {
+        FacetBuckets {
             categories,
             tags,
             availability,
             attributes,
         },
-    })
+    ))
 }
 
 fn decode_facet_count(row: &sqlx::postgres::PgRow) -> Result<FacetCount, Error> {

@@ -1,6 +1,9 @@
 //! Public product projections, independent of the generic document index.
 
-use crate::{Error, SearchDocument, Visibility, validate_currency, validate_single_line_required};
+use crate::{
+    Error, FacetBuckets, SearchDocument, SearchHit, SearchQuery, Visibility, validate_currency,
+    validate_single_line_required,
+};
 use baskrel_catalog::choices::{Group, Prepared};
 use std::collections::BTreeSet;
 
@@ -137,4 +140,73 @@ impl Projection {
     pub fn offers(&self) -> &[Offer] {
         &self.offers
     }
+}
+
+/// The identity counted by a hit, the total and each facet bucket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    Product,
+    Variant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextScope {
+    All,
+    Shared,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogueQuery {
+    pub context: Context,
+    pub query: SearchQuery,
+    pub mode: Mode,
+    pub text_scope: TextScope,
+}
+
+impl CatalogueQuery {
+    pub fn storefront(context: Context) -> Self {
+        Self {
+            query: SearchQuery::storefront_default(context.store),
+            context,
+            mode: Mode::Product,
+            text_scope: TextScope::All,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        self.context.validate()?;
+        self.query.validate()?;
+        if self.query.store != self.context.store
+            || self.query.include_hidden
+            || self.query.include_archived
+            || self.query.text.is_some()
+        {
+            return Err(Error::InvalidQuery);
+        }
+        if self
+            .query
+            .facets
+            .currency
+            .is_some_and(|code| code != self.context.currency)
+        {
+            return Err(Error::InvalidFacet);
+        }
+        Ok(())
+    }
+}
+
+/// The variant supplies the card's price and availability. Resolve the shopper's choices before adding to cart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogueHit {
+    pub product: u64,
+    pub variant: u64,
+    /// The document ID is the result identity in the requested mode.
+    pub hit: SearchHit,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CatalogueResult {
+    pub hits: Vec<CatalogueHit>,
+    pub total: u64,
+    pub facets: FacetBuckets,
 }
