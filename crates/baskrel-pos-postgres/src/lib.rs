@@ -148,14 +148,7 @@ pub(crate) fn validate_request_key(key: &str, max_len: usize) -> Result<(), Erro
 }
 
 pub(crate) fn validate_tender_code(code: &str) -> Result<(), Error> {
-    if !(1..=32).contains(&code.len())
-        || !code
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-    {
-        return Err(Error::Invalid);
-    }
-    Ok(())
+    Ok(baskrel_pos::tender::validate_tender_code(code)?)
 }
 
 pub(crate) fn currency_str(bytes: &[u8; 3]) -> Result<&str, Error> {

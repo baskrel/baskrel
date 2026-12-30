@@ -9,6 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+baskrel-access = { path = "../baskrel-access" }
+baskrel-cart = { path = "../baskrel-cart" }
 baskrel-coupons = { path = "../baskrel-coupons" }
 baskrel-evidence-postgres = { path = "../baskrel-evidence-postgres" }
 baskrel-inventory = { path = "../baskrel-inventory" }
@@ -27,6 +29,5 @@ sqlx.workspace = true
 [dev-dependencies]
 baskrel-access = { path = "../baskrel-access", features = ["persistence"] }
 baskrel-access-postgres = { path = "../baskrel-access-postgres" }
-baskrel-cart = { path = "../baskrel-cart" }
 baskrel-tax = { path = "../baskrel-tax" }
 tokio = { workspace = true, features = ["sync"] }

@@ -37,6 +37,7 @@ CREATE TABLE baskrel_pos.sessions (
     request_key text NOT NULL CHECK (btrim(request_key) <> '' AND octet_length(request_key) <= 128),
     PRIMARY KEY (store_id, session_id),
     UNIQUE (store_id, request_key),
+    UNIQUE (store_id, register_id, session_id),
     FOREIGN KEY (store_id, register_id) REFERENCES baskrel_pos.registers,
     CHECK (
         (
@@ -81,7 +82,7 @@ CREATE TABLE baskrel_pos.operator_shifts (
     PRIMARY KEY (store_id, shift_id),
     UNIQUE (store_id, request_key),
     FOREIGN KEY (store_id, register_id) REFERENCES baskrel_pos.registers,
-    FOREIGN KEY (store_id, session_id) REFERENCES baskrel_pos.sessions
+    FOREIGN KEY (store_id, register_id, session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id)
 );
 
 CREATE TABLE baskrel_pos.cash_movements (
@@ -107,6 +108,8 @@ CREATE TABLE baskrel_pos.baskets (
     revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
     coupon_id bigint CHECK (coupon_id IS NULL OR coupon_id > 0),
     manual_override_json jsonb,
+    customer_id bigint CHECK (customer_id IS NULL OR customer_id > 0),
+    customer_roles jsonb CHECK (customer_roles IS NULL OR jsonb_typeof(customer_roles) = 'array'),
     PRIMARY KEY (store_id, basket_id),
     FOREIGN KEY (store_id, register_id) REFERENCES baskrel_pos.registers,
     CHECK (NOT (coupon_id IS NOT NULL AND manual_override_json IS NOT NULL))
@@ -166,11 +169,13 @@ CREATE TABLE baskrel_pos.sales (
     opened_session_id bigint NOT NULL CHECK (opened_session_id > 0),
     completed_session_id bigint CHECK (completed_session_id IS NULL OR completed_session_id > 0),
     basket_id bigint CHECK (basket_id IS NULL OR basket_id > 0),
+    basket_revision bigint CHECK (basket_revision IS NULL OR basket_revision >= 0),
+    customer_id bigint CHECK (customer_id IS NULL OR customer_id > 0),
     currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
     state text NOT NULL CHECK (state IN ('open_partial', 'completed', 'aborted')),
     channel text NOT NULL CHECK (btrim(channel) <> ''),
     stock_reservation_key text CHECK (stock_reservation_key IS NULL OR btrim(stock_reservation_key) <> ''),
-    shortfall_keys_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+    shortfall_keys_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(shortfall_keys_json) = 'array'),
     coupon_id bigint CHECK (coupon_id IS NULL OR coupon_id > 0),
     coupon_request_key text CHECK (coupon_request_key IS NULL OR btrim(coupon_request_key) <> ''),
     gift_card_request_key text CHECK (gift_card_request_key IS NULL OR btrim(gift_card_request_key) <> ''),
@@ -187,18 +192,62 @@ CREATE TABLE baskrel_pos.sales (
     UNIQUE (store_id, abort_request_key),
     UNIQUE (store_id, basket_id),
     FOREIGN KEY (store_id, register_id) REFERENCES baskrel_pos.registers,
-    FOREIGN KEY (store_id, opened_session_id) REFERENCES baskrel_pos.sessions,
-    FOREIGN KEY (store_id, completed_session_id) REFERENCES baskrel_pos.sessions,
+    FOREIGN KEY (store_id, register_id, opened_session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id),
+    FOREIGN KEY (store_id, register_id, completed_session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id),
+    CHECK ((basket_id IS NULL) = (basket_revision IS NULL)),
     CHECK ((coupon_id IS NULL) = (coupon_request_key IS NULL)),
     CHECK (
         (state = 'open_partial' AND completed_session_id IS NULL AND settled_at_ms IS NULL)
         OR (state = 'completed' AND completed_session_id IS NOT NULL AND settled_at_ms IS NOT NULL)
-        OR (state = 'aborted' AND settled_at_ms IS NOT NULL)
+        OR (state = 'aborted' AND completed_session_id IS NULL AND settled_at_ms IS NOT NULL)
     )
 );
 
 CREATE INDEX pos_sales_by_opened_session_state
     ON baskrel_pos.sales (store_id, opened_session_id, state);
+
+CREATE TABLE baskrel_pos.sale_legs (
+    store_id bigint NOT NULL CHECK (store_id > 0),
+    request_key text NOT NULL CHECK (btrim(request_key) <> '' AND octet_length(request_key) <= 128),
+    order_id bigint NOT NULL CHECK (order_id > 0),
+    session_id bigint NOT NULL CHECK (session_id > 0),
+    register_id bigint NOT NULL CHECK (register_id > 0),
+    leg_kind text NOT NULL CHECK (leg_kind IN ('initial', 'completion')),
+    cash_rounding_increment_minor integer CHECK (cash_rounding_increment_minor IS NULL OR cash_rounding_increment_minor BETWEEN 1 AND 100),
+    rounding_delta_minor bigint NOT NULL DEFAULT 0,
+    cash_applied_minor bigint NOT NULL DEFAULT 0 CHECK (cash_applied_minor >= 0),
+    cash_collected_minor bigint NOT NULL DEFAULT 0 CHECK (cash_collected_minor >= 0),
+    change_minor bigint NOT NULL DEFAULT 0 CHECK (change_minor >= 0),
+    tenders_json jsonb NOT NULL CHECK (jsonb_typeof(tenders_json) = 'array'),
+    recorded_at_ms bigint NOT NULL CHECK (recorded_at_ms >= 0),
+    PRIMARY KEY (store_id, request_key),
+    UNIQUE (store_id, order_id, leg_kind),
+    FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales,
+    FOREIGN KEY (store_id, register_id, session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id)
+);
+
+CREATE TABLE baskrel_pos.return_receipts (
+    store_id bigint NOT NULL CHECK (store_id > 0),
+    request_key text NOT NULL CHECK (btrim(request_key) <> '' AND octet_length(request_key) <= 128),
+    order_id bigint NOT NULL CHECK (order_id > 0),
+    order_revision bigint NOT NULL CHECK (order_revision > 0),
+    final_order_revision bigint NOT NULL CHECK (final_order_revision >= order_revision),
+    order_command_id bigint NOT NULL CHECK (order_command_id > 0),
+    session_id bigint NOT NULL CHECK (session_id > 0),
+    register_id bigint NOT NULL CHECK (register_id > 0),
+    line_id numeric(20,0) NOT NULL CHECK (line_id > 0 AND line_id <= 18446744073709551615),
+    quantity_thousandths bigint NOT NULL CHECK (quantity_thousandths > 0),
+    disposition text NOT NULL CHECK (disposition IN ('restock', 'discard', 'quarantine')),
+    refund_amount_minor bigint NOT NULL CHECK (refund_amount_minor >= 0),
+    refund_allocations_json jsonb NOT NULL CHECK (jsonb_typeof(refund_allocations_json) = 'array'),
+    variance_ids_json jsonb NOT NULL CHECK (jsonb_typeof(variance_ids_json) = 'array'),
+    post_close boolean NOT NULL,
+    at_ms bigint NOT NULL CHECK (at_ms >= 0),
+    PRIMARY KEY (store_id, request_key),
+    UNIQUE (store_id, order_id, order_revision),
+    FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales,
+    FOREIGN KEY (store_id, register_id, session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id)
+);
 
 CREATE TABLE baskrel_pos.sale_tenders (
     store_id bigint NOT NULL CHECK (store_id > 0),
@@ -216,17 +265,20 @@ CREATE TABLE baskrel_pos.sale_tenders (
     rounding_delta_minor bigint NOT NULL DEFAULT 0,
     external_ref text,
     gift_card_digest bytea CHECK (gift_card_digest IS NULL OR octet_length(gift_card_digest) = 32),
+    post_close boolean NOT NULL DEFAULT false,
     actor bigint NOT NULL CHECK (actor > 0),
     at_ms bigint NOT NULL CHECK (at_ms >= 0),
     request_key text NOT NULL CHECK (btrim(request_key) <> '' AND octet_length(request_key) <= 128),
     PRIMARY KEY (store_id, payment_id),
+    UNIQUE (store_id, order_id, payment_id),
     FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales,
     FOREIGN KEY (store_id, session_id) REFERENCES baskrel_pos.sessions,
+    CHECK (direction = 'refund' OR NOT post_close),
+    CHECK (tender_kind IN ('external_terminal', 'manual_other') OR external_ref IS NULL),
     CHECK (
         tendered_minor > 0
         OR (
-            direction = 'capture'
-            AND tender_kind = 'cash'
+            tender_kind = 'cash'
             AND applied_minor > 0
             AND change_minor = 0
             AND rounding_delta_minor = -applied_minor
@@ -239,7 +291,7 @@ CREATE TABLE baskrel_pos.sale_tenders (
             AND parent_payment_id IS NOT NULL
             AND status = 'captured'
             AND change_minor = 0
-            AND rounding_delta_minor = 0
+            AND (tender_kind = 'cash' OR rounding_delta_minor = 0)
         )
     ),
     CHECK (tendered_minor::numeric - change_minor::numeric = applied_minor::numeric + rounding_delta_minor::numeric),
@@ -271,7 +323,7 @@ CREATE TABLE baskrel_pos.tender_reclassifications (
     PRIMARY KEY (store_id, reclassification_id),
     UNIQUE (store_id, request_key),
     FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales,
-    FOREIGN KEY (store_id, payment_id) REFERENCES baskrel_pos.sale_tenders,
+    FOREIGN KEY (store_id, order_id, payment_id) REFERENCES baskrel_pos.sale_tenders (store_id, order_id, payment_id),
     CHECK (from_tender_code <> to_tender_code)
 );
 
@@ -280,6 +332,8 @@ CREATE TABLE baskrel_pos.post_close_variances (
     variance_id bigint NOT NULL CHECK (variance_id > 0),
     register_id bigint NOT NULL CHECK (register_id > 0),
     session_id bigint NOT NULL CHECK (session_id > 0),
+    order_id bigint CHECK (order_id IS NULL OR order_id > 0),
+    tender_code text CHECK (tender_code IS NULL OR tender_code ~ '^[a-z0-9_-]{1,32}$'),
     delta_minor bigint NOT NULL CHECK (delta_minor <> 0),
     reason text NOT NULL CHECK (btrim(reason) <> ''),
     recorded_by bigint NOT NULL CHECK (recorded_by > 0),
@@ -288,7 +342,7 @@ CREATE TABLE baskrel_pos.post_close_variances (
     PRIMARY KEY (store_id, variance_id),
     UNIQUE (store_id, request_key),
     FOREIGN KEY (store_id, register_id) REFERENCES baskrel_pos.registers,
-    FOREIGN KEY (store_id, session_id) REFERENCES baskrel_pos.sessions
+    FOREIGN KEY (store_id, register_id, session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id)
 );
 
 CREATE TABLE baskrel_pos.z_close_links (
@@ -306,8 +360,8 @@ CREATE TABLE baskrel_pos.z_close_links (
     archived_at_ms bigint NOT NULL CHECK (archived_at_ms > 0),
     PRIMARY KEY (store_id, register_id, report, session_id),
     FOREIGN KEY (store_id, register_id) REFERENCES baskrel_pos.registers,
-    FOREIGN KEY (store_id, session_id) REFERENCES baskrel_pos.sessions
+    FOREIGN KEY (store_id, register_id, session_id) REFERENCES baskrel_pos.sessions (store_id, register_id, session_id)
 );
 
 CREATE INDEX pos_z_close_links_by_store_day
-    ON baskrel_pos.z_close_links (store_id, local_day, session_id);
+    ON baskrel_pos.z_close_links (store_id, report, local_day, session_id);

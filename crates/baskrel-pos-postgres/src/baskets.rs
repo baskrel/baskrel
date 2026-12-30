@@ -120,48 +120,70 @@ async fn load_basket_inner(
     for_update: bool,
 ) -> Result<(CounterBasket, i64, String), Error> {
     let query = if for_update {
-        "SELECT register_id, status, revision, coupon_id, manual_override_json::text
+        "SELECT register_id, status, revision, coupon_id, manual_override_json::text,
+                customer_id, customer_roles::text
          FROM baskrel_pos.baskets
          WHERE store_id = $1 AND basket_id = $2
          FOR UPDATE"
     } else {
-        "SELECT register_id, status, revision, coupon_id, manual_override_json::text
+        "SELECT register_id, status, revision, coupon_id, manual_override_json::text,
+                customer_id, customer_roles::text
          FROM baskrel_pos.baskets
          WHERE store_id = $1 AND basket_id = $2"
     };
-    type BasketRow = (i64, String, i64, Option<i64>, Option<String>);
+    type BasketRow = (
+        i64,
+        String,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
     let row: Option<BasketRow> = sqlx::query_as(query)
         .bind(store_id)
         .bind(basket_id)
         .fetch_optional(&mut **tx)
         .await?;
-    let Some((register_id, status, revision, coupon_id, override_json)) = row else {
+    let Some((register_id, status, revision, coupon_id, override_json, customer_id, roles_json)) =
+        row
+    else {
         return Err(Error::NotFound);
     };
 
-    let mut basket = CounterBasket::new(
+    let parsed_status = match status.as_str() {
+        "active" => BasketStatus::Active,
+        "parked" => BasketStatus::Parked,
+        "committed" => BasketStatus::Committed,
+        "discarded" => BasketStatus::Discarded,
+        _ => return Err(Error::Invalid),
+    };
+    let lines = load_lines(tx, store_id, basket_id).await?;
+    let coupon_id = coupon_id
+        .map(|cid| u64::try_from(cid).map_err(|_| Error::Invalid))
+        .transpose()?;
+    let manual_override = override_json
+        .map(|raw| serde_json::from_str::<ManualDiscountOverride>(&raw).map_err(|_| Error::Invalid))
+        .transpose()?;
+    let customer_id = customer_id
+        .map(|cid| u64::try_from(cid).map_err(|_| Error::Invalid))
+        .transpose()?;
+    let customer_roles = roles_json
+        .map(|raw| serde_json::from_str::<Vec<String>>(&raw).map_err(|_| Error::Invalid))
+        .transpose()?;
+    let rev_u64 = u64::try_from(revision).map_err(|_| Error::Invalid)?;
+    let basket = CounterBasket::rehydrate(
         u64::try_from(basket_id).map_err(|_| Error::Invalid)?,
         u64::try_from(store_id).map_err(|_| Error::Invalid)?,
         u64::try_from(register_id).map_err(|_| Error::Invalid)?,
+        parsed_status,
+        rev_u64,
+        lines,
+        coupon_id,
+        manual_override,
+        customer_id,
+        customer_roles,
     )?;
-    for line in load_lines(tx, store_id, basket_id).await? {
-        basket.add_line(line)?;
-    }
-    if let Some(cid) = coupon_id {
-        basket.set_coupon(u64::try_from(cid).map_err(|_| Error::Invalid)?)?;
-    }
-    if let Some(raw) = override_json {
-        let spec: ManualDiscountOverride =
-            serde_json::from_str(&raw).map_err(|_| Error::Invalid)?;
-        basket.set_manual_override(spec)?;
-    }
-    match status.as_str() {
-        "active" => {}
-        "parked" => basket.park()?,
-        "committed" => basket.mark_committed()?,
-        "discarded" => basket.discard()?,
-        _ => return Err(Error::Invalid),
-    }
     Ok((basket, revision, status))
 }
 
@@ -177,6 +199,12 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
     let coupon_id = basket.coupon_id().map(positive_i64).transpose()?;
     let override_json = basket
         .manual_override()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| Error::Invalid)?;
+    let customer_id = basket.customer_id().map(positive_i64).transpose()?;
+    let customer_roles_json = basket
+        .customer_roles()
         .map(serde_json::to_string)
         .transpose()
         .map_err(|_| Error::Invalid)?;
@@ -201,7 +229,11 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
         let next_rev = revision.checked_add(1).ok_or(Error::Invalid)?;
         sqlx::query(
             "UPDATE baskrel_pos.baskets
-             SET revision = $3, coupon_id = $4, manual_override_json = $5::text::jsonb
+             SET revision = $3,
+                 coupon_id = $4,
+                 manual_override_json = $5::text::jsonb,
+                 customer_id = $6,
+                 customer_roles = $7::text::jsonb
              WHERE store_id = $1 AND basket_id = $2",
         )
         .bind(store_id)
@@ -209,6 +241,8 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
         .bind(next_rev)
         .bind(coupon_id)
         .bind(override_json)
+        .bind(customer_id)
+        .bind(customer_roles_json)
         .execute(&mut **tx)
         .await?;
         sqlx::query("DELETE FROM baskrel_pos.basket_lines WHERE store_id = $1 AND basket_id = $2")
@@ -219,14 +253,17 @@ pub async fn save_basket(tx: &mut Tx<'_>, basket: &CounterBasket) -> Result<(), 
     } else {
         sqlx::query(
             "INSERT INTO baskrel_pos.baskets
-             (store_id, basket_id, register_id, status, revision, coupon_id, manual_override_json)
-             VALUES ($1, $2, $3, 'active', 0, $4, $5::text::jsonb)",
+             (store_id, basket_id, register_id, status, revision, coupon_id,
+              manual_override_json, customer_id, customer_roles)
+             VALUES ($1, $2, $3, 'active', 0, $4, $5::text::jsonb, $6, $7::text::jsonb)",
         )
         .bind(store_id)
         .bind(basket_id)
         .bind(register_id)
         .bind(coupon_id)
         .bind(override_json)
+        .bind(customer_id)
+        .bind(customer_roles_json)
         .execute(&mut **tx)
         .await?;
     }
@@ -430,7 +467,7 @@ pub(crate) async fn lock_for_checkout(
     register_id: i64,
     basket_id: i64,
     replayed: bool,
-) -> Result<i64, Error> {
+) -> Result<(CounterBasket, i64), Error> {
     let (basket, revision, status) = load_basket_inner(tx, store_id, basket_id, true).await?;
     if positive_i64(basket.register_id())? != register_id {
         return Err(Error::Conflict);
@@ -439,7 +476,7 @@ pub(crate) async fn lock_for_checkout(
     if status != expected_status {
         return Err(Error::Pos(baskrel_pos::Error::InvalidState));
     }
-    Ok(revision)
+    Ok((basket, revision))
 }
 
 pub(crate) async fn mark_committed_locked(

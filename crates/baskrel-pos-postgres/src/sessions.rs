@@ -3,9 +3,12 @@
 
 use crate::{
     Error, Tx, currency_str, is_unique_violation, parse_currency_bytes, positive_i64,
-    require_read_committed, validate_request_key,
+    require_read_committed, validate_request_key, validate_tender_code,
 };
-use baskrel_pos::authority::OperatorShift;
+use baskrel_access::Authorized;
+use baskrel_pos::authority::{
+    OperatorShift, PosCommand, PosCommandEffect, PosPermission, verify_authorized_actor,
+};
 use baskrel_pos::session::{
     CashMovement, CashMovementKind, PostCloseVariance, RegisterConfig, RegisterSession,
     SessionCloseSummary,
@@ -263,18 +266,38 @@ pub(crate) async fn apply_cash_refund_locked(
 pub(crate) async fn insert_post_close_variance_locked(
     tx: &mut Tx<'_>,
     variance: &PostCloseVariance,
+    order_id: Option<i64>,
+    tender_code: Option<&str>,
     request_key: &str,
 ) -> Result<PostCloseVariance, Error> {
     variance.validate()?;
     validate_request_key(request_key, 128)?;
+    if let Some(code) = tender_code {
+        validate_tender_code(code)?;
+    }
+    if order_id.is_some_and(|oid| oid <= 0) {
+        return Err(Error::Invalid);
+    }
     let store_id = positive_i64(variance.store)?;
     let variance_id = positive_i64(variance.id)?;
     let register_id = positive_i64(variance.register_id)?;
     let session_id = positive_i64(variance.session_id)?;
     let recorded_by = positive_i64(variance.recorded_by)?;
 
-    let existing: Option<(i64, i64, i64, i64, String, i64, i64)> = sqlx::query_as(
-        "SELECT variance_id, register_id, session_id, delta_minor, reason, recorded_by, at_ms
+    type ExistingVar = (
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<String>,
+        i64,
+        String,
+        i64,
+        i64,
+    );
+    let existing: Option<ExistingVar> = sqlx::query_as(
+        "SELECT variance_id, register_id, session_id, order_id, tender_code,
+                delta_minor, reason, recorded_by, at_ms
          FROM baskrel_pos.post_close_variances
          WHERE store_id = $1 AND request_key = $2",
     )
@@ -282,18 +305,28 @@ pub(crate) async fn insert_post_close_variance_locked(
     .bind(request_key)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((eid, ereg, esess, edelta, ereason, erec, eat)) = existing {
-        if (eid, ereg, esess, edelta, ereason.as_str(), erec, eat)
-            != (
-                variance_id,
-                register_id,
-                session_id,
-                variance.delta_minor,
-                variance.reason.as_str(),
-                recorded_by,
-                variance.at_ms,
-            )
-        {
+    if let Some((eid, ereg, esess, eoid, etc, edelta, ereason, erec, eat)) = existing {
+        if (
+            eid,
+            ereg,
+            esess,
+            eoid,
+            etc.as_deref(),
+            edelta,
+            ereason.as_str(),
+            erec,
+            eat,
+        ) != (
+            variance_id,
+            register_id,
+            session_id,
+            order_id,
+            tender_code,
+            variance.delta_minor,
+            variance.reason.as_str(),
+            recorded_by,
+            variance.at_ms,
+        ) {
             return Err(Error::Conflict);
         }
         return Ok(variance.clone());
@@ -301,13 +334,16 @@ pub(crate) async fn insert_post_close_variance_locked(
 
     sqlx::query(
         "INSERT INTO baskrel_pos.post_close_variances
-         (store_id, variance_id, register_id, session_id, delta_minor, reason, recorded_by, at_ms, request_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         (store_id, variance_id, register_id, session_id, order_id, tender_code,
+          delta_minor, reason, recorded_by, at_ms, request_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(store_id)
     .bind(variance_id)
     .bind(register_id)
     .bind(session_id)
+    .bind(order_id)
+    .bind(tender_code)
     .bind(variance.delta_minor)
     .bind(&variance.reason)
     .bind(recorded_by)
@@ -315,7 +351,13 @@ pub(crate) async fn insert_post_close_variance_locked(
     .bind(request_key)
     .execute(&mut **tx)
     .await
-    .map_err(|err| if is_unique_violation(&err) { Error::Conflict } else { Error::Database(err) })?;
+    .map_err(|err| {
+        if is_unique_violation(&err) {
+            Error::Conflict
+        } else {
+            Error::Database(err)
+        }
+    })?;
     Ok(variance.clone())
 }
 
@@ -477,6 +519,8 @@ pub async fn record_shift_start(
         return Err(Error::Conflict);
     }
 
+    // Check replay before lifecycle state so retrying a shift start after shift end
+    // or session close returns the recorded shift instead of conflicting on mutable ended_at_ms.
     let existing: Option<(i64, i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT shift_id, register_id, session_id, operator_person, started_at_ms, ended_at_ms
          FROM baskrel_pos.operator_shifts
@@ -487,19 +531,29 @@ pub async fn record_shift_start(
     .fetch_optional(&mut **tx)
     .await?;
     if let Some((esid, ereg, esess, eperson, estart, eend)) = existing {
-        if (esid, ereg, esess, eperson, estart, eend)
+        if (esid, ereg, esess, eperson, estart)
             != (
                 shift_id_i64,
                 register_id,
                 session_id,
                 person,
                 shift.started_at_ms,
-                shift.ended_at_ms,
             )
         {
             return Err(Error::Conflict);
         }
-        return Ok(shift.clone());
+        return Ok(OperatorShift {
+            store: shift.store,
+            register_id: u64::try_from(ereg).map_err(|_| Error::Invalid)?,
+            session_id: u64::try_from(esess).map_err(|_| Error::Invalid)?,
+            operator_person: u64::try_from(eperson).map_err(|_| Error::Invalid)?,
+            started_at_ms: estart,
+            ended_at_ms: eend,
+        });
+    }
+
+    if row.status != "open" {
+        return Err(Error::Pos(baskrel_pos::Error::InvalidState));
     }
 
     sqlx::query(
@@ -763,22 +817,55 @@ pub async fn close_session(
     })
 }
 
-/// Append an immutable post-close variance row against an already-closed session.
+/// Append an immutable post-close variance row against an already-closed session
+/// after consuming a fresh confirmed `RecordPostCloseVariance` permit whose terms
+/// match the variance exactly.
 pub async fn record_post_close_variance(
     tx: &mut Tx<'_>,
     variance: &PostCloseVariance,
+    currency: [u8; 3],
+    order_id: Option<u64>,
+    tender_code: Option<&str>,
     request_key: &str,
+    permit: Authorized<PosCommand>,
 ) -> Result<PostCloseVariance, Error> {
     variance.validate()?;
+    let (permit_actor, cmd) = permit.into_parts();
+    verify_authorized_actor(permit_actor, &cmd)?;
+    let expected_effect = PosCommandEffect::PostCloseVariance {
+        order_id,
+        tender_code: tender_code.map(ToOwned::to_owned),
+        delta_minor: variance.delta_minor,
+        currency,
+    };
+    if permit_actor.person != variance.recorded_by
+        || cmd.permission != PosPermission::RecordPostCloseVariance
+        || cmd.store != variance.store
+        || cmd.register_id != variance.register_id
+        || cmd.session_id != variance.session_id
+        || cmd.order_id != order_id
+        || cmd.amount_minor != Some(variance.delta_minor)
+        || cmd.effect.as_ref() != Some(&expected_effect)
+    {
+        return Err(Error::Pos(baskrel_pos::Error::Unauthorized));
+    }
+    let currency_code = currency_str(&currency)?;
+    if let Some(code) = tender_code {
+        validate_tender_code(code)?;
+    }
+    let order_id_i64 = order_id.map(positive_i64).transpose()?;
     let store_id = positive_i64(variance.store)?;
     let register_id = positive_i64(variance.register_id)?;
     let session_id = positive_i64(variance.session_id)?;
     let row = lock_session_row(tx, store_id, session_id).await?;
-    if row.register_id != register_id {
+    if row.register_id != register_id || row.currency != currency_code {
         return Err(Error::Conflict);
+    }
+    if cmd.expected_revision != u64::try_from(row.revision).map_err(|_| Error::Invalid)? {
+        return Err(Error::Pos(baskrel_pos::Error::Unauthorized));
     }
     if row.status != "closed" {
         return Err(Error::Pos(baskrel_pos::Error::InvalidState));
     }
-    insert_post_close_variance_locked(tx, variance, request_key).await
+    insert_post_close_variance_locked(tx, variance, order_id_i64, tender_code, request_key).await
 }
