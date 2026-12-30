@@ -4,7 +4,7 @@ A wholesale customer wants product codes on the invoice. Another team wants a cl
 
 ## Adjust invoice details
 
-Choose the order of fields, change labels, include weight or SKU columns and adjust the accent colour. Preview a PDF with representative items and check how long descriptions wrap. The store can require important fields to stay visible. The invoice uses the amounts already settled for the order.
+Choose the order of fields, change labels, include weight or SKU columns and adjust the accent colour. Preview a PDF with representative items and check how long descriptions wrap. The store can require important fields to stay visible. The invoice uses the amounts already settled for the order. Before issuing an itemized invoice, check `Snapshot::itemized_reconciles()`; it compares settled line amounts to the subtotal and the subtotal plus adjustments to the total. `Snapshot::reconciles()` checks only the summary. Rendering does not perform either reconciliation automatically.
 
 ## Fit a thermal receipt to the printer
 
