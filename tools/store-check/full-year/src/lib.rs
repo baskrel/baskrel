@@ -1,4 +1,5 @@
 //! Full-year synthetic replay harness for Baskrel Core.
+pub mod backoffice;
 pub mod clock;
 pub mod cluster;
 pub mod effects;
