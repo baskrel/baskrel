@@ -451,6 +451,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-marketing-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-coupons",
+ "baskrel-coupons-postgres",
+ "baskrel-mail",
+ "baskrel-mail-postgres",
+ "baskrel-marketing",
+ "baskrel-postgres",
+ "baskrel-values",
+ "sha2 0.11.3",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-mcp"
 version = "0.44.0"
 dependencies = [

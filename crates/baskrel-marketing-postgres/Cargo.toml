@@ -1,0 +1,29 @@
+[package]
+name = "baskrel-marketing-postgres"
+description = "PostgreSQL consent ledger, idempotent lifecycle trigger runners, and optional mail/coupon integrations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+mail = ["dep:baskrel-mail", "dep:baskrel-mail-postgres"]
+coupons = ["dep:baskrel-coupons", "dep:baskrel-coupons-postgres"]
+
+[dependencies]
+baskrel-coupons = { path = "../baskrel-coupons", optional = true }
+baskrel-coupons-postgres = { path = "../baskrel-coupons-postgres", optional = true }
+baskrel-mail = { path = "../baskrel-mail", optional = true }
+baskrel-mail-postgres = { path = "../baskrel-mail-postgres", optional = true }
+baskrel-marketing = { path = "../baskrel-marketing" }
+sha2 = "0.11"
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-coupons = { path = "../baskrel-coupons" }
+baskrel-postgres = { path = "../baskrel-postgres" }
+baskrel-values = { path = "../baskrel-values" }
+tokio.workspace = true
