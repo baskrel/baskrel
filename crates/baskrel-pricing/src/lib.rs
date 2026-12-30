@@ -1,5 +1,7 @@
 //! Quantity prices and spend-based discounts. Callers determine eligibility,
 //! which quantities to group, the qualifying spend basis and the applicable schedule.
+#![forbid(unsafe_code)]
+
 mod quantity;
 pub use quantity::{QuantityError, QuantityQuote, QuantitySchedule, QuantityTier, SellingUnit};
 
