@@ -318,6 +318,23 @@ async fn delayed_policy_read_leaves_only_remaining_time_for_admission() {
     lock.rollback().await.unwrap();
 }
 
+async fn expose_statement_settings(admin: &mut PgConnection) {
+    // Observe the transaction settings from inside the actual search statement.
+    sqlx::query(
+        "CREATE VIEW baskrel_search.documents AS
+         SELECT 1::bigint AS store, pg_backend_pid()::bigint AS doc_id,
+                current_setting('transaction_read_only') AS title,
+                setting::bigint AS updated_at_ms, NULL::text AS sku,
+                'public'::text AS visibility, 'in_stock'::text AS availability,
+                NULL::bigint AS price_cents, NULL::text AS currency,
+                '{}'::text[] AS categories, '{}'::text[] AS tags
+           FROM pg_show_all_settings() WHERE name = 'statement_timeout'",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn managed_search_reuses_clean_connections_and_keeps_stricter_limits() {
@@ -348,20 +365,7 @@ async fn managed_search_reuses_clean_connections_and_keeps_stricter_limits() {
         matches!(failed, Err(Error::Database(sqlx::Error::Database(e))) if e.code().as_deref() == Some("42P01"))
     );
 
-    // Observe the transaction settings from inside the actual search statement.
-    sqlx::query(
-        "CREATE VIEW baskrel_search.documents AS
-         SELECT 1::bigint AS store, pg_backend_pid()::bigint AS doc_id,
-                current_setting('transaction_read_only') AS title,
-                setting::bigint AS updated_at_ms, NULL::text AS sku,
-                'public'::text AS visibility, 'in_stock'::text AS availability,
-                NULL::bigint AS price_cents, NULL::text AS currency,
-                '{}'::text[] AS categories, '{}'::text[] AS tags
-           FROM pg_settings WHERE name = 'statement_timeout'",
-    )
-    .execute(&mut admin)
-    .await
-    .unwrap();
+    expose_statement_settings(&mut admin).await;
     for _ in 0..2 {
         let result = pool.documents(&query, &ext).await.unwrap();
         let hit = &result.hits[0];
@@ -598,23 +602,33 @@ async fn blocked_search_obeys_the_stricter_statement_timeout() {
     let query = SearchQuery::storefront_default(1);
     let ext = ExtensionConfig::default();
 
+    sqlx::query("ALTER TABLE baskrel_search.documents RENAME TO original_documents")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    expose_statement_settings(&mut admin).await;
     for (revision, policy, caller) in [(1, 2000, 50), (2, 50, 0)] {
         let mut edit = admin.begin().await.unwrap();
         set_search_limits(&mut edit, revision, 1, policy)
             .await
             .unwrap();
         edit.commit().await.unwrap();
+        sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+            .bind(caller.to_string())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let result = search(&mut tx, &query, &ext).await.unwrap();
+        assert_eq!(result.hits[0].updated_at_ms, 50);
+        tx.commit().await.unwrap();
+
         let mut blocker = admin.begin().await.unwrap();
         sqlx::query("LOCK TABLE baskrel_search.documents IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *blocker)
             .await
             .unwrap();
         let mut tx = db.begin().await.unwrap();
-        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-            .bind(caller.to_string())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             search(&mut tx, &query, &ext),

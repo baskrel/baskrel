@@ -36,6 +36,7 @@ echo "$key,boundary,pid,cpu" >"$BENCH_DIR/cpu.csv"
 echo "$key,boundary,reads,hits,temp_bytes,temp_files,read_ms,write_ms,wal,index_bytes" >"$BENCH_DIR/stats.csv"
 echo "$key,events,lag_ms,cost_us" >"$BENCH_DIR/updates.csv"
 echo "$key,operations" >"$BENCH_DIR/stress.csv"
+echo "$key,stage,offset_us,live_cap,granted,primary" >"$BENCH_DIR/slots.csv"
 echo products,route,clients,cap,pair,sustainable,qualifies >"$BENCH_DIR/pairs.csv"
 echo products,exact_us,rejections_us >"$BENCH_DIR/complexity.csv"
 {
@@ -154,11 +155,25 @@ with (root / "rates.csv").open("w") as out:
         if r["phase"] == "pair":
             groups[group].append(r)
 
+slots = defaultdict(list)
+for r in rows("slots"):
+    slots[r["products"], r["stage"]].append((int(r["live_cap"]), int(r["granted"]), int(r["primary"])))
+live_ok = True
+live_rows = []
+for products in sorted(plans, key=int):
+    for stage, cap in [("before", 2), ("raised", 8), ("after", 2)]:
+        samples = slots[products, stage]
+        peak = max((n for _, n, _ in samples), default=0)
+        joint = max((n for _, n, primary in samples if 0 < primary < n), default=0)
+        live_rows.append(f"|{products}|{stage}|{cap}|{len(samples)}|{peak}|{joint}|")
+        if not peak or any(limit != cap or n > cap for limit, n, _ in samples) or (stage == "raised" and joint <= 4):
+            live_ok = False
+
 scores = list(rows("pairs"))
 qualifying = []
 for cap in ["1","2","4"]:
     mixed = [r for r in scores if r["cap"] == cap and r["route"] == "summary"]
-    if mode == "full" and len(mixed) == 27 and all(r["qualifies"] == "true" for r in mixed):
+    if mode == "full" and live_ok and len(mixed) == 27 and all(r["qualifies"] == "true" for r in mixed):
         qualifying.append(cap)
 
 text = [
@@ -189,6 +204,12 @@ text += [
 for k, rates in search_rates.items():
     text.append("|" + "|".join([*k, str(len(rates)), summary(rates)]) + "|")
 text += [
+    "", "## Live search slots", "",
+    "An independent connection samples granted PostgreSQL search locks between policy edits. The last column counts both processes together when each holds at least one slot. Peaks are lower bounds. See slots.csv for the observed cap, total and primary worker count.",
+    "", "|Products|Stage|Expected cap|Samples|Peak slots|Peak with both workers|",
+    "|---:|---|---:|---:|---:|---:|", *live_rows, "",
+    "Both workers together exceeded four slots at cap eight at every scale tested. All samples respected the cap." if live_ok else
+    "Rollout remains gated. Check for missing activity, unexpected limits, excess slots or no joint sample above four at cap eight.",
     "", "## Reading the evidence", "",
     "Seed 20. Each 500-product block repeats a 50/30/15/5% mix of 4/8/20/52 variants. The separate shirt checkout fixture adds one product and two variants. Steady arrivals are 400 checkouts/s and 200 searches/s (40% category, 20% shared text, 25% filtered products and 15% variants). Saturation uses four checkout clients and continuous search. Each cap and load shares a checkout-only control across both routes. Even pairs run in reverse.",
     "", "The first window has cold client statements. Database and OS caches may already be warm from seeding and parity checks. Each pass starts with 5,000 closed holds and fresh checkout sessions. The clients release each hold after commit. Throughput includes release work and checkout latency excludes it. The reader pool has 16 slots. Live policy stress adds eight clients in another process and changes the cap from 2 to 8 and back.",

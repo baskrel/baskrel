@@ -58,6 +58,6 @@ A store can hold an item back from online sale while keeping it available at one
 
 - “Use catalog.get_variant_choices for product 41. List the sizes in red and blue, the defaults and the winning variant IDs. Check prices with catalog.get_variant and stock separately with inventory.get_stock at location 4. Tell me which channel the figures cover. Make no changes.”
 - “Read product 41’s latest choice revision. Change only the default size from S to M. Preserve all values and assignments. Show me the differences and ask before proposing the full replacement with catalog.replace_variant_choices. After staff confirmation, read back the saved defaults and revision.”
-- “Prepare a hidden variant for red XL on product 41. Ask me for any missing SKU, price, unit or other required details. Show me the complete record and wait for my approval before using catalog.upsert_variant. Read it back. Leave stock and assignments alone.”
+- “Prepare to create a new hidden variant for product 41. Ask me for the new ID, SKU, price, unit and any missing details. Stop if the ID or SKU already exists. Show me the complete record and wait for my approval. Use catalog.upsert_variant for creation only, with expected_revision set to an empty string. Stop on any conflict. Read back the new record. Leave stock and assignments alone.”
 
 For more examples, see “Manage product variations” in the Core assistant prompts. Choice replacements require separate human confirmation. An authorized variant edit can take effect immediately.

@@ -251,6 +251,7 @@ Read `target/variant-search/report.md`, `pairs.csv`, `runs.csv`, `samples.csv` a
 
 - **Steady load** requires both checkout passes to complete all 400 scheduled checkouts/s without failures. Checkout p95 and p99 may increase at most 10% and 20% against the paired control. Each search class must complete at least 95% within 300 ms.
 - **Saturation** requires at least 95% of control checkout throughput with no additional failures. Each class must complete at least one search within 300 ms. Successful searches and commits after the window do not count.
+- **Live changes** use two search processes. In `slots.csv` check the observed cap (`live_cap`) as it changes from 2 to 8 and back to 2. Each stage must show activity within its limit. At cap 8 look for a sample with more than four granted slots and both processes active. The primary count must be positive and below the total. Sampling can miss peaks. Keep rollout gated if the evidence is missing.
 - Compare every pair at caps 1, 2 and 4. Inspect `rates.csv` by class, `updates.csv` for lag and `metrics.csv` for CPU, database I/O, WAL, spills and index size. Cold client statements may still see warm database caches. Short windows can miss statistics updates.
 
 ### Diagnostic results on shared hardware

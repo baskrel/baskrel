@@ -1102,14 +1102,16 @@ async fn choice_replacement_is_bound_to_review() {
     assert_eq!(decode("choices_json"), definition);
     let groups = decode("groups_json");
     assert_eq!(groups["4102"], json!([{"colour":["red"],"size":["XL"]}]));
-    assert!(
-        groups["4101"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|g| !g["colour"].as_array().unwrap().contains(&json!("red"))
-                || !g["size"].as_array().unwrap().contains(&json!("XL")))
-    );
+    let shared = |colour: &str, size: &str| {
+        groups["4101"].as_array().unwrap().iter().any(|g| {
+            g["colour"].as_array().unwrap().contains(&json!(colour))
+                && g["size"].as_array().unwrap().contains(&json!(size))
+        })
+    };
+    assert!(shared("red", "S"));
+    assert!(shared("red", "M"));
+    assert!(shared("blue", "XL"));
+    assert!(!shared("red", "XL"));
     assert!(projected.get("stock").is_none());
     assert!(projected.get("updated_by").is_none());
 

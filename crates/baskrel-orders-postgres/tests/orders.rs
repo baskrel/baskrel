@@ -1295,8 +1295,17 @@ mod promises {
             checkout(&mut a, 22422, "promise-last-a", &strict_lines),
             checkout(&mut b, 22423, "promise-last-b", &strict_lines)
         );
-        let successful_strict_claims = [one, two].into_iter().filter(Result::is_ok).count();
-        assert_eq!(successful_strict_claims, 1);
+        let loser = match (one, two) {
+            (Ok(()), Err(error)) | (Err(error), Ok(())) => error,
+            results => panic!("expected one successful claim, got {results:?}"),
+        };
+        assert!(
+            matches!(
+                loser,
+                Error::Stock(stock::Error::Inventory(baskrel_inventory::Error::Shortage))
+            ),
+            "{loser:?}"
+        );
     }
 
     #[tokio::test]

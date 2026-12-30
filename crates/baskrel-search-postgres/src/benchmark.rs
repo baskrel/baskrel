@@ -83,6 +83,45 @@ async fn saturated_clients_record_local_misses_without_spinning() {
     );
 }
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn live_slots_count_only_granted_search_locks_across_workers() {
+    let pool = PgPool::connect(&env::var("BASKREL_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    migrate(&mut pool.acquire().await.unwrap()).await.unwrap();
+    let mut observer = pool.acquire().await.unwrap();
+    let mut holders = Vec::new();
+    for cap in [2, 8, 2] {
+        policy(&pool, cap, 250).await;
+        for i in 0..cap {
+            let mut tx = pool.begin().await.unwrap();
+            if i % 2 == 0 {
+                sqlx::query("SET LOCAL application_name = 'variant-bench-search'")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            search(&mut tx, &SearchQuery::storefront_default(STORE), &EXT)
+                .await
+                .unwrap();
+            holders.push(tx);
+        }
+        sqlx::query("SELECT pg_advisory_xact_lock(42, 1)")
+            .execute(&mut **holders.first_mut().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            live_slots(&mut observer).await,
+            (cap as i32, i64::from(cap), i64::from(cap / 2))
+        );
+        while let Some(tx) = holders.pop() {
+            tx.rollback().await.unwrap();
+        }
+        assert_eq!(live_slots(&mut observer).await, (cap as i32, 0, 0));
+    }
+}
+
 const MIX: [usize; 4] = [8, 4, 5, 3];
 
 #[derive(Clone, Copy)]
@@ -697,7 +736,7 @@ impl Bench {
         let (mut search, updates, stress) = tokio::join!(
             search,
             maintenance(&self.db, start, stop),
-            interfere(&self.db, start, stop, phase)
+            interfere(&self.db, start, stop, phase, &id)
         );
         if let Some(mut child) = peer {
             assert!(child.wait().unwrap().success());
@@ -994,15 +1033,44 @@ fn complexity(count: i64) {
     .unwrap();
 }
 
-async fn interfere(pool: &PgPool, start: Instant, stop: Instant, phase: &str) -> usize {
+async fn live_slots(observer: &mut PgConnection) -> (i32, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT max_concurrent FROM baskrel_search.search_limits),
+                count(*), count(*) FILTER (WHERE application_name = 'variant-bench-search')
+         FROM pg_locks LEFT JOIN pg_stat_activity USING (pid)
+         WHERE locktype = 'advisory' AND granted AND mode = 'ExclusiveLock'
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND classid = $1::int::oid AND objsubid = 2 AND objid > 0",
+    )
+    .bind(i32::from_be_bytes(*b"BSKL"))
+    .fetch_one(observer)
+    .await
+    .unwrap()
+}
+
+async fn interfere(pool: &PgPool, start: Instant, stop: Instant, phase: &str, id: &str) -> usize {
     sleep_until(start).await;
     let third = (stop - start) / 3;
     match phase {
         "live" => {
-            sleep_until(start + third).await;
-            policy(pool, 8, 250).await;
-            sleep_until(start + third * 2).await;
-            policy(pool, 2, 250).await;
+            let mut observer = pool.acquire().await.unwrap();
+            let mut slots = std::io::BufWriter::new(append("slots.csv"));
+            // Sample between commits so a policy edit cannot race the lock snapshot.
+            for (stage, end, edit) in [
+                ("before", start + third, None),
+                ("raised", start + third * 2, Some(8)),
+                ("after", stop, Some(2)),
+            ] {
+                if let Some(cap) = edit {
+                    policy(pool, cap, 250).await;
+                }
+                while Instant::now() < end {
+                    let offset = start.elapsed().as_micros();
+                    let (cap, granted, primary) = live_slots(&mut observer).await;
+                    writeln!(slots, "{id},{stage},{offset},{cap},{granted},{primary}").unwrap();
+                    sleep_until(end.min(Instant::now() + Duration::from_millis(5))).await;
+                }
+            }
             2
         }
         "loss" => {
