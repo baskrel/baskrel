@@ -80,6 +80,17 @@ impl std::error::Error for ConsentError {}
 
 /// Async fresh marketing consent check executed outside database transactions.
 pub trait ConsentChecker {
+    /// Exclusive Unix-second deadline for the coupon linked to this outbox row.
+    /// Checkers without coupon integration impose no deadline.
+    fn marketing_coupon_expiry(
+        &self,
+        _store: u64,
+        _consent_subject: &str,
+        _outbox_id: i64,
+    ) -> impl Future<Output = Result<Option<i64>, ConsentError>> + Send {
+        std::future::ready(Ok(None))
+    }
+
     fn check_marketing_consent(
         &self,
         store: u64,

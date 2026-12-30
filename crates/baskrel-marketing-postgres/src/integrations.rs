@@ -48,7 +48,8 @@ use crate::{non_negative_timestamp, require_read_committed};
 
 /// Fresh marketing consent checker backed by `baskrel_marketing.consents`.
 ///
-/// Executes a fresh read outside any caller transaction and fails closed with
+/// Reads anniversary deadlines from the linked trigger even after coupon cleanup.
+/// Executes fresh reads outside any caller transaction and fails closed with
 /// `ConsentError::Unavailable` on database errors.
 #[cfg(feature = "mail")]
 #[derive(Clone, Debug)]
@@ -65,6 +66,32 @@ impl PgConsentLedger {
 
 #[cfg(feature = "mail")]
 impl ConsentChecker for PgConsentLedger {
+    async fn marketing_coupon_expiry(
+        &self,
+        store: u64,
+        consent_subject: &str,
+        outbox_id: i64,
+    ) -> Result<Option<i64>, ConsentError> {
+        let store_id = positive_i64(store).map_err(|_| ConsentError::Unavailable {
+            code: "invalid_store".to_owned(),
+        })?;
+        let reward: Option<(i64, String)> = sqlx::query_as(
+            "SELECT coupon_expires_at, status FROM baskrel_marketing.triggers
+             WHERE store = $1 AND kind = 'anniversary' AND consent_subject = $2
+               AND mail_outbox_id = $3 AND coupon_expires_at IS NOT NULL",
+        )
+        .bind(store_id)
+        .bind(consent_subject)
+        .bind(outbox_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| ConsentError::Unavailable {
+            code: "coupon_expiry_unavailable".to_owned(),
+        })?;
+        // A deleted coupon is unusable even if the worker clock lags cleanup.
+        Ok(reward.map(|(expiry, status)| if status == "cleaned_up" { 0 } else { expiry }))
+    }
+
     async fn check_marketing_consent(
         &self,
         store: u64,

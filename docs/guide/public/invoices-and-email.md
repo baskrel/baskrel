@@ -17,3 +17,9 @@ Start with an event the store supports. Edit the subject, preview text and messa
 ## Review the result
 
 An authorized reviewer can inspect the proposed revision and confirm publication. The store can retain previous revisions so a team can see which layout it used. A preview lets staff check the design without printing a ticket or emailing a customer.
+
+## Restart the mail queue after an outage
+
+Can I restart the queue after a weekend outage without sending expired rewards? For anniversary emails queued with `run_anniversary_with_coupon_and_mail`, run `process_outbox` with `PgConsentLedger` and a current clock. On first delivery and every retry, the worker checks consent and the expiry recorded on the linked trigger. At or after expiry it suppresses the message, even if cleanup has already deleted the coupon. Cleanup can leave the message pending until the worker runs.
+
+Look for `Suppressed` in the delivery audit. For an opted-in recipient, the standard audit records `coupon_expired`. A redacted audit uses `consent_denied`. Suppression leaves the customer’s consent unchanged. A custom consent checker must supply the coupon deadline to enforce expiry. A reward can still expire after dispatch while the provider delivers the email.

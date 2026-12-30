@@ -986,7 +986,7 @@ mod mail_tests {
         }
     }
 
-    async fn mail_pool() -> (tokio::sync::MutexGuard<'static, ()>, PgPool) {
+    pub(super) async fn mail_pool() -> (tokio::sync::MutexGuard<'static, ()>, PgPool) {
         let guard = MAIL_TEST_LOCK.lock().await;
         let url =
             std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
@@ -1022,7 +1022,7 @@ mod mail_tests {
         }
     }
 
-    fn retry_policy() -> RetryPolicy {
+    pub(super) fn retry_policy() -> RetryPolicy {
         RetryPolicy {
             max_attempts: 3,
             base_delay_ms: 1000,
@@ -3162,6 +3162,126 @@ mod mail_and_coupon_tests {
             html_body: None,
             unsubscribe_url: Some("https://example.test/unsub?t=anniv".to_owned()),
             attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn anniversary_mail_expiry_blocks_first_attempt_and_retry_even_after_cleanup() {
+        use super::mail_tests::{mail_pool, retry_policy};
+        use baskrel_mail::AuditOutcome;
+        use baskrel_mail_postgres::{enqueue, list_delivery_audit};
+        use baskrel_marketing_postgres::cleanup_expired_anniversary_coupons;
+
+        struct Offline;
+        impl MailTransport for Offline {
+            async fn send(&self, _: &DispatchMessage) -> Result<DeliveryReceipt, TransportError> {
+                Err(TransportError::Transient {
+                    code: "offline".into(),
+                    retry_after_ms: None,
+                })
+            }
+        }
+
+        let (_guard, pool) = mail_pool().await;
+        let mut conn = pool.acquire().await.unwrap();
+        migrate_coupons(&mut conn).await.unwrap();
+        let ledger = PgConsentLedger::new(pool.clone());
+        let subject = "cust:reward";
+        let email = "member@example.test";
+        let candidate = AnniversaryCandidate {
+            consent_subject: subject.into(),
+            email: email.into(),
+            milestone_year: 2024,
+            milestone_month: 3,
+            milestone_day: 2,
+            opted_in: true,
+        };
+        let expiry = MONDAY_MS + HOUR_MS;
+        for (store, retry, cleanup, now) in [
+            (703, false, true, expiry + 1000),
+            (704, true, true, expiry),
+            (705, false, false, expiry),
+            (706, true, false, expiry),
+            (707, false, false, expiry - 1),
+            (708, false, true, expiry - 1),
+        ] {
+            let id = transaction::<_, Error>(&mut conn, async |tx| {
+                record_opt_in(tx, store, subject, email, "signup", MONDAY_MS).await?;
+                let receipt = run_anniversary_with_coupon_and_mail(
+                    tx,
+                    store,
+                    &anniversary_policy("ANNIV-"),
+                    &candidate,
+                    (2026, 3, 2),
+                    8001,
+                    "2026-mem",
+                    1,
+                    MONDAY_MS,
+                    |email, code| anniversary_msg("reward", email, subject, code),
+                )
+                .await?;
+                let TriggerOutcome::Enqueued { record, .. } = receipt.outcome else {
+                    panic!("expected reward")
+                };
+                Ok(record.mail_outbox_id.unwrap())
+            })
+            .await
+            .unwrap();
+
+            let transport = RecordingTransport::default();
+            if retry {
+                let report = process_outbox(
+                    &mut conn,
+                    || expiry - 1000,
+                    1,
+                    &retry_policy(),
+                    &Offline,
+                    &ledger,
+                )
+                .await
+                .unwrap();
+                assert_eq!(report.retried, 1);
+            }
+            transaction::<_, Error>(&mut conn, async |tx| {
+                if cleanup {
+                    let cleaned =
+                        cleanup_expired_anniversary_coupons(tx, store, expiry / 1000, 10, expiry)
+                            .await?;
+                    assert_eq!(cleaned.deleted_coupon_ids, [8001]);
+                }
+                // Same recipient and event, but this message has no linked reward.
+                enqueue(
+                    tx,
+                    store,
+                    now,
+                    &anniversary_msg("other", email, subject, "OTHER"),
+                )
+                .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let report =
+                process_outbox(&mut conn, || now, 10, &retry_policy(), &transport, &ledger)
+                    .await
+                    .unwrap();
+            if now < expiry && !cleanup {
+                assert_eq!(report.sent, 2);
+                continue;
+            }
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+            assert_eq!((report.suppressed, report.sent), (1, 1));
+            transaction::<_, Error>(&mut conn, async |tx| {
+                let audit = list_delivery_audit(tx, store, id).await?;
+                let last = audit.last().unwrap();
+                assert_eq!(last.outcome, AuditOutcome::Suppressed);
+                assert_eq!(last.error_code.as_deref(), Some("coupon_expired"));
+                Ok(())
+            })
+            .await
+            .unwrap();
         }
     }
 
