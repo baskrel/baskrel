@@ -89,7 +89,8 @@
       "baskrel-catalog-postgres: list_products_page and, with mcp, CatalogAction::{ListProducts, ListVariants, GetVariant, ListCategories}",
       "baskrel-inventory-postgres: mcp::stock_tools and StockCommand for inventory.get_stock",
       "baskrel-tax-postgres: StoredSchedule, list_schedules, export_schedules_csv, import_schedules_csv and delete_schedule",
-      "baskrel-catalog: choices::{Attribute, VariantChoice, Values, ChoiceError, Prepared} with Prepared::new and Prepared::resolve. The PostgreSQL crate still exports Attribute and VariantChoice."
+      "baskrel-catalog: choices::{Attribute, VariantChoice, Values, ChoiceError, Prepared} with Prepared::new and Prepared::resolve. The PostgreSQL crate still exports Attribute and VariantChoice.",
+      "baskrel-catalog: choices::Group, ChoiceError::TooComplex and Prepared::{product_id, groups, preview}. Use groups for joint filters and preview for reachable values without defaults."
     ],
     "changed": [
       {
@@ -150,7 +151,7 @@
       {
         "crate": "baskrel-catalog-postgres",
         "item": "VariantChoices::resolve, load_variant_choices and upsert_variant_choices",
-        "replacement": "Keep the same calls. The match with the most bound keys wins in any row order. Loading or saving equal-specificity overlaps returns Conflict. Use Prepared::new to identify both variants and an example selection."
+        "replacement": "Keep the same calls. The match with the most bound keys wins in any row order. Loading or saving equal-specificity overlaps returns Conflict. Use Prepared::new to identify both variants and an example selection. Over-limit definitions return Invalid on load, save, resolution and VariantChoices::attributes_for."
       }
     ],
     "removed": []
@@ -229,7 +230,7 @@
     "For baskrel-catalog-postgres, update struct literals and staff clients together, then run baskrel_catalog_postgres::migrate through 0007 on a migration connection before using the new fields. Refresh tool discovery. Verify an unrelated edit preserves the text. Return only authorized fields and mark free text as untrusted.",
     "Review catalogue column grants. Only grant term deletion to roles allowed to retire terms and read option group scopes. Verify image permissions, refresh derived listings and never recycle deleted term IDs. Test a parent listing with direct and nested assignments.",
     "Check column grants and test a variant weight on a packing slip. Save measurements separately with the current product or variant revision. Keep the returned revision for the next edit.",
-    "Before switching, review existing overlaps. Split or remove tied assignments and compare the winning SKU, price, tax and stock for defaults and explicit selections. Refresh saved global values after renaming taxonomy slugs and rebuild affected search documents.",
+    "Before switching, check each product with Prepared::new. Simplify assignments that exceed 4,096 rows, 1,000,000 pair checks, 16,384 live groups or 4 MiB of compact group data, including intermediate groups. Review existing overlaps. Split or remove tied assignments and compare the winning SKU, price, tax and stock for defaults and explicit selections. Refresh saved global values after renaming taxonomy slugs and rebuild affected search documents.",
     "Optionally adopt Page::head_with_options, RobotsTxt, rich_sitemap_index, audit_routes, audit_redirects, render_serp_preview, and SiteSeoSettings where your storefront renders public metadata and sitemaps.",
     "If enabling optional feature mcp on baskrel-seo-postgres, register seo_tools() behind authorized staff profiles, grant SeoPermission::Read separately from Confirm-protected mutations (EditEditorial, ResetEditorial, ManageRedirects, EditSiteSettings), populate SeoSnapshot from locked store data (including live_paths and audited_routes), and treat all returned Field::Untrusted JSON payloads as untrusted text.",
     "Run scripts/check-store.sh against your previous revision and verify existing orders remain unchanged. Where the same SKU wins, compare prices, tax and stock for parity. For overlapping selections, check any differences against the newly winning SKU. In a disposable queue, verify that expired anniversary rewards count as suppressed and that unrelated report totals stay the same.",

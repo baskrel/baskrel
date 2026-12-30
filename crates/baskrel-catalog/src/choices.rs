@@ -1,4 +1,6 @@
 //! Validate a product's assignments and resolve selections independently of stock.
+mod groups;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,12 +20,17 @@ pub struct VariantChoice {
     pub values: Values,
 }
 
+/// Every combination in one group belongs to the same variant.
+pub type Group = BTreeMap<String, BTreeSet<String>>;
+
 pub type Values = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChoiceError {
     Invalid,
+    /// Simplify the assignments or reduce the number of wildcard exceptions.
+    TooComplex,
     DuplicateVariant(i64),
     MissingKeys(Vec<String>),
     NoMatch,
@@ -37,6 +44,8 @@ pub enum ChoiceError {
 /// A validated snapshot, reusable across selections for one revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prepared {
+    product: i64,
+    groups: BTreeMap<i64, Vec<Group>>,
     attributes: Vec<Attribute>,
     rows: Vec<VariantChoice>,
 }
@@ -83,40 +92,6 @@ fn validate_values(attrs: &[Attribute], values: &Values) -> Result<(), ChoiceErr
     Ok(())
 }
 
-fn check_overlaps(
-    attrs: &[Attribute],
-    previous: &[VariantChoice],
-    row: &VariantChoice,
-) -> Result<(), ChoiceError> {
-    for prior in previous {
-        if row.values.len() != prior.values.len()
-            || row
-                .values
-                .iter()
-                .any(|(key, value)| prior.values.get(key).is_some_and(|other| other != value))
-        {
-            continue;
-        }
-        let witness = attrs
-            .iter()
-            .map(|attr| {
-                let value = prior
-                    .values
-                    .get(&attr.key)
-                    .or_else(|| row.values.get(&attr.key))
-                    .unwrap_or(&attr.values[0]);
-                (attr.key.clone(), value.clone())
-            })
-            .collect();
-        return Err(ChoiceError::Ambiguous {
-            first: prior.variant_id,
-            second: row.variant_id,
-            witness,
-        });
-    }
-    Ok(())
-}
-
 impl Prepared {
     /// Reject equal-specificity overlaps even when a third assignment covers the tie.
     pub fn new(
@@ -127,6 +102,9 @@ impl Prepared {
         if product <= 0 || attrs.len() > 64 {
             return Err(ChoiceError::Invalid);
         }
+        if rows.len() > 4096 {
+            return Err(ChoiceError::TooComplex);
+        }
         let mut keys = BTreeSet::new();
         for attr in attrs {
             attr.validate()?;
@@ -135,7 +113,7 @@ impl Prepared {
             }
         }
         let mut ids = BTreeSet::new();
-        for (index, row) in rows.iter().enumerate() {
+        for row in rows {
             if row.variant_id <= 0 {
                 return Err(ChoiceError::Invalid);
             }
@@ -143,9 +121,10 @@ impl Prepared {
             if !ids.insert(row.variant_id) {
                 return Err(ChoiceError::DuplicateVariant(row.variant_id));
             }
-            check_overlaps(attrs, &rows[..index], row)?;
         }
         Ok(Self {
+            product,
+            groups: groups::LIMITS.compile(attrs, rows)?,
             attributes: attrs.to_vec(),
             rows: rows.to_vec(),
         })
