@@ -1,0 +1,28 @@
+[package]
+name = "baskrel-catalog-postgres"
+description = "PostgreSQL persistence for catalog products, variants, galleries, pick-N bundles, option add-ons, attachment records, and staff MCP CRUD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+mcp = ["dep:baskrel-access", "dep:baskrel-mcp"]
+
+[dependencies]
+baskrel-access = { path = "../baskrel-access", optional = true }
+baskrel-catalog = { path = "../baskrel-catalog" }
+baskrel-mcp = { path = "../baskrel-mcp", optional = true }
+baskrel-media-store = { path = "../baskrel-media-store" }
+baskrel-pricing = { path = "../baskrel-pricing" }
+baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-postgres = { path = "../baskrel-postgres" }
+tokio.workspace = true

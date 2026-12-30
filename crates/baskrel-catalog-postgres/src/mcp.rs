@@ -1,0 +1,875 @@
+use crate::bundles::{StoredBundle, validate_bundle_definition};
+use crate::options_store::{StoredFeeOverride, StoredOptionGroup, validate_option_group};
+use crate::products::{
+    ProductInput, ProductStatus, StoredProduct, StoredVariant, VariantInput, VariantStatus,
+    validate_product_input, validate_variant_input,
+};
+use baskrel_access::{Actor, Operation, Permission, Protection};
+use baskrel_catalog::bundle::{AllowedChild, BundleDefinition};
+use baskrel_catalog::gallery::{Edit, Gallery, Photo};
+use baskrel_catalog::options::{
+    OptionChoice, OptionGroup, OptionScope, ProductFeeOverride, SelectionMode,
+};
+use baskrel_mcp::{Arguments, Error as McpError, Input, Tool};
+use baskrel_values::Money;
+use serde::Deserialize;
+use std::collections::BTreeSet;
+
+/// Permissions for catalog MCP tools.
+///
+/// Archival (`ArchiveProduct`, `ArchiveVariant`) and deactivation
+/// (`DeactivateBundle`, `DeactivateOptionGroup`) require `Protection::Confirm`.
+/// The `Routine` upsert tools reject archiving products/variants, mutating
+/// already-archived records, deactivating active bundles/option groups, and
+/// setting a zero-price bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum CatalogPermission {
+    Read,
+    UpsertProduct,
+    ArchiveProduct,
+    UpsertVariant,
+    ArchiveVariant,
+    EditGallery,
+    UpsertBundle,
+    DeactivateBundle,
+    UpsertOptionGroup,
+    DeactivateOptionGroup,
+    UpsertFeeOverride,
+}
+
+impl Permission for CatalogPermission {
+    fn protection(self) -> Protection {
+        match self {
+            Self::Read
+            | Self::UpsertProduct
+            | Self::UpsertVariant
+            | Self::EditGallery
+            | Self::UpsertBundle
+            | Self::UpsertOptionGroup
+            | Self::UpsertFeeOverride => Protection::Routine,
+            Self::ArchiveProduct
+            | Self::ArchiveVariant
+            | Self::DeactivateBundle
+            | Self::DeactivateOptionGroup => Protection::Confirm,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatalogAction {
+    GetProduct {
+        product_id: i64,
+    },
+    UpsertProduct {
+        input: ProductInput,
+        expected_revision: Option<u64>,
+    },
+    ArchiveProduct {
+        product_id: i64,
+        expected_revision: u64,
+    },
+    UpsertVariant {
+        input: VariantInput,
+        expected_revision: Option<u64>,
+    },
+    ArchiveVariant {
+        variant_id: i64,
+        expected_revision: u64,
+    },
+    EditGallery {
+        product_id: i64,
+        expected_revision: i64,
+        edit: Edit,
+        allowed_photos: Vec<i64>,
+    },
+    UpsertBundle {
+        definition: BundleDefinition<[u8; 3]>,
+        active: bool,
+        expected_revision: Option<u64>,
+    },
+    DeactivateBundle {
+        parent_variant_id: i64,
+        expected_revision: u64,
+    },
+    UpsertOptionGroup {
+        group: OptionGroup,
+        active: bool,
+        expected_revision: Option<u64>,
+    },
+    DeactivateOptionGroup {
+        group_id: i64,
+        expected_revision: u64,
+    },
+    UpsertFeeOverride {
+        override_rule: ProductFeeOverride,
+        expected_revision: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogCommand {
+    pub store: u64,
+    pub action: CatalogAction,
+}
+
+impl Operation for CatalogCommand {
+    type Permission = CatalogPermission;
+
+    fn permission(&self) -> Self::Permission {
+        match &self.action {
+            CatalogAction::GetProduct { .. } => CatalogPermission::Read,
+            CatalogAction::UpsertProduct { .. } => CatalogPermission::UpsertProduct,
+            CatalogAction::ArchiveProduct { .. } => CatalogPermission::ArchiveProduct,
+            CatalogAction::UpsertVariant { .. } => CatalogPermission::UpsertVariant,
+            CatalogAction::ArchiveVariant { .. } => CatalogPermission::ArchiveVariant,
+            CatalogAction::EditGallery { .. } => CatalogPermission::EditGallery,
+            CatalogAction::UpsertBundle { .. } => CatalogPermission::UpsertBundle,
+            CatalogAction::DeactivateBundle { .. } => CatalogPermission::DeactivateBundle,
+            CatalogAction::UpsertOptionGroup { .. } => CatalogPermission::UpsertOptionGroup,
+            CatalogAction::DeactivateOptionGroup { .. } => CatalogPermission::DeactivateOptionGroup,
+            CatalogAction::UpsertFeeOverride { .. } => CatalogPermission::UpsertFeeOverride,
+        }
+    }
+
+    fn target(&self) -> u64 {
+        let id = match &self.action {
+            CatalogAction::GetProduct { product_id }
+            | CatalogAction::ArchiveProduct { product_id, .. }
+            | CatalogAction::EditGallery { product_id, .. } => *product_id,
+            CatalogAction::UpsertProduct { input, .. } => input.product_id,
+            CatalogAction::UpsertVariant { input, .. } => input.variant_id,
+            CatalogAction::ArchiveVariant { variant_id, .. } => *variant_id,
+            CatalogAction::UpsertBundle { definition, .. } => definition.parent_variant_id,
+            CatalogAction::DeactivateBundle {
+                parent_variant_id, ..
+            } => *parent_variant_id,
+            CatalogAction::UpsertOptionGroup { group, .. } => group.id,
+            CatalogAction::DeactivateOptionGroup { group_id, .. } => *group_id,
+            CatalogAction::UpsertFeeOverride { override_rule, .. } => override_rule.product_id,
+        };
+        u64::try_from(id).unwrap_or(0)
+    }
+
+    fn in_scope(&self, actor: Actor, _grants: &BTreeSet<Self::Permission>) -> bool {
+        actor.store == self.store
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogSnapshot {
+    pub store: u64,
+    pub product: Option<StoredProduct>,
+    pub variant: Option<StoredVariant>,
+    pub gallery: Option<Gallery>,
+    pub bundle: Option<StoredBundle>,
+    pub option_group: Option<StoredOptionGroup>,
+    pub fee_override: Option<StoredFeeOverride>,
+}
+
+const GET_PRODUCT_INPUTS: &[Input] = &[Input::Positive("product_id")];
+const UPSERT_PRODUCT_INPUTS: &[Input] = &[
+    Input::Positive("product_id"),
+    Input::Text("slug", 128),
+    Input::Text("title", 256),
+    Input::Text("status", 16),
+    Input::Text("tax_class", 64),
+    Input::Text("expected_revision", 20),
+];
+const ARCHIVE_PRODUCT_INPUTS: &[Input] = &[
+    Input::Positive("product_id"),
+    Input::Text("expected_revision", 20),
+];
+const UPSERT_VARIANT_INPUTS: &[Input] = &[
+    Input::Text("variant_json", 16_384),
+    Input::Text("expected_revision", 20),
+];
+const ARCHIVE_VARIANT_INPUTS: &[Input] = &[
+    Input::Positive("variant_id"),
+    Input::Text("expected_revision", 20),
+];
+const EDIT_GALLERY_INPUTS: &[Input] = &[
+    Input::Positive("product_id"),
+    Input::Text("expected_revision", 20),
+    Input::Text("edit_json", 4_096),
+    Input::Text("allowed_photos_json", 16_384),
+];
+const UPSERT_BUNDLE_INPUTS: &[Input] = &[
+    Input::Text("bundle_json", 32_768),
+    Input::Flag("active"),
+    Input::Text("expected_revision", 20),
+];
+const DEACTIVATE_BUNDLE_INPUTS: &[Input] = &[
+    Input::Positive("parent_variant_id"),
+    Input::Text("expected_revision", 20),
+];
+const UPSERT_OPTION_GROUP_INPUTS: &[Input] = &[
+    Input::Text("group_json", 32_768),
+    Input::Flag("active"),
+    Input::Text("expected_revision", 20),
+];
+const DEACTIVATE_OPTION_GROUP_INPUTS: &[Input] = &[
+    Input::Positive("group_id"),
+    Input::Text("expected_revision", 20),
+];
+const UPSERT_FEE_OVERRIDE_INPUTS: &[Input] = &[
+    Input::Positive("product_id"),
+    Input::Positive("group_id"),
+    Input::Positive("choice_id"),
+    Input::Text("fee_minor", 20),
+    Input::Text("expected_revision", 20),
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariantDto {
+    variant_id: i64,
+    product_id: i64,
+    sku: String,
+    currency: [u8; 3],
+    regular_price_minor: i64,
+    sale_price_minor: Option<i64>,
+    shipping_class: String,
+    selling_unit: String,
+    step_thousandths: i64,
+    pieces_per_unit: i64,
+    min_thousandths: i64,
+    max_thousandths: Option<i64>,
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllowedChildDto {
+    variant_id: i64,
+    location_id: i64,
+    unit_quantity_thousandths: i64,
+    max_per_bundle: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleDto {
+    parent_variant_id: i64,
+    min_slots: u32,
+    max_slots: u32,
+    currency: [u8; 3],
+    fixed_price_minor: i64,
+    tax_class: String,
+    allowed_children: Vec<AllowedChildDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+enum OptionScopeDto {
+    Category(i64),
+    Product(i64),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+enum SelectionModeDto {
+    Single,
+    Multiple { min: u32, max: u32 },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionChoiceDto {
+    id: i64,
+    label: String,
+    default_fee_minor: i64,
+    requires_attachment: bool,
+    allowed_media_types: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionGroupDto {
+    id: i64,
+    scope: OptionScopeDto,
+    name: String,
+    required: bool,
+    mode: SelectionModeDto,
+    choices: Vec<OptionChoiceDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhotoDto {
+    id: i64,
+    alt: String,
+    variant: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+enum EditDto {
+    Add(PhotoDto),
+    Remove(i64),
+    Move { photo: i64, position: usize },
+    Alt { photo: i64, alt: String },
+    Assign { photo: i64, variant: Option<i64> },
+}
+
+fn ensure_store(snapshot: &CatalogSnapshot) -> Result<u64, McpError> {
+    if snapshot.store == 0 {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(snapshot.store)
+}
+
+fn parse_positive_u64(raw: &str) -> Result<u64, McpError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(McpError::InvalidArguments);
+    }
+    let parsed = raw.parse::<u64>().map_err(|_| McpError::InvalidArguments)?;
+    if parsed == 0 {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(parsed)
+}
+
+fn parse_optional_positive_u64(raw: &str) -> Result<Option<u64>, McpError> {
+    if raw.is_empty() {
+        Ok(None)
+    } else {
+        parse_positive_u64(raw).map(Some)
+    }
+}
+
+fn parse_non_negative_i64(raw: &str) -> Result<i64, McpError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(McpError::InvalidArguments);
+    }
+    raw.parse::<i64>().map_err(|_| McpError::InvalidArguments)
+}
+
+fn parse_positive_i64_arg(args: &Arguments, key: &str) -> Result<i64, McpError> {
+    i64::try_from(args.positive(key)?).map_err(|_| McpError::InvalidArguments)
+}
+
+fn check_expected_revision(
+    store: u64,
+    target_id: i64,
+    expected_revision: Option<u64>,
+    existing: Option<(u64, i64, u64)>,
+) -> Result<(), McpError> {
+    match (expected_revision, existing) {
+        (None, None) => Ok(()),
+        (Some(expected), Some((row_store, row_id, row_rev)))
+            if row_store == store && row_id == target_id && row_rev == expected =>
+        {
+            Ok(())
+        }
+        _ => Err(McpError::InvalidArguments),
+    }
+}
+
+fn parse_product_status(raw: &str) -> Result<ProductStatus, McpError> {
+    match raw {
+        "published" => Ok(ProductStatus::Published),
+        "hidden" => Ok(ProductStatus::Hidden),
+        "archived" => Ok(ProductStatus::Archived),
+        _ => Err(McpError::InvalidArguments),
+    }
+}
+
+fn parse_variant_status(raw: &str) -> Result<VariantStatus, McpError> {
+    match raw {
+        "active" => Ok(VariantStatus::Active),
+        "hidden" => Ok(VariantStatus::Hidden),
+        "archived" => Ok(VariantStatus::Archived),
+        _ => Err(McpError::InvalidArguments),
+    }
+}
+
+fn prepare_get_product(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let product_id = parse_positive_i64_arg(args, "product_id")?;
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::GetProduct { product_id },
+    })
+}
+
+fn prepare_upsert_product(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let input = ProductInput {
+        product_id: parse_positive_i64_arg(args, "product_id")?,
+        slug: args.text("slug")?.to_string(),
+        title: args.text("title")?.to_string(),
+        status: parse_product_status(args.text("status")?)?,
+        tax_class: args.text("tax_class")?.to_string(),
+    };
+    validate_product_input(&input).map_err(|_| McpError::InvalidArguments)?;
+    let expected_revision = parse_optional_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        input.product_id,
+        expected_revision,
+        snapshot
+            .product
+            .as_ref()
+            .map(|p| (p.store, p.product_id, p.revision)),
+    )?;
+    if input.status == ProductStatus::Archived
+        || snapshot
+            .product
+            .as_ref()
+            .is_some_and(|p| p.status == ProductStatus::Archived)
+    {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::UpsertProduct {
+            input,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_archive_product(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let product_id = parse_positive_i64_arg(args, "product_id")?;
+    let expected_revision = parse_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        product_id,
+        Some(expected_revision),
+        snapshot
+            .product
+            .as_ref()
+            .map(|p| (p.store, p.product_id, p.revision)),
+    )?;
+    if snapshot
+        .product
+        .as_ref()
+        .is_none_or(|p| p.status == ProductStatus::Archived)
+    {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::ArchiveProduct {
+            product_id,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_upsert_variant(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let dto: VariantDto =
+        serde_json::from_str(args.text("variant_json")?).map_err(|_| McpError::InvalidArguments)?;
+    let input = VariantInput {
+        variant_id: dto.variant_id,
+        product_id: dto.product_id,
+        sku: dto.sku,
+        currency: dto.currency,
+        regular_price_minor: dto.regular_price_minor,
+        sale_price_minor: dto.sale_price_minor,
+        shipping_class: dto.shipping_class,
+        selling_unit: dto.selling_unit,
+        step_thousandths: dto.step_thousandths,
+        pieces_per_unit: dto.pieces_per_unit,
+        min_thousandths: dto.min_thousandths,
+        max_thousandths: dto.max_thousandths,
+        status: parse_variant_status(&dto.status)?,
+    };
+    validate_variant_input(&input).map_err(|_| McpError::InvalidArguments)?;
+    let expected_revision = parse_optional_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        input.variant_id,
+        expected_revision,
+        snapshot
+            .variant
+            .as_ref()
+            .map(|v| (v.store, v.variant_id, v.revision)),
+    )?;
+    if input.status == VariantStatus::Archived
+        || snapshot.variant.as_ref().is_some_and(|v| {
+            v.status == VariantStatus::Archived || v.product_id != input.product_id
+        })
+    {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::UpsertVariant {
+            input,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_archive_variant(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let variant_id = parse_positive_i64_arg(args, "variant_id")?;
+    let expected_revision = parse_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        variant_id,
+        Some(expected_revision),
+        snapshot
+            .variant
+            .as_ref()
+            .map(|v| (v.store, v.variant_id, v.revision)),
+    )?;
+    if snapshot
+        .variant
+        .as_ref()
+        .is_none_or(|v| v.status == VariantStatus::Archived)
+    {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::ArchiveVariant {
+            variant_id,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_edit_gallery(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let product_id = parse_positive_i64_arg(args, "product_id")?;
+    let expected_revision_u64 = parse_positive_u64(args.text("expected_revision")?)?;
+    let expected_revision =
+        i64::try_from(expected_revision_u64).map_err(|_| McpError::InvalidArguments)?;
+    let Some(gallery) = &snapshot.gallery else {
+        return Err(McpError::InvalidArguments);
+    };
+    if gallery.product != product_id || gallery.revision != expected_revision {
+        return Err(McpError::InvalidArguments);
+    }
+    let edit_dto: EditDto =
+        serde_json::from_str(args.text("edit_json")?).map_err(|_| McpError::InvalidArguments)?;
+    let edit = match edit_dto {
+        EditDto::Add(p) => Edit::Add(Photo {
+            id: p.id,
+            alt: p.alt,
+            variant: p.variant,
+        }),
+        EditDto::Remove(id) => Edit::Remove(id),
+        EditDto::Move { photo, position } => Edit::Move { photo, position },
+        EditDto::Alt { photo, alt } => Edit::Alt { photo, alt },
+        EditDto::Assign { photo, variant } => Edit::Assign { photo, variant },
+    };
+    let allowed_photos: Vec<i64> = serde_json::from_str(args.text("allowed_photos_json")?)
+        .map_err(|_| McpError::InvalidArguments)?;
+    if allowed_photos.iter().any(|&id| id <= 0) {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::EditGallery {
+            product_id,
+            expected_revision,
+            edit,
+            allowed_photos,
+        },
+    })
+}
+
+fn prepare_upsert_bundle(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let dto: BundleDto =
+        serde_json::from_str(args.text("bundle_json")?).map_err(|_| McpError::InvalidArguments)?;
+    let active = args.flag("active")?;
+    let definition = BundleDefinition {
+        parent_variant_id: dto.parent_variant_id,
+        min_slots: dto.min_slots,
+        max_slots: dto.max_slots,
+        fixed_price: Money::from_minor(dto.fixed_price_minor, dto.currency),
+        tax_class: dto.tax_class,
+        allowed_children: dto
+            .allowed_children
+            .into_iter()
+            .map(|c| AllowedChild {
+                variant_id: c.variant_id,
+                location_id: c.location_id,
+                unit_quantity_thousandths: c.unit_quantity_thousandths,
+                max_per_bundle: c.max_per_bundle,
+            })
+            .collect(),
+    };
+    validate_bundle_definition(&definition).map_err(|_| McpError::InvalidArguments)?;
+    let expected_revision = parse_optional_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        definition.parent_variant_id,
+        expected_revision,
+        snapshot
+            .bundle
+            .as_ref()
+            .map(|b| (b.store, b.definition.parent_variant_id, b.revision)),
+    )?;
+    if definition.fixed_price.minor == 0
+        || (snapshot.bundle.as_ref().is_some_and(|b| b.active) && !active)
+    {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::UpsertBundle {
+            definition,
+            active,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_deactivate_bundle(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let parent_variant_id = parse_positive_i64_arg(args, "parent_variant_id")?;
+    let expected_revision = parse_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        parent_variant_id,
+        Some(expected_revision),
+        snapshot
+            .bundle
+            .as_ref()
+            .map(|b| (b.store, b.definition.parent_variant_id, b.revision)),
+    )?;
+    if snapshot.bundle.as_ref().is_none_or(|b| !b.active) {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::DeactivateBundle {
+            parent_variant_id,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_upsert_option_group(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let dto: OptionGroupDto =
+        serde_json::from_str(args.text("group_json")?).map_err(|_| McpError::InvalidArguments)?;
+    let active = args.flag("active")?;
+    let group = OptionGroup {
+        id: dto.id,
+        scope: match dto.scope {
+            OptionScopeDto::Category(id) => OptionScope::Category(id),
+            OptionScopeDto::Product(id) => OptionScope::Product(id),
+        },
+        name: dto.name,
+        required: dto.required,
+        mode: match dto.mode {
+            SelectionModeDto::Single => SelectionMode::Single,
+            SelectionModeDto::Multiple { min, max } => SelectionMode::Multiple { min, max },
+        },
+        choices: dto
+            .choices
+            .into_iter()
+            .map(|c| OptionChoice {
+                id: c.id,
+                label: c.label,
+                default_fee_minor: c.default_fee_minor,
+                requires_attachment: c.requires_attachment,
+                allowed_media_types: c.allowed_media_types,
+            })
+            .collect(),
+    };
+    validate_option_group(&group).map_err(|_| McpError::InvalidArguments)?;
+    let expected_revision = parse_optional_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        group.id,
+        expected_revision,
+        snapshot
+            .option_group
+            .as_ref()
+            .map(|g| (g.store, g.group.id, g.revision)),
+    )?;
+    if snapshot.option_group.as_ref().is_some_and(|g| g.active) && !active {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::UpsertOptionGroup {
+            group,
+            active,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_deactivate_option_group(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let group_id = parse_positive_i64_arg(args, "group_id")?;
+    let expected_revision = parse_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        group_id,
+        Some(expected_revision),
+        snapshot
+            .option_group
+            .as_ref()
+            .map(|g| (g.store, g.group.id, g.revision)),
+    )?;
+    if snapshot.option_group.as_ref().is_none_or(|g| !g.active) {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::DeactivateOptionGroup {
+            group_id,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_upsert_fee_override(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let product_id = parse_positive_i64_arg(args, "product_id")?;
+    let group_id = parse_positive_i64_arg(args, "group_id")?;
+    let choice_id = parse_positive_i64_arg(args, "choice_id")?;
+    let fee_minor = parse_non_negative_i64(args.text("fee_minor")?)?;
+    let expected_revision = parse_optional_positive_u64(args.text("expected_revision")?)?;
+    match (expected_revision, &snapshot.fee_override) {
+        (None, None) => {}
+        (Some(expected), Some(prev))
+            if prev.store == store
+                && prev.override_rule.product_id == product_id
+                && prev.override_rule.group_id == group_id
+                && prev.override_rule.choice_id == choice_id
+                && prev.revision == expected => {}
+        _ => return Err(McpError::InvalidArguments),
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::UpsertFeeOverride {
+            override_rule: ProductFeeOverride {
+                product_id,
+                group_id,
+                choice_id,
+                fee_minor,
+            },
+            expected_revision,
+        },
+    })
+}
+
+/// Build the closed set of catalog MCP tools.
+pub fn tools() -> Vec<Tool<CatalogCommand, CatalogSnapshot>> {
+    vec![
+        Tool {
+            name: "catalog.get_product",
+            description: "Read a catalog product by ID within the authorized store.",
+            permission: CatalogPermission::Read,
+            inputs: GET_PRODUCT_INPUTS,
+            prepare: prepare_get_product,
+        },
+        Tool {
+            name: "catalog.upsert_product",
+            description: "Insert or update a non-archived catalog product with optimistic revision checking.",
+            permission: CatalogPermission::UpsertProduct,
+            inputs: UPSERT_PRODUCT_INPUTS,
+            prepare: prepare_upsert_product,
+        },
+        Tool {
+            name: "catalog.archive_product",
+            description: "Request confirmation to archive a catalog product at its expected revision.",
+            permission: CatalogPermission::ArchiveProduct,
+            inputs: ARCHIVE_PRODUCT_INPUTS,
+            prepare: prepare_archive_product,
+        },
+        Tool {
+            name: "catalog.upsert_variant",
+            description: "Insert or update a non-archived catalog variant with optimistic revision checking.",
+            permission: CatalogPermission::UpsertVariant,
+            inputs: UPSERT_VARIANT_INPUTS,
+            prepare: prepare_upsert_variant,
+        },
+        Tool {
+            name: "catalog.archive_variant",
+            description: "Request confirmation to archive a catalog variant at its expected revision.",
+            permission: CatalogPermission::ArchiveVariant,
+            inputs: ARCHIVE_VARIANT_INPUTS,
+            prepare: prepare_archive_variant,
+        },
+        Tool {
+            name: "catalog.edit_gallery",
+            description: "Apply an ordered gallery edit at the expected revision.",
+            permission: CatalogPermission::EditGallery,
+            inputs: EDIT_GALLERY_INPUTS,
+            prepare: prepare_edit_gallery,
+        },
+        Tool {
+            name: "catalog.upsert_bundle",
+            description: "Insert or update an active Pick-N bundle with optimistic revision checking.",
+            permission: CatalogPermission::UpsertBundle,
+            inputs: UPSERT_BUNDLE_INPUTS,
+            prepare: prepare_upsert_bundle,
+        },
+        Tool {
+            name: "catalog.deactivate_bundle",
+            description: "Request confirmation to deactivate a Pick-N bundle at its expected revision.",
+            permission: CatalogPermission::DeactivateBundle,
+            inputs: DEACTIVATE_BUNDLE_INPUTS,
+            prepare: prepare_deactivate_bundle,
+        },
+        Tool {
+            name: "catalog.upsert_option_group",
+            description: "Insert or update an option group with optimistic revision checking.",
+            permission: CatalogPermission::UpsertOptionGroup,
+            inputs: UPSERT_OPTION_GROUP_INPUTS,
+            prepare: prepare_upsert_option_group,
+        },
+        Tool {
+            name: "catalog.deactivate_option_group",
+            description: "Request confirmation to deactivate an option group at its expected revision.",
+            permission: CatalogPermission::DeactivateOptionGroup,
+            inputs: DEACTIVATE_OPTION_GROUP_INPUTS,
+            prepare: prepare_deactivate_option_group,
+        },
+        Tool {
+            name: "catalog.upsert_fee_override",
+            description: "Insert or update a product-specific option fee override (including zero).",
+            permission: CatalogPermission::UpsertFeeOverride,
+            inputs: UPSERT_FEE_OVERRIDE_INPUTS,
+            prepare: prepare_upsert_fee_override,
+        },
+    ]
+}

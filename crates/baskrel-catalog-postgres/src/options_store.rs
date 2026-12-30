@@ -1,0 +1,914 @@
+use crate::{
+    CATEGORY_TAXONOMY, Error, Tx, digest_from_bytes, is_foreign_key_violation, is_unique_violation,
+    next_revision_i64, require_positive_i64, require_read_committed, to_positive_i64,
+    to_positive_u64, validate_media_type, validate_text,
+};
+use baskrel_catalog::CatalogError;
+use baskrel_catalog::options::{
+    AttachmentBinding, OptionChoice, OptionGroup, OptionScope, OptionSelection, ProductFeeOverride,
+    ResolvedOptions, SelectionMode, resolve_options,
+};
+use baskrel_media_store::MediaDigest;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredOptionGroup {
+    pub store: u64,
+    pub group: OptionGroup,
+    pub active: bool,
+    pub revision: u64,
+    pub updated_by: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredFeeOverride {
+    pub store: u64,
+    pub override_rule: ProductFeeOverride,
+    pub revision: u64,
+    pub updated_by: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentRecord {
+    pub digest: MediaDigest,
+    pub media_type: String,
+    pub byte_len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundOptionSelection {
+    pub group_id: i64,
+    pub choice_ids: Vec<i64>,
+    pub attachment: Option<AttachmentRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAttachment {
+    pub store: u64,
+    pub order_id: i64,
+    pub line_id: i64,
+    pub group_id: i64,
+    pub choice_id: i64,
+    pub digest: MediaDigest,
+    pub media_type: String,
+    pub byte_len: u64,
+    pub bound_at_ms: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct OptionGroupRow {
+    store: i64,
+    group_id: i64,
+    scope_kind: String,
+    scope_id: i64,
+    name: String,
+    required: bool,
+    selection_mode: String,
+    min_choices: Option<i32>,
+    max_choices: Option<i32>,
+    active: bool,
+    revision: i64,
+    updated_by: i64,
+    updated_at_ms: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct OptionChoiceRow {
+    group_id: i64,
+    choice_id: i64,
+    label: String,
+    default_fee_minor: i64,
+    requires_attachment: bool,
+    allowed_media_types: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct FeeOverrideRow {
+    store: i64,
+    product_id: i64,
+    group_id: i64,
+    choice_id: i64,
+    fee_minor: i64,
+    revision: i64,
+    updated_by: i64,
+    updated_at_ms: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct AttachmentRow {
+    store: i64,
+    order_id: i64,
+    line_id: i64,
+    group_id: i64,
+    choice_id: i64,
+    digest: Vec<u8>,
+    media_type: String,
+    byte_len: i64,
+    bound_at_ms: i64,
+}
+
+impl AttachmentRow {
+    fn into_stored(self) -> Result<StoredAttachment, Error> {
+        Ok(StoredAttachment {
+            store: to_positive_u64(self.store)?,
+            order_id: require_positive_i64(self.order_id)?,
+            line_id: require_positive_i64(self.line_id)?,
+            group_id: require_positive_i64(self.group_id)?,
+            choice_id: require_positive_i64(self.choice_id)?,
+            digest: digest_from_bytes(&self.digest)?,
+            media_type: validate_media_type(&self.media_type)?,
+            byte_len: to_positive_u64(self.byte_len)?,
+            bound_at_ms: self.bound_at_ms,
+        })
+    }
+}
+
+pub(crate) fn validate_option_group(group: &OptionGroup) -> Result<(), Error> {
+    let scope_id = match group.scope {
+        OptionScope::Category(id) | OptionScope::Product(id) => id,
+    };
+    if group.id <= 0 || scope_id <= 0 || group.choices.is_empty() {
+        return Err(CatalogError::InvalidOptionGroup.into());
+    }
+    validate_text(&group.name, 256)?;
+    if let SelectionMode::Multiple { min, max } = group.mode {
+        if max == 0
+            || min > max
+            || (min as usize) > group.choices.len()
+            || (group.required && min == 0)
+        {
+            return Err(CatalogError::InvalidOptionGroup.into());
+        }
+        i32::try_from(min).map_err(|_| Error::Invalid)?;
+        i32::try_from(max).map_err(|_| Error::Invalid)?;
+    }
+    let mut seen_choices = BTreeSet::new();
+    for choice in &group.choices {
+        if choice.id <= 0 {
+            return Err(CatalogError::InvalidOptionGroup.into());
+        }
+        validate_text(&choice.label, 256)?;
+        if choice.default_fee_minor < 0 {
+            return Err(CatalogError::InvalidPrice.into());
+        }
+        if choice.requires_attachment && choice.allowed_media_types.is_empty() {
+            return Err(CatalogError::InvalidOptionGroup.into());
+        }
+        for mt in &choice.allowed_media_types {
+            validate_media_type(mt)?;
+        }
+        if !seen_choices.insert(choice.id) {
+            return Err(CatalogError::InvalidOptionGroup.into());
+        }
+    }
+    Ok(())
+}
+
+fn scope_parts(scope: OptionScope) -> (&'static str, i64) {
+    match scope {
+        OptionScope::Category(id) => (CATEGORY_TAXONOMY, id),
+        OptionScope::Product(id) => ("product", id),
+    }
+}
+
+fn mode_parts(mode: SelectionMode) -> Result<(&'static str, Option<i32>, Option<i32>), Error> {
+    match mode {
+        SelectionMode::Single => Ok(("single", None, None)),
+        SelectionMode::Multiple { min, max } => Ok((
+            "multiple",
+            Some(i32::try_from(min).map_err(|_| Error::Invalid)?),
+            Some(i32::try_from(max).map_err(|_| Error::Invalid)?),
+        )),
+    }
+}
+
+fn decode_group_row(
+    row: OptionGroupRow,
+    choices: Vec<OptionChoice>,
+) -> Result<StoredOptionGroup, Error> {
+    let scope = match row.scope_kind.as_str() {
+        CATEGORY_TAXONOMY => OptionScope::Category(row.scope_id),
+        "product" => OptionScope::Product(row.scope_id),
+        _ => return Err(Error::Invalid),
+    };
+    let mode = match (
+        row.selection_mode.as_str(),
+        row.min_choices,
+        row.max_choices,
+    ) {
+        ("single", None, None) => SelectionMode::Single,
+        ("multiple", Some(min), Some(max)) => SelectionMode::Multiple {
+            min: u32::try_from(min).map_err(|_| Error::Invalid)?,
+            max: u32::try_from(max).map_err(|_| Error::Invalid)?,
+        },
+        _ => return Err(Error::Invalid),
+    };
+    let group = OptionGroup {
+        id: require_positive_i64(row.group_id)?,
+        scope,
+        name: row.name,
+        required: row.required,
+        mode,
+        choices,
+    };
+    validate_option_group(&group)?;
+    Ok(StoredOptionGroup {
+        store: to_positive_u64(row.store)?,
+        group,
+        active: row.active,
+        revision: to_positive_u64(row.revision)?,
+        updated_by: to_positive_u64(row.updated_by)?,
+        updated_at_ms: row.updated_at_ms,
+    })
+}
+
+fn decode_choice_row(row: OptionChoiceRow) -> Result<OptionChoice, Error> {
+    let allowed_media_types: Vec<String> =
+        serde_json::from_str(&row.allowed_media_types).map_err(|_| Error::Invalid)?;
+    Ok(OptionChoice {
+        id: require_positive_i64(row.choice_id)?,
+        label: row.label,
+        default_fee_minor: row.default_fee_minor,
+        requires_attachment: row.requires_attachment,
+        allowed_media_types,
+    })
+}
+
+fn map_opt_err(err: sqlx::Error) -> Error {
+    if is_unique_violation(&err) {
+        Error::Conflict
+    } else if is_foreign_key_violation(&err) {
+        Error::Missing
+    } else {
+        Error::Storage(err)
+    }
+}
+
+async fn sync_choices(
+    tx: &mut Tx<'_>,
+    store_i64: i64,
+    group_id: i64,
+    choices: &[OptionChoice],
+) -> Result<(), Error> {
+    let next_ids: BTreeSet<i64> = choices.iter().map(|c| c.id).collect();
+    let existing: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT choice_id, position
+         FROM baskrel_catalog.option_choices
+         WHERE store = $1 AND group_id = $2",
+    )
+    .bind(store_i64)
+    .bind(group_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let max_existing = existing.iter().map(|&(_, pos)| pos).max().unwrap_or(0);
+    let removed_ids: Vec<i64> = existing
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| !next_ids.contains(id))
+        .collect();
+    if !removed_ids.is_empty() {
+        let referenced: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM baskrel_catalog.product_option_fee_overrides
+                 WHERE store = $1 AND group_id = $2 AND choice_id = ANY($3)
+             ) OR EXISTS(
+                 SELECT 1 FROM baskrel_catalog.order_line_attachments
+                 WHERE store = $1 AND group_id = $2 AND choice_id = ANY($3)
+             )",
+        )
+        .bind(store_i64)
+        .bind(group_id)
+        .bind(&removed_ids)
+        .fetch_one(&mut **tx)
+        .await?;
+        if referenced {
+            return Err(Error::Conflict);
+        }
+        sqlx::query(
+            "DELETE FROM baskrel_catalog.option_choices
+             WHERE store = $1 AND group_id = $2 AND choice_id = ANY($3)",
+        )
+        .bind(store_i64)
+        .bind(group_id)
+        .bind(&removed_ids)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    // Shift existing positions upward while staying >= 1 so reordering never collides on UNIQUE (store, group_id, position).
+    if max_existing > 0 {
+        let next_len = i32::try_from(choices.len()).map_err(|_| Error::Invalid)?;
+        let offset = max_existing.max(next_len);
+        max_existing.checked_add(offset).ok_or(Error::Invalid)?;
+        sqlx::query(
+            "UPDATE baskrel_catalog.option_choices
+             SET position = position + $3
+             WHERE store = $1 AND group_id = $2",
+        )
+        .bind(store_i64)
+        .bind(group_id)
+        .bind(offset)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    for (idx, choice) in choices.iter().enumerate() {
+        let position = i32::try_from(idx + 1).map_err(|_| Error::Invalid)?;
+        let normalized_media: Vec<String> = choice
+            .allowed_media_types
+            .iter()
+            .map(|m| validate_media_type(m))
+            .collect::<Result<_, _>>()?;
+        let media_json = serde_json::to_string(&normalized_media).map_err(|_| Error::Invalid)?;
+        sqlx::query(
+            "INSERT INTO baskrel_catalog.option_choices
+             (store, group_id, choice_id, position, label, default_fee_minor,
+              requires_attachment, allowed_media_types)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::jsonb)
+             ON CONFLICT (store, group_id, choice_id) DO UPDATE
+             SET position = EXCLUDED.position,
+                 label = EXCLUDED.label,
+                 default_fee_minor = EXCLUDED.default_fee_minor,
+                 requires_attachment = EXCLUDED.requires_attachment,
+                 allowed_media_types = EXCLUDED.allowed_media_types",
+        )
+        .bind(store_i64)
+        .bind(group_id)
+        .bind(choice.id)
+        .bind(position)
+        .bind(&choice.label)
+        .bind(choice.default_fee_minor)
+        .bind(choice.requires_attachment)
+        .bind(&media_json)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_option_group(
+    tx: &mut Tx<'_>,
+    store: u64,
+    group: &OptionGroup,
+    active: bool,
+    expected_revision: Option<u64>,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredOptionGroup, Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    let actor_i64 = to_positive_i64(actor)?;
+    require_positive_i64(now_ms)?;
+    validate_option_group(group)?;
+    let (scope_kind, scope_id) = scope_parts(group.scope);
+    let (selection_mode, min_choices, max_choices) = mode_parts(group.mode)?;
+    let (expected_i64, next_rev_i64) = next_revision_i64(expected_revision)?;
+
+    let row = match expected_i64 {
+        None => sqlx::query_as::<_, OptionGroupRow>(
+            "INSERT INTO baskrel_catalog.option_groups
+             (store, group_id, scope_kind, scope_id, name, required, selection_mode,
+              min_choices, max_choices, active, revision, updated_by, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             RETURNING store, group_id, scope_kind, scope_id, name, required, selection_mode,
+                       min_choices, max_choices, active, revision, updated_by, updated_at_ms",
+        )
+        .bind(store_i64)
+        .bind(group.id)
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(&group.name)
+        .bind(group.required)
+        .bind(selection_mode)
+        .bind(min_choices)
+        .bind(max_choices)
+        .bind(active)
+        .bind(next_rev_i64)
+        .bind(actor_i64)
+        .bind(now_ms)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_opt_err)?,
+        Some(expected) => {
+            let updated = sqlx::query_as::<_, OptionGroupRow>(
+                "UPDATE baskrel_catalog.option_groups
+                 SET scope_kind = $4,
+                     scope_id = $5,
+                     name = $6,
+                     required = $7,
+                     selection_mode = $8,
+                     min_choices = $9,
+                     max_choices = $10,
+                     active = $11,
+                     revision = $12,
+                     updated_by = $13,
+                     updated_at_ms = $14
+                 WHERE store = $1 AND group_id = $2 AND revision = $3
+                 RETURNING store, group_id, scope_kind, scope_id, name, required, selection_mode,
+                           min_choices, max_choices, active, revision, updated_by, updated_at_ms",
+            )
+            .bind(store_i64)
+            .bind(group.id)
+            .bind(expected)
+            .bind(scope_kind)
+            .bind(scope_id)
+            .bind(&group.name)
+            .bind(group.required)
+            .bind(selection_mode)
+            .bind(min_choices)
+            .bind(max_choices)
+            .bind(active)
+            .bind(next_rev_i64)
+            .bind(actor_i64)
+            .bind(now_ms)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_opt_err)?;
+            match updated {
+                Some(row) => row,
+                None => {
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM baskrel_catalog.option_groups
+                             WHERE store = $1 AND group_id = $2
+                         )",
+                    )
+                    .bind(store_i64)
+                    .bind(group.id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    return Err(if exists {
+                        Error::Conflict
+                    } else {
+                        Error::Missing
+                    });
+                }
+            }
+        }
+    };
+
+    sync_choices(tx, store_i64, group.id, &group.choices).await?;
+    decode_group_row(row, group.choices.clone())
+}
+
+pub async fn load_option_group(
+    tx: &mut Tx<'_>,
+    store: u64,
+    group_id: i64,
+) -> Result<Option<StoredOptionGroup>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(group_id)?;
+    let row = sqlx::query_as::<_, OptionGroupRow>(
+        "SELECT store, group_id, scope_kind, scope_id, name, required, selection_mode,
+                min_choices, max_choices, active, revision, updated_by, updated_at_ms
+         FROM baskrel_catalog.option_groups
+         WHERE store = $1 AND group_id = $2",
+    )
+    .bind(store_i64)
+    .bind(group_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let choice_rows = sqlx::query_as::<_, OptionChoiceRow>(
+        "SELECT group_id, choice_id, label, default_fee_minor,
+                requires_attachment, allowed_media_types::text
+         FROM baskrel_catalog.option_choices
+         WHERE store = $1 AND group_id = $2
+         ORDER BY position ASC",
+    )
+    .bind(store_i64)
+    .bind(group_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let choices = choice_rows
+        .into_iter()
+        .map(decode_choice_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    decode_group_row(row, choices).map(Some)
+}
+
+pub async fn upsert_product_fee_override(
+    tx: &mut Tx<'_>,
+    store: u64,
+    fee_override: ProductFeeOverride,
+    expected_revision: Option<u64>,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredFeeOverride, Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    let actor_i64 = to_positive_i64(actor)?;
+    require_positive_i64(now_ms)?;
+    require_positive_i64(fee_override.product_id)?;
+    require_positive_i64(fee_override.group_id)?;
+    require_positive_i64(fee_override.choice_id)?;
+    if fee_override.fee_minor < 0 {
+        return Err(CatalogError::InvalidPrice.into());
+    }
+
+    let scope: Option<(String, i64)> = sqlx::query_as(
+        "SELECT scope_kind, scope_id
+         FROM baskrel_catalog.option_groups
+         WHERE store = $1 AND group_id = $2",
+    )
+    .bind(store_i64)
+    .bind(fee_override.group_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((scope_kind, scope_id)) = scope else {
+        return Err(Error::Missing);
+    };
+    if scope_kind == "product" && scope_id != fee_override.product_id {
+        return Err(CatalogError::InvalidOptionGroup.into());
+    }
+
+    let (expected_i64, next_rev_i64) = next_revision_i64(expected_revision)?;
+    let row = match expected_i64 {
+        None => sqlx::query_as::<_, FeeOverrideRow>(
+            "INSERT INTO baskrel_catalog.product_option_fee_overrides
+             (store, product_id, group_id, choice_id, fee_minor, revision, updated_by, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING store, product_id, group_id, choice_id, fee_minor,
+                       revision, updated_by, updated_at_ms",
+        )
+        .bind(store_i64)
+        .bind(fee_override.product_id)
+        .bind(fee_override.group_id)
+        .bind(fee_override.choice_id)
+        .bind(fee_override.fee_minor)
+        .bind(next_rev_i64)
+        .bind(actor_i64)
+        .bind(now_ms)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_opt_err)?,
+        Some(expected) => {
+            let updated = sqlx::query_as::<_, FeeOverrideRow>(
+                "UPDATE baskrel_catalog.product_option_fee_overrides
+                 SET fee_minor = $6,
+                     revision = $7,
+                     updated_by = $8,
+                     updated_at_ms = $9
+                 WHERE store = $1 AND product_id = $2 AND group_id = $3
+                   AND choice_id = $4 AND revision = $5
+                 RETURNING store, product_id, group_id, choice_id, fee_minor,
+                           revision, updated_by, updated_at_ms",
+            )
+            .bind(store_i64)
+            .bind(fee_override.product_id)
+            .bind(fee_override.group_id)
+            .bind(fee_override.choice_id)
+            .bind(expected)
+            .bind(fee_override.fee_minor)
+            .bind(next_rev_i64)
+            .bind(actor_i64)
+            .bind(now_ms)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_opt_err)?;
+            match updated {
+                Some(row) => row,
+                None => {
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM baskrel_catalog.product_option_fee_overrides
+                             WHERE store = $1 AND product_id = $2 AND group_id = $3 AND choice_id = $4
+                         )",
+                    )
+                    .bind(store_i64)
+                    .bind(fee_override.product_id)
+                    .bind(fee_override.group_id)
+                    .bind(fee_override.choice_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    return Err(if exists {
+                        Error::Conflict
+                    } else {
+                        Error::Missing
+                    });
+                }
+            }
+        }
+    };
+
+    Ok(StoredFeeOverride {
+        store: to_positive_u64(row.store)?,
+        override_rule: ProductFeeOverride {
+            product_id: row.product_id,
+            group_id: row.group_id,
+            choice_id: row.choice_id,
+            fee_minor: row.fee_minor,
+        },
+        revision: to_positive_u64(row.revision)?,
+        updated_by: to_positive_u64(row.updated_by)?,
+        updated_at_ms: row.updated_at_ms,
+    })
+}
+
+pub async fn load_product_fee_override(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+    group_id: i64,
+    choice_id: i64,
+) -> Result<Option<StoredFeeOverride>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(product_id)?;
+    require_positive_i64(group_id)?;
+    require_positive_i64(choice_id)?;
+    let row = sqlx::query_as::<_, FeeOverrideRow>(
+        "SELECT store, product_id, group_id, choice_id, fee_minor,
+                revision, updated_by, updated_at_ms
+         FROM baskrel_catalog.product_option_fee_overrides
+         WHERE store = $1 AND product_id = $2 AND group_id = $3 AND choice_id = $4",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .bind(group_id)
+    .bind(choice_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|r| {
+        Ok(StoredFeeOverride {
+            store: to_positive_u64(r.store)?,
+            override_rule: ProductFeeOverride {
+                product_id: r.product_id,
+                group_id: r.group_id,
+                choice_id: r.choice_id,
+                fee_minor: r.fee_minor,
+            },
+            revision: to_positive_u64(r.revision)?,
+            updated_by: to_positive_u64(r.updated_by)?,
+            updated_at_ms: r.updated_at_ms,
+        })
+    })
+    .transpose()
+}
+
+async fn load_applicable_groups_and_overrides(
+    tx: &mut Tx<'_>,
+    store_i64: i64,
+    product_id: i64,
+) -> Result<(Vec<OptionGroup>, Vec<ProductFeeOverride>), Error> {
+    let group_rows = sqlx::query_as::<_, OptionGroupRow>(
+        "SELECT store, group_id, scope_kind, scope_id, name, required, selection_mode,
+                min_choices, max_choices, active, revision, updated_by, updated_at_ms
+         FROM baskrel_catalog.option_groups
+         WHERE store = $1
+           AND active
+           AND (
+               (scope_kind = 'product' AND scope_id = $2)
+               OR (scope_kind = $3 AND scope_id IN (
+                   SELECT tt.term_id
+                   FROM baskrel_catalog.product_terms pt
+                   JOIN baskrel_catalog.taxonomy_terms tt
+                     ON tt.store = pt.store AND tt.term_id = pt.term_id
+                   WHERE pt.store = $1 AND pt.product_id = $2 AND tt.taxonomy = $3
+               ))
+           )
+         ORDER BY group_id ASC",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .bind(CATEGORY_TAXONOMY)
+    .fetch_all(&mut **tx)
+    .await?;
+    if group_rows.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let group_ids: Vec<i64> = group_rows.iter().map(|g| g.group_id).collect();
+    let choice_rows = sqlx::query_as::<_, OptionChoiceRow>(
+        "SELECT group_id, choice_id, label, default_fee_minor,
+                requires_attachment, allowed_media_types::text
+         FROM baskrel_catalog.option_choices
+         WHERE store = $1 AND group_id = ANY($2)
+         ORDER BY group_id ASC, position ASC",
+    )
+    .bind(store_i64)
+    .bind(&group_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut by_group: BTreeMap<i64, Vec<OptionChoice>> = BTreeMap::new();
+    for cr in choice_rows {
+        let gid = cr.group_id;
+        by_group
+            .entry(gid)
+            .or_default()
+            .push(decode_choice_row(cr)?);
+    }
+    let groups = group_rows
+        .into_iter()
+        .map(|row| {
+            let gid = row.group_id;
+            let choices = by_group.remove(&gid).unwrap_or_default();
+            Ok(decode_group_row(row, choices)?.group)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    let override_rows = sqlx::query_as::<_, FeeOverrideRow>(
+        "SELECT store, product_id, group_id, choice_id, fee_minor,
+                revision, updated_by, updated_at_ms
+         FROM baskrel_catalog.product_option_fee_overrides
+         WHERE store = $1 AND product_id = $2 AND group_id = ANY($3)
+         ORDER BY group_id ASC, choice_id ASC",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .bind(&group_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let overrides = override_rows
+        .into_iter()
+        .map(|r| ProductFeeOverride {
+            product_id: r.product_id,
+            group_id: r.group_id,
+            choice_id: r.choice_id,
+            fee_minor: r.fee_minor,
+        })
+        .collect();
+    Ok((groups, overrides))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_and_bind_options(
+    tx: &mut Tx<'_>,
+    store: u64,
+    order_id: i64,
+    line_id: i64,
+    product_id: i64,
+    currency: [u8; 3],
+    selections: &[BoundOptionSelection],
+    now_ms: i64,
+) -> Result<ResolvedOptions<[u8; 3]>, Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(order_id)?;
+    require_positive_i64(line_id)?;
+    require_positive_i64(product_id)?;
+    require_positive_i64(now_ms)?;
+
+    let product_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM baskrel_catalog.products
+             WHERE store = $1 AND product_id = $2
+         )",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !product_exists {
+        return Err(Error::Missing);
+    }
+
+    let (groups, overrides) =
+        load_applicable_groups_and_overrides(tx, store_i64, product_id).await?;
+
+    let mut option_selections = Vec::with_capacity(selections.len());
+    let mut byte_lens = BTreeMap::new();
+    for sel in selections {
+        let attachment = match &sel.attachment {
+            Some(rec) => {
+                byte_lens.insert(sel.group_id, rec.byte_len);
+                Some(AttachmentBinding {
+                    digest: *rec.digest.as_bytes(),
+                    media_type: rec.media_type.to_ascii_lowercase(),
+                })
+            }
+            None => None,
+        };
+        option_selections.push(OptionSelection {
+            group_id: sel.group_id,
+            choice_ids: sel.choice_ids.clone(),
+            attachment,
+        });
+    }
+
+    let resolved = resolve_options(
+        &groups,
+        &overrides,
+        product_id,
+        currency,
+        &option_selections,
+    )?;
+
+    let mut desired = BTreeMap::new();
+    for (group_id, choice_id, binding) in &resolved.attachments {
+        let byte_len = byte_lens.get(group_id).copied().ok_or(Error::Invalid)?;
+        let byte_len_i64 = to_positive_i64(byte_len)?;
+        if binding.digest == [0u8; 32] {
+            return Err(CatalogError::MissingAttachment.into());
+        }
+        let media_type = validate_media_type(&binding.media_type)?;
+        desired.insert(
+            *group_id,
+            (*choice_id, binding.digest, media_type, byte_len_i64),
+        );
+    }
+
+    let existing_rows = sqlx::query_as::<_, AttachmentRow>(
+        "SELECT store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms
+         FROM baskrel_catalog.order_line_attachments
+         WHERE store = $1 AND order_id = $2 AND line_id = $3
+         ORDER BY group_id ASC
+         FOR UPDATE",
+    )
+    .bind(store_i64)
+    .bind(order_id)
+    .bind(line_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut existing = BTreeMap::new();
+    for row in existing_rows {
+        let stored = row.into_stored()?;
+        if !desired.contains_key(&stored.group_id) {
+            return Err(Error::Conflict);
+        }
+        existing.insert(stored.group_id, stored);
+    }
+
+    for (group_id, (choice_id, digest, media_type, byte_len_i64)) in desired {
+        if let Some(prev) = existing.get(&group_id) {
+            if prev.choice_id != choice_id
+                || prev.digest.as_bytes() != &digest
+                || prev.media_type != media_type
+                || prev.byte_len != byte_len_i64 as u64
+            {
+                return Err(Error::Conflict);
+            }
+            continue;
+        }
+        let inserted = sqlx::query_as::<_, AttachmentRow>(
+            "INSERT INTO baskrel_catalog.order_line_attachments
+             (store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (store, order_id, line_id, group_id) DO NOTHING
+             RETURNING store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms",
+        )
+        .bind(store_i64)
+        .bind(order_id)
+        .bind(line_id)
+        .bind(group_id)
+        .bind(choice_id)
+        .bind(&digest[..])
+        .bind(&media_type)
+        .bind(byte_len_i64)
+        .bind(now_ms)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if inserted.is_none() {
+            let raced = sqlx::query_as::<_, AttachmentRow>(
+                "SELECT store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms
+                 FROM baskrel_catalog.order_line_attachments
+                 WHERE store = $1 AND order_id = $2 AND line_id = $3 AND group_id = $4
+                 FOR UPDATE",
+            )
+            .bind(store_i64)
+            .bind(order_id)
+            .bind(line_id)
+            .bind(group_id)
+            .fetch_one(&mut **tx)
+            .await?
+            .into_stored()?;
+            if raced.choice_id != choice_id
+                || raced.digest.as_bytes() != &digest
+                || raced.media_type != media_type
+                || raced.byte_len != byte_len_i64 as u64
+            {
+                return Err(Error::Conflict);
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
+pub async fn load_order_line_attachments(
+    tx: &mut Tx<'_>,
+    store: u64,
+    order_id: i64,
+    line_id: i64,
+) -> Result<Vec<StoredAttachment>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(order_id)?;
+    require_positive_i64(line_id)?;
+    let rows = sqlx::query_as::<_, AttachmentRow>(
+        "SELECT store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms
+         FROM baskrel_catalog.order_line_attachments
+         WHERE store = $1 AND order_id = $2 AND line_id = $3
+         ORDER BY group_id ASC",
+    )
+    .bind(store_i64)
+    .bind(order_id)
+    .bind(line_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter().map(AttachmentRow::into_stored).collect()
+}

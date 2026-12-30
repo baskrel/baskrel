@@ -1,0 +1,695 @@
+#![cfg(feature = "mcp")]
+
+use baskrel_access::{
+    Access, Actor, Challenge, Change, Outcome, Profile, Request, Session, Verifier,
+};
+use baskrel_catalog::gallery::Photo;
+use baskrel_catalog_postgres::mcp::{
+    CatalogAction, CatalogCommand, CatalogPermission, CatalogSnapshot, tools,
+};
+use baskrel_catalog_postgres::{
+    create_gallery, load_bundle, load_option_group, load_product, load_variant, migrate,
+    upsert_bundle, upsert_option_group, upsert_product, upsert_product_fee_override,
+    upsert_variant,
+};
+use baskrel_mcp::{Error as McpError, Field, Registry, Staff};
+use baskrel_postgres::transaction;
+use serde_json::json;
+use sqlx::{Connection, PgConnection};
+
+struct Device;
+impl Verifier for Device {
+    type Proof = Challenge;
+    fn verify(&self, challenge: Challenge, proof: &Challenge) -> bool {
+        challenge == *proof
+    }
+}
+
+type Directory = Access<CatalogCommand, Device>;
+
+fn actor(store: u64, person: u64, profile: Profile) -> Actor {
+    Actor {
+        store,
+        person,
+        client: 11,
+        profile,
+    }
+}
+
+fn staff(access: &mut Directory, session: Session) -> Staff<'_, CatalogCommand, Device> {
+    Staff {
+        access: Some(access),
+        session,
+        now_ms: 100,
+        expires_ms: 500,
+    }
+}
+
+async fn connect() -> PgConnection {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    db
+}
+
+fn setup_access(store: u64) -> (Directory, Session, Session, Session) {
+    let all_perms = [
+        CatalogPermission::Read,
+        CatalogPermission::UpsertProduct,
+        CatalogPermission::ArchiveProduct,
+        CatalogPermission::UpsertVariant,
+        CatalogPermission::ArchiveVariant,
+        CatalogPermission::EditGallery,
+        CatalogPermission::UpsertBundle,
+        CatalogPermission::DeactivateBundle,
+        CatalogPermission::UpsertOptionGroup,
+        CatalogPermission::DeactivateOptionGroup,
+        CatalogPermission::UpsertFeeOverride,
+    ];
+    let mut access = Access::bootstrap(store, 1, all_perms, 842, Device);
+    let admin = access
+        .sign_in(actor(store, 1, Profile::Admin), 100, 1_000)
+        .unwrap();
+
+    // Viewer profile: Read only.
+    let create_viewer = Request::Manage(Change::Create(2, [CatalogPermission::Read].into()));
+    let c = access
+        .propose(admin, 100, 500, create_viewer.clone())
+        .unwrap();
+    access.confirm(admin, 100, c, &c, create_viewer).unwrap();
+    let assign_viewer = Request::Manage(Change::Assign(2, Profile::Staff(2)));
+    let c = access
+        .propose(admin, 100, 500, assign_viewer.clone())
+        .unwrap();
+    access.confirm(admin, 100, c, &c, assign_viewer).unwrap();
+    let viewer = access
+        .sign_in(actor(store, 2, Profile::Staff(2)), 100, 1_000)
+        .unwrap();
+
+    // Unauthorized profile: no catalog permissions.
+    let create_none = Request::Manage(Change::Create(3, [].into()));
+    let c = access
+        .propose(admin, 100, 500, create_none.clone())
+        .unwrap();
+    access.confirm(admin, 100, c, &c, create_none).unwrap();
+    let assign_none = Request::Manage(Change::Assign(3, Profile::Staff(3)));
+    let c = access
+        .propose(admin, 100, 500, assign_none.clone())
+        .unwrap();
+    access.confirm(admin, 100, c, &c, assign_none).unwrap();
+    let none = access
+        .sign_in(actor(store, 3, Profile::Staff(3)), 100, 1_000)
+        .unwrap();
+
+    (access, admin, viewer, none)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn mcp_discovery_crud_confirm_guards_and_denials() {
+    let mut db = connect().await;
+    let store = 842_100;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, viewer, none) = setup_access(store);
+
+    // Grant-scoped discovery.
+    let admin_tools = registry.list(staff(&mut access, admin)).unwrap();
+    assert_eq!(admin_tools["tools"].as_array().unwrap().len(), 11);
+    let viewer_tools = registry.list(staff(&mut access, viewer)).unwrap();
+    let viewer_names: Vec<&str> = viewer_tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(viewer_names, vec!["catalog.get_product"]);
+    assert!(
+        registry.list(staff(&mut access, none)).unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Unauthorized profile is denied.
+    assert!(matches!(
+        registry.begin(
+            staff(&mut access, none),
+            "catalog.get_product",
+            r#"{"product_id":1}"#,
+        ),
+        Err(McpError::UnknownTool)
+    ));
+
+    let empty = CatalogSnapshot {
+        store,
+        ..CatalogSnapshot::default()
+    };
+
+    // Upsert product via MCP.
+    let product_args = json!({
+        "product_id": 1,
+        "slug": "truffle-box",
+        "title": "Truffle Box",
+        "status": "published",
+        "tax_class": "standard",
+        "expected_revision": ""
+    })
+    .to_string();
+    assert!(matches!(
+        registry.begin(
+            staff(&mut access, viewer),
+            "catalog.upsert_product",
+            &product_args
+        ),
+        Err(McpError::UnknownTool)
+    ));
+
+    let mut stored_product = None;
+    let reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "catalog.upsert_product",
+            &product_args,
+        )
+        .unwrap()
+        .complete_async(100, &empty, async |permit| {
+            let (who, cmd) = permit.into_parts();
+            let CatalogAction::UpsertProduct {
+                input,
+                expected_revision,
+            } = cmd.action
+            else {
+                panic!("unexpected action");
+            };
+            let stored = transaction(&mut db, async |tx| {
+                upsert_product(tx, cmd.store, &input, expected_revision, who.person, 1_000).await
+            })
+            .await
+            .unwrap();
+            stored_product = Some(stored.clone());
+            Ok([("revision", Field::Integer(stored.revision as i64))].into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.result()["structuredContent"]["revision"], 1);
+    let product_snapshot = CatalogSnapshot {
+        store,
+        product: stored_product,
+        ..CatalogSnapshot::default()
+    };
+
+    // Routine upsert_product rejects stale revision AND rejects archiving directly.
+    let stale_prod = json!({
+        "product_id": 1,
+        "slug": "truffle-box",
+        "title": "Stale",
+        "status": "published",
+        "tax_class": "standard",
+        "expected_revision": "2"
+    })
+    .to_string();
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_product",
+                &stale_prod
+            )
+            .unwrap()
+            .complete(100, &product_snapshot, |_| panic!("must not run")),
+        Err(McpError::InvalidArguments)
+    ));
+
+    let archive_via_upsert = json!({
+        "product_id": 1,
+        "slug": "truffle-box",
+        "title": "Truffle Box",
+        "status": "archived",
+        "tax_class": "standard",
+        "expected_revision": "1"
+    })
+    .to_string();
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_product",
+                &archive_via_upsert
+            )
+            .unwrap()
+            .complete(100, &product_snapshot, |_| panic!(
+                "must not archive via Routine"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+
+    // Upsert parent & child variants via MCP.
+    let mut stored_parent_var = None;
+    for (vid, sku, price) in [(10, "BOX-3", 2_500), (11, "PIECE-A", 800)] {
+        let var_args = json!({
+            "variant_json": json!({
+                "variant_id": vid,
+                "product_id": 1,
+                "sku": sku,
+                "currency": [67, 65, 68],
+                "regular_price_minor": price,
+                "sale_price_minor": null,
+                "shipping_class": "parcel",
+                "selling_unit": "unit",
+                "step_thousandths": 1000,
+                "pieces_per_unit": 1,
+                "min_thousandths": 1000,
+                "max_thousandths": null,
+                "status": "active"
+            }).to_string(),
+            "expected_revision": ""
+        })
+        .to_string();
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_variant",
+                &var_args,
+            )
+            .unwrap()
+            .complete_async(100, &empty, async |permit| {
+                let (who, cmd) = permit.into_parts();
+                let CatalogAction::UpsertVariant {
+                    input,
+                    expected_revision,
+                } = cmd.action
+                else {
+                    panic!("unexpected action");
+                };
+                let stored = transaction(&mut db, async |tx| {
+                    upsert_variant(tx, cmd.store, &input, expected_revision, who.person, 1_000)
+                        .await
+                })
+                .await
+                .unwrap();
+                if vid == 10 {
+                    stored_parent_var = Some(stored.clone());
+                }
+                Ok([("revision", Field::Integer(stored.revision as i64))].into())
+            })
+            .await
+            .unwrap();
+    }
+    let var_snapshot = CatalogSnapshot {
+        store,
+        variant: stored_parent_var,
+        ..CatalogSnapshot::default()
+    };
+
+    // Routine upsert_variant rejects archiving directly.
+    let archive_var_bypass = json!({
+        "variant_json": json!({
+            "variant_id": 10,
+            "product_id": 1,
+            "sku": "BOX-3",
+            "currency": [67, 65, 68],
+            "regular_price_minor": 2500,
+            "sale_price_minor": null,
+            "shipping_class": "parcel",
+            "selling_unit": "unit",
+            "step_thousandths": 1000,
+            "pieces_per_unit": 1,
+            "min_thousandths": 1000,
+            "max_thousandths": null,
+            "status": "archived"
+        }).to_string(),
+        "expected_revision": "1"
+    })
+    .to_string();
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_variant",
+                &archive_var_bypass
+            )
+            .unwrap()
+            .complete(100, &var_snapshot, |_| panic!(
+                "must not archive variant via Routine"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+
+    // Gallery edit via MCP.
+    let gallery = transaction(&mut db, async |tx| {
+        create_gallery(
+            tx,
+            store,
+            1,
+            vec![Photo {
+                id: 101,
+                alt: "Front".into(),
+                variant: Some(10),
+            }],
+            &[101],
+            1,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let gal_snapshot = CatalogSnapshot {
+        store,
+        gallery: Some(gallery),
+        ..CatalogSnapshot::default()
+    };
+    let gal_args = json!({
+        "product_id": 1,
+        "expected_revision": "1",
+        "edit_json": json!({ "Alt": { "photo": 101, "alt": "Front Box" } }).to_string(),
+        "allowed_photos_json": "[101]"
+    })
+    .to_string();
+    let gal_reply = registry
+        .begin(staff(&mut access, admin), "catalog.edit_gallery", &gal_args)
+        .unwrap()
+        .complete(100, &gal_snapshot, |permit| {
+            let (_, cmd) = permit.into_parts();
+            assert!(matches!(cmd.action, CatalogAction::EditGallery { .. }));
+            Ok([("ok", Field::Flag(true))].into())
+        })
+        .unwrap();
+    assert_eq!(gal_reply.result()["structuredContent"]["ok"], true);
+
+    // Bundle upsert via MCP, rejecting free bundle (0 minor) and Routine deactivation.
+    let bundle_def = json!({
+        "parent_variant_id": 10,
+        "min_slots": 2,
+        "max_slots": 2,
+        "currency": [67, 65, 68],
+        "fixed_price_minor": 2500,
+        "tax_class": "standard",
+        "allowed_children": [{
+            "variant_id": 11,
+            "location_id": 1,
+            "unit_quantity_thousandths": 1000,
+            "max_per_bundle": 2
+        }]
+    });
+    let mut free_bundle = bundle_def.clone();
+    free_bundle["fixed_price_minor"] = json!(0);
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_bundle",
+                &json!({
+                    "bundle_json": free_bundle.to_string(),
+                    "active": true,
+                    "expected_revision": ""
+                })
+                .to_string()
+            )
+            .unwrap()
+            .complete(100, &empty, |_| panic!(
+                "must reject free bundle under Routine"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+
+    let mut stored_bundle = None;
+    registry
+        .begin(
+            staff(&mut access, admin),
+            "catalog.upsert_bundle",
+            &json!({
+                "bundle_json": bundle_def.to_string(),
+                "active": true,
+                "expected_revision": ""
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete_async(100, &empty, async |permit| {
+            let (who, cmd) = permit.into_parts();
+            let CatalogAction::UpsertBundle {
+                definition,
+                active,
+                expected_revision,
+            } = cmd.action
+            else {
+                panic!("unexpected action");
+            };
+            let stored = transaction(&mut db, async |tx| {
+                upsert_bundle(
+                    tx,
+                    cmd.store,
+                    &definition,
+                    active,
+                    expected_revision,
+                    who.person,
+                    1_000,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            stored_bundle = Some(stored);
+            Ok([("revision", Field::Integer(1))].into())
+        })
+        .await
+        .unwrap();
+    let bundle_snapshot = CatalogSnapshot {
+        store,
+        bundle: stored_bundle,
+        ..CatalogSnapshot::default()
+    };
+
+    // Routine upsert_bundle cannot deactivate an active bundle.
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_bundle",
+                &json!({
+                    "bundle_json": bundle_def.to_string(),
+                    "active": false,
+                    "expected_revision": "1"
+                })
+                .to_string()
+            )
+            .unwrap()
+            .complete(100, &bundle_snapshot, |_| panic!(
+                "must not deactivate bundle via Routine"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+
+    // Option group upsert + zero fee override via MCP.
+    let group_json = json!({
+        "id": 50,
+        "scope": { "Product": 1 },
+        "name": "Gift Note",
+        "required": false,
+        "mode": "Single",
+        "choices": [{
+            "id": 1,
+            "label": "Card",
+            "default_fee_minor": 200,
+            "requires_attachment": false,
+            "allowed_media_types": []
+        }]
+    })
+    .to_string();
+    let mut stored_group = None;
+    registry
+        .begin(
+            staff(&mut access, admin),
+            "catalog.upsert_option_group",
+            &json!({
+                "group_json": group_json,
+                "active": true,
+                "expected_revision": ""
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete_async(100, &empty, async |permit| {
+            let (who, cmd) = permit.into_parts();
+            let CatalogAction::UpsertOptionGroup {
+                group,
+                active,
+                expected_revision,
+            } = cmd.action
+            else {
+                panic!("unexpected action");
+            };
+            let stored = transaction(&mut db, async |tx| {
+                upsert_option_group(
+                    tx,
+                    cmd.store,
+                    &group,
+                    active,
+                    expected_revision,
+                    who.person,
+                    1_000,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            stored_group = Some(stored);
+            Ok([("revision", Field::Integer(1))].into())
+        })
+        .await
+        .unwrap();
+    let group_snapshot = CatalogSnapshot {
+        store,
+        option_group: stored_group,
+        ..CatalogSnapshot::default()
+    };
+
+    // Routine upsert_option_group cannot deactivate an active option group.
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_option_group",
+                &json!({
+                    "group_json": group_json,
+                    "active": false,
+                    "expected_revision": "1"
+                })
+                .to_string()
+            )
+            .unwrap()
+            .complete(100, &group_snapshot, |_| panic!(
+                "must not deactivate group via Routine"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+
+    // Zero fee override IS allowed under Routine upsert_fee_override.
+    let fee_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "catalog.upsert_fee_override",
+            &json!({
+                "product_id": 1,
+                "group_id": 50,
+                "choice_id": 1,
+                "fee_minor": "0",
+                "expected_revision": ""
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete_async(100, &empty, async |permit| {
+            let (who, cmd) = permit.into_parts();
+            let CatalogAction::UpsertFeeOverride {
+                override_rule,
+                expected_revision,
+            } = cmd.action
+            else {
+                panic!("unexpected action");
+            };
+            let stored = transaction(&mut db, async |tx| {
+                upsert_product_fee_override(
+                    tx,
+                    cmd.store,
+                    override_rule,
+                    expected_revision,
+                    who.person,
+                    1_000,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            Ok([("revision", Field::Integer(stored.revision as i64))].into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(fee_reply.result()["structuredContent"]["revision"], 1);
+
+    // Confirmed deactivate_bundle, deactivate_option_group, archive_variant, archive_product.
+    for (tool_name, args, snapshot, expected_action) in [
+        (
+            "catalog.deactivate_bundle",
+            r#"{"parent_variant_id":10,"expected_revision":"1"}"#,
+            &bundle_snapshot,
+            CatalogAction::DeactivateBundle {
+                parent_variant_id: 10,
+                expected_revision: 1,
+            },
+        ),
+        (
+            "catalog.deactivate_option_group",
+            r#"{"group_id":50,"expected_revision":"1"}"#,
+            &group_snapshot,
+            CatalogAction::DeactivateOptionGroup {
+                group_id: 50,
+                expected_revision: 1,
+            },
+        ),
+        (
+            "catalog.archive_variant",
+            r#"{"variant_id":10,"expected_revision":"1"}"#,
+            &var_snapshot,
+            CatalogAction::ArchiveVariant {
+                variant_id: 10,
+                expected_revision: 1,
+            },
+        ),
+        (
+            "catalog.archive_product",
+            r#"{"product_id":1,"expected_revision":"1"}"#,
+            &product_snapshot,
+            CatalogAction::ArchiveProduct {
+                product_id: 1,
+                expected_revision: 1,
+            },
+        ),
+    ] {
+        let pending = registry
+            .begin(staff(&mut access, admin), tool_name, args)
+            .unwrap()
+            .complete(100, snapshot, |_| panic!("Confirm must not run directly"))
+            .unwrap();
+        let challenge = pending.challenge().expect("confirm challenge");
+        let req = Request::Perform(CatalogCommand {
+            store,
+            action: expected_action.clone(),
+        });
+        let Outcome::Permit(permit) = access
+            .confirm(admin, 100, challenge, &challenge, req)
+            .unwrap()
+        else {
+            panic!("expected permit for {tool_name}");
+        };
+        let (_, cmd) = permit.into_parts();
+        assert_eq!(cmd.action, expected_action);
+    }
+
+    // Confirm helpers exist in DB cleanly when queried.
+    assert!(
+        transaction(&mut db, async |tx| load_product(tx, store, 1).await)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        transaction(&mut db, async |tx| load_variant(tx, store, 10).await)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        transaction(&mut db, async |tx| load_bundle(tx, store, 10).await)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        transaction(&mut db, async |tx| load_option_group(tx, store, 50).await)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

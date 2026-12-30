@@ -233,6 +233,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-catalog-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-access",
+ "baskrel-catalog",
+ "baskrel-mcp",
+ "baskrel-media-store",
+ "baskrel-postgres",
+ "baskrel-pricing",
+ "baskrel-values",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-checkout-postgres"
 version = "0.44.0"
 dependencies = [

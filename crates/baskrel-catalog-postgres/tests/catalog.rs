@@ -1,0 +1,798 @@
+use baskrel_catalog::gallery::{Edit, Error as GalleryError, Photo};
+use baskrel_catalog::recommendations::{Links, upsells};
+use baskrel_catalog::units::StaffOverride;
+use baskrel_catalog_postgres::{
+    Error, ProductInput, ProductStatus, TaxonomyTermInput, VariantInput, VariantStatus,
+    apply_gallery_edit, assign_product_term, check_and_audit_variant_quantity, create_gallery,
+    list_product_terms, list_products, list_unit_override_audits, list_variants_for_product,
+    load_gallery, load_product, load_upsell_links, load_variant, migrate, remove_product_term,
+    replace_upsells, select_visible_upsells, upsert_product, upsert_taxonomy_term, upsert_variant,
+};
+use baskrel_postgres::transaction;
+use baskrel_values::Quantity;
+use sqlx::{Connection, PgConnection};
+
+const CAD: [u8; 3] = *b"CAD";
+
+async fn connect() -> PgConnection {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    db
+}
+
+fn product_input(id: i64, slug: &str, title: &str, status: ProductStatus) -> ProductInput {
+    ProductInput {
+        product_id: id,
+        slug: slug.into(),
+        title: title.into(),
+        status,
+        tax_class: "standard".into(),
+    }
+}
+
+fn variant_input(
+    variant_id: i64,
+    product_id: i64,
+    sku: &str,
+    regular_price_minor: i64,
+    sale_price_minor: Option<i64>,
+    status: VariantStatus,
+) -> VariantInput {
+    VariantInput {
+        variant_id,
+        product_id,
+        sku: sku.into(),
+        currency: CAD,
+        regular_price_minor,
+        sale_price_minor,
+        shipping_class: "parcel".into(),
+        selling_unit: "box".into(),
+        step_thousandths: 1_000,
+        pieces_per_unit: 12,
+        min_thousandths: 2_000,
+        max_thousandths: Some(6_000),
+        status,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn product_variant_crud_pricing_checks_and_filtering() {
+    let mut db = connect().await;
+    let store = 10_001;
+    let other_store = 10_002;
+
+    // Create products across stores and statuses.
+    let p1 = transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(
+                1,
+                "dark-truffles",
+                "Dark Truffles",
+                ProductStatus::Published,
+            ),
+            None,
+            9,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(p1.revision, 1);
+
+    transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(2, "hidden-box", "Hidden Box", ProductStatus::Hidden),
+            None,
+            9,
+            1_000,
+        )
+        .await?;
+        upsert_product(
+            tx,
+            store,
+            &product_input(3, "old-box", "Old Box", ProductStatus::Archived),
+            None,
+            9,
+            1_000,
+        )
+        .await?;
+        // Same product_id and slug allowed in another store.
+        upsert_product(
+            tx,
+            other_store,
+            &product_input(1, "dark-truffles", "Other Store", ProductStatus::Published),
+            None,
+            9,
+            1_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Cross-store isolation on load.
+    let loaded_other = transaction(&mut db, async |tx| load_product(tx, other_store, 1).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_other.title, "Other Store");
+    assert!(
+        transaction(&mut db, async |tx| load_product(tx, other_store, 2).await)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Optimistic revision update and stale conflict.
+    let p1_v2 = transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(
+                1,
+                "dark-truffles",
+                "Dark Truffles Reserve",
+                ProductStatus::Published,
+            ),
+            Some(1),
+            10,
+            2_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(p1_v2.revision, 2);
+    assert_eq!(p1_v2.title, "Dark Truffles Reserve");
+
+    let stale = transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(1, "dark-truffles", "Stale", ProductStatus::Published),
+            Some(1),
+            10,
+            3_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(stale, Err(Error::Conflict)));
+
+    let missing_update = transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(999, "missing", "Missing", ProductStatus::Published),
+            Some(1),
+            10,
+            3_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(missing_update, Err(Error::Missing)));
+
+    // Duplicate slug within same store is a conflict.
+    let dup_slug = transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(4, "dark-truffles", "Dup", ProductStatus::Published),
+            None,
+            10,
+            3_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(dup_slug, Err(Error::Conflict)));
+
+    // Visibility filtering on products.
+    let visible = transaction(&mut db, async |tx| {
+        list_products(tx, store, false, false).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        visible.iter().map(|p| p.product_id).collect::<Vec<_>>(),
+        vec![1]
+    );
+    let with_hidden = transaction(&mut db, async |tx| {
+        list_products(tx, store, true, false).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        with_hidden.iter().map(|p| p.product_id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let all = transaction(&mut db, async |tx| {
+        list_products(tx, store, true, true).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        all.iter().map(|p| p.product_id).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    // Variant CRUD and strictly-less sale pricing.
+    let v_sale = transaction(&mut db, async |tx| {
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(101, 1, "TRUF-12", 2_000, Some(1_500), VariantStatus::Active),
+            None,
+            9,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(v_sale.on_sale().unwrap());
+    assert_eq!(v_sale.effective_price().unwrap().minor, 1_500);
+
+    let v_regular = transaction(&mut db, async |tx| {
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(102, 1, "TRUF-24", 3_500, None, VariantStatus::Hidden),
+            None,
+            9,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(!v_regular.on_sale().unwrap());
+    assert_eq!(v_regular.effective_price().unwrap().minor, 3_500);
+
+    transaction(&mut db, async |tx| {
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(103, 1, "TRUF-OLD", 4_000, None, VariantStatus::Archived),
+            None,
+            9,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    // API rejects sale_price >= regular_price.
+    for bad_sale in [Some(2_000), Some(2_500), Some(-1)] {
+        let res = transaction(&mut db, async |tx| {
+            upsert_variant(
+                tx,
+                store,
+                &variant_input(104, 1, "TRUF-BAD", 2_000, bad_sale, VariantStatus::Active),
+                None,
+                9,
+                1_000,
+            )
+            .await
+        })
+        .await;
+        assert!(res.is_err(), "expected API rejection for sale={bad_sale:?}");
+    }
+
+    // DB CHECK constraint also rejects sale_price >= regular_price and negative sale_price.
+    for bad_sale in [2_000_i64, 2_500_i64, -5_i64] {
+        let err = sqlx::query(
+            "INSERT INTO baskrel_catalog.variants
+             (store, variant_id, product_id, sku, currency, regular_price_minor, sale_price_minor,
+              shipping_class, selling_unit, step_thousandths, pieces_per_unit, min_thousandths,
+              max_thousandths, status, revision, updated_by, updated_at_ms)
+             VALUES ($1, 199, 1, 'RAW-BAD', $2, 2000, $3, 'parcel', 'box', 1000, 12, 1000,
+                     NULL, 'active', 1, 9, 1000)",
+        )
+        .bind(store as i64)
+        .bind(&CAD[..])
+        .bind(bad_sale)
+        .execute(&mut db)
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23514")),
+            "expected check_violation for sale={bad_sale}, got {err}"
+        );
+    }
+
+    // Variant reparenting is rejected; stale variant revision conflicts.
+    let reparent = transaction(&mut db, async |tx| {
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(101, 2, "TRUF-12", 2_000, Some(1_500), VariantStatus::Active),
+            Some(1),
+            9,
+            2_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(reparent, Err(Error::Conflict | Error::Invalid)));
+
+    let stale_var = transaction(&mut db, async |tx| {
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(101, 1, "TRUF-12", 1_900, None, VariantStatus::Active),
+            Some(99),
+            9,
+            2_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(stale_var, Err(Error::Conflict)));
+
+    // Variant visibility filtering.
+    let active_vars = transaction(&mut db, async |tx| {
+        list_variants_for_product(tx, store, 1, false, false).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        active_vars.iter().map(|v| v.variant_id).collect::<Vec<_>>(),
+        vec![101]
+    );
+    let loaded_var = transaction(&mut db, async |tx| load_variant(tx, store, 101).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_var.sku, "TRUF-12");
+    assert!(
+        transaction(&mut db, async |tx| load_variant(tx, other_store, 101).await)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn taxonomy_terms_upsells_and_gallery_edits() {
+    let mut db = connect().await;
+    let store = 10_010;
+    let other_store = 10_011;
+
+    transaction(&mut db, async |tx| {
+        for (id, slug, status) in [
+            (1, "p1", ProductStatus::Published),
+            (2, "p2", ProductStatus::Published),
+            (3, "p3", ProductStatus::Hidden),
+            (4, "p4", ProductStatus::Published),
+            (5, "p5", ProductStatus::Archived),
+        ] {
+            upsert_product(
+                tx,
+                store,
+                &product_input(id, slug, slug, status),
+                None,
+                1,
+                1_000,
+            )
+            .await?;
+        }
+        upsert_product(
+            tx,
+            other_store,
+            &product_input(1, "p1", "other", ProductStatus::Published),
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(201, 1, "P1-A", 1_000, None, VariantStatus::Active),
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(202, 1, "P1-B", 1_200, None, VariantStatus::Active),
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(299, 2, "P2-A", 1_500, None, VariantStatus::Active),
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Taxonomy attributes CRUD and idempotent product assignment.
+    let t1 = transaction(&mut db, async |tx| {
+        upsert_taxonomy_term(
+            tx,
+            store,
+            &TaxonomyTermInput {
+                term_id: 50,
+                taxonomy: "flavor".into(),
+                slug: "dark-chocolate".into(),
+                label: "Dark Chocolate".into(),
+            },
+            None,
+            1,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(t1.revision, 1);
+
+    let t1_v2 = transaction(&mut db, async |tx| {
+        upsert_taxonomy_term(
+            tx,
+            store,
+            &TaxonomyTermInput {
+                term_id: 50,
+                taxonomy: "flavor".into(),
+                slug: "dark-chocolate".into(),
+                label: "Extra Dark".into(),
+            },
+            Some(1),
+            1,
+            2_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(t1_v2.revision, 2);
+
+    transaction(&mut db, async |tx| {
+        assign_product_term(tx, store, 1, 50).await?;
+        assign_product_term(tx, store, 1, 50).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let terms = transaction(&mut db, async |tx| list_product_terms(tx, store, 1).await)
+        .await
+        .unwrap();
+    assert_eq!(terms.len(), 1);
+    assert_eq!(terms[0].label, "Extra Dark");
+
+    let removed = transaction(&mut db, async |tx| {
+        remove_product_term(tx, store, 1, 50).await
+    })
+    .await
+    .unwrap();
+    assert!(removed);
+    assert!(
+        transaction(&mut db, async |tx| list_product_terms(tx, store, 1).await)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Ordered upsells: rejects self-link and duplicates; feeds recommendations::upsells.
+    let self_link = transaction(&mut db, async |tx| {
+        replace_upsells(tx, store, 1, &[1, 2]).await
+    })
+    .await;
+    assert!(matches!(self_link, Err(Error::Invalid)));
+    let dup_link = transaction(&mut db, async |tx| {
+        replace_upsells(tx, store, 1, &[2, 2]).await
+    })
+    .await;
+    assert!(matches!(dup_link, Err(Error::Invalid)));
+
+    transaction(&mut db, async |tx| {
+        replace_upsells(tx, store, 1, &[4, 3, 5, 2]).await
+    })
+    .await
+    .unwrap();
+    let raw_links = transaction(&mut db, async |tx| load_upsell_links(tx, store, 1).await)
+        .await
+        .unwrap();
+    assert_eq!(raw_links, vec![4, 3, 5, 2]);
+    let fed = upsells(
+        Links {
+            id: 1,
+            upsells: &raw_links,
+            cross_sells: &[],
+        },
+        2,
+        |id| (id == 4 || id == 2).then_some(id),
+    );
+    assert_eq!(fed, vec![4, 2]);
+    let selected = transaction(&mut db, async |tx| {
+        select_visible_upsells(tx, store, 1, 3).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(selected, vec![4, 2]);
+
+    // Gallery creation, optimistic revision, variant photo transfer, and cross-product rejection.
+    let initial = transaction(&mut db, async |tx| {
+        create_gallery(
+            tx,
+            store,
+            1,
+            vec![
+                Photo {
+                    id: 1001,
+                    alt: "Cover".into(),
+                    variant: Some(201),
+                },
+                Photo {
+                    id: 1002,
+                    alt: "Detail".into(),
+                    variant: None,
+                },
+            ],
+            &[1001, 1002, 1003],
+            1,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(initial.revision, 1);
+
+    // Transfer variant 201 from photo 1001 to photo 1002.
+    let transferred = transaction(&mut db, async |tx| {
+        apply_gallery_edit(
+            tx,
+            store,
+            1,
+            1,
+            Edit::Assign {
+                photo: 1002,
+                variant: Some(201),
+            },
+            &[1001, 1002, 1003],
+            2,
+            2_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(transferred.revision, 2);
+    assert_eq!(transferred.photos[0].variant, None);
+    assert_eq!(transferred.photos[1].variant, Some(201));
+
+    // Stale revision rejected.
+    let stale_gal = transaction(&mut db, async |tx| {
+        apply_gallery_edit(
+            tx,
+            store,
+            1,
+            1,
+            Edit::Alt {
+                photo: 1001,
+                alt: "Updated".into(),
+            },
+            &[1001, 1002, 1003],
+            2,
+            3_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        stale_gal,
+        Err(Error::Gallery(GalleryError::Conflict))
+    ));
+
+    // Cross-product variant rejected by Gallery::apply via allowed_variants loaded from DB.
+    let cross_var = transaction(&mut db, async |tx| {
+        apply_gallery_edit(
+            tx,
+            store,
+            1,
+            2,
+            Edit::Assign {
+                photo: 1001,
+                variant: Some(299),
+            },
+            &[1001, 1002, 1003],
+            2,
+            3_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        cross_var,
+        Err(Error::Gallery(GalleryError::IneligibleVariant))
+    ));
+
+    // Move photo 1002 to cover position 1 and verify load_gallery matches.
+    let moved = transaction(&mut db, async |tx| {
+        apply_gallery_edit(
+            tx,
+            store,
+            1,
+            2,
+            Edit::Move {
+                photo: 1002,
+                position: 1,
+            },
+            &[1001, 1002, 1003],
+            2,
+            4_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(moved.revision, 3);
+    assert_eq!(moved.photos[0].id, 1002);
+    let loaded = transaction(&mut db, async |tx| load_gallery(tx, store, 1).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded, moved);
+    assert!(
+        transaction(&mut db, async |tx| load_gallery(tx, other_store, 1).await)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn selling_unit_override_audit_and_isolation_checks() {
+    let mut db = connect().await;
+    let store = 10_020;
+
+    transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(1, "bulk-bars", "Bulk Bars", ProductStatus::Published),
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        // min=2_000, max=6_000, step=1_000, 12 pieces/box.
+        upsert_variant(
+            tx,
+            store,
+            &variant_input(301, 1, "BULK-12", 5_000, None, VariantStatus::Active),
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let override_info = StaffOverride {
+        actor: 77,
+        reason: "VIP sample box".into(),
+        at_ms: 5_000,
+    };
+
+    // Within bounds with override present: overridden == false, NO audit row written.
+    let ok_in_bounds = transaction(&mut db, async |tx| {
+        check_and_audit_variant_quantity(
+            tx,
+            store,
+            900,
+            1,
+            301,
+            Quantity::from_thousandths(3_000, "box".into()),
+            Some(&override_info),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(!ok_in_bounds.overridden);
+    assert_eq!(ok_in_bounds.pieces.thousandths, 36_000);
+    assert!(
+        transaction(&mut db, async |tx| list_unit_override_audits(
+            tx, store, 900, 1
+        )
+        .await)
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // Out of bounds without override fails.
+    let denied = transaction(&mut db, async |tx| {
+        check_and_audit_variant_quantity(
+            tx,
+            store,
+            900,
+            2,
+            301,
+            Quantity::from_thousandths(1_000, "box".into()),
+            None,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(denied, Err(Error::Catalog(_))));
+
+    // Out of bounds with valid override succeeds and appends audit row.
+    let overridden = transaction(&mut db, async |tx| {
+        check_and_audit_variant_quantity(
+            tx,
+            store,
+            900,
+            2,
+            301,
+            Quantity::from_thousandths(1_000, "box".into()),
+            Some(&override_info),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(overridden.overridden);
+    assert_eq!(overridden.pieces.thousandths, 12_000);
+
+    let audits = transaction(&mut db, async |tx| {
+        list_unit_override_audits(tx, store, 900, 2).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].actor, 77);
+    assert_eq!(audits[0].reason, "VIP sample box");
+    assert_eq!(audits[0].ordered_thousandths, 1_000);
+    assert_eq!(audits[0].pieces_thousandths, 12_000);
+    assert_eq!(audits[0].min_thousandths, 2_000);
+    assert_eq!(audits[0].max_thousandths, Some(6_000));
+    assert_eq!(audits[0].step_thousandths, 1_000);
+    assert_eq!(audits[0].at_ms, 5_000);
+
+    // REPEATABLE READ rejected on mutating operations.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let iso_err = upsert_product(
+        &mut tx,
+        store,
+        &product_input(99, "rr-test", "RR", ProductStatus::Published),
+        None,
+        1,
+        1_000,
+    )
+    .await;
+    assert!(matches!(iso_err, Err(Error::Isolation)));
+    tx.rollback().await.unwrap();
+}

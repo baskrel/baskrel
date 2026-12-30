@@ -1,0 +1,1012 @@
+use crate::{
+    Error, Tx, is_foreign_key_violation, is_unique_violation, next_revision_i64,
+    require_positive_i64, require_read_committed, to_currency, to_positive_i64, to_positive_u64,
+    validate_text,
+};
+use baskrel_catalog::CatalogError;
+use baskrel_catalog::pricing::OfferPrice;
+use baskrel_catalog::recommendations::{Links, upsells};
+use baskrel_catalog::units::{CheckedQuantity, OrderBounds, StaffOverride};
+use baskrel_pricing::SellingUnit;
+use baskrel_values::{Money, Quantity};
+use std::collections::BTreeSet;
+
+pub const CATEGORY_TAXONOMY: &str = "category";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProductStatus {
+    Published,
+    Hidden,
+    Archived,
+}
+
+impl ProductStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Published => "published",
+            Self::Hidden => "hidden",
+            Self::Archived => "archived",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, Error> {
+        match raw {
+            "published" => Ok(Self::Published),
+            "hidden" => Ok(Self::Hidden),
+            "archived" => Ok(Self::Archived),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariantStatus {
+    Active,
+    Hidden,
+    Archived,
+}
+
+impl VariantStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Hidden => "hidden",
+            Self::Archived => "archived",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, Error> {
+        match raw {
+            "active" => Ok(Self::Active),
+            "hidden" => Ok(Self::Hidden),
+            "archived" => Ok(Self::Archived),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductInput {
+    pub product_id: i64,
+    pub slug: String,
+    pub title: String,
+    pub status: ProductStatus,
+    pub tax_class: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredProduct {
+    pub store: u64,
+    pub product_id: i64,
+    pub slug: String,
+    pub title: String,
+    pub status: ProductStatus,
+    pub tax_class: String,
+    pub revision: u64,
+    pub updated_by: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariantInput {
+    pub variant_id: i64,
+    pub product_id: i64,
+    pub sku: String,
+    pub currency: [u8; 3],
+    pub regular_price_minor: i64,
+    pub sale_price_minor: Option<i64>,
+    pub shipping_class: String,
+    pub selling_unit: String,
+    pub step_thousandths: i64,
+    pub pieces_per_unit: i64,
+    pub min_thousandths: i64,
+    pub max_thousandths: Option<i64>,
+    pub status: VariantStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredVariant {
+    pub store: u64,
+    pub variant_id: i64,
+    pub product_id: i64,
+    pub sku: String,
+    pub currency: [u8; 3],
+    pub regular_price_minor: i64,
+    pub sale_price_minor: Option<i64>,
+    pub shipping_class: String,
+    pub selling_unit: String,
+    pub step_thousandths: i64,
+    pub pieces_per_unit: i64,
+    pub min_thousandths: i64,
+    pub max_thousandths: Option<i64>,
+    pub status: VariantStatus,
+    pub revision: u64,
+    pub updated_by: u64,
+    pub updated_at_ms: i64,
+}
+
+impl StoredVariant {
+    pub fn offer_price(&self) -> Result<OfferPrice<[u8; 3]>, Error> {
+        let regular = Money::from_minor(self.regular_price_minor, self.currency);
+        let sale = self
+            .sale_price_minor
+            .map(|minor| Money::from_minor(minor, self.currency));
+        Ok(OfferPrice::new(regular, sale)?)
+    }
+
+    pub fn on_sale(&self) -> Result<bool, Error> {
+        Ok(self.offer_price()?.is_on_sale())
+    }
+
+    pub fn effective_price(&self) -> Result<Money<[u8; 3]>, Error> {
+        Ok(self.offer_price()?.effective_price())
+    }
+
+    pub fn order_bounds(&self) -> Result<OrderBounds<String>, Error> {
+        let unit = SellingUnit::new(
+            self.selling_unit.clone(),
+            self.step_thousandths,
+            self.pieces_per_unit,
+        )?;
+        Ok(OrderBounds::new(
+            unit,
+            self.min_thousandths,
+            self.max_thousandths,
+        )?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaxonomyTermInput {
+    pub term_id: i64,
+    pub taxonomy: String,
+    pub slug: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredTaxonomyTerm {
+    pub store: u64,
+    pub term_id: i64,
+    pub taxonomy: String,
+    pub slug: String,
+    pub label: String,
+    pub revision: u64,
+    pub updated_by: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitOverrideAuditRow {
+    pub audit_id: i64,
+    pub store: u64,
+    pub order_id: i64,
+    pub line_id: i64,
+    pub variant_id: i64,
+    pub unit: String,
+    pub ordered_thousandths: i64,
+    pub pieces_thousandths: i64,
+    pub min_thousandths: i64,
+    pub max_thousandths: Option<i64>,
+    pub step_thousandths: i64,
+    pub actor: u64,
+    pub reason: String,
+    pub at_ms: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct ProductRow {
+    store: i64,
+    product_id: i64,
+    slug: String,
+    title: String,
+    status: String,
+    tax_class: String,
+    revision: i64,
+    updated_by: i64,
+    updated_at_ms: i64,
+}
+
+impl ProductRow {
+    fn into_stored(self) -> Result<StoredProduct, Error> {
+        Ok(StoredProduct {
+            store: to_positive_u64(self.store)?,
+            product_id: require_positive_i64(self.product_id)?,
+            slug: self.slug,
+            title: self.title,
+            status: ProductStatus::parse(&self.status)?,
+            tax_class: self.tax_class,
+            revision: to_positive_u64(self.revision)?,
+            updated_by: to_positive_u64(self.updated_by)?,
+            updated_at_ms: self.updated_at_ms,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct VariantRow {
+    store: i64,
+    variant_id: i64,
+    product_id: i64,
+    sku: String,
+    currency: Vec<u8>,
+    regular_price_minor: i64,
+    sale_price_minor: Option<i64>,
+    shipping_class: String,
+    selling_unit: String,
+    step_thousandths: i64,
+    pieces_per_unit: i64,
+    min_thousandths: i64,
+    max_thousandths: Option<i64>,
+    status: String,
+    revision: i64,
+    updated_by: i64,
+    updated_at_ms: i64,
+}
+
+impl VariantRow {
+    fn into_stored(self) -> Result<StoredVariant, Error> {
+        let variant = StoredVariant {
+            store: to_positive_u64(self.store)?,
+            variant_id: require_positive_i64(self.variant_id)?,
+            product_id: require_positive_i64(self.product_id)?,
+            sku: self.sku,
+            currency: to_currency(&self.currency)?,
+            regular_price_minor: self.regular_price_minor,
+            sale_price_minor: self.sale_price_minor,
+            shipping_class: self.shipping_class,
+            selling_unit: self.selling_unit,
+            step_thousandths: self.step_thousandths,
+            pieces_per_unit: self.pieces_per_unit,
+            min_thousandths: self.min_thousandths,
+            max_thousandths: self.max_thousandths,
+            status: VariantStatus::parse(&self.status)?,
+            revision: to_positive_u64(self.revision)?,
+            updated_by: to_positive_u64(self.updated_by)?,
+            updated_at_ms: self.updated_at_ms,
+        };
+        variant.offer_price()?;
+        variant.order_bounds()?;
+        Ok(variant)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct TaxonomyTermRow {
+    store: i64,
+    term_id: i64,
+    taxonomy: String,
+    slug: String,
+    label: String,
+    revision: i64,
+    updated_by: i64,
+    updated_at_ms: i64,
+}
+
+impl TaxonomyTermRow {
+    fn into_stored(self) -> Result<StoredTaxonomyTerm, Error> {
+        Ok(StoredTaxonomyTerm {
+            store: to_positive_u64(self.store)?,
+            term_id: require_positive_i64(self.term_id)?,
+            taxonomy: self.taxonomy,
+            slug: self.slug,
+            label: self.label,
+            revision: to_positive_u64(self.revision)?,
+            updated_by: to_positive_u64(self.updated_by)?,
+            updated_at_ms: self.updated_at_ms,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct UnitOverrideAuditDbRow {
+    audit_id: i64,
+    store: i64,
+    order_id: i64,
+    line_id: i64,
+    variant_id: i64,
+    unit: String,
+    ordered_thousandths: i64,
+    pieces_thousandths: i64,
+    min_thousandths: i64,
+    max_thousandths: Option<i64>,
+    step_thousandths: i64,
+    actor: i64,
+    reason: String,
+    at_ms: i64,
+}
+
+impl UnitOverrideAuditDbRow {
+    fn into_row(self) -> Result<UnitOverrideAuditRow, Error> {
+        Ok(UnitOverrideAuditRow {
+            audit_id: self.audit_id,
+            store: to_positive_u64(self.store)?,
+            order_id: require_positive_i64(self.order_id)?,
+            line_id: require_positive_i64(self.line_id)?,
+            variant_id: require_positive_i64(self.variant_id)?,
+            unit: self.unit,
+            ordered_thousandths: self.ordered_thousandths,
+            pieces_thousandths: self.pieces_thousandths,
+            min_thousandths: self.min_thousandths,
+            max_thousandths: self.max_thousandths,
+            step_thousandths: self.step_thousandths,
+            actor: to_positive_u64(self.actor)?,
+            reason: self.reason,
+            at_ms: self.at_ms,
+        })
+    }
+}
+
+pub(crate) fn validate_product_input(input: &ProductInput) -> Result<(), Error> {
+    require_positive_i64(input.product_id)?;
+    validate_text(&input.slug, 128)?;
+    validate_text(&input.title, 256)?;
+    validate_text(&input.tax_class, 64)?;
+    Ok(())
+}
+
+pub(crate) fn validate_variant_input(input: &VariantInput) -> Result<(), Error> {
+    require_positive_i64(input.variant_id)?;
+    require_positive_i64(input.product_id)?;
+    validate_text(&input.sku, 128)?;
+    validate_text(&input.shipping_class, 64)?;
+    validate_text(&input.selling_unit, 64)?;
+    let regular = Money::from_minor(input.regular_price_minor, input.currency);
+    let sale = input
+        .sale_price_minor
+        .map(|minor| Money::from_minor(minor, input.currency));
+    OfferPrice::new(regular, sale)?;
+    let unit = SellingUnit::new(
+        input.selling_unit.as_str(),
+        input.step_thousandths,
+        input.pieces_per_unit,
+    )?;
+    OrderBounds::new(unit, input.min_thousandths, input.max_thousandths)?;
+    Ok(())
+}
+
+fn map_write_err(err: sqlx::Error) -> Error {
+    if is_unique_violation(&err) {
+        Error::Conflict
+    } else if is_foreign_key_violation(&err) {
+        Error::Missing
+    } else {
+        Error::Storage(err)
+    }
+}
+
+pub async fn upsert_product(
+    tx: &mut Tx<'_>,
+    store: u64,
+    input: &ProductInput,
+    expected_revision: Option<u64>,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredProduct, Error> {
+    require_read_committed(tx).await?;
+    require_positive_i64(now_ms)?;
+    let store_i64 = to_positive_i64(store)?;
+    let actor_i64 = to_positive_i64(actor)?;
+    validate_product_input(input)?;
+    let (expected_i64, next_rev_i64) = next_revision_i64(expected_revision)?;
+
+    let row = match expected_i64 {
+        None => sqlx::query_as::<_, ProductRow>(
+            "INSERT INTO baskrel_catalog.products
+             (store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms",
+        )
+        .bind(store_i64)
+        .bind(input.product_id)
+        .bind(&input.slug)
+        .bind(&input.title)
+        .bind(input.status.as_str())
+        .bind(&input.tax_class)
+        .bind(next_rev_i64)
+        .bind(actor_i64)
+        .bind(now_ms)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_write_err)?,
+        Some(expected) => {
+            let updated = sqlx::query_as::<_, ProductRow>(
+                "UPDATE baskrel_catalog.products
+                 SET slug = $4,
+                     title = $5,
+                     status = $6,
+                     tax_class = $7,
+                     revision = $8,
+                     updated_by = $9,
+                     updated_at_ms = $10
+                 WHERE store = $1 AND product_id = $2 AND revision = $3
+                 RETURNING store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms",
+            )
+            .bind(store_i64)
+            .bind(input.product_id)
+            .bind(expected)
+            .bind(&input.slug)
+            .bind(&input.title)
+            .bind(input.status.as_str())
+            .bind(&input.tax_class)
+            .bind(next_rev_i64)
+            .bind(actor_i64)
+            .bind(now_ms)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_write_err)?;
+            match updated {
+                Some(row) => row,
+                None => {
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM baskrel_catalog.products
+                             WHERE store = $1 AND product_id = $2
+                         )",
+                    )
+                    .bind(store_i64)
+                    .bind(input.product_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    return Err(if exists {
+                        Error::Conflict
+                    } else {
+                        Error::Missing
+                    });
+                }
+            }
+        }
+    };
+    row.into_stored()
+}
+
+pub async fn load_product(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+) -> Result<Option<StoredProduct>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(product_id)?;
+    let row = sqlx::query_as::<_, ProductRow>(
+        "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms
+         FROM baskrel_catalog.products
+         WHERE store = $1 AND product_id = $2",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(ProductRow::into_stored).transpose()
+}
+
+pub async fn list_products(
+    tx: &mut Tx<'_>,
+    store: u64,
+    include_hidden: bool,
+    include_archived: bool,
+) -> Result<Vec<StoredProduct>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    let rows = sqlx::query_as::<_, ProductRow>(
+        "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms
+         FROM baskrel_catalog.products
+         WHERE store = $1
+           AND (status = 'published'
+                OR ($2 AND status = 'hidden')
+                OR ($3 AND status = 'archived'))
+         ORDER BY product_id ASC",
+    )
+    .bind(store_i64)
+    .bind(include_hidden)
+    .bind(include_archived)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter().map(ProductRow::into_stored).collect()
+}
+
+pub async fn upsert_variant(
+    tx: &mut Tx<'_>,
+    store: u64,
+    input: &VariantInput,
+    expected_revision: Option<u64>,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredVariant, Error> {
+    require_read_committed(tx).await?;
+    require_positive_i64(now_ms)?;
+    let store_i64 = to_positive_i64(store)?;
+    let actor_i64 = to_positive_i64(actor)?;
+    validate_variant_input(input)?;
+    let (expected_i64, next_rev_i64) = next_revision_i64(expected_revision)?;
+
+    let row = match expected_i64 {
+        None => sqlx::query_as::<_, VariantRow>(
+            "INSERT INTO baskrel_catalog.variants
+             (store, variant_id, product_id, sku, currency, regular_price_minor, sale_price_minor,
+              shipping_class, selling_unit, step_thousandths, pieces_per_unit, min_thousandths,
+              max_thousandths, status, revision, updated_by, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             RETURNING store, variant_id, product_id, sku, currency, regular_price_minor,
+                       sale_price_minor, shipping_class, selling_unit, step_thousandths,
+                       pieces_per_unit, min_thousandths, max_thousandths, status, revision,
+                       updated_by, updated_at_ms",
+        )
+        .bind(store_i64)
+        .bind(input.variant_id)
+        .bind(input.product_id)
+        .bind(&input.sku)
+        .bind(&input.currency[..])
+        .bind(input.regular_price_minor)
+        .bind(input.sale_price_minor)
+        .bind(&input.shipping_class)
+        .bind(&input.selling_unit)
+        .bind(input.step_thousandths)
+        .bind(input.pieces_per_unit)
+        .bind(input.min_thousandths)
+        .bind(input.max_thousandths)
+        .bind(input.status.as_str())
+        .bind(next_rev_i64)
+        .bind(actor_i64)
+        .bind(now_ms)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_write_err)?,
+        Some(expected) => {
+            let updated = sqlx::query_as::<_, VariantRow>(
+                "UPDATE baskrel_catalog.variants
+                 SET sku = $5,
+                     currency = $6,
+                     regular_price_minor = $7,
+                     sale_price_minor = $8,
+                     shipping_class = $9,
+                     selling_unit = $10,
+                     step_thousandths = $11,
+                     pieces_per_unit = $12,
+                     min_thousandths = $13,
+                     max_thousandths = $14,
+                     status = $15,
+                     revision = $16,
+                     updated_by = $17,
+                     updated_at_ms = $18
+                 WHERE store = $1 AND variant_id = $2 AND product_id = $3 AND revision = $4
+                 RETURNING store, variant_id, product_id, sku, currency, regular_price_minor,
+                           sale_price_minor, shipping_class, selling_unit, step_thousandths,
+                           pieces_per_unit, min_thousandths, max_thousandths, status, revision,
+                           updated_by, updated_at_ms",
+            )
+            .bind(store_i64)
+            .bind(input.variant_id)
+            .bind(input.product_id)
+            .bind(expected)
+            .bind(&input.sku)
+            .bind(&input.currency[..])
+            .bind(input.regular_price_minor)
+            .bind(input.sale_price_minor)
+            .bind(&input.shipping_class)
+            .bind(&input.selling_unit)
+            .bind(input.step_thousandths)
+            .bind(input.pieces_per_unit)
+            .bind(input.min_thousandths)
+            .bind(input.max_thousandths)
+            .bind(input.status.as_str())
+            .bind(next_rev_i64)
+            .bind(actor_i64)
+            .bind(now_ms)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_write_err)?;
+            match updated {
+                Some(row) => row,
+                None => {
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM baskrel_catalog.variants
+                             WHERE store = $1 AND variant_id = $2
+                         )",
+                    )
+                    .bind(store_i64)
+                    .bind(input.variant_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    return Err(if exists {
+                        Error::Conflict
+                    } else {
+                        Error::Missing
+                    });
+                }
+            }
+        }
+    };
+    row.into_stored()
+}
+
+pub async fn load_variant(
+    tx: &mut Tx<'_>,
+    store: u64,
+    variant_id: i64,
+) -> Result<Option<StoredVariant>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(variant_id)?;
+    let row = sqlx::query_as::<_, VariantRow>(
+        "SELECT store, variant_id, product_id, sku, currency, regular_price_minor,
+                sale_price_minor, shipping_class, selling_unit, step_thousandths,
+                pieces_per_unit, min_thousandths, max_thousandths, status, revision,
+                updated_by, updated_at_ms
+         FROM baskrel_catalog.variants
+         WHERE store = $1 AND variant_id = $2",
+    )
+    .bind(store_i64)
+    .bind(variant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(VariantRow::into_stored).transpose()
+}
+
+pub async fn list_variants_for_product(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+    include_hidden: bool,
+    include_archived: bool,
+) -> Result<Vec<StoredVariant>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(product_id)?;
+    let rows = sqlx::query_as::<_, VariantRow>(
+        "SELECT store, variant_id, product_id, sku, currency, regular_price_minor,
+                sale_price_minor, shipping_class, selling_unit, step_thousandths,
+                pieces_per_unit, min_thousandths, max_thousandths, status, revision,
+                updated_by, updated_at_ms
+         FROM baskrel_catalog.variants
+         WHERE store = $1 AND product_id = $2
+           AND (status = 'active'
+                OR ($3 AND status = 'hidden')
+                OR ($4 AND status = 'archived'))
+         ORDER BY variant_id ASC",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .bind(include_hidden)
+    .bind(include_archived)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter().map(VariantRow::into_stored).collect()
+}
+
+pub async fn upsert_taxonomy_term(
+    tx: &mut Tx<'_>,
+    store: u64,
+    input: &TaxonomyTermInput,
+    expected_revision: Option<u64>,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredTaxonomyTerm, Error> {
+    require_read_committed(tx).await?;
+    require_positive_i64(now_ms)?;
+    let store_i64 = to_positive_i64(store)?;
+    let actor_i64 = to_positive_i64(actor)?;
+    require_positive_i64(input.term_id)?;
+    validate_text(&input.taxonomy, 64)?;
+    validate_text(&input.slug, 128)?;
+    validate_text(&input.label, 256)?;
+    let (expected_i64, next_rev_i64) = next_revision_i64(expected_revision)?;
+
+    let row = match expected_i64 {
+        None => sqlx::query_as::<_, TaxonomyTermRow>(
+            "INSERT INTO baskrel_catalog.taxonomy_terms
+             (store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms",
+        )
+        .bind(store_i64)
+        .bind(input.term_id)
+        .bind(&input.taxonomy)
+        .bind(&input.slug)
+        .bind(&input.label)
+        .bind(next_rev_i64)
+        .bind(actor_i64)
+        .bind(now_ms)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_write_err)?,
+        Some(expected) => {
+            let updated = sqlx::query_as::<_, TaxonomyTermRow>(
+                "UPDATE baskrel_catalog.taxonomy_terms
+                 SET taxonomy = $4,
+                     slug = $5,
+                     label = $6,
+                     revision = $7,
+                     updated_by = $8,
+                     updated_at_ms = $9
+                 WHERE store = $1 AND term_id = $2 AND revision = $3
+                 RETURNING store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms",
+            )
+            .bind(store_i64)
+            .bind(input.term_id)
+            .bind(expected)
+            .bind(&input.taxonomy)
+            .bind(&input.slug)
+            .bind(&input.label)
+            .bind(next_rev_i64)
+            .bind(actor_i64)
+            .bind(now_ms)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_write_err)?;
+            match updated {
+                Some(row) => row,
+                None => {
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM baskrel_catalog.taxonomy_terms
+                             WHERE store = $1 AND term_id = $2
+                         )",
+                    )
+                    .bind(store_i64)
+                    .bind(input.term_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    return Err(if exists {
+                        Error::Conflict
+                    } else {
+                        Error::Missing
+                    });
+                }
+            }
+        }
+    };
+    row.into_stored()
+}
+
+pub async fn assign_product_term(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+    term_id: i64,
+) -> Result<(), Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(product_id)?;
+    require_positive_i64(term_id)?;
+    sqlx::query(
+        "INSERT INTO baskrel_catalog.product_terms (store, product_id, term_id)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (store, product_id, term_id) DO NOTHING",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .bind(term_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_err)?;
+    Ok(())
+}
+
+pub async fn remove_product_term(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+    term_id: i64,
+) -> Result<bool, Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(product_id)?;
+    require_positive_i64(term_id)?;
+    let result = sqlx::query(
+        "DELETE FROM baskrel_catalog.product_terms
+         WHERE store = $1 AND product_id = $2 AND term_id = $3",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .bind(term_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn list_product_terms(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+) -> Result<Vec<StoredTaxonomyTerm>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(product_id)?;
+    let rows = sqlx::query_as::<_, TaxonomyTermRow>(
+        "SELECT tt.store, tt.term_id, tt.taxonomy, tt.slug, tt.label,
+                tt.revision, tt.updated_by, tt.updated_at_ms
+         FROM baskrel_catalog.product_terms pt
+         JOIN baskrel_catalog.taxonomy_terms tt
+           ON tt.store = pt.store AND tt.term_id = pt.term_id
+         WHERE pt.store = $1 AND pt.product_id = $2
+         ORDER BY tt.taxonomy ASC, tt.slug ASC",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter().map(TaxonomyTermRow::into_stored).collect()
+}
+
+pub async fn replace_upsells(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+    target_product_ids: &[i64],
+) -> Result<(), Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(product_id)?;
+    let mut seen = BTreeSet::new();
+    for &target in target_product_ids {
+        require_positive_i64(target)?;
+        if target == product_id || !seen.insert(target) {
+            return Err(Error::Invalid);
+        }
+    }
+    let locked: Option<i64> = sqlx::query_scalar(
+        "SELECT product_id FROM baskrel_catalog.products
+         WHERE store = $1 AND product_id = $2
+         FOR UPDATE",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if locked.is_none() {
+        return Err(Error::Missing);
+    }
+    sqlx::query(
+        "DELETE FROM baskrel_catalog.product_upsells
+         WHERE store = $1 AND product_id = $2",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .execute(&mut **tx)
+    .await?;
+    for (idx, &target) in target_product_ids.iter().enumerate() {
+        let position = i32::try_from(idx + 1).map_err(|_| Error::Invalid)?;
+        sqlx::query(
+            "INSERT INTO baskrel_catalog.product_upsells
+             (store, product_id, target_product_id, position)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(store_i64)
+        .bind(product_id)
+        .bind(target)
+        .bind(position)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    }
+    Ok(())
+}
+
+pub async fn load_upsell_links(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+) -> Result<Vec<i64>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(product_id)?;
+    let ids = sqlx::query_scalar(
+        "SELECT target_product_id
+         FROM baskrel_catalog.product_upsells
+         WHERE store = $1 AND product_id = $2
+         ORDER BY position ASC",
+    )
+    .bind(store_i64)
+    .bind(product_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(ids)
+}
+
+pub async fn select_visible_upsells(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product_id: i64,
+    limit: usize,
+) -> Result<Vec<i64>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    let targets = load_upsell_links(tx, store, product_id).await?;
+    if targets.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let published: Vec<i64> = sqlx::query_scalar(
+        "SELECT product_id
+         FROM baskrel_catalog.products
+         WHERE store = $1 AND product_id = ANY($2) AND status = 'published'",
+    )
+    .bind(store_i64)
+    .bind(&targets)
+    .fetch_all(&mut **tx)
+    .await?;
+    let published_set: BTreeSet<i64> = published.into_iter().collect();
+    Ok(upsells(
+        Links {
+            id: product_id,
+            upsells: &targets,
+            cross_sells: &[],
+        },
+        limit,
+        |id| published_set.contains(&id).then_some(id),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn check_and_audit_variant_quantity(
+    tx: &mut Tx<'_>,
+    store: u64,
+    order_id: i64,
+    line_id: i64,
+    variant_id: i64,
+    qty: Quantity<String>,
+    staff_override: Option<&StaffOverride>,
+) -> Result<CheckedQuantity<String>, Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(order_id)?;
+    require_positive_i64(line_id)?;
+    require_positive_i64(variant_id)?;
+
+    let variant = load_variant(tx, store, variant_id)
+        .await?
+        .ok_or(Error::Missing)?;
+    let bounds = variant.order_bounds()?;
+    let checked = bounds.check_quantity(qty, staff_override)?;
+
+    if checked.overridden {
+        let info = staff_override.ok_or(CatalogError::InvalidOverride)?;
+        require_positive_i64(info.at_ms)?;
+        let actor_i64 = to_positive_i64(info.actor)?;
+        let reason = validate_text(info.reason.trim(), 512)?;
+        sqlx::query(
+            "INSERT INTO baskrel_catalog.unit_override_audit
+             (store, order_id, line_id, variant_id, unit, ordered_thousandths, pieces_thousandths,
+              min_thousandths, max_thousandths, step_thousandths, actor, reason, at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(store_i64)
+        .bind(order_id)
+        .bind(line_id)
+        .bind(variant_id)
+        .bind(&checked.quantity.unit)
+        .bind(checked.quantity.thousandths)
+        .bind(checked.pieces.thousandths)
+        .bind(bounds.min_thousandths())
+        .bind(bounds.max_thousandths())
+        .bind(bounds.selling_unit().step_thousandths())
+        .bind(actor_i64)
+        .bind(reason)
+        .bind(info.at_ms)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(checked)
+}
+
+pub async fn list_unit_override_audits(
+    tx: &mut Tx<'_>,
+    store: u64,
+    order_id: i64,
+    line_id: i64,
+) -> Result<Vec<UnitOverrideAuditRow>, Error> {
+    let store_i64 = to_positive_i64(store)?;
+    require_positive_i64(order_id)?;
+    require_positive_i64(line_id)?;
+    let rows = sqlx::query_as::<_, UnitOverrideAuditDbRow>(
+        "SELECT audit_id, store, order_id, line_id, variant_id, unit, ordered_thousandths,
+                pieces_thousandths, min_thousandths, max_thousandths, step_thousandths,
+                actor, reason, at_ms
+         FROM baskrel_catalog.unit_override_audit
+         WHERE store = $1 AND order_id = $2 AND line_id = $3
+         ORDER BY audit_id ASC",
+    )
+    .bind(store_i64)
+    .bind(order_id)
+    .bind(line_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter()
+        .map(UnitOverrideAuditDbRow::into_row)
+        .collect()
+}
