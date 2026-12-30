@@ -312,24 +312,58 @@ async fn low_stock_compares_free_units_for_hold_edits_counts_allocations_and_cou
 }
 
 #[cfg(feature = "mcp")]
+use baskrel_access::{Access, Actor, Denied, Operation, Profile, Session};
+#[cfg(feature = "mcp")]
+use baskrel_mcp::{Error as McpError, Field, Registry, Staff};
+
+#[cfg(feature = "mcp")]
+struct NoProof;
+
+#[cfg(feature = "mcp")]
+impl baskrel_access::Verifier for NoProof {
+    type Proof = ();
+    fn verify(&self, _: baskrel_access::Challenge, _: &()) -> bool {
+        false
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn staff<C: Operation>(access: &mut Access<C, NoProof>, session: Session) -> Staff<'_, C, NoProof> {
+    Staff {
+        access: Some(access),
+        session,
+        now_ms: 100,
+        expires_ms: 500,
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn sign_in<C: Operation>(access: &mut Access<C, NoProof>) -> Session {
+    access
+        .sign_in(
+            Actor {
+                store: 7,
+                person: 1,
+                profile: Profile::Admin,
+                client: 1,
+            },
+            100,
+            1000,
+        )
+        .unwrap()
+}
+
+#[cfg(feature = "mcp")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn low_stock_tool_requires_a_grant_and_the_authenticated_store() {
-    use baskrel_access::{Access, Actor, Challenge, Denied, Profile, Verifier};
     use baskrel_inventory_postgres::{
         load_opening, low_stock,
         mcp::{InventoryPermission, tools},
         set_low_stock_threshold,
     };
-    use baskrel_mcp::{Error as McpError, Field, Output, Registry, Staff};
+    use baskrel_mcp::Output;
 
-    struct NoProof;
-    impl Verifier for NoProof {
-        type Proof = ();
-        fn verify(&self, _: Challenge, _: &()) -> bool {
-            false
-        }
-    }
     let mut db = db().await;
     let mut tx = db.begin().await.unwrap();
     load_opening(&mut tx, &[q(key(72507, 5), 0), q(key(72508, 5), 0)])
@@ -347,26 +381,9 @@ async fn low_stock_tool_requires_a_grant_and_the_authenticated_store() {
             77,
             NoProof,
         );
-        let session = access
-            .sign_in(
-                Actor {
-                    store: 7,
-                    person: 1,
-                    profile: Profile::Admin,
-                    client: 1,
-                },
-                100,
-                1000,
-            )
-            .unwrap();
-        let staff = Staff {
-            access: Some(&mut access),
-            session,
-            now_ms: 100,
-            expires_ms: 500,
-        };
+        let session = sign_in(&mut access);
         let call = registry.begin(
-            staff,
+            staff(&mut access, session),
             "inventory.list_low_stock",
             r#"{"location_id":72507}"#,
         );
@@ -395,6 +412,65 @@ async fn low_stock_tool_requires_a_grant_and_the_authenticated_store() {
                 response.unwrap().result()["structuredContent"]["variant_id"],
                 5
             );
+        }
+    }
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn variant_stock_requires_its_own_grant_and_respects_live_holds() {
+    use baskrel_inventory_postgres::{
+        load_opening,
+        mcp::{
+            InventoryPermission::{ListLowStock, ReadStock},
+            stock_tools,
+        },
+    };
+
+    let mut db = db().await;
+    let mut tx = db.begin().await.unwrap();
+    let unit = key(72509, 10);
+    load_opening(&mut tx, &[q(unit, 3500)]).await.unwrap();
+    reserve(&mut tx, "stock-mcp", "counter", i64::MAX, &[q(unit, 1000)])
+        .await
+        .unwrap();
+
+    let registry = Registry::new(stock_tools()).unwrap();
+    let args = r#"{"location_id":72509,"variant_id":10}"#;
+    for (grant, store) in [(ListLowStock, 7), (ReadStock, 8), (ReadStock, 7)] {
+        let mut access = Access::bootstrap(7, 1, [grant], 78, NoProof);
+        let session = sign_in(&mut access);
+        let listing = registry.list(staff(&mut access, session)).unwrap();
+        let call = registry.begin(staff(&mut access, session), "inventory.get_stock", args);
+        if grant == ListLowStock {
+            assert!(listing["tools"].as_array().unwrap().is_empty());
+            assert!(matches!(call, Err(McpError::UnknownTool)));
+            continue;
+        }
+        assert_eq!(listing["tools"][0]["name"], "inventory.get_stock");
+        let reply = call
+            .unwrap()
+            .complete_async(100, &store, async |permit| {
+                let (_, command) = permit.into_parts();
+                assert_eq!(command.store, 7);
+                let stock = availability(&mut tx, "web", &[command.key]).await.unwrap();
+                let position = stock[&command.key];
+                Ok([
+                    ("on_hand", Field::Integer(position.on_hand.thousandths)),
+                    ("available", Field::Integer(position.available.thousandths)),
+                ]
+                .into())
+            })
+            .await;
+        if store != 7 {
+            assert!(matches!(reply, Err(McpError::Denied(Denied::Scope))));
+        } else {
+            let reply = reply.unwrap();
+            let data = &reply.result()["structuredContent"];
+            assert_eq!(data["on_hand"], 3500);
+            assert_eq!(data["available"], 2500);
         }
     }
     tx.rollback().await.unwrap();

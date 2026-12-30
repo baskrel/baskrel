@@ -4,7 +4,7 @@ Start with what the shopper or staff member sees. This guide is for a store buil
 
 ## Ask your assistant
 
-The first two prompts need [staff tools](../operations/staff-mcp.md) that your host has registered. The last needs the [read-only stock connector](../storefront/stock-agent.md) of the starter shop. The staff tools can read a product record, but not its variants, stock or search entry.
+The first two prompts need [staff tools](../operations/staff-mcp.md) that your host has registered. The last needs the [read-only stock connector](../storefront/stock-agent.md) of the starter shop. Staff can [check variants and stock](staff-tools.md#check-variants-and-stock) with separate grants. Check the search entry in your application.
 
 ```text
 Show me product 41 with its status, slug, tax class and revision.

@@ -21,6 +21,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Upsells and cross-sells | [Recommendations](../how-to/products/recommendations.md) | Core |
 | Galleries | [Gallery and cover photos](../how-to/products/gallery.md) | Core |
 | Bulk editing | [Bulk price changes](../how-to/products/bulk.md) | Core |
+| Staff product list | [Browse products, categories and variants and check stock through MCP](../how-to/products/staff-tools.md#check-variants-and-stock) | Core |
 | Stock management | [Counts](../how-to/products/counts.md) and [reservations](../how-to/products/reservations.md) | Core |
 | Backorders | [Backorder claims](../how-to/products/backorders.md) | Core |
 | Product search and filters | Name and SKU search in the starter, or [ranked search with filters](../how-to/products/search.md) | Starter, Core |

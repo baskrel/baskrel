@@ -33,6 +33,17 @@ fn catalogue_registry() -> Result<Registry<CatalogCommand, CatalogSnapshot>, bas
 
 A host loads an authoritative `CatalogSnapshot` for the action, prepares the request and runs the permitted `CatalogAction` against the adapter. Write permission and review are distinct. Review [what an agent can authorize](../../explanation/permissions.md) before enabling mutations. Check the [argument and approval table](../../reference/products/catalogue.md#staff-mcp-tools) for each tool.
 
+## Check variants and stock
+
+Ask “List our products with their variants and current stock at location 4.” Grant `CatalogPermission::Browse` for the catalogue steps. A profile with only `Read` still sees just the product lookup.
+
+1. Call `catalog.list_products` with `{"after_product_id":"","limit":20}`. Use the last product ID as decimal text for the next page. Return IDs and titles within the staff member's scope. The host sets visibility flags and enforces record and field restrictions on every call.
+2. For product 41, call `catalog.list_variants` with `{"product_id":41}`. Use `catalog.get_variant` with `{"variant_id":4101}` to check its SKU and revision. Check access to the parent product even on a direct variant lookup.
+3. To see the shop's category tree, call `catalog.list_categories` with `{}`. Return only permitted category terms and parent links. Use `Field::Untrusted` for titles, SKUs and category labels.
+4. For a shop that stocks variant 4101 under the same inventory ID, call `inventory.get_stock` with `{"location_id":4,"variant_id":4101}`. If offers share a balance, use the shop's authorized physical stock key. Check the [channel and holds](availability.md) before interpreting the result. A missing balance means the quantity is unknown.
+
+Enable `mcp` on `baskrel-inventory-postgres` and register [stock_tools()](../../reference/operations/staff-tools.md#inventory) in its own typed registry. Grant `InventoryPermission::ReadStock` separately. Without it the stock tool stays hidden and a direct call returns `UnknownTool`. Never include stock in a catalogue reply.
+
 ## Read and change a title
 
 Ask the assistant to “Show product 41, including its current revision.” The following JSON blocks show tool arguments. The client handles the MCP envelope.
