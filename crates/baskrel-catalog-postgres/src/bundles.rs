@@ -390,6 +390,67 @@ impl BundleCatalog<Transaction<'_, Postgres>> for PgBundleCatalog {
                 _ => CatalogError::Unavailable,
             })
     }
+
+    async fn load_bundle_definitions(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        store: u64,
+        parent_variant_ids: &[u64],
+        currency: [u8; 3],
+    ) -> Result<Vec<BundleDefinition<[u8; 3]>>, CatalogError> {
+        let store_i64 = to_positive_i64(store).map_err(|_| CatalogError::InvalidBundle)?;
+        if !currency.iter().all(u8::is_ascii_uppercase) {
+            return Err(CatalogError::CurrencyMismatch);
+        }
+        let mut unique = BTreeSet::new();
+        for &id in parent_variant_ids {
+            unique.insert(to_positive_i64(id).map_err(|_| CatalogError::InvalidBundle)?);
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = unique.into_iter().collect();
+        let rows = sqlx::query_as::<_, BundleWithChildrenRow>(
+            "SELECT b.store, b.parent_variant_id, b.min_slots, b.max_slots, b.currency,
+                    b.fixed_price_minor, b.tax_class, b.active, b.revision, b.updated_by, b.updated_at_ms,
+                    COALESCE((
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'child_variant_id', c.child_variant_id,
+                                'location_id', c.location_id,
+                                'unit_quantity_thousandths', c.unit_quantity_thousandths,
+                                'max_per_bundle', c.max_per_bundle
+                            )
+                            ORDER BY c.location_id ASC, c.child_variant_id ASC
+                        )
+                        FROM baskrel_catalog.bundle_children c
+                        WHERE c.store = b.store AND c.parent_variant_id = b.parent_variant_id
+                    ), '[]'::jsonb)::text AS children_json
+             FROM baskrel_catalog.bundles b
+             WHERE b.store = $1
+               AND b.parent_variant_id = ANY($2)
+               AND b.active = true
+               AND b.currency = $3
+             ORDER BY b.parent_variant_id ASC",
+        )
+        .bind(store_i64)
+        .bind(&ids)
+        .bind(currency.as_slice())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|_| CatalogError::Unavailable)?;
+        rows.into_iter()
+            .map(|r| {
+                decode_bundle_with_children(r)
+                    .map(|b| b.definition)
+                    .map_err(|err| match err {
+                        Error::Catalog(c) => c,
+                        Error::Invalid => CatalogError::InvalidBundle,
+                        _ => CatalogError::Unavailable,
+                    })
+            })
+            .collect()
+    }
 }
 
 pub async fn expand_bundle_from_db(

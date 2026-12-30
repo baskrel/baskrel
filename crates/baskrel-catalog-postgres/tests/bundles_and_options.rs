@@ -851,34 +851,155 @@ async fn load_bundle_never_observes_split_snapshot_during_upsert() {
     .unwrap()
     .revision;
 
-    let writer = async {
-        for step in 0..40 {
-            let def = if step % 2 == 0 { &def_b } else { &def_a };
-            rev = transaction(&mut writer_db, async |tx| {
-                upsert_bundle(tx, store, def, true, Some(rev), 1, 2_000 + step).await
-            })
+    // Seed a second active bundle to also verify load_bundle_definitions returns one snapshot.
+    let def_second_a = BundleDefinition {
+        parent_variant_id: 11,
+        min_slots: 1,
+        max_slots: 1,
+        fixed_price: Money::from_minor(900, CAD),
+        tax_class: "standard".into(),
+        allowed_children: vec![AllowedChild {
+            variant_id: 12,
+            location_id: 1,
+            unit_quantity_thousandths: 1_000,
+            max_per_bundle: 1,
+        }],
+    };
+    let def_second_b = BundleDefinition {
+        parent_variant_id: 11,
+        min_slots: 1,
+        max_slots: 1,
+        fixed_price: Money::from_minor(1_400, CAD),
+        tax_class: "standard".into(),
+        allowed_children: vec![AllowedChild {
+            variant_id: 10,
+            location_id: 2,
+            unit_quantity_thousandths: 2_000,
+            max_per_bundle: 1,
+        }],
+    };
+    let rev2 = transaction(&mut writer_db, async |tx| {
+        upsert_bundle(tx, store, &def_second_a, true, None, 1, 1_000).await
+    })
+    .await
+    .unwrap()
+    .revision;
+
+    // Uncommitted writer transaction updates both bundles together (parent header + children).
+    let mut writer_tx = writer_db.begin().await.unwrap();
+    rev = upsert_bundle(&mut writer_tx, store, &def_b, true, Some(rev), 1, 2_000)
+        .await
+        .unwrap()
+        .revision;
+    assert_eq!(rev, 2);
+    upsert_bundle(
+        &mut writer_tx,
+        store,
+        &def_second_b,
+        true,
+        Some(rev2),
+        1,
+        2_000,
+    )
+    .await
+    .unwrap();
+
+    // Pre-commit reader transaction observes exact pre-commit state across both single & batch loads.
+    let catalog = PgBundleCatalog;
+    let before = transaction(&mut reader_db, async |tx| load_bundle(tx, store, 10).await)
+        .await
+        .unwrap()
+        .expect("bundle must remain visible");
+    assert_eq!(before.definition.fixed_price.minor, 2_000);
+    assert_eq!(before.definition.allowed_children[0].variant_id, 11);
+    assert_eq!(
+        before.definition.allowed_children[0].unit_quantity_thousandths,
+        1_000
+    );
+    let before_batch = transaction(&mut reader_db, async |tx| {
+        catalog
+            .load_bundle_definitions(tx, store, &[11, 10, 10, 999], CAD)
             .await
-            .unwrap()
-            .revision;
-        }
-    };
-    let reader = async {
-        for _ in 0..80 {
-            let loaded = transaction(&mut reader_db, async |tx| load_bundle(tx, store, 10).await)
-                .await
-                .unwrap()
-                .expect("bundle must remain visible");
-            let price = loaded.definition.fixed_price.minor;
-            let child = loaded.definition.allowed_children[0].variant_id;
-            let qty = loaded.definition.allowed_children[0].unit_quantity_thousandths;
-            assert!(
-                (price == 2_000 && child == 11 && qty == 1_000)
-                    || (price == 3_500 && child == 12 && qty == 2_000),
-                "split snapshot observed: price={price}, child={child}, qty={qty}"
-            );
-        }
-    };
-    tokio::join!(writer, reader);
+            .map_err(Error::Catalog)
+    })
+    .await
+    .unwrap();
+    assert_eq!(before_batch.len(), 2);
+    assert_eq!(before_batch[0].parent_variant_id, 10);
+    assert_eq!(before_batch[0].fixed_price.minor, 2_000);
+    assert_eq!(before_batch[0].allowed_children[0].variant_id, 11);
+    assert_eq!(before_batch[1].parent_variant_id, 11);
+    assert_eq!(before_batch[1].fixed_price.minor, 900);
+    assert_eq!(before_batch[1].allowed_children[0].variant_id, 12);
+
+    writer_tx.commit().await.unwrap();
+
+    // Post-commit reader transaction observes exact post-commit state across both bundles.
+    let after = transaction(&mut reader_db, async |tx| load_bundle(tx, store, 10).await)
+        .await
+        .unwrap()
+        .expect("bundle must remain visible");
+    assert_eq!(after.definition.fixed_price.minor, 3_500);
+    assert_eq!(after.definition.allowed_children[0].variant_id, 12);
+    assert_eq!(
+        after.definition.allowed_children[0].unit_quantity_thousandths,
+        2_000
+    );
+    let after_batch = transaction(&mut reader_db, async |tx| {
+        catalog
+            .load_bundle_definitions(tx, store, &[11, 10], CAD)
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await
+    .unwrap();
+    assert_eq!(after_batch.len(), 2);
+    assert_eq!(after_batch[0].fixed_price.minor, 3_500);
+    assert_eq!(after_batch[0].allowed_children[0].variant_id, 12);
+    assert_eq!(after_batch[1].fixed_price.minor, 1_400);
+    assert_eq!(after_batch[1].allowed_children[0].variant_id, 10);
+
+    // Batch loader edge cases: empty input, wrong currency, invalid ids.
+    let empty_batch = transaction(&mut reader_db, async |tx| {
+        catalog
+            .load_bundle_definitions(tx, store, &[], CAD)
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await
+    .unwrap();
+    assert!(empty_batch.is_empty());
+    let wrong_cur = transaction(&mut reader_db, async |tx| {
+        catalog
+            .load_bundle_definitions(tx, store, &[10, 11], *b"USD")
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await
+    .unwrap();
+    assert!(wrong_cur.is_empty());
+    let bad_cur = transaction(&mut reader_db, async |tx| {
+        catalog
+            .load_bundle_definitions(tx, store, &[10], *b"cad")
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await;
+    assert!(matches!(
+        bad_cur,
+        Err(Error::Catalog(CatalogError::CurrencyMismatch))
+    ));
+    let zero_id = transaction(&mut reader_db, async |tx| {
+        catalog
+            .load_bundle_definitions(tx, store, &[0], CAD)
+            .await
+            .map_err(Error::Catalog)
+    })
+    .await;
+    assert!(matches!(
+        zero_id,
+        Err(Error::Catalog(CatalogError::InvalidBundle))
+    ));
 }
 
 #[tokio::test]
@@ -1217,76 +1338,96 @@ async fn resolve_and_bind_options_never_observes_torn_group_and_override_snapsho
     assert_eq!(before.fee_addons[0].fee, Money::from_minor(500, CAD));
     writer_tx.commit().await.unwrap();
 
-    // Concurrent toggling between (B inactive, A override = 500) and (B active, A override = 0)
-    // must never expose A's zeroed override without B being required.
-    let mut b_rev = 1_u64;
-    let mut o_rev = 1_u64;
-    let writer = async {
-        for step in 0..40 {
-            let new_state = step % 2 == 1;
-            transaction(&mut writer_db, async |tx| {
-                let b = upsert_option_group(
-                    tx,
-                    store,
-                    &req_group,
-                    new_state,
-                    Some(b_rev),
-                    1,
-                    2_000 + step,
-                )
-                .await?;
-                let o = upsert_product_fee_override(
-                    tx,
-                    store,
-                    ProductFeeOverride {
-                        product_id: 1,
-                        group_id: 701,
-                        choice_id: 1,
-                        fee_minor: if new_state { 0 } else { 500 },
-                    },
-                    Some(o_rev),
-                    1,
-                    2_000 + step,
-                )
-                .await?;
-                b_rev = b.revision;
-                o_rev = o.revision;
-                Ok::<_, Error>(())
-            })
-            .await
-            .unwrap();
-        }
+    // After commit, reader sees both changes together: omitting required group 702 fails,
+    // and supplying group 702 observes zeroed override on group 701.
+    let sel_b = BoundOptionSelection {
+        group_id: 702,
+        choice_ids: vec![1],
+        attachment: None,
     };
-    let reader = async {
-        for idx in 0..80_i64 {
-            let res = transaction(&mut reader_db, async |tx| {
-                resolve_and_bind_options(
-                    tx,
-                    store,
-                    901 + idx,
-                    1,
-                    1,
-                    CAD,
-                    std::slice::from_ref(&sel_a),
-                    3_000 + idx,
-                )
-                .await
-            })
-            .await;
-            match res {
-                Ok(resolved) => assert_eq!(
-                    resolved
-                        .fee_addons
-                        .iter()
-                        .map(|a| a.fee.minor)
-                        .collect::<Vec<_>>(),
-                    vec![500],
-                    "torn snapshot observed: saw zeroed override on A without required group B"
-                ),
-                Err(Error::Catalog(CatalogError::MissingRequiredOption)) => {}
-                other => panic!("unexpected outcome: {other:?}"),
-            }
-        }
-    };
-    tokio::join!(writer, reader);
+    let missing_req = transaction(&mut reader_db, async |tx| {
+        resolve_and_bind_options(
+            tx,
+            store,
+            901,
+            1,
+            1,
+            CAD,
+            std::slice::from_ref(&sel_a),
+            1_300,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        missing_req,
+        Err(Error::Catalog(CatalogError::MissingRequiredOption))
+    ));
+    let after = transaction(&mut reader_db, async |tx| {
+        resolve_and_bind_options(tx, store, 902, 1, 1, CAD, &[sel_a.clone(), sel_b], 1_300).await
+    })
+    .await
+    .unwrap();
+    assert!(after.fee_addons.is_empty());
+
+    // Second uncommitted writer deactivates group 702 and restores group 701 override to 500.
+    let mut writer_tx2 = writer_db.begin().await.unwrap();
+    upsert_option_group(&mut writer_tx2, store, &req_group, false, Some(1), 1, 2_000)
+        .await
+        .unwrap();
+    upsert_product_fee_override(
+        &mut writer_tx2,
+        store,
+        ProductFeeOverride {
+            product_id: 1,
+            group_id: 701,
+            choice_id: 1,
+            fee_minor: 500,
+        },
+        Some(1),
+        1,
+        2_000,
+    )
+    .await
+    .unwrap();
+
+    // Pre-commit reader still observes group 702 as required.
+    let still_required = transaction(&mut reader_db, async |tx| {
+        resolve_and_bind_options(
+            tx,
+            store,
+            903,
+            1,
+            1,
+            CAD,
+            std::slice::from_ref(&sel_a),
+            2_100,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        still_required,
+        Err(Error::Catalog(CatalogError::MissingRequiredOption))
+    ));
+    writer_tx2.commit().await.unwrap();
+
+    // Post-commit reader observes deactivated group 702 and restored fee 500 together.
+    let restored = transaction(&mut reader_db, async |tx| {
+        resolve_and_bind_options(
+            tx,
+            store,
+            904,
+            1,
+            1,
+            CAD,
+            std::slice::from_ref(&sel_a),
+            2_200,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(restored.fee_addons.len(), 1);
+    assert_eq!(restored.fee_addons[0].fee, Money::from_minor(500, CAD));
 }

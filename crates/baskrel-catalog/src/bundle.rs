@@ -183,6 +183,14 @@ pub trait BundleCatalog<Tx> {
         parent_variant_id: u64,
         currency: [u8; 3],
     ) -> impl Future<Output = Result<Option<BundleDefinition<[u8; 3]>>, CatalogError>> + Send;
+
+    fn load_bundle_definitions(
+        &self,
+        tx: &mut Tx,
+        store: u64,
+        parent_variant_ids: &[u64],
+        currency: [u8; 3],
+    ) -> impl Future<Output = Result<Vec<BundleDefinition<[u8; 3]>>, CatalogError>> + Send;
 }
 
 /// Fail-closed default bundle catalog for deployments without a bundle adapter.
@@ -197,6 +205,16 @@ impl<Tx: Send> BundleCatalog<Tx> for DenyAllBundles {
         _parent_variant_id: u64,
         _currency: [u8; 3],
     ) -> Result<Option<BundleDefinition<[u8; 3]>>, CatalogError> {
+        Err(CatalogError::Unavailable)
+    }
+
+    async fn load_bundle_definitions(
+        &self,
+        _tx: &mut Tx,
+        _store: u64,
+        _parent_variant_ids: &[u64],
+        _currency: [u8; 3],
+    ) -> Result<Vec<BundleDefinition<[u8; 3]>>, CatalogError> {
         Err(CatalogError::Unavailable)
     }
 }

@@ -302,4 +302,9 @@ fn deny_all_bundles_fails_closed_with_unavailable() {
         panic!("expected ready future");
     };
     assert_eq!(result, Err(CatalogError::Unavailable));
+    let batch_fut = DenyAllBundles.load_bundle_definitions(&mut tx, 1, &[10, 11], *b"CAD");
+    let Poll::Ready(batch_result) = pin!(batch_fut).poll(&mut cx) else {
+        panic!("expected ready future");
+    };
+    assert_eq!(batch_result, Err(CatalogError::Unavailable));
 }
