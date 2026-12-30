@@ -22,3 +22,15 @@ CREATE TABLE baskrel_pos.sale_tiers (
     PRIMARY KEY (store_id, order_id),
     FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales
 );
+
+CREATE TABLE baskrel_pos.sale_discount_evidence (
+    store_id bigint NOT NULL CHECK (store_id > 0),
+    order_id bigint NOT NULL CHECK (order_id > 0),
+    company_id numeric(20,0) NULL CHECK (company_id IS NULL OR (company_id > 0 AND company_id <= 18446744073709551615)),
+    manual_coupon_id bigint NULL CHECK (manual_coupon_id IS NULL OR manual_coupon_id > 0),
+    manual_coupon_revision bigint NULL CHECK (manual_coupon_revision IS NULL OR manual_coupon_revision > 0),
+    manual_fingerprint bytea NULL CHECK (manual_fingerprint IS NULL OR octet_length(manual_fingerprint) = 32),
+    PRIMARY KEY (store_id, order_id),
+    FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales (store_id, order_id),
+    CHECK (num_nonnulls(manual_coupon_id, manual_coupon_revision, manual_fingerprint) IN (0, 3))
+);

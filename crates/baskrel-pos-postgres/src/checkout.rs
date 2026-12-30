@@ -246,12 +246,12 @@ pub struct CommitSaleRequest<'a, C, U> {
         &'a baskrel_coupons::Rule<C>,
         &'a baskrel_coupons::Context<'a, C>,
     )>,
-    /// Server-authorized company purchase whose active tier schedules are loaded from
-    /// `TierScheduleStore` on fresh checkouts.
+    /// Server-authorized company purchase whose active tier schedules are loaded via
+    /// `CouponUsageStore::load_discount_candidates` on fresh checkouts.
     ///
-    /// Because [`Purchase`] is `Copy`, callers MUST freshly re-resolve current membership
-    /// and agreement evidence via `baskrel_companies::Directory::checkout` for each checkout
-    /// rather than caching a `Purchase` across revocation or expiry.
+    /// Because [`Purchase`] is `Copy`, the host MUST freshly re-resolve current membership
+    /// and agreement evidence via `baskrel_companies::Directory::checkout` before calling
+    /// `commit_sale` rather than caching a `Purchase` across revocation or expiry.
     pub tier_purchase: Option<&'a Purchase>,
     pub entries: &'a [TenderSplitEntry],
     pub catalog: &'a TenderCatalog,
@@ -1266,6 +1266,12 @@ struct PersistedSaleTier {
     losing_coupon: Option<PersistedLosingCoupon>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PersistedSaleDiscountEvidence {
+    company_id: Option<u64>,
+    manual_coupon: Option<PersistedLosingCoupon>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedBundlePick {
     variant_id: i64,
@@ -1408,7 +1414,10 @@ fn build_persisted_losing_coupon<C: Currency>(
 
 enum DiscountOutcome<'a, C> {
     None,
-    Tier(PersistedSaleTier),
+    Tier {
+        tier: PersistedSaleTier,
+        applied_basis_points: Option<u16>,
+    },
     Manual {
         spec: CouponCommitSpec,
         rule: &'a baskrel_coupons::Rule<C>,
@@ -1545,6 +1554,79 @@ async fn insert_sale_tier<'t>(
     .bind(losing_id)
     .bind(losing_rev)
     .bind(losing_fp)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| {
+        if is_unique_violation(&err) {
+            Error::Conflict
+        } else {
+            Error::Database(err)
+        }
+    })?;
+    Ok(())
+}
+
+async fn load_sale_discount_evidence<'t>(
+    tx: &mut Transaction<'t, Postgres>,
+    store_id: i64,
+    order_id: i64,
+) -> Result<Option<PersistedSaleDiscountEvidence>, Error> {
+    type EvidenceRow = (Option<String>, Option<i64>, Option<i64>, Option<Vec<u8>>);
+    let row: Option<EvidenceRow> = sqlx::query_as(
+        "SELECT company_id::text, manual_coupon_id, manual_coupon_revision, manual_fingerprint
+         FROM baskrel_pos.sale_discount_evidence
+         WHERE store_id = $1 AND order_id = $2",
+    )
+    .bind(store_id)
+    .bind(order_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((company_text, coupon_id, coupon_rev, coupon_fp)) = row else {
+        return Ok(None);
+    };
+    let company_id = company_text.as_deref().map(parse_u64_text).transpose()?;
+    let manual_coupon = match (coupon_id, coupon_rev, coupon_fp) {
+        (None, None, None) => None,
+        (Some(coupon_id), Some(revision), Some(fp)) if coupon_id > 0 && revision > 0 => {
+            let fingerprint: [u8; 32] = fp.try_into().map_err(|_| Error::Invalid)?;
+            Some(PersistedLosingCoupon {
+                coupon_id,
+                revision,
+                fingerprint,
+            })
+        }
+        _ => return Err(Error::Invalid),
+    };
+    Ok(Some(PersistedSaleDiscountEvidence {
+        company_id,
+        manual_coupon,
+    }))
+}
+
+async fn insert_sale_discount_evidence<'t>(
+    tx: &mut Transaction<'t, Postgres>,
+    store_id: i64,
+    order_id: i64,
+    evidence: &PersistedSaleDiscountEvidence,
+) -> Result<(), Error> {
+    let company_text = evidence.company_id.map(|id| id.to_string());
+    let coupon_id = evidence.manual_coupon.map(|c| c.coupon_id);
+    let coupon_rev = evidence.manual_coupon.map(|c| c.revision);
+    let coupon_fp = evidence
+        .manual_coupon
+        .as_ref()
+        .map(|c| c.fingerprint.as_slice());
+    sqlx::query(
+        "INSERT INTO baskrel_pos.sale_discount_evidence
+         (store_id, order_id, company_id, manual_coupon_id, manual_coupon_revision, manual_fingerprint)
+         VALUES ($1, $2, $3::text::numeric, $4, $5, $6)",
+    )
+    .bind(store_id)
+    .bind(order_id)
+    .bind(company_text)
+    .bind(coupon_id)
+    .bind(coupon_rev)
+    .bind(coupon_fp)
     .execute(&mut **tx)
     .await
     .map_err(|err| {
@@ -2111,6 +2193,7 @@ fn verify_per_line_reductions_bytes<C: Currency, U: Copy + Eq + From<i64> + Into
     coupon_lines: &[baskrel_coupons::Line<'_, C>],
     expected_total: baskrel_values::ExactAmount<[u8; 3]>,
     reductions: &[baskrel_values::ExactAmount<[u8; 3]>],
+    allow_legacy_unsettled: bool,
 ) -> Result<(), Error> {
     let orig = order.original();
     if expected_total.currency != currency_bytes {
@@ -2121,7 +2204,8 @@ fn verify_per_line_reductions_bytes<C: Currency, U: Copy + Eq + From<i64> + Into
         Applied::PerLine { total, settled }
             if total.scaled() == expected_total.scaled()
                 && settled.is_none_or(|m| m.currency == orig.totals.gross.currency)
-                && settled.map(|m| m.minor) == expected_settled => {}
+                && (settled.map(|m| m.minor) == expected_settled
+                    || (allow_legacy_unsettled && settled.is_none())) => {}
         _ => return Err(Error::Conflict),
     }
     let reductions_by_line: BTreeMap<u64, i128> = coupon_lines
@@ -2213,14 +2297,62 @@ fn validate_basket_lines_match_order<C: Currency, U: Copy + Eq + From<i64> + Int
     Ok(())
 }
 
+fn is_sub_100_manual_coupon<C: Currency>(rule: &baskrel_coupons::Rule<C>) -> bool {
+    match rule.benefit {
+        baskrel_coupons::Benefit::Percent(bps) => bps < 10_000,
+        baskrel_coupons::Benefit::FixedCart(amount) => rule
+            .minimum
+            .is_some_and(|min| min.minor > 0 && min.minor > amount.minor),
+        baskrel_coupons::Benefit::FixedProduct(_) => rule.minimum.is_some_and(|min| {
+            rule.cap
+                .is_some_and(|cap| min.minor > 0 && cap.minor < min.minor)
+        }),
+        baskrel_coupons::Benefit::StoreCredit => false,
+    }
+}
+
+fn validate_settlement_guards<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    order: &Order<C, U>,
+    outcome: &DiscountOutcome<'_, C>,
+) -> Result<(), Error> {
+    let free_from_positive =
+        order.original().totals.merchandise.minor > 0 && order.totals().gross.minor == 0;
+    match outcome {
+        DiscountOutcome::Manual { rule, .. } => {
+            if let Some(cap) = rule.cap
+                && order.original().totals.discount.minor > cap.minor
+            {
+                return Err(Error::Invalid);
+            }
+            if free_from_positive && is_sub_100_manual_coupon(rule) {
+                return Err(Error::Invalid);
+            }
+        }
+        DiscountOutcome::Tier {
+            applied_basis_points: Some(bps),
+            ..
+        } => {
+            if free_from_positive && *bps < 10_000 {
+                return Err(Error::Invalid);
+            }
+        }
+        DiscountOutcome::None
+        | DiscountOutcome::Tier {
+            applied_basis_points: None,
+            ..
+        } => {}
+    }
+    Ok(())
+}
+
 /// Recompute coupon and optional auto-apply tier reductions in locked `basket.lines()`
 /// order (matching `baskrel_pos::basket::quote_basket`), load active tier schedules and
 /// any manual coupon rule in one consistent `load_discount_candidates` snapshot on fresh
 /// checkouts, verify persisted coupon rules for BOTH winning and losing manual coupons,
 /// pick the winning single discount via `select_winning_discount`, and match it back to
 /// `order.original().lines` by `line_id`. On replay, validate against `persisted_tier`
-/// (including any losing manual coupon identity and fingerprint) without querying live
-/// schedules or live coupon rules.
+/// and `persisted_discount_evidence` (covering tier-winning, manual-winning, and
+/// no-discount outcomes) without querying live schedules or live coupon rules.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_discount_outcome<'t, 'a, C, U, Coupon>(
     tx: &mut Transaction<'t, Postgres>,
@@ -2236,9 +2368,16 @@ async fn resolve_discount_outcome<'t, 'a, C, U, Coupon>(
     )>,
     tier_purchase: Option<&Purchase>,
     persisted_tier: Option<PersistedSaleTier>,
+    persisted_discount_evidence: Option<PersistedSaleDiscountEvidence>,
     order_replayed: bool,
     stamp_at_ms: i64,
-) -> Result<DiscountOutcome<'a, C>, Error>
+) -> Result<
+    (
+        DiscountOutcome<'a, C>,
+        Option<PersistedSaleDiscountEvidence>,
+    ),
+    Error,
+>
 where
     C: Currency,
     U: Copy + Eq + From<i64> + Into<i64>,
@@ -2261,11 +2400,12 @@ where
             || coupon_rule.is_some()
             || tier_purchase.is_some()
             || persisted_tier.is_some()
+            || persisted_discount_evidence.is_some()
         {
             return Err(Error::Conflict);
         }
         validate_manual_override_promotion(order, ov.target, ov.amount_minor)?;
-        return Ok(DiscountOutcome::None);
+        return Ok((DiscountOutcome::None, None));
     }
 
     let tier_company_id = tier_purchase
@@ -2274,8 +2414,18 @@ where
     let (coupon_lines, expected_spend) = build_coupon_lines(basket, currency)?;
 
     if order_replayed {
+        if let Some(ev) = persisted_discount_evidence
+            && tier_company_id != ev.company_id
+        {
+            return Err(Error::Conflict);
+        }
         if let Some(pt) = persisted_tier {
             if tier_company_id != Some(pt.company_id) {
+                return Err(Error::Conflict);
+            }
+            if let Some(ev) = persisted_discount_evidence
+                && (ev.company_id != Some(pt.company_id) || ev.manual_coupon != pt.losing_coupon)
+            {
                 return Err(Error::Conflict);
             }
             let expected_settled = exact_whole_minor(pt.total_scaled)?;
@@ -2283,10 +2433,10 @@ where
                 Applied::PerLine { total, settled }
                     if total.scaled() == pt.total_scaled
                         && settled.is_none_or(|m| m.currency == currency)
-                        && settled.map(|m| m.minor) == expected_settled => {}
+                        && (settled.map(|m| m.minor) == expected_settled || settled.is_none()) => {}
                 _ => return Err(Error::Conflict),
             }
-            match (pt.losing_coupon, basket.coupon_id(), coupon, coupon_rule) {
+            let actual_losing = match (pt.losing_coupon, basket.coupon_id(), coupon, coupon_rule) {
                 (Some(expected_losing), Some(_), Some(spec), Some((rule, ctx))) => {
                     validate_coupon_context(
                         basket,
@@ -2309,11 +2459,22 @@ where
                     if actual_losing != expected_losing {
                         return Err(Error::Conflict);
                     }
+                    Some(actual_losing)
                 }
-                (None, None, None, None) => {}
+                (None, None, None, None) => None,
                 _ => return Err(Error::Conflict),
-            }
-            return Ok(DiscountOutcome::Tier(pt));
+            };
+            let evidence = Some(PersistedSaleDiscountEvidence {
+                company_id: tier_company_id,
+                manual_coupon: actual_losing,
+            });
+            return Ok((
+                DiscountOutcome::Tier {
+                    tier: pt,
+                    applied_basis_points: None,
+                },
+                evidence,
+            ));
         }
 
         if basket.coupon_id().is_some() {
@@ -2342,14 +2503,31 @@ where
                 &coupon_lines,
                 quote_bytes.total,
                 &quote_bytes.reductions,
+                true,
             )?;
-            return Ok(DiscountOutcome::Manual { spec, rule });
+            let manual_evidence =
+                build_persisted_losing_coupon(spec, rule, currency_bytes, &quote_bytes)?;
+            let evidence = Some(PersistedSaleDiscountEvidence {
+                company_id: tier_company_id,
+                manual_coupon: Some(manual_evidence),
+            });
+            if persisted_discount_evidence != evidence {
+                return Err(Error::Conflict);
+            }
+            return Ok((DiscountOutcome::Manual { spec, rule }, evidence));
         }
 
         if !matches!(orig.promotion, Applied::None) {
             return Err(Error::Conflict);
         }
-        return Ok(DiscountOutcome::None);
+        let evidence = tier_company_id.map(|company_id| PersistedSaleDiscountEvidence {
+            company_id: Some(company_id),
+            manual_coupon: None,
+        });
+        if persisted_discount_evidence != evidence {
+            return Err(Error::Conflict);
+        }
+        return Ok((DiscountOutcome::None, evidence));
     }
 
     if !matches!(orig.promotion, Applied::None | Applied::PerLine { .. }) {
@@ -2425,13 +2603,26 @@ where
         None
     };
 
+    let manual_evidence = manual_quote
+        .as_ref()
+        .map(|(spec, rule, quote_bytes)| {
+            build_persisted_losing_coupon(*spec, rule, currency_bytes, quote_bytes)
+        })
+        .transpose()?;
+    let evidence = (tier_company_id.is_some() || manual_evidence.is_some()).then_some(
+        PersistedSaleDiscountEvidence {
+            company_id: tier_company_id,
+            manual_coupon: manual_evidence,
+        },
+    );
+
     let manual_only_quote = manual_quote.as_ref().map(|(_, _, q)| q.clone());
     match select_winning_discount(tier_quote, manual_only_quote).map_err(|_| Error::Conflict)? {
         None => {
             if !matches!(orig.promotion, Applied::None) {
                 return Err(Error::Conflict);
             }
-            Ok(DiscountOutcome::None)
+            Ok((DiscountOutcome::None, evidence))
         }
         Some(WinningDiscount::Tier(tq)) => {
             verify_per_line_reductions_bytes(
@@ -2440,25 +2631,26 @@ where
                 &coupon_lines,
                 tq.total,
                 &tq.reductions,
+                false,
             )?;
-            let losing_coupon = manual_quote
-                .as_ref()
-                .map(|(spec, rule, quote_bytes)| {
-                    build_persisted_losing_coupon(*spec, rule, currency_bytes, quote_bytes)
-                })
-                .transpose()?;
             let persisted = PersistedSaleTier {
                 schedule_id: positive_i64(tq.schedule_id)?,
                 schedule_revision: positive_i64(tq.revision)?,
                 company_id: tq.company_id,
                 priority: tq.priority,
                 total_scaled: tq.total.scaled(),
-                losing_coupon,
+                losing_coupon: manual_evidence,
             };
             if persisted.total_scaled < 0 || persisted.total_scaled > MAX_NUMERIC_30 {
                 return Err(Error::Invalid);
             }
-            Ok(DiscountOutcome::Tier(persisted))
+            Ok((
+                DiscountOutcome::Tier {
+                    tier: persisted,
+                    applied_basis_points: Some(tq.tier.basis_points),
+                },
+                evidence,
+            ))
         }
         Some(WinningDiscount::Manual(mq)) => {
             let (spec, rule, _) = manual_quote.ok_or(Error::Conflict)?;
@@ -2468,8 +2660,9 @@ where
                 &coupon_lines,
                 mq.total,
                 &mq.reductions,
+                false,
             )?;
-            Ok(DiscountOutcome::Manual { spec, rule })
+            Ok((DiscountOutcome::Manual { spec, rule }, evidence))
         }
     }
 }
@@ -2814,6 +3007,11 @@ where
 ///
 /// Requires `manual_override_permit` when a manual discount override is present on the
 /// locked basket (or basket-less discounted order without a coupon).
+///
+/// Cross-schema snapshot note: `baskrel_catalog` and `baskrel_coupons` are separate
+/// Decision 002 schemas without cross-schema locks or foreign keys. Hosts needing
+/// atomic cross-schema reads across concurrent bundle and coupon admin edits must
+/// coordinate a shared store-level lock or version outside this call.
 pub async fn commit_sale<'t, C, U, Coupon, Cards, Bundles, P>(
     tx: &mut Transaction<'t, Postgres>,
     req: &CommitSaleRequest<'_, C, U>,
@@ -2986,8 +3184,14 @@ where
     } else {
         None
     };
+    let persisted_discount_evidence = if existing_sale.is_some() {
+        load_sale_discount_evidence(tx, store_id, req.order_id).await?
+    } else {
+        None
+    };
 
     let mut discount_outcome = DiscountOutcome::None;
+    let mut expected_discount_evidence = None;
     let basket_locked = if let Some(bid) = req.basket_id {
         let basket_id = positive_i64(bid)?;
         let expected_rev = expected_basket_rev_i64.ok_or(Error::Invalid)?;
@@ -3015,7 +3219,7 @@ where
             register_location_id,
         )?;
         validate_basket_lines_match_order(&basket, req.order)?;
-        discount_outcome = resolve_discount_outcome(
+        let (outcome, evidence) = resolve_discount_outcome(
             tx,
             coupon_usage,
             req.store,
@@ -3026,22 +3230,29 @@ where
             req.coupon_rule,
             req.tier_purchase,
             persisted_tier,
+            persisted_discount_evidence,
             order_replayed,
             req.stamp.at_ms,
         )
         .await?;
+        discount_outcome = outcome;
+        expected_discount_evidence = evidence;
         Some((basket_id, db_rev, basket))
     } else {
         None
     };
     let expected_coupon_id = match &discount_outcome {
         DiscountOutcome::Manual { spec, .. } => Some(positive_i64(spec.coupon_id)?),
-        DiscountOutcome::None | DiscountOutcome::Tier(_) => None,
+        DiscountOutcome::None | DiscountOutcome::Tier { .. } => None,
     };
     let expected_tier = match &discount_outcome {
-        DiscountOutcome::Tier(tier) => Some(tier),
+        DiscountOutcome::Tier { tier, .. } => Some(tier),
         DiscountOutcome::None | DiscountOutcome::Manual { .. } => None,
     };
+
+    if !order_replayed && manual_override_permit.is_none() {
+        validate_settlement_guards(req.order, &discount_outcome)?;
+    }
 
     validate_manual_override_permit(
         req,
@@ -3091,6 +3302,9 @@ where
             return Err(Error::Conflict);
         }
         if persisted_tier.as_ref() != expected_tier {
+            return Err(Error::Conflict);
+        }
+        if persisted_discount_evidence != expected_discount_evidence {
             return Err(Error::Conflict);
         }
         let persisted_bundles = load_sale_bundles(tx, store_id, req.order_id).await?;
@@ -3299,6 +3513,9 @@ where
 
         if let Some(tier) = expected_tier {
             insert_sale_tier(tx, store_id, req.order_id, tier).await?;
+        }
+        if let Some(evidence) = &expected_discount_evidence {
+            insert_sale_discount_evidence(tx, store_id, req.order_id, evidence).await?;
         }
         if !canonical_bundles.is_empty() {
             insert_sale_bundles(tx, store_id, req.order_id, &canonical_bundles).await?;
