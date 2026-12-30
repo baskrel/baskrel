@@ -7,7 +7,8 @@ use baskrel_pos::authority::{PosCommand, PosCommandEffect, PosPermission, PosRet
 use baskrel_pos::basket::DiscountTarget;
 use std::collections::BTreeSet;
 
-const ENCODING_VERSION: u8 = 1;
+// v2 adds cutoff (`post_close`), `variance_reason`, and currency bindings.
+const ENCODING_VERSION: u8 = 2;
 
 /// Durable `baskrel-access-postgres` permission wrapper with stable wire codes `1..=11`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -515,6 +516,7 @@ mod tests {
                 },
             };
             let encoded = cmd.encode();
+            assert_eq!(encoded[0], 2);
             let decoded = DurablePosCommand::decode(&encoded).expect("decode");
             assert_eq!(decoded, cmd);
             assert_eq!(decoded.encode(), encoded);
@@ -524,7 +526,7 @@ mod tests {
             assert_eq!(DurablePosCommand::decode(&trailing), None);
 
             let mut wrong_ver = encoded;
-            wrong_ver[0] = 2;
+            wrong_ver[0] = 1;
             assert_eq!(DurablePosCommand::decode(&wrong_ver), None);
         }
     }

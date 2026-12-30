@@ -227,6 +227,11 @@ pub struct CommitSaleRequest<'a, C, U> {
     pub stock_expires_ms: i64,
     pub shortfall_overrides: &'a [ShortfallOverride],
     pub coupon: Option<CouponCommitSpec>,
+    /// Host-loaded coupon rule and context used to re-quote against the locked basket.
+    ///
+    /// Note: Wave 3 trusts the host-loaded [`baskrel_coupons::Rule`] (durable rule,
+    /// revision, and allocation verification lands in Wave 4 `baskrel-coupons-postgres`
+    /// per Spec §6).
     pub coupon_rule: Option<(
         &'a baskrel_coupons::Rule<C>,
         &'a baskrel_coupons::Context<'a, C>,
@@ -1331,23 +1336,47 @@ fn validate_basket_stock_variants(
     Ok(())
 }
 
+/// Recompute coupon reductions in locked `basket.lines()` order (matching
+/// `baskrel_pos::basket::quote_basket`) and match them back to `order.original().lines`
+/// by `line_id`, binding `ctx.now`, `ctx.roles`, and qualifying `ctx.spend`.
+///
+/// Note: Wave 3 trusts the host-loaded [`baskrel_coupons::Rule`] (durable rule,
+/// revision, and allocation verification lands in Wave 4 `baskrel-coupons-postgres`
+/// per Spec §6).
 fn validate_coupon_rule<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     basket: &CounterBasket,
     order: &Order<C, U>,
     coupon: CouponCommitSpec,
     rule: &baskrel_coupons::Rule<C>,
     ctx: &baskrel_coupons::Context<'_, C>,
+    stamp_at_ms: i64,
 ) -> Result<(), Error> {
     let orig = order.original();
     let currency = orig.totals.gross.currency;
     if rule.id != coupon.coupon_id || rule.currency != currency {
         return Err(Error::Conflict);
     }
-    let basket_by_line: BTreeMap<u64, &baskrel_pos::basket::BasketLine> =
-        basket.lines().iter().map(|bl| (bl.line_id, bl)).collect();
+    if ctx.now != stamp_at_ms.div_euclid(1_000) {
+        return Err(Error::Conflict);
+    }
+    match (basket.customer_roles(), ctx.roles) {
+        (Some(stored), Some(supplied)) => {
+            if supplied.len() != stored.len()
+                || supplied
+                    .iter()
+                    .zip(stored.iter())
+                    .any(|(a, b)| *a != b.as_str())
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        (Some(_), None) => return Err(Error::Conflict),
+        (None, None | Some(&[])) => {}
+        (None, Some(_)) => return Err(Error::Conflict),
+    }
     let mut coupon_lines = Vec::new();
-    for ol in &orig.lines {
-        let bl = basket_by_line.get(&ol.id).ok_or(Error::Conflict)?;
+    let mut expected_spend = baskrel_values::ExactAmount::from(Money::from_minor(0, currency));
+    for bl in basket.lines() {
         if let BasketLineKind::Catalog {
             product_id,
             variant_id,
@@ -1364,6 +1393,10 @@ fn validate_coupon_rule<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
             let base_minor = unit_price_minor
                 .checked_mul(i64::from(bl.quantity_units))
                 .ok_or(Error::Invalid)?;
+            let amount = baskrel_values::ExactAmount::from(Money::from_minor(base_minor, currency));
+            expected_spend = expected_spend
+                .checked_add(amount)
+                .map_err(|_| Error::Invalid)?;
             coupon_lines.push(baskrel_coupons::Line {
                 id: bl.line_id,
                 product: *product_id,
@@ -1371,9 +1404,12 @@ fn validate_coupon_rule<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
                 categories: Some(categories.as_slice()),
                 on_sale: Some(*on_sale),
                 quantity_thousandths: qty_thousandths,
-                amount: baskrel_values::ExactAmount::from(Money::from_minor(base_minor, currency)),
+                amount,
             });
         }
+    }
+    if ctx.spend != expected_spend {
+        return Err(Error::Conflict);
     }
     let expected_quote = rule
         .quote(ctx, &coupon_lines)
@@ -1410,6 +1446,7 @@ fn validate_basket_matches_order<C: Currency, U: Copy + Eq + From<i64> + Into<i6
     order: &Order<C, U>,
     coupon: Option<CouponCommitSpec>,
     coupon_rule: Option<(&baskrel_coupons::Rule<C>, &baskrel_coupons::Context<'_, C>)>,
+    stamp_at_ms: i64,
 ) -> Result<(), Error> {
     let orig = order.original();
     if basket.lines().len() != orig.lines.len() {
@@ -1494,7 +1531,7 @@ fn validate_basket_matches_order<C: Currency, U: Copy + Eq + From<i64> + Into<i6
         let (Some(spec), Some((rule, ctx))) = (coupon, coupon_rule) else {
             return Err(Error::Conflict);
         };
-        validate_coupon_rule(basket, order, spec, rule, ctx)?;
+        validate_coupon_rule(basket, order, spec, rule, ctx, stamp_at_ms)?;
     } else if !matches!(orig.promotion, Applied::None) {
         return Err(Error::Conflict);
     }
@@ -1942,7 +1979,13 @@ where
             return Err(Error::Stale);
         }
         validate_basket_stock_variants(&basket, req.stock_lines, register_location_id)?;
-        validate_basket_matches_order(&basket, req.order, req.coupon, req.coupon_rule)?;
+        validate_basket_matches_order(
+            &basket,
+            req.order,
+            req.coupon,
+            req.coupon_rule,
+            req.stamp.at_ms,
+        )?;
         Some((basket_id, db_rev, basket))
     } else {
         None
@@ -3161,19 +3204,20 @@ where
         }
     }
 
-    // 6. Refund any already-captured tenders sorted ascending by refund_payment_id
-    //    to avoid unique-index deadlocks on concurrent colliding requests.
+    // 6. Refund any already-captured tenders sorted ascending by refund_payment_id:
+    //    complete ALL order payment ops BEFORE inserting ANY refund sale_tenders rows
+    //    so concurrent partial-sale and split-refund requests never interleave locks.
     let capture_by_id: BTreeMap<u64, &TenderDbRow> =
         captured.iter().map(|c| (c.payment_id, c)).collect();
     let mut sorted_refunds: Vec<&PersistedAbortRefund> = planned_refunds.iter().collect();
     sorted_refunds.sort_by_key(|r| r.refund_payment_id);
 
-    let mut pending_variances: Vec<(u64, PostCloseVariance)> = Vec::new();
-    let mut total_cash_refund = 0_i64;
-    for (expected_rev, ref_item) in (req.expected_order_revision + 1..).zip(sorted_refunds) {
-        let cap = capture_by_id
+    let mut next_rev = req.expected_order_revision;
+    for ref_item in &sorted_refunds {
+        let _ = capture_by_id
             .get(&ref_item.capture_payment_id)
             .ok_or(Error::Conflict)?;
+        next_rev = next_rev.checked_add(1).ok_or(Error::Invalid)?;
         let pay_cmd_id = next_cmd(&mut cmd_id)?;
         let receipt = orders::apply(
             tx,
@@ -3181,7 +3225,7 @@ where
             req.currency,
             Command {
                 id: pay_cmd_id,
-                expected: expected_rev,
+                expected: next_rev,
                 stamp: req.stamp,
                 action: Action::<C, U>::Payment(Payment {
                     id: ref_item.refund_payment_id,
@@ -3195,8 +3239,15 @@ where
         .await?;
         check_replay_parity(expected_replayed, receipt.replayed)?;
         last_order_rev = receipt.revision;
+    }
 
-        if !expected_replayed {
+    let mut pending_variances: Vec<(u64, PostCloseVariance)> = Vec::new();
+    let mut total_cash_refund = 0_i64;
+    if !expected_replayed {
+        for ref_item in &sorted_refunds {
+            let cap = capture_by_id
+                .get(&ref_item.capture_payment_id)
+                .ok_or(Error::Conflict)?;
             insert_tender_row(
                 tx,
                 store_id,
@@ -3457,8 +3508,11 @@ where
         planned_variance_ids,
         post_close,
     ) = if let Some(rcpt) = &existing_receipt {
-        let expected_ret_rev =
-            i64::try_from(req.expected_order_revision + 1).map_err(|_| Error::Invalid)?;
+        let expected_ret_rev = req
+            .expected_order_revision
+            .checked_add(1)
+            .ok_or(Error::Invalid)?;
+        let expected_ret_rev = i64::try_from(expected_ret_rev).map_err(|_| Error::Invalid)?;
         if rcpt.order_id != req.order_id
             || rcpt.order_revision != expected_ret_rev
             || rcpt.order_command_id != ret_cmd_id
@@ -3511,10 +3565,10 @@ where
             )
             .map_err(|e| Error::Order(baskrel_orders_postgres::Error::Order(e)))?;
 
-        // Lock inventory reservation & balance before pos.sessions to match canonical lock order.
-        if let (Some(stock_key), Some(mapped_key)) = (&stock_key_opt, mapped_stock_key) {
-            let _ = stock::reservation_snapshot(tx, stock_key).await?;
-            lock_inventory_balances_for_keys(tx, &[mapped_key]).await?;
+        // Lock inventory reservation and all original/remaining balances in canonical key order
+        // before pos.sessions to match canonical orders -> inventory -> pos.sessions lock order.
+        if let (Some(stock_key), Some(_mapped_key)) = (&stock_key_opt, mapped_stock_key) {
+            let _ = stock::lock_reservation_balances(tx, stock_key).await?;
         }
         let srow = lock_session_row(tx, store_id, session_id).await?;
         let tenders = lock_sale_tenders(tx, store_id, req.order_id).await?;
@@ -3801,18 +3855,19 @@ where
         gc_replayed = Some(gc_ref.replayed);
     }
 
-    // 4. Execute all order payment refunds sorted ascending by refund_payment_id
-    //    to avoid unique-index deadlocks on concurrent colliding requests.
+    // 4. Execute ALL order payment refunds sorted ascending by refund_payment_id FIRST,
+    //    and ONLY THEN insert ANY refund sale_tenders rows so concurrent partial-sale and
+    //    split-refund requests never interleave payment_events and sale_tenders locks.
     let mut sorted_allocs: Vec<&PersistedReturnAllocation> = persisted_allocs.iter().collect();
     sorted_allocs.sort_by_key(|a| a.refund_payment_id);
 
     let mut last_order_rev = ret_order_rev;
-    let mut total_cash_physical_refund = 0_i64;
-    let mut pending_variances: Vec<(u64, PostCloseVariance)> = Vec::new();
-    for (expected_rev, alloc) in (req.expected_order_revision + 1..).zip(sorted_allocs) {
-        let capture = capture_map
+    let mut next_rev = req.expected_order_revision;
+    for alloc in &sorted_allocs {
+        let _ = capture_map
             .get(&alloc.capture_payment_id)
             .ok_or(Error::NotFound)?;
+        next_rev = next_rev.checked_add(1).ok_or(Error::Invalid)?;
 
         let pay_cmd_id = next_cmd(&mut cmd_id)?;
         let receipt = orders::apply(
@@ -3821,7 +3876,7 @@ where
             req.currency,
             Command {
                 id: pay_cmd_id,
-                expected: expected_rev,
+                expected: next_rev,
                 stamp: req.stamp,
                 action: Action::<C, U>::Payment(Payment {
                     id: alloc.refund_payment_id,
@@ -3835,8 +3890,15 @@ where
         .await?;
         check_replay_parity(ret_replayed, receipt.replayed)?;
         last_order_rev = receipt.revision;
+    }
 
-        if !ret_replayed {
+    let mut total_cash_physical_refund = 0_i64;
+    let mut pending_variances: Vec<(u64, PostCloseVariance)> = Vec::new();
+    if !ret_replayed {
+        for alloc in &sorted_allocs {
+            let capture = capture_map
+                .get(&alloc.capture_payment_id)
+                .ok_or(Error::NotFound)?;
             insert_tender_row(
                 tx,
                 store_id,

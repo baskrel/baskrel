@@ -1389,7 +1389,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
     // + exempt custom item (203) => 1238 exact pennies!
     let rule = Rule::new(42, Cad, Benefit::Percent(1_000));
     let ctx = Context {
-        now: 1_772_913_700,
+        now: (opened_at_ms + 5_000).div_euclid(1_000),
         roles: Some(&[]),
         recipient_matches: None,
         first_order: None,
@@ -1737,7 +1737,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
 
     let rule_71 = Rule::new(71, Cad, Benefit::Percent(1_000));
     let ctx_71 = Context {
-        now: 1_772_913_700,
+        now: (t0 + 1_000).div_euclid(1_000),
         roles: Some(&[]),
         recipient_matches: None,
         first_order: None,
@@ -2047,6 +2047,8 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
 
     // Sale B (order 60002): cash 400 captured + gc_b 200 held + coupon 72 reserved -> abort cleanly!
     let rule_72 = Rule::new(72, Cad, Benefit::Percent(1_000));
+    let mut ctx_72 = ctx_71;
+    ctx_72.now = (t0 + 25_000).div_euclid(1_000);
     let (basket_b, order_b, meta_b) = make_coupon_order(102, t0 + 25_000, 72);
     transaction(&mut db, async |tx| save_basket(tx, &basket_b, None).await)
         .await
@@ -2072,7 +2074,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_rule: Some((&rule_72, &ctx_71)),
+                coupon_rule: Some((&rule_72, &ctx_72)),
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -2711,7 +2713,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
         .unwrap();
     let rule_99 = Rule::new(99, Cad, Benefit::Percent(1_000));
     let ctx_99 = Context {
-        now: 1_772_913_700,
+        now: (t0 + 1_000).div_euclid(1_000),
         roles: Some(&[]),
         recipient_matches: None,
         first_order: None,
@@ -4067,7 +4069,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
     //    commit_sale replay mismatch returns Conflict; complete_partial_sale replay works after return.
     let rule_55 = Rule::new(55, Cad, Benefit::Percent(1_000));
     let ctx_55 = Context {
-        now: 1_772_913_700,
+        now: (t0 + 5_000).div_euclid(1_000),
         roles: Some(&[]),
         recipient_matches: None,
         first_order: None,
@@ -6843,7 +6845,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
     //    manual PerLine override disguised as coupon, mismatched quote reduction).
     let rule_c = Rule::new(901, Cad, Benefit::Percent(1_000));
     let ctx_c = Context {
-        now: 1_772_913_700,
+        now: (t0 + 200).div_euclid(1_000),
         roles: Some(&[]),
         recipient_matches: None,
         first_order: None,
@@ -9061,7 +9063,7 @@ async fn fix_pass_3_regressions() {
     let mut rule_a_only = Rule::new(951, Cad, Benefit::Percent(1_000));
     rule_a_only.products = vec![var_a as u64];
     let ctx_ab = Context {
-        now: 1_772_913_700,
+        now: (t0 + 100).div_euclid(1_000),
         roles: Some(&[]),
         recipient_matches: None,
         first_order: None,
@@ -9697,7 +9699,7 @@ async fn fix_pass_3_regressions() {
                 request_key: "ret-951004-split",
             },
             &gift_cards,
-            return_permit(
+            return_permit_with_cutoff(
                 store,
                 register_id,
                 951,
@@ -9707,6 +9709,8 @@ async fn fix_pass_3_regressions() {
                 1_000,
                 ReturnDisposition::Restock,
                 600,
+                false,
+                Some("Split closed return"),
                 vec![
                     (951_201, "cash".into(), 300, 300),
                     (951_202, "card".into(), 300, 0),
@@ -9722,6 +9726,21 @@ async fn fix_pass_3_regressions() {
         ret_stale_cutoff,
         Err(Error::Pos(baskrel_pos::Error::Unauthorized))
     ));
+    let ret_rcpt_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_pos.return_receipts WHERE store_id = $1 AND request_key = 'ret-951004-split'",
+    )
+    .bind(store as i64)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(ret_rcpt_count, 0);
+    let ord_951004 = transaction(&mut db, async |tx| {
+        orders::load::<Cad, i64>(tx, 951_004, Cad).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(ord_951004.history().len(), 3);
+    assert_eq!(ord_951004.balance(), OrderBalance::Settled);
 
     let abort_stale_cutoff = transaction(&mut db, async |tx| {
         abort_partial_sale::<Cad, i64, _, _, _>(
@@ -9750,13 +9769,15 @@ async fn fix_pass_3_regressions() {
             },
             &coupons,
             &gift_cards,
-            Some(abort_paid_permit(
+            Some(abort_paid_permit_with_cutoff(
                 store,
                 register_id,
                 951,
                 1,
                 951_005,
                 200,
+                false,
+                Some("Closed abort reason"),
                 vec![(951_301, "cash".into(), 200, 200)],
                 7,
             )),
@@ -9768,6 +9789,21 @@ async fn fix_pass_3_regressions() {
         abort_stale_cutoff,
         Err(Error::Pos(baskrel_pos::Error::Unauthorized))
     ));
+    let abort_rcpt_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_pos.abort_receipts WHERE store_id = $1 AND request_key = 'abort-951005'",
+    )
+    .bind(store as i64)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(abort_rcpt_count, 0);
+    let ord_951005 = transaction(&mut db, async |tx| {
+        orders::load::<Cad, i64>(tx, 951_005, Cad).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(ord_951005.history().len(), 1);
+    assert!(matches!(ord_951005.balance(), OrderBalance::Due(_)));
 
     let reclass_stale_cutoff = transaction(&mut db, async |tx| {
         reclassify_tender(
@@ -9808,6 +9844,22 @@ async fn fix_pass_3_regressions() {
         reclass_stale_cutoff,
         Err(Error::Pos(baskrel_pos::Error::Unauthorized))
     ));
+    let stale_var_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_pos.post_close_variances WHERE store_id = $1 AND variance_id IN (951807, 951808, 951809)",
+    )
+    .bind(store as i64)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(stale_var_count, 0);
+    let stale_rc_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_pos.tender_reclassifications WHERE store_id = $1 AND reclassification_id = 951901",
+    )
+    .bind(store as i64)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(stale_rc_count, 0);
 
     // 6. Important #5: reserved pos-auto-var: namespace rejected on standalone call,
     //    and fresh refund refuses to reuse a pre-existing standalone variance_id.
@@ -10572,4 +10624,1093 @@ async fn fix_pass_3_regressions() {
         sep_bad_cutoff,
         Err(Error::Pos(baskrel_pos::Error::Unauthorized))
     ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn fix_pass_4_regressions() {
+    use sha2::{Digest, Sha256};
+
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = connect_all().await;
+    let store = 1012;
+    let register_id = 1;
+    let register_id_2 = 2;
+    let location = 1;
+    let var_a = 71_001_i64;
+    let var_b = 71_002_i64;
+    let key_a = StockKey {
+        location,
+        variant: var_a,
+    };
+    let key_b = StockKey {
+        location,
+        variant: var_b,
+    };
+    let cfg = register_cfg(store, register_id);
+    let cfg_2 = register_cfg(store, register_id_2);
+    let catalog = tender_catalog();
+    let coupons = FakeCouponUsage::default();
+    let gift_cards = FakeGiftCards::default();
+    let t0 = 1_775_000_000_000_i64;
+    let stock_exp = db_now_ms(&mut db).await + 900_000;
+
+    let (s1, s2) = transaction(&mut db, async |tx| {
+        stock::load_opening(
+            tx,
+            &[
+                Quantity::from_thousandths(50_000, key_a),
+                Quantity::from_thousandths(50_000, key_b),
+            ],
+        )
+        .await
+        .unwrap();
+        register_device(tx, &cfg).await?;
+        register_device(tx, &cfg_2).await?;
+        let s1 = open_session(
+            tx,
+            &OpenSessionRequest {
+                session_id: 401,
+                config: &cfg,
+                actor: 7,
+                at_ms: t0,
+                local_day: "2026-04-01",
+                opening_float_minor: Some(5_000),
+                request_key: "s401-open",
+            },
+        )
+        .await?;
+        let s2 = open_session(
+            tx,
+            &OpenSessionRequest {
+                session_id: 402,
+                config: &cfg_2,
+                actor: 7,
+                at_ms: t0,
+                local_day: "2026-04-01",
+                opening_float_minor: Some(5_000),
+                request_key: "s402-open",
+            },
+        )
+        .await?;
+        Ok::<_, Error>((s1, s2))
+    })
+    .await
+    .unwrap();
+
+    // 1. Unequal-price item-limited coupon permutation test:
+    //    basket [A=$1, B=$100] with 10% coupon item_limit=1 yields $0.10 on A (NOT $10 on B).
+    let mut b_perm = CounterBasket::new(401_001, store, register_id).unwrap();
+    b_perm
+        .add_line(catalog_line(1, var_a as u64, 100, 1))
+        .unwrap();
+    b_perm
+        .add_line(catalog_line(2, var_b as u64, 10_000, 1))
+        .unwrap();
+    b_perm.set_coupon(401).unwrap();
+    transaction(&mut db, async |tx| save_basket(tx, &b_perm, None).await)
+        .await
+        .unwrap();
+
+    let mut rule_lim = Rule::new(401, Cad, Benefit::Percent(1_000));
+    rule_lim.item_limit = Some(1);
+    let sale_ms = t0 + 100;
+    let ctx_lim = Context {
+        now: sale_ms.div_euclid(1_000),
+        roles: Some(&[]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(10_100, Cad)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    let cart_ba = [
+        baskrel_cart::Line {
+            id: 2,
+            kind: baskrel_cart::Kind::Product {
+                unit_price: Money::from_minor(10_000, Cad).per(1_i64),
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                eligible: true,
+            },
+            treatment: Treatment::Exempt,
+        },
+        baskrel_cart::Line {
+            id: 1,
+            kind: baskrel_cart::Kind::Product {
+                unit_price: Money::from_minor(100, Cad).per(1_i64),
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                eligible: true,
+            },
+            treatment: Treatment::Exempt,
+        },
+    ];
+    let meta_ba = [
+        LineMetadata {
+            line_id: 2,
+            sku: Some(format!("SKU-{var_b}")),
+            label: Some(format!("Item {var_b}")),
+            description: format!("Item {var_b}"),
+        },
+        LineMetadata {
+            line_id: 1,
+            sku: Some(format!("SKU-{var_a}")),
+            label: Some(format!("Item {var_a}")),
+            description: format!("Item {var_a}"),
+        },
+    ];
+    let sl_ab = [
+        StockLine {
+            line_id: 1,
+            stock: Quantity::from_thousandths(1_000, key_a),
+        },
+        StockLine {
+            line_id: 2,
+            stock: Quantity::from_thousandths(1_000, key_b),
+        },
+    ];
+    let build_ord_ba = |red_b: i64, red_a: i64, at_ms: i64| {
+        let reds = [
+            (2_u64, ExactAmount::from(Money::from_minor(red_b, Cad))),
+            (1_u64, ExactAmount::from(Money::from_minor(red_a, Cad))),
+        ];
+        let q = baskrel_cart::quote(
+            &cart_ba,
+            baskrel_cart::Promotion::PerLine {
+                reductions: &reds,
+                settled: None,
+            },
+            RoundAt::Line,
+        )
+        .unwrap();
+        Order::new(q, Stamp { actor: 7, at_ms }).unwrap()
+    };
+    let ord_bad_perm = build_ord_ba(1_000, 0, sale_ms);
+    let bad_perm_err = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: Some(401_001),
+                expected_basket_revision: Some(b_perm.revision()),
+                order_id: 401_001,
+                order: &ord_bad_perm,
+                line_metadata: &meta_ba,
+                channel: "pos",
+                stock_lines: &sl_ab,
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: Some(CouponCommitSpec {
+                    coupon_id: 401,
+                    customer_id: None,
+                    expected_rule_revision: None,
+                }),
+                coupon_rule: Some((&rule_lim, &ctx_lim)),
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 9_100,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 401_101,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: sale_ms,
+                },
+                request_key: "sale-401001-bad-perm",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(bad_perm_err, Err(Error::Conflict)));
+
+    // 2. Context mismatches (roles, spend, now) all reject on the guest basket.
+    let ord_good_perm = build_ord_ba(0, 10, sale_ms);
+    let bad_roles_ctx = Context {
+        roles: Some(&["vip"]),
+        ..ctx_lim
+    };
+    let bad_spend_high_ctx = Context {
+        spend: ExactAmount::from(Money::from_minor(10_200, Cad)),
+        ..ctx_lim
+    };
+    let bad_spend_low_ctx = Context {
+        spend: ExactAmount::from(Money::from_minor(100, Cad)),
+        ..ctx_lim
+    };
+    let bad_now_ctx = Context {
+        now: sale_ms.div_euclid(1_000) - 1,
+        ..ctx_lim
+    };
+    for (label, bad_ctx) in [
+        ("sale-401001-bad-role", &bad_roles_ctx),
+        ("sale-401001-bad-spend-hi", &bad_spend_high_ctx),
+        ("sale-401001-bad-spend-lo", &bad_spend_low_ctx),
+        ("sale-401001-bad-now", &bad_now_ctx),
+    ] {
+        let err = transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id,
+                    session_id: s1.id(),
+                    basket_id: Some(401_001),
+                    expected_basket_revision: Some(b_perm.revision()),
+                    order_id: 401_001,
+                    order: &ord_good_perm,
+                    line_metadata: &meta_ba,
+                    channel: "pos",
+                    stock_lines: &sl_ab,
+                    stock_expires_ms: stock_exp,
+                    shortfall_overrides: &[],
+                    coupon: Some(CouponCommitSpec {
+                        coupon_id: 401,
+                        customer_id: None,
+                        expected_rule_revision: None,
+                    }),
+                    coupon_rule: Some((&rule_lim, bad_ctx)),
+                    entries: &[TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 10_090,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_101,
+                    }],
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 1,
+                    stamp: Stamp {
+                        actor: 7,
+                        at_ms: sale_ms,
+                    },
+                    request_key: label,
+                },
+                &coupons,
+                &gift_cards,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(err, Err(Error::Conflict)),
+            "{label}: expected Conflict, got {err:?}"
+        );
+    }
+
+    // Valid [B, A] order with $0.10 discount on A (and matching guest context) succeeds!
+    let ok_perm = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: Some(401_001),
+                expected_basket_revision: Some(b_perm.revision()),
+                order_id: 401_001,
+                order: &ord_good_perm,
+                line_metadata: &meta_ba,
+                channel: "pos",
+                stock_lines: &sl_ab,
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: Some(CouponCommitSpec {
+                    coupon_id: 401,
+                    customer_id: None,
+                    expected_rule_revision: None,
+                }),
+                coupon_rule: Some((&rule_lim, &ctx_lim)),
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 10_090,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 401_101,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: sale_ms,
+                },
+                request_key: "sale-401001-ok-perm",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok_perm.state, SaleState::Completed);
+
+    // Customer basket with roles Some(["member"]) rejects None, Some([]), and Some(["vip"]),
+    // and succeeds with matching Some(["member"]).
+    let mut b_role = CounterBasket::new(401_002, store, register_id).unwrap();
+    b_role
+        .add_line(catalog_line(1, var_a as u64, 1_000, 1))
+        .unwrap();
+    b_role
+        .set_customer(Some(77), Some(vec!["member".into()]))
+        .unwrap();
+    b_role.set_coupon(402).unwrap();
+    transaction(&mut db, async |tx| save_basket(tx, &b_role, None).await)
+        .await
+        .unwrap();
+    let rule_role = Rule::new(402, Cad, Benefit::Percent(1_000));
+    let role_ms = t0 + 2_000;
+    let ctx_role_ok = Context {
+        now: role_ms.div_euclid(1_000),
+        roles: Some(&["member"]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(1_000, Cad)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    let q_role = quote_basket::<Cad, i64>(
+        &b_role,
+        Cad,
+        RoundAt::Line,
+        |_| Ok(Treatment::Exempt),
+        Some((&rule_role, &ctx_role_ok)),
+    )
+    .unwrap();
+    let meta_role = metadata_from_quote(&q_role.line_metadata);
+    let ord_role = Order::new(
+        q_role.cart_quote,
+        Stamp {
+            actor: 7,
+            at_ms: role_ms,
+        },
+    )
+    .unwrap();
+    for (label, supplied_roles) in [
+        ("sale-401002-role-none", None),
+        ("sale-401002-role-empty", Some(&[][..])),
+        ("sale-401002-role-wrong", Some(&["vip"][..])),
+    ] {
+        let bad_ctx = Context {
+            roles: supplied_roles,
+            ..ctx_role_ok
+        };
+        let err = transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id,
+                    session_id: s1.id(),
+                    basket_id: Some(401_002),
+                    expected_basket_revision: Some(b_role.revision()),
+                    order_id: 401_002,
+                    order: &ord_role,
+                    line_metadata: &meta_role,
+                    channel: "pos",
+                    stock_lines: &[StockLine {
+                        line_id: 1,
+                        stock: Quantity::from_thousandths(1_000, key_a),
+                    }],
+                    stock_expires_ms: stock_exp,
+                    shortfall_overrides: &[],
+                    coupon: Some(CouponCommitSpec {
+                        coupon_id: 402,
+                        customer_id: Some(77),
+                        expected_rule_revision: None,
+                    }),
+                    coupon_rule: Some((&rule_role, &bad_ctx)),
+                    entries: &[TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 900,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_102,
+                    }],
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 1,
+                    stamp: Stamp {
+                        actor: 7,
+                        at_ms: role_ms,
+                    },
+                    request_key: label,
+                },
+                &coupons,
+                &gift_cards,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(err, Err(Error::Conflict)),
+            "{label}: expected Conflict, got {err:?}"
+        );
+    }
+    let ok_role = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: Some(401_002),
+                expected_basket_revision: Some(b_role.revision()),
+                order_id: 401_002,
+                order: &ord_role,
+                line_metadata: &meta_role,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_a),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: Some(CouponCommitSpec {
+                    coupon_id: 402,
+                    customer_id: Some(77),
+                    expected_rule_revision: None,
+                }),
+                coupon_rule: Some((&rule_role, &ctx_role_ok)),
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 900,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 401_102,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: role_ms,
+                },
+                request_key: "sale-401002-role-ok",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok_role.state, SaleState::Completed);
+
+    // 3. Concurrent multi-item returns on the same session (orders contain A and B;
+    //    order 1 returns B while order 2 returns A) succeed without deadlock.
+    let make_two_line_ord = |price_a: i64, price_b: i64, at_ms: i64| {
+        let mut b = CounterBasket::new(1, store, register_id).unwrap();
+        b.add_line(catalog_line(1, var_a as u64, price_a, 1))
+            .unwrap();
+        b.add_line(catalog_line(2, var_b as u64, price_b, 1))
+            .unwrap();
+        let q = quote_basket::<Cad, i64>(&b, Cad, RoundAt::Line, |_| Ok(Treatment::Exempt), None)
+            .unwrap();
+        let meta = metadata_from_quote(&q.line_metadata);
+        (
+            Order::new(q.cart_quote, Stamp { actor: 7, at_ms }).unwrap(),
+            meta,
+        )
+    };
+    let mut c1 = PgConnection::connect(&url).await.unwrap();
+    let mut c2 = PgConnection::connect(&url).await.unwrap();
+    for round in 0_i64..3 {
+        let oid_1 = 401_100 + round * 2;
+        let oid_2 = oid_1 + 1;
+        let pid_1 = (401_200 + round * 2) as u64;
+        let pid_2 = pid_1 + 1;
+        let rid_1 = (401_300 + round * 2) as u64;
+        let rid_2 = rid_1 + 1;
+        let (ord_1, meta_1) = make_two_line_ord(200, 300, t0 + 5_000 + round * 10);
+        let (ord_2, meta_2) = make_two_line_ord(200, 300, t0 + 5_005 + round * 10);
+        let sale_k1 = format!("sale-ret-pair-{round}-1");
+        let sale_k2 = format!("sale-ret-pair-{round}-2");
+        transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id,
+                    session_id: s1.id(),
+                    basket_id: None,
+                    expected_basket_revision: None,
+                    order_id: oid_1,
+                    order: &ord_1,
+                    line_metadata: &meta_1,
+                    channel: "pos",
+                    stock_lines: &sl_ab,
+                    stock_expires_ms: stock_exp,
+                    shortfall_overrides: &[],
+                    coupon: None,
+                    coupon_rule: None,
+                    entries: &[TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 500,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: pid_1,
+                    }],
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 1,
+                    stamp: Stamp {
+                        actor: 7,
+                        at_ms: t0 + 5_000 + round * 10,
+                    },
+                    request_key: &sale_k1,
+                },
+                &coupons,
+                &gift_cards,
+                NO_PERMIT,
+            )
+            .await?;
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id,
+                    session_id: s1.id(),
+                    basket_id: None,
+                    expected_basket_revision: None,
+                    order_id: oid_2,
+                    order: &ord_2,
+                    line_metadata: &meta_2,
+                    channel: "pos",
+                    stock_lines: &sl_ab,
+                    stock_expires_ms: stock_exp,
+                    shortfall_overrides: &[],
+                    coupon: None,
+                    coupon_rule: None,
+                    entries: &[TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 500,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: pid_2,
+                    }],
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 1,
+                    stamp: Stamp {
+                        actor: 7,
+                        at_ms: t0 + 5_005 + round * 10,
+                    },
+                    request_key: &sale_k2,
+                },
+                &coupons,
+                &gift_cards,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+        let cat1 = catalog.clone();
+        let cat2 = catalog.clone();
+        let gc1 = gift_cards.clone();
+        let gc2 = gift_cards.clone();
+        let rk1 = format!("ret-pair-{round}-b");
+        let rk2 = format!("ret-pair-{round}-a");
+        let (r1, r2) = tokio::join!(
+            async {
+                transaction(&mut c1, async |tx| {
+                    return_pos_line(
+                        tx,
+                        &PosReturnRequest {
+                            store,
+                            session_id: s1.id(),
+                            order_id: oid_1,
+                            currency: Cad,
+                            line_id: 2,
+                            quantity: Quantity::from_thousandths(1_000, 1_i64),
+                            disposition: ReturnDisposition::Restock,
+                            expected_order_revision: 2,
+                            expected_stock_revision: 0,
+                            catalog: &cat1,
+                            refund_payment_ids: &[rid_1],
+                            variance_ids: &[],
+                            variance_reason: None,
+                            base_command_id: 10,
+                            stamp: Stamp {
+                                actor: 7,
+                                at_ms: t0 + 6_000 + round * 10,
+                            },
+                            request_key: &rk1,
+                        },
+                        &gc1,
+                        return_permit(
+                            store,
+                            register_id,
+                            s1.id(),
+                            2,
+                            oid_1 as u64,
+                            2,
+                            1_000,
+                            ReturnDisposition::Restock,
+                            300,
+                            vec![(pid_1, "cash".into(), 300, 300)],
+                            7,
+                        ),
+                        |lid, _u| if lid == 1 { key_a } else { key_b },
+                    )
+                    .await
+                })
+                .await
+            },
+            async {
+                transaction(&mut c2, async |tx| {
+                    return_pos_line(
+                        tx,
+                        &PosReturnRequest {
+                            store,
+                            session_id: s1.id(),
+                            order_id: oid_2,
+                            currency: Cad,
+                            line_id: 1,
+                            quantity: Quantity::from_thousandths(1_000, 1_i64),
+                            disposition: ReturnDisposition::Restock,
+                            expected_order_revision: 2,
+                            expected_stock_revision: 0,
+                            catalog: &cat2,
+                            refund_payment_ids: &[rid_2],
+                            variance_ids: &[],
+                            variance_reason: None,
+                            base_command_id: 10,
+                            stamp: Stamp {
+                                actor: 7,
+                                at_ms: t0 + 6_005 + round * 10,
+                            },
+                            request_key: &rk2,
+                        },
+                        &gc2,
+                        return_permit(
+                            store,
+                            register_id,
+                            s1.id(),
+                            2,
+                            oid_2 as u64,
+                            1,
+                            1_000,
+                            ReturnDisposition::Restock,
+                            200,
+                            vec![(pid_2, "cash".into(), 200, 200)],
+                            7,
+                        ),
+                        |lid, _u| if lid == 1 { key_a } else { key_b },
+                    )
+                    .await
+                })
+                .await
+            }
+        );
+        r1.expect("concurrent return B should succeed without deadlock");
+        r2.expect("concurrent return A should succeed without deadlock");
+    }
+
+    // 4. Mixed partial-sale (gift_card 10 + cash 20) vs split-refund ([10, 20])
+    //    concurrent collisions for both return_pos_line and abort_partial_sale.
+    let gc_1: [u8; 32] = Sha256::digest(b"gc-fix4-1").into();
+    let gc_2: [u8; 32] = Sha256::digest(b"gc-fix4-2").into();
+    FakeGiftCards::seed(&mut db, 401_001, store, gc_1, 1_000).await;
+    FakeGiftCards::seed(&mut db, 401_002, store, gc_2, 1_000).await;
+    let make_single_ord = |reg: u64, var: i64, price: i64, at_ms: i64| {
+        let mut b = CounterBasket::new(1, store, reg).unwrap();
+        b.add_line(catalog_line(1, var as u64, price, 1)).unwrap();
+        let q = quote_basket::<Cad, i64>(&b, Cad, RoundAt::Line, |_| Ok(Treatment::Exempt), None)
+            .unwrap();
+        let meta = metadata_from_quote(&q.line_metadata);
+        (
+            Order::new(q.cart_quote, Stamp { actor: 7, at_ms }).unwrap(),
+            meta,
+        )
+    };
+    let assert_collision_not_deadlock = |err: &Error, label: &str| {
+        let is_collision = matches!(
+            err,
+            Error::Conflict
+                | Error::Order(baskrel_orders_postgres::Error::Payment(
+                    baskrel_payments_postgres::Error::Conflict
+                ))
+        ) || matches!(
+            err,
+            Error::Order(baskrel_orders_postgres::Error::Payment(
+                baskrel_payments_postgres::Error::Database(db_err)
+            )) if db_err
+                .as_database_error()
+                .and_then(|d| d.code())
+                .as_deref()
+                == Some("23505")
+        ) || matches!(
+            err,
+            Error::Database(db_err)
+                if db_err
+                    .as_database_error()
+                    .and_then(|d| d.code())
+                    .as_deref()
+                    == Some("23505")
+        );
+        assert!(
+            is_collision,
+            "{label}: expected Conflict or 23505 (no deadlock 40P01), got {err:?}"
+        );
+    };
+
+    // 4a. return_pos_line split refund [401_910, 401_920] vs partial sale (gc 401_910 + cash 401_920).
+    let (ord_ret_src, meta_ret_src) = make_single_ord(register_id, var_a, 500, t0 + 7_000);
+    let (ord_part_1, meta_part_1) = make_single_ord(register_id_2, var_b, 500, t0 + 7_010);
+    transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 401_020,
+                order: &ord_ret_src,
+                line_metadata: &meta_ret_src,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_a),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[
+                    TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 200,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_401,
+                    },
+                    TenderSplitEntry {
+                        tender_code: "card".into(),
+                        amount_minor: 300,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_402,
+                    },
+                ],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 7_000,
+                },
+                request_key: "sale-401020-ret-src",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let (r_ret_mix, r_sale_mix) = tokio::join!(
+        async {
+            transaction(&mut c1, async |tx| {
+                return_pos_line(
+                    tx,
+                    &PosReturnRequest {
+                        store,
+                        session_id: s1.id(),
+                        order_id: 401_020,
+                        currency: Cad,
+                        line_id: 1,
+                        quantity: Quantity::from_thousandths(1_000, 1_i64),
+                        disposition: ReturnDisposition::Restock,
+                        expected_order_revision: 3,
+                        expected_stock_revision: 0,
+                        catalog: &catalog,
+                        refund_payment_ids: &[401_910, 401_920],
+                        variance_ids: &[],
+                        variance_reason: None,
+                        base_command_id: 10,
+                        stamp: Stamp {
+                            actor: 7,
+                            at_ms: t0 + 7_100,
+                        },
+                        request_key: "ret-401020-mix",
+                    },
+                    &gift_cards,
+                    return_permit(
+                        store,
+                        register_id,
+                        s1.id(),
+                        3,
+                        401_020,
+                        1,
+                        1_000,
+                        ReturnDisposition::Restock,
+                        500,
+                        vec![
+                            (401_401, "cash".into(), 200, 200),
+                            (401_402, "card".into(), 300, 0),
+                        ],
+                        7,
+                    ),
+                    |_l, _u| key_a,
+                )
+                .await
+            })
+            .await
+        },
+        async {
+            transaction(&mut c2, async |tx| {
+                commit_sale(
+                    tx,
+                    &CommitSaleRequest {
+                        store,
+                        register_id: register_id_2,
+                        session_id: s2.id(),
+                        basket_id: None,
+                        expected_basket_revision: None,
+                        order_id: 401_022,
+                        order: &ord_part_1,
+                        line_metadata: &meta_part_1,
+                        channel: "pos",
+                        stock_lines: &[StockLine {
+                            line_id: 1,
+                            stock: Quantity::from_thousandths(1_000, key_b),
+                        }],
+                        stock_expires_ms: stock_exp,
+                        shortfall_overrides: &[],
+                        coupon: None,
+                        coupon_rule: None,
+                        entries: &[
+                            TenderSplitEntry {
+                                tender_code: "gift_card".into(),
+                                amount_minor: 100,
+                                external_ref: None,
+                                gift_card_digest: Some(gc_1),
+                                payment_id: 401_910,
+                            },
+                            TenderSplitEntry {
+                                tender_code: "cash".into(),
+                                amount_minor: 200,
+                                external_ref: None,
+                                gift_card_digest: None,
+                                payment_id: 401_920,
+                            },
+                        ],
+                        catalog: &catalog,
+                        rounding: CashRoundingPolicy::Exact,
+                        base_command_id: 1,
+                        stamp: Stamp {
+                            actor: 7,
+                            at_ms: t0 + 7_100,
+                        },
+                        request_key: "sale-401022-mix",
+                    },
+                    &coupons,
+                    &gift_cards,
+                    NO_PERMIT,
+                )
+                .await
+            })
+            .await
+        }
+    );
+    assert_eq!(
+        usize::from(r_ret_mix.is_ok()) + usize::from(r_sale_mix.is_ok()),
+        1
+    );
+    let mix_err = r_ret_mix.err().or_else(|| r_sale_mix.err()).unwrap();
+    assert_collision_not_deadlock(&mix_err, "return-vs-partial-sale");
+
+    // 4b. abort_partial_sale split refund [401_930, 401_940] vs partial sale (gc 401_930 + cash 401_940).
+    let (ord_abort_src, meta_abort_src) = make_single_ord(register_id, var_a, 500, t0 + 7_200);
+    let (ord_part_2, meta_part_2) = make_single_ord(register_id_2, var_b, 500, t0 + 7_210);
+    transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 401_023,
+                order: &ord_abort_src,
+                line_metadata: &meta_abort_src,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_a),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[
+                    TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 200,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_431,
+                    },
+                    TenderSplitEntry {
+                        tender_code: "card".into(),
+                        amount_minor: 100,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_432,
+                    },
+                ],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 7_200,
+                },
+                request_key: "sale-401023-abort-src",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let (r_abort_mix, r_sale_mix2) = tokio::join!(
+        async {
+            transaction(&mut c1, async |tx| {
+                abort_partial_sale::<Cad, i64, _, _, _>(
+                    tx,
+                    &AbortPartialRequest {
+                        store,
+                        session_id: s1.id(),
+                        order_id: 401_023,
+                        currency: Cad,
+                        expected_order_revision: 2,
+                        expected_stock_revision: 0,
+                        reason: Reason::CustomerRequest,
+                        refund_ids: &[
+                            CapturedRefundId {
+                                capture_payment_id: 401_431,
+                                refund_payment_id: 401_930,
+                            },
+                            CapturedRefundId {
+                                capture_payment_id: 401_432,
+                                refund_payment_id: 401_940,
+                            },
+                        ],
+                        variance_ids: &[],
+                        variance_reason: None,
+                        base_command_id: 10,
+                        stamp: Stamp {
+                            actor: 7,
+                            at_ms: t0 + 7_300,
+                        },
+                        request_key: "abort-401023-mix",
+                        unit: PhantomData,
+                    },
+                    &coupons,
+                    &gift_cards,
+                    Some(abort_paid_permit(
+                        store,
+                        register_id,
+                        s1.id(),
+                        2,
+                        401_023,
+                        300,
+                        vec![
+                            (401_431, "cash".into(), 200, 200),
+                            (401_432, "card".into(), 100, 0),
+                        ],
+                        7,
+                    )),
+                )
+                .await
+            })
+            .await
+        },
+        async {
+            transaction(&mut c2, async |tx| {
+                commit_sale(
+                    tx,
+                    &CommitSaleRequest {
+                        store,
+                        register_id: register_id_2,
+                        session_id: s2.id(),
+                        basket_id: None,
+                        expected_basket_revision: None,
+                        order_id: 401_024,
+                        order: &ord_part_2,
+                        line_metadata: &meta_part_2,
+                        channel: "pos",
+                        stock_lines: &[StockLine {
+                            line_id: 1,
+                            stock: Quantity::from_thousandths(1_000, key_b),
+                        }],
+                        stock_expires_ms: stock_exp,
+                        shortfall_overrides: &[],
+                        coupon: None,
+                        coupon_rule: None,
+                        entries: &[
+                            TenderSplitEntry {
+                                tender_code: "gift_card".into(),
+                                amount_minor: 100,
+                                external_ref: None,
+                                gift_card_digest: Some(gc_2),
+                                payment_id: 401_930,
+                            },
+                            TenderSplitEntry {
+                                tender_code: "cash".into(),
+                                amount_minor: 200,
+                                external_ref: None,
+                                gift_card_digest: None,
+                                payment_id: 401_940,
+                            },
+                        ],
+                        catalog: &catalog,
+                        rounding: CashRoundingPolicy::Exact,
+                        base_command_id: 1,
+                        stamp: Stamp {
+                            actor: 7,
+                            at_ms: t0 + 7_300,
+                        },
+                        request_key: "sale-401024-mix",
+                    },
+                    &coupons,
+                    &gift_cards,
+                    NO_PERMIT,
+                )
+                .await
+            })
+            .await
+        }
+    );
+    assert_eq!(
+        usize::from(r_abort_mix.is_ok()) + usize::from(r_sale_mix2.is_ok()),
+        1
+    );
+    let mix_err2 = r_abort_mix.err().or_else(|| r_sale_mix2.err()).unwrap();
+    assert_collision_not_deadlock(&mix_err2, "abort-vs-partial-sale");
 }
