@@ -4,7 +4,7 @@ Use this Core workflow to give a customer 10% off eligible merchandise once. The
 
 ## Ask your assistant
 
-These need the [staff tools](../operations/staff-mcp.md) with the [coupon tools](../../reference/operations/staff-tools.md#coupons) registered by your store. No tool lists every coupon, so name the code. Creating a modest coupon is a routine action that needs no confirmation, so ask to see it first.
+These need the [staff tools](../operations/staff-mcp.md) with the [coupon tools](../../reference/operations/staff-tools.md#coupons) registered by your store. Listing codes needs a separate permission from looking up a known code. Creating a modest coupon is a routine action that needs no confirmation, so ask to see it first.
 
 ```text
 Look up coupon WELCOME10 and tell me its discount, minimum spend, expiry and whether it is active.
@@ -17,6 +17,18 @@ Prepare coupon WELCOME10 with rule ID 101 for 10% off orders of CA$50 or more, o
 ```text
 Prepare switching off coupon WELCOME10 for me to confirm.
 ```
+
+## List coupons and check expiry
+
+```text
+Which coupons expire this month? Check every page and show each code, discount, usage and expiry. Flag inactive codes.
+```
+
+Grant `List` only to staff who may see every code in this store. The [coupons.list tool](../../reference/operations/staff-tools.md#coupons) includes expired and inactive rules. An active flag alone does not guarantee a customer can use a code.
+
+In the application, call `baskrel_coupons_postgres::list_rules(tx, store, None, 50)` with the authenticated store ID. Each pair contains a `StoredRule` and its count of reserved plus committed uses. Released holds do not count. Read the discount from `rule.benefit` and compare `rule.expires_at` in Unix seconds with the month boundaries in the store’s time zone. Skip `None` for this question.
+
+Stop when the page is shorter than the requested limit. Otherwise, pass `page.last().map(|(stored, _)| stored.rule.id)` as the next cursor, using the **unfiltered** page. Each query reads current data, so counts can change between pages.
 
 ## Know the limits
 

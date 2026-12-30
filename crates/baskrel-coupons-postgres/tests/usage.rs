@@ -4,7 +4,7 @@ use baskrel_coupons::usage::{
 };
 use baskrel_coupons::{Benefit, Rule};
 use baskrel_coupons_postgres::{
-    Error, PgCouponUsageStore, count_active_usage, migrate, upsert_rule,
+    Error, PgCouponUsageStore, count_active_usage, list_rules, migrate, upsert_rule,
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Money;
@@ -61,6 +61,78 @@ fn transition_req(
         coupon_id,
         request_key: request_key.to_owned(),
         at_ms,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn list_rules_pages_one_store_with_active_usage() {
+    let mut db = connect().await;
+    let mut tx = db.begin().await.unwrap();
+    let store = 741_009;
+    let other = 741_010;
+    let mut rule = percent_rule(7, Some(3), None);
+    rule.expires_at = Some(500);
+    let later = upsert_rule(
+        &mut tx,
+        store,
+        "OLD",
+        &percent_rule(19, None, None),
+        false,
+        None,
+        9,
+        1_000,
+    )
+    .await
+    .unwrap();
+    let first = upsert_rule(&mut tx, store, "SALE", &rule, true, None, 9, 1_000)
+        .await
+        .unwrap();
+    let separate = upsert_rule(&mut tx, other, "OTHER", &rule, true, None, 9, 1_000)
+        .await
+        .unwrap();
+    let usage = PgCouponUsageStore;
+    for (order, key) in [(1, "hold"), (2, "purchase"), (3, "abandon")] {
+        usage
+            .reserve_usage(
+                &mut tx,
+                &reserve_req(store, order, 7, None, Some(1), key, 2_000),
+            )
+            .await
+            .unwrap();
+    }
+    usage
+        .commit_usage(&mut tx, &transition_req(store, 2, 7, "commit", 3_000))
+        .await
+        .unwrap();
+    usage
+        .release_usage(&mut tx, &transition_req(store, 3, 7, "release", 3_000))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        list_rules(&mut tx, store, None, 1).await.unwrap(),
+        [(first, 2)]
+    );
+    assert_eq!(
+        list_rules(&mut tx, store, Some(7), 1).await.unwrap(),
+        [(later, 0)]
+    );
+    assert!(
+        list_rules(&mut tx, store, Some(19), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        list_rules(&mut tx, other, None, 500).await.unwrap(),
+        [(separate, 0)]
+    );
+    for (after, limit) in [(None, 0), (None, 501), (Some(0), 1)] {
+        assert!(matches!(
+            list_rules(&mut tx, store, after, limit).await,
+            Err(Error::Invalid)
+        ));
     }
 }
 

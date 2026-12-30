@@ -183,3 +183,90 @@ fn increase_requires_positive_demand_on_an_existing_remaining_key() {
     assert_eq!(current.increase(units(-1)), Err(Error::Quantity));
     assert_eq!(current.increase(units(i64::MAX)), Err(Error::Overflow));
 }
+
+#[test]
+fn mixed_returns_restore_only_saleable_units_after_a_short_pick() {
+    use baskrel_inventory::{Action, AdjustmentPlan, Balance, Movement, ReturnDisposition::*};
+
+    fn apply(stock: &mut Balance<Key>, plan: AdjustmentPlan<Key>) -> Option<Demand<Key>> {
+        if let Some(q) = plan.restock {
+            *stock = stock.apply(Movement::Restock, q).unwrap();
+        }
+        if let Some(q) = plan.quarantine {
+            stock.reserved = stock.reserved.checked_add(q).unwrap();
+        }
+        plan.remaining
+    }
+
+    for case in 1..=512_u32 {
+        let mut seed = case;
+        let mut draw = |limit| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            i64::from(seed >> 8) % limit
+        };
+        let mut stock = Balance {
+            on_hand: units(1000),
+            reserved: units(200), // Another customer's hold.
+        };
+        let mut claim = Demand::new(&[units(800)]).unwrap();
+        let released = draw(300) + 1;
+        let missing = draw(300) + 1;
+        for (kind, n) in [
+            (Adjustment::Release, released),
+            (Adjustment::Missing, missing),
+        ] {
+            let plan = held().adjust(&claim, kind, units(n), 11).unwrap();
+            claim = apply(&mut stock, plan).unwrap();
+        }
+        let capture = held().apply(Action::Capture, 12).unwrap();
+        stock = claim.plan(&[stock], capture.movement.unwrap()).unwrap()[0].after;
+        let sold = Reservation {
+            state: capture.state,
+            ..held()
+        };
+        assert_eq!(sold.apply(Action::Capture, 21).unwrap().movement, None);
+        let mut outstanding = 800 - released - missing;
+        let mut physical = 1000 - outstanding;
+        let mut available = released;
+        let check = |stock: Balance<Key>, physical, available, step| {
+            assert_eq!(stock.on_hand, units(physical), "case={case}, step={step}");
+            assert_eq!(
+                stock.coverage(units(1)).unwrap().available,
+                units(available),
+                "case={case}, step={step}"
+            );
+        };
+        check(stock, physical, available, 0);
+        let batches = 2 + draw(7);
+        for step in 1..=batches {
+            let context = format!("case={case}, step={step}");
+            assert_eq!(
+                sold.adjust_return(&claim, units(outstanding + 1), Restock, 22),
+                Err(Error::Quantity),
+                "{context}"
+            );
+            let n = if step == batches {
+                outstanding
+            } else {
+                1 + draw(outstanding - (batches - step))
+            };
+            let disposition = [Restock, Discard, Quarantine][draw(3) as usize];
+            let plan = sold
+                .adjust_return(&claim, units(n), disposition, 22)
+                .unwrap();
+            let remaining = apply(&mut stock, plan);
+            outstanding -= n;
+            if disposition != Discard {
+                physical += n;
+            }
+            if disposition == Restock {
+                available += n;
+            }
+            check(stock, physical, available, step);
+            assert_eq!(remaining.is_none(), outstanding == 0, "{context}");
+            if let Some(next) = remaining {
+                claim = next;
+            }
+        }
+    }
+}

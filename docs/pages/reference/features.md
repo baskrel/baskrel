@@ -20,7 +20,7 @@ Both orders features are optional and independent. Enabling a feature does not i
 | `passkeys` | `persistence` | Serialization of ceremony state for trusted persistence. Treat stored state as sensitive and single-use. |
 | `passkeys` | `local-development` | Local development origin support. Keep production on the canonical HTTPS origin. |
 | `mcp` | `uploads` | Optional upload handling and random identifier generation. |
-| `catalog-postgres`, `coupons-postgres`, `customer-accounts-postgres` | `mcp` | [Staff tool](operations/staff-tools.md) adapters for that package. Each package needs its own opt-in. |
+| `catalog-postgres`, `coupons-postgres`, `customer-accounts-postgres`, `inventory-postgres` | `mcp` | [Staff tool](operations/staff-tools.md) adapters for that package. Each package needs its own opt-in. |
 | `seo-postgres` | `mcp` | SEO tools including inspection, preview, audits and confirmed changes. |
 
 Compiling a tool leaves registration, permissions and execution to the application. A feature flag never grants access to a staff member.

@@ -12,6 +12,10 @@ When the customer is ready to buy, the assistant can hand the selection to the s
 
 A team member can work under one assigned profile at a time. An assistant helping with an invoice layout can prepare a preview. Publishing a change can require a separate review and passkey confirmation by an authorized person.
 
+## What do I need to reorder this week?
+
+Ask your staff assistant to list low stock at a specific location. With the inventory tool enabled and permission to use it, you can see which variants have reached or fallen below their thresholds. The store can set a default and choose a different threshold for a variant. A drop across the threshold queues one alert. Stock must rise above it before another drop can queue a new alert. Your store arranges delivery.
+
 ## Review what will happen
 
 The store checks permissions again when a tool runs. A confirmation can be tied to a specific change, so changing its terms requires a fresh decision. Store owners choose which workflows they offer through assistants.

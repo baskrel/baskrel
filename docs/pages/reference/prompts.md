@@ -36,6 +36,18 @@ Needs the guide search connection. No staff permission.
 Read the Baskrel guide page about updating and list what I must check before installing a release.
 ```
 
+## Inventory
+
+Staff tools from `baskrel-inventory-postgres` with the `mcp` feature.
+
+### `inventory.list_low_stock`
+
+`InventoryPermission::ListLowStock`, routine.
+
+```text
+What do I need to reorder this week at location 4? Show the free quantity and threshold for each low variant.
+```
+
 ## Products and options
 
 Staff tools from `baskrel-catalog-postgres` with the `mcp` feature. The permission is a `CatalogPermission` value. There is no tool that lists products, so give a product ID.
@@ -142,6 +154,14 @@ A tier schedule belongs to one company and takes a percentage off once qualifyin
 
 ```text
 Look up coupon SPRING10 and tell me its terms, whether it is active and its revision.
+```
+
+### `coupons.list`
+
+`List`, routine.
+
+```text
+Which coupons expire this month? Check every page and show the code, discount, usage and expiry for each one.
 ```
 
 ### `coupons.upsert_rule`

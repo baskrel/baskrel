@@ -73,6 +73,7 @@ Created by `baskrel-catalog-postgres`.
 | --- | --- |
 | `products` | `store`, `product_id`, `slug`, `title`, `status`, `tax_class`, `revision`, `updated_by`, `updated_at_ms`, `description`, `short_description`, `purchase_note` |
 | `variants` | `store`, `variant_id`, `product_id`, `sku`, `currency`, `regular_price_minor`, `sale_price_minor`, `shipping_class`, `selling_unit`, `step_thousandths`, `pieces_per_unit`, `min_thousandths`, `max_thousandths`, `status`, `revision`, `updated_by`, `updated_at_ms`, `description` |
+| `barcodes` | `store`, `code`, `product_id`, `variant_id` |
 | `variant_choices` | `store`, `product_id`, `attributes`, `variants`, `revision`, `updated_by`, `updated_at_ms` |
 | `taxonomy_terms` | `store`, `term_id`, `taxonomy`, `slug`, `label`, `revision`, `updated_by`, `updated_at_ms` |
 | `product_terms` | `store`, `product_id`, `term_id` |
@@ -184,6 +185,8 @@ Created by `baskrel-inventory-postgres`.
 | `obligation_events` | `event_key`, `location_id`, `variant_id`, `obligation_request_key`, `kind`, `quantity`, `recorded_ms` |
 | `counter_shortfalls` | `request_key`, `location_id`, `variant_id`, `reason`, `found_delta` |
 | `shortfall_counts` | `location_id`, `variant_id`, `request_key`, `expected`, `on_hand`, `reason`, `recorded_ms` |
+| `low_stock_thresholds` | `variant_id`, `threshold` |
+| `low_stock_alerts` | `id`, `location_id`, `variant_id`, `threshold`, `available` |
 
 Views: `claim_lines`, `stock_history`.
 

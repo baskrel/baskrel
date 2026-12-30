@@ -111,6 +111,13 @@ pub async fn correct(
         if after < before && after < committed.thousandths {
             return Err(baskrel_inventory::Error::Shortage.into());
         }
+        super::low_stock::queue_crossing(
+            tx,
+            unit,
+            before - committed.thousandths,
+            after - committed.thousandths,
+        )
+        .await?;
         set_stock(tx, count.on_hand).await?;
         sqlx::query(
             "INSERT INTO baskrel_inventory.counts

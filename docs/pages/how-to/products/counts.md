@@ -26,6 +26,21 @@ let created = load_opening(tx, &[
 
 Expect `created == 2` for a new location. Repeating the same load creates zero balances. Existing positions keep their current quantities even when the input has changed. Deduplicate the count sheet by stock key before loading. A repeated key in the same batch or a negative opening quantity fails.
 
+## Set a low-stock threshold
+
+In the store database, set a default of three units and an override of one unit for variant 4102. The threshold applies separately at each location, in thousandths of the variant's stock unit.
+
+```rust
+use baskrel_inventory_postgres::set_low_stock_threshold;
+
+set_low_stock_threshold(tx, None, Some(3000)).await?;
+set_low_stock_threshold(tx, Some(4102), Some(1000)).await?;
+```
+
+Use `Some(0)` to alert only when free stock reaches zero. Pass `None` as the last argument to remove a setting. Removing an override restores the default. Without either setting the variant has no alert.
+
+Check the [low-stock list](availability.md#find-items-to-reorder) after setup. An opening count or a threshold change can put a variant on the list without queuing an alert. After setup a drop from four free boxes to three queues one alert. A further drop to two queues none. Restock to four and the next drop to three queues a new alert. Connect a [notification worker](../../reference/products/inventory.md#low-stock-alerts) to reach staff.
+
 ## Correct an existing balance
 
 Suppose the ledger still shows six boxes but a recount establishes five. Use a new stable correction key, separate from checkout reservation keys. This example reuses the `boxes` key and `Quantity` import above.

@@ -26,6 +26,10 @@ pub use returns::{BundleReturnReceipt, ReturnReceipt, return_bundle_line, return
 mod revisions;
 #[cfg(feature = "inventory")]
 pub use cancellation::{CancellationReceipt, cancel};
+#[cfg(all(feature = "inventory", feature = "payments"))]
+mod unpaid;
+#[cfg(all(feature = "inventory", feature = "payments"))]
+pub use unpaid::{cancel_if_unpaid, unpaid_candidates};
 #[cfg(feature = "inventory")]
 mod stock_links;
 #[cfg(feature = "inventory")]

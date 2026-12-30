@@ -31,7 +31,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Product descriptions and purchase notes | The starter reads a short description from its CSV. Core [saves short and long product descriptions, a purchase note and a description per variant](../how-to/products/publish.md#save-a-draft). | Starter, Core |
 | Attributes and variation choices | [Match a size or colour to a variant](../how-to/products/variants.md#match-a-size-to-a-variant) using shared or product-specific values, defaults and ordered matches. | Core |
 | Weight and dimensions | None. [Tracked](https://github.com/baskrel/baskrel/issues/21) | Not included |
-| GTIN and barcode | None. [Tracked](https://github.com/baskrel/baskrel/issues/22) | Not included |
+| GTIN and barcode | [Store and look up product and variant codes](products/catalogue.md#barcodes) | Core |
 | Scheduled sale prices | None. [Tracked](https://github.com/baskrel/baskrel/issues/28) | Not included |
 | Featured products | None. [Tracked](https://github.com/baskrel/baskrel/issues/26) | Not included |
 | On-sale product lists | None. [Tracked](https://github.com/baskrel/baskrel/issues/82) | Not included |
@@ -39,7 +39,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Sorting by popularity | None. [Tracked](https://github.com/baskrel/baskrel/issues/27) | Not included |
 | Grouped products | None. Use [fixed-price bundles](../how-to/products/bundles.md) or link items in your templates. | Not included |
 | External products | None. Link out from your storefront templates. | Not included |
-| Low-stock alerts | None. [Tracked](https://github.com/baskrel/baskrel/issues/18) | Not included |
+| Low-stock alerts | [Thresholds and queued alerts](../how-to/products/counts.md#set-a-low-stock-threshold). The application delivers staff notices. | Core |
 | Back-in-stock notices | None. Not planned for Core. | Not included |
 | Product CSV export | None. [Tracked](https://github.com/baskrel/baskrel-storefront/issues/9) | Not included |
 
@@ -47,7 +47,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 
 | WooCommerce | Baskrel | Provided by |
 | --- | --- | --- |
-| Coupons | [Limited-use coupons](../how-to/selling/coupons.md) | Core |
+| Coupons | [Limited-use coupons](../how-to/selling/coupons.md) and [coupon list with usage and expiry](../how-to/selling/coupons.md#list-coupons-and-check-expiry) | Core |
 | Gift cards | [Stored value](../how-to/selling/gift-cards.md) | Core |
 | Quantity discounts | [Quantity prices](../how-to/selling/pricing.md) | Core |
 | Tax rates and classes | [Dated tax rates](../how-to/selling/tax.md). You supply the rates. | Core |
@@ -79,7 +79,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Order list and search | Core loads one order by its ID. [Tracked](https://github.com/baskrel/baskrel/issues/54) | Not included |
 | Payment link for an order | None. [Tracked](https://github.com/baskrel/baskrel/issues/52) | Not included |
 | Refund of any amount | Refunds follow a return, reduction or charge credit by design. | Not included |
-| Automatic cancellation of unpaid orders | None. [Tracked](https://github.com/baskrel/baskrel/issues/53) | Not included |
+| Automatic cancellation of unpaid orders | [Cancel unpaid orders after a timeout](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). Your store schedules the checks. | Core |
 | Order withdrawal requests | None. [Tracked](https://github.com/baskrel/baskrel/issues/56) | Not included |
 
 ## Customers, staff and marketing

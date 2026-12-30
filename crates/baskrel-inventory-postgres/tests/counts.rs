@@ -458,3 +458,34 @@ async fn upgrade_keeps_existing_balances_history_and_holds() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_low_stock_sales_cross_the_threshold_only_once() {
+    use baskrel_inventory_postgres::{set_low_stock_threshold, take_low_stock_alert};
+    let (mut a, mut b) = (db().await, db().await);
+    let waiter = pid(&mut b).await;
+    let item = q(73108, 73108, 1000);
+    load(&mut a, &[q(73108, 73108, 4000)]).await.unwrap();
+    let mut tx = a.begin().await.unwrap();
+    set_low_stock_threshold(&mut tx, Some(73108), Some(3000))
+        .await
+        .unwrap();
+    reserve(&mut tx, "low-race-1", "web", i64::MAX, &[item])
+        .await
+        .unwrap();
+    let second = tokio::spawn(async move {
+        let mut tx = b.begin().await.unwrap();
+        reserve(&mut tx, "low-race-2", "web", i64::MAX, &[item])
+            .await
+            .unwrap();
+        let next = take_low_stock_alert(&mut tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        next
+    });
+    blocked(&mut tx, waiter).await;
+    let first = take_low_stock_alert(&mut tx).await.unwrap().unwrap();
+    assert_eq!(first.stock.available, q(73108, 73108, 3000));
+    tx.commit().await.unwrap();
+    assert!(second.await.unwrap().is_none());
+}
