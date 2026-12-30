@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use baskrel_orders::payments::{Attempt, Kind, Outcome, Resolution};
@@ -4456,6 +4457,173 @@ async fn poll_pending_attempts_releases_advisory_lock_when_cancelled_and_reused(
     conn_b.close().await.unwrap();
 }
 
+struct TerminateBackendGateway {
+    target_pid: i32,
+    admin: tokio::sync::Mutex<PgConnection>,
+    calls: Arc<Mutex<Vec<u64>>>,
+}
+
+impl PaymentGateway<u8> for TerminateBackendGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        self.calls.lock().unwrap().push(request.attempt_id);
+        let mut admin = self.admin.lock().await;
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(self.target_pid)
+            .fetch_one(&mut *admin)
+            .await
+            .unwrap();
+        assert!(terminated, "target backend must be terminated");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                    .bind(self.target_pid)
+                    .fetch_one(&mut *admin)
+                    .await
+                    .unwrap();
+            if !alive {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "terminated backend did not exit within 5s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Return PendingOrUnknown so Phase B finishes with Ok; the subsequent unlock
+        // failure must still turn the call into Err(Error::Database(_)).
+        Ok(StatusResult::PendingOrUnknown)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn poll_pending_attempts_propagates_unlock_failure_when_backend_terminated() {
+    let mut conn_a = database().await;
+    let admin = database().await;
+    let account = "worker-unlock-terminated/shop";
+    let policy = OverCapturePolicy::none();
+    let order_id = "ord-unlock-terminated";
+    let auth_id = 59301u64;
+    let pay_id = 59302u64;
+
+    transaction(&mut conn_a, async |tx| {
+        assert!(
+            start_authorize(
+                tx,
+                auth_id as i64,
+                auth_id,
+                account,
+                "CAD",
+                cad(500),
+                cad(500),
+                0,
+                order_id,
+                100,
+                10_000,
+            )
+            .await?
+        );
+        resolve_authorize(
+            tx,
+            auth_id,
+            "CAD",
+            1,
+            &GatewayOutcome::Approved {
+                provider_ref: pref(order_id, "auth-txn-term"),
+                occurred_ms: 110,
+            },
+        )
+        .await?;
+        start_capture_from_authorization(
+            tx,
+            auth_id as i64,
+            2,
+            "CAD",
+            auth_id,
+            &Attempt {
+                id: pay_id,
+                account: account.into(),
+                amount: cad(500),
+            },
+            cad(500),
+            0,
+            cad(0),
+            policy,
+            200,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let conn_a_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut conn_a)
+        .await
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gateway = TerminateBackendGateway {
+        target_pid: conn_a_pid,
+        admin: tokio::sync::Mutex::new(admin),
+        calls: Arc::clone(&calls),
+    };
+
+    let err = poll_pending_attempts(
+        &mut conn_a,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await
+    .expect_err("unlock failure on terminated backend must never return Ok");
+    assert!(
+        matches!(err, Error::Database(_)),
+        "expected Error::Database, got {err:?}"
+    );
+    assert_eq!(*calls.lock().unwrap(), vec![pay_id]);
+
+    let mut admin = gateway.admin.into_inner();
+    let inquiry_attempts: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(pay_id.to_string())
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(inquiry_attempts, 1);
+
+    drop(conn_a);
+    admin.close().await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn reconcile_pending_authorization_ops_revalidates_age_after_slow_token_lookup() {
@@ -4490,11 +4658,13 @@ async fn reconcile_pending_authorization_ops_revalidates_age_after_slow_token_lo
     };
     let policy = PaymentInquiryPolicy {
         max_inquiries: 1,
-        max_age_ms: Some(100),
+        max_age_ms: Some(500),
     };
+    let token_calls = AtomicUsize::new(0);
 
-    // Operation age is 50ms at start (150 - 100); token lookup sleeps 150ms, pushing
-    // elapsed age past max_age_ms (100ms) before the inquiry budget update executes.
+    // Operation age is 50ms at start (150 - 100), leaving 450ms headroom before
+    // max_age_ms (500ms); token lookup sleeps 550ms, pushing elapsed age past
+    // max_age_ms before the inquiry budget update executes.
     let report = reconcile_pending_authorization_ops(
         &mut db,
         &gateway,
@@ -4505,13 +4675,19 @@ async fn reconcile_pending_authorization_ops_revalidates_age_after_slow_token_lo
         policy,
         |id| {
             assert_eq!(id, op);
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            token_calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(550));
             Some("tok-slow-59201".to_string())
         },
     )
     .await
     .unwrap();
 
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        1,
+        "slow token callback must run once so post-lookup age revalidation is exercised"
+    );
     assert_eq!(report.errors, 1);
     assert_eq!(report.escalated, vec![op]);
     assert!(

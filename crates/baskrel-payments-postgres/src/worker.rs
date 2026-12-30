@@ -11,7 +11,7 @@ use baskrel_payments::gateway::{
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Money;
-use sqlx::postgres::{PgAdvisoryLock, PgDatabaseError, PgSeverity};
+use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgDatabaseError, PgSeverity};
 use sqlx::{Connection, Either, FromRow, PgConnection, Postgres, Transaction};
 
 use crate::Error;
@@ -119,10 +119,9 @@ fn effective_now_ms(start_now_ms: i64, elapsed: Duration) -> i64 {
     start_now_ms.saturating_add(delta_ms)
 }
 
-fn is_confirmed_disconnect(err: &sqlx::Error) -> bool {
+fn is_fatal_db_error(err: &Error) -> bool {
     match err {
-        sqlx::Error::Io(_) | sqlx::Error::Tls(_) => true,
-        sqlx::Error::Database(db_err) => {
+        Error::Database(sqlx::Error::Database(db_err)) => {
             let is_fatal_pg = db_err
                 .try_downcast_ref::<PgDatabaseError>()
                 .is_some_and(|pg| matches!(pg.severity(), PgSeverity::Fatal | PgSeverity::Panic));
@@ -131,16 +130,9 @@ fn is_confirmed_disconnect(err: &sqlx::Error) -> bool {
                 .is_some_and(|code| code.starts_with("08") || code.starts_with("57P"));
             is_fatal_pg || is_conn_or_shutdown_code
         }
+        Error::Database(_) => true,
         _ => false,
     }
-}
-
-fn is_fatal_db_error(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::Database(db_err)
-            if is_confirmed_disconnect(db_err) || !matches!(db_err, sqlx::Error::Database(_))
-    )
 }
 
 fn record_worker_error(report: &mut ReconcileReport, id: u64, err: &Error) -> DbErrorAction {
@@ -453,27 +445,34 @@ where
 
 /// Poll unresolved capture and refund attempts for verified final outcomes.
 ///
-/// Rejects callers with an active transaction on `db` and acquires a
-/// non-blocking session advisory lock via [`PgAdvisoryLock`] keyed by
-/// `(account, currency_code)` so concurrent pollers never split a batch or
-/// divide duplicate-reference checks (returning `(Vec::new(),
-/// ReconcileReport::default())` if another worker is actively polling that
-/// pair). The lock is held via `PgAdvisoryLockGuard` without holding any
-/// database transaction or row lock across HTTP calls, so mid-flight
-/// cancellation or panic inside `PaymentGateway::inquire_status` queues
-/// `pg_advisory_unlock` to flush the next time `db` is used or returned to a
-/// pool. On normal completion, `release_now()` unlocks eagerly; if unlocking
-/// fails with a confirmed disconnect, the session is already gone and the pass
-/// result is returned, whereas any non-disconnect unlock error fails closed by
-/// returning `Err(Error::Database(_))` (even if the polling body also returned
-/// `Err`), discarding buffered candidates because lock release cannot be
-/// confirmed.
+/// Rejects callers with an active transaction on `db`, starts the monotonic
+/// elapsed-time timer before advisory-lock acquisition so acquisition latency
+/// counts toward `policy.max_age_ms`, and acquires a non-blocking session
+/// advisory lock via [`PgAdvisoryLock`] keyed by `(account, currency_code)` so
+/// concurrent pollers never split a batch or divide duplicate-reference checks
+/// (returning `(Vec::new(), ReconcileReport::default())` if another worker is
+/// actively polling that pair). The lock is held via `PgAdvisoryLockGuard`
+/// without holding any database transaction or row lock across HTTP calls.
+/// On completion, `SELECT pg_advisory_unlock($1)` executes while
+/// `PgAdvisoryLockGuard` still owns `db` (`guard.leak()` runs only after
+/// `Ok(true)` or `Ok(false)`), so cancellation or panic during either polling
+/// (including `PaymentGateway::inquire_status`) or unlock statement
+/// preparation/execution queues a fallback `pg_advisory_unlock` to flush the
+/// next time `db` is used or returned to a pool. `Ok(true)` returns the pass
+/// result; `Ok(false)` returns `Err(Error::InvalidState)`; any unlock `Err`
+/// (including `Io`/disconnect) drops `guard` to queue the fallback unlock for
+/// reuse or pool return and fails closed with `Err(Error::Database(_))` without
+/// returning `Ok` or buffered candidates (even if the polling body also
+/// returned `Err`).
 ///
 /// Caller obligations:
 /// - Close or discard `db` on any `Err` returned by `poll_pending_attempts`.
-/// - If cancelling `poll_pending_attempts` and keeping `db` idle without
-///   executing another query or returning it to a pool (or cancelling strictly
-///   during `try_acquire`), close or discard `db`.
+/// - If cancelling strictly during `try_acquire`, or keeping a cancelled `db`
+///   idle without executing another query or returning it to a pool, close or
+///   discard `db`.
+/// - Require session affinity (no transaction-level pooling proxies) and
+///   `EXECUTE` permission on `pg_advisory_unlock` (SQLx's queued fallback
+///   unlock consumes errors on `wait_until_ready()`).
 /// - Callers applying `ReconcileCandidate` values after `poll_pending_attempts`
 ///   returns must serialize polling-through-application per `(account,
 ///   currency_code)`. Multi-currency accounts sharing an `account` string still
@@ -514,19 +513,22 @@ where
     G: PaymentGateway<C> + Sync,
 {
     validate_call(db, account, currency_code, now_ms, policy)?;
+    let batch_start = Instant::now();
     let lock_key = format!(
         "baskrel_payments:poll:{}:{account}:{currency_code}",
         account.len()
     );
     let lock = PgAdvisoryLock::new(&lock_key);
+    let key = match lock.key() {
+        PgAdvisoryLockKey::BigInt(key) => *key,
+        _ => return Err(Error::InvalidState),
+    };
     let mut guard = match lock.try_acquire(&mut *db).await? {
         Either::Left(guard) => guard,
         Either::Right(_) => return Ok((Vec::new(), ReconcileReport::default())),
     };
 
     let res: Result<(Vec<ReconcileCandidate<C>>, ReconcileReport), Error> = async {
-        let batch_start = Instant::now();
-
         // Phase A: read unresolved candidates with zero writes and zero row locks.
         let rows = sqlx::query_as::<_, PendingAttemptRow>(
             "SELECT a.order_id,
@@ -724,10 +726,27 @@ where
     }
     .await;
 
-    match guard.release_now().await {
-        Ok(_) => res,
-        Err(unlock_err) if is_confirmed_disconnect(&unlock_err) => res,
-        Err(unlock_err) => Err(Error::Database(unlock_err)),
+    let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .fetch_one(guard.as_mut())
+        .await;
+    match unlocked {
+        Ok(true) => {
+            let _ = guard.leak();
+            res
+        }
+        Ok(false) => {
+            let _ = guard.leak();
+            Err(Error::InvalidState)
+        }
+        Err(unlock_err) => {
+            // Drop `guard` without calling `leak()` so SQLx queues a fallback
+            // `pg_advisory_unlock` for next reuse/pool return, AND fail closed
+            // with `Err(Error::Database(unlock_err))` — never return `Ok` when
+            // lock release is uncertain (even on `Io` errors).
+            drop(guard);
+            Err(Error::Database(unlock_err))
+        }
     }
 }
 
@@ -920,7 +939,7 @@ mod tests {
 
     use sqlx::error::{DatabaseError, ErrorKind};
 
-    use super::{is_confirmed_disconnect, is_fatal_db_error};
+    use super::is_fatal_db_error;
     use crate::Error;
 
     #[derive(Debug)]
@@ -967,38 +986,26 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_disconnect_matches_only_transport_and_fatal_states() {
-        assert!(is_confirmed_disconnect(&sqlx::Error::Io(
-            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
-        )));
-        assert!(is_confirmed_disconnect(&db_err(Some("08006"))));
-        assert!(is_confirmed_disconnect(&db_err(Some("57P01"))));
-
-        assert!(!is_confirmed_disconnect(&db_err(Some("42501"))));
-        assert!(!is_confirmed_disconnect(&db_err(Some("57014"))));
-        assert!(!is_confirmed_disconnect(&db_err(None)));
-        assert!(!is_confirmed_disconnect(&sqlx::Error::RowNotFound));
-        assert!(!is_confirmed_disconnect(&sqlx::Error::ColumnNotFound(
-            "x".into()
-        )));
-        assert!(!is_confirmed_disconnect(&sqlx::Error::TypeNotFound {
-            type_name: "t".into(),
-        }));
-        assert!(!is_confirmed_disconnect(&sqlx::Error::Decode(Box::new(
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "bad decode")
-        ))));
-        assert!(!is_confirmed_disconnect(&sqlx::Error::Protocol(
-            "bad frame".into()
-        )));
-    }
-
-    #[test]
     fn fatal_db_error_stops_on_disconnect_and_client_errors_only() {
         assert!(is_fatal_db_error(&Error::Database(sqlx::Error::Io(
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe")
         ))));
+        assert!(is_fatal_db_error(&Error::Database(sqlx::Error::Tls(
+            Box::new(std::io::Error::other("tls"))
+        ))));
         assert!(is_fatal_db_error(&Error::Database(db_err(Some("08006")))));
         assert!(is_fatal_db_error(&Error::Database(db_err(Some("57P03")))));
+        assert!(is_fatal_db_error(&Error::Database(
+            sqlx::Error::RowNotFound
+        )));
+        assert!(is_fatal_db_error(&Error::Database(
+            sqlx::Error::ColumnNotFound("x".into())
+        )));
+        assert!(is_fatal_db_error(&Error::Database(
+            sqlx::Error::TypeNotFound {
+                type_name: "t".into(),
+            }
+        )));
         assert!(is_fatal_db_error(&Error::Database(sqlx::Error::Decode(
             Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1011,6 +1018,7 @@ mod tests {
 
         assert!(!is_fatal_db_error(&Error::Database(db_err(Some("42501")))));
         assert!(!is_fatal_db_error(&Error::Database(db_err(Some("57014")))));
+        assert!(!is_fatal_db_error(&Error::Database(db_err(None))));
         assert!(!is_fatal_db_error(&Error::Invalid));
     }
 }
