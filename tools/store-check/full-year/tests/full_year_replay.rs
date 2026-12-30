@@ -176,15 +176,22 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
     let probe = env!("CARGO_BIN_EXE_baskrel-store-full-year-probe");
     let dir = temp_dir("sentinel-streams");
     let mail_sentinel = "SENTINEL-MAIL-KEY-7731";
+    let moneris_sentinel = "SENTINEL-MONERIS-ORDER-4419";
+    let key_sentinel = "SENTINEL-UNKNOWN-KEY-5520";
     let flag_sentinel = "SENTINEL-FLAG-VALUE-8842";
 
-    // (a) Changed mail-effect key emitted via EffectsCheckpoint::diff_json() into baskrel-store-compare.
+    // (a) Changed mail-effect key and Moneris capture-map key emitted via
+    //     EffectsCheckpoint::diff_json() into baskrel-store-compare.
     let before = EffectsCheckpoint::default();
     let mut after = EffectsCheckpoint::default();
     after
         .mail
         .delivered_idempotency_keys
         .push(mail_sentinel.to_owned());
+    after.moneris.captures_by_order.insert(
+        format!("ord-{moneris_sentinel}"),
+        vec![format!("txn-{moneris_sentinel}")],
+    );
     let old_cmp = dir.join("old_cmp.json");
     let new_cmp = dir.join("new_cmp.json");
     let old_doc = serde_json::json!({
@@ -228,26 +235,73 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
     let cmp_stderr = String::from_utf8_lossy(&cmp_out.stderr);
     assert!(!cmp_stdout.contains(mail_sentinel), "{cmp_stdout}");
     assert!(!cmp_stderr.contains(mail_sentinel), "{cmp_stderr}");
+    assert!(!cmp_stdout.contains(moneris_sentinel), "{cmp_stdout}");
+    assert!(!cmp_stderr.contains(moneris_sentinel), "{cmp_stderr}");
 
-    // (b) Malformed replay-flag value passed to `verify-report`.
+    // (b) Unknown replay-result key sentinel passed to `verify-report`.
+    let unknown_key_doc = serde_json::json!({
+        format!("new-data/boreal-pantry/replay_results/{key_sentinel}"): { "replayed": true }
+    });
+    let unknown_key = dir.join("unknown_key.json");
+    fs::write(&unknown_key, unknown_key_doc.to_string()).expect("write unknown_key");
+    let key_out = Command::new(probe)
+        .args([
+            "verify-report",
+            unknown_key.to_str().expect("unknown_key path"),
+            unknown_key.to_str().expect("unknown_key path"),
+        ])
+        .output()
+        .expect("run verify-report on unknown key");
+    assert_eq!(key_out.status.code(), Some(1), "{key_out:?}");
+    let key_stdout = String::from_utf8_lossy(&key_out.stdout);
+    let key_stderr = String::from_utf8_lossy(&key_out.stderr);
+    assert!(!key_stdout.contains(key_sentinel), "{key_stdout}");
+    assert!(!key_stderr.contains(key_sentinel), "{key_stderr}");
+    assert!(
+        key_stderr.contains("unexpected replay_results key"),
+        "{key_stderr}"
+    );
+
+    // (c) Asymmetric malformed replay-flag value: verify-report runs before comparator in
+    //     scripts/check-store-full-year.sh and rejects both `(clean, malformed)` and
+    //     `(malformed, clean)` without echoing the sentinel.
+    let clean_flag_doc = serde_json::json!({
+        "new-data/boreal-pantry/replay_results/bo/order_complete": { "replayed": true }
+    });
     let bad_flag_doc = serde_json::json!({
         "new-data/boreal-pantry/replay_results/bo/order_complete": { "replayed": flag_sentinel }
     });
+    let clean_flag = dir.join("clean_flag.json");
     let bad_flag = dir.join("bad_flag.json");
+    fs::write(&clean_flag, clean_flag_doc.to_string()).expect("write clean_flag");
     fs::write(&bad_flag, bad_flag_doc.to_string()).expect("write bad_flag");
-    let ver_out = Command::new(probe)
-        .args([
-            "verify-report",
-            bad_flag.to_str().expect("bad_flag path"),
-            bad_flag.to_str().expect("bad_flag path"),
-        ])
-        .output()
-        .expect("run verify-report");
-    assert_eq!(ver_out.status.code(), Some(1), "{ver_out:?}");
-    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
-    let ver_stderr = String::from_utf8_lossy(&ver_out.stderr);
-    assert!(!ver_stdout.contains(flag_sentinel), "{ver_stdout}");
-    assert!(!ver_stderr.contains(flag_sentinel), "{ver_stderr}");
+    for (left, right) in [(&clean_flag, &bad_flag), (&bad_flag, &clean_flag)] {
+        let ver_out = Command::new(probe)
+            .args([
+                "verify-report",
+                left.to_str().expect("left path"),
+                right.to_str().expect("right path"),
+            ])
+            .output()
+            .expect("run asymmetric verify-report");
+        assert_eq!(ver_out.status.code(), Some(1), "{ver_out:?}");
+        let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
+        let ver_stderr = String::from_utf8_lossy(&ver_out.stderr);
+        assert!(!ver_stdout.contains(flag_sentinel), "{ver_stdout}");
+        assert!(!ver_stderr.contains(flag_sentinel), "{ver_stderr}");
+    }
+    let runner = fs::read_to_string(root.join("scripts/check-store-full-year.sh"))
+        .expect("read check-store-full-year.sh");
+    let verify_idx = runner
+        .find("verify-report \"$work/old.json\" \"$work/new.json\"")
+        .expect("verify-report call");
+    let compare_idx = runner
+        .find("\"$cache_root/compare/debug/baskrel-store-compare\"")
+        .expect("compare execution call");
+    assert!(
+        verify_idx < compare_idx,
+        "verify-report must execute before baskrel-store-compare"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

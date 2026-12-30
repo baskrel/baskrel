@@ -135,8 +135,14 @@ mutate shortfall-unprotected crates/baskrel-inventory/src/backorder.rs \
     '    let found_delta = coverage.shortage;' \
     '    let found_delta = Quantity::from_thousandths(0, requested.unit);'
 run 1 "$candidate" HEAD
-differs new-data/boreal-pantry/pos/shift2/shortfall_web_on_hand
-differs new-data/boreal-pantry/invariants
+python3 -I - "$scratch/report.json" <<'PY' || { cat "$scratch/stderr" "$scratch/report.json" >&2; echo "FAILED: shortfall-unprotected not caught" >&2; exit 1; }
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert report["ok"] is False, report
+violations = report.get("semantic_violations", [])
+assert any("new-data/boreal-pantry/invariants failed" in v for v in violations), report
+print("defect 4: caught via semantic invariant failure:", [v for v in violations if "invariants failed" in v])
+PY
 
 echo "semantic proofs: complete baseline plus invariant, refusal, missing, null, auth_errors, redaction, sentinel, and effect failures"
 probe_bin="$root/target/store-check-full-year/$candidate/debug/baskrel-store-full-year-probe"
@@ -164,12 +170,53 @@ APPLIED_FALSE = {"applied": False}
 SEQ_REPLAYED = {"created": False, "replayed": True, "formatted": "ORD-000001"}
 GC_ISSUE = {"replayed": True, "order_inserted": False, "balances_checked": True, "issued_count": 2}
 EXPECTED_REJ = {"expected_rejection": "denied:Permission"}
-MKT_ENQ = {"replayed": True, "outcome": "Enqueued { replayed: true }"}
-ANN_CLEAN = {"replayed": True, "deleted": 0, "outcome": "Enqueued { replayed: true }"}
-PAY_POLL = {"candidates": 0, "approved": 0, "auth_approved": 0, "auth_errors": 0}
-WEB_MAIL = {"sent": 0, "suppressed": 0}
-BO_MAIL = {"claimed": 0, "sent": 0}
+MKT_ENQ = {
+    "replayed": True,
+    "outcome_kind": "enqueued_replay",
+    "outcome_replayed": True,
+    "outcome": "Enqueued { replayed: true }",
+}
+ANN_CLEAN = {
+    "replayed": True,
+    "deleted": 0,
+    "outcome_kind": "enqueued_replay",
+    "outcome_replayed": True,
+    "outcome": "Enqueued { replayed: true }",
+}
+PAY_POLL = {
+    "candidates": 0,
+    "approved": 0,
+    "declined": 0,
+    "still_pending": 0,
+    "errors": 0,
+    "escalated": 0,
+    "auth_candidates": 0,
+    "auth_approved": 0,
+    "auth_declined": 0,
+    "auth_still_pending": 0,
+    "auth_errors": 0,
+    "auth_escalated": 0,
+}
+MAIL_ZERO = {
+    "claimed": 0,
+    "sent": 0,
+    "suppressed": 0,
+    "retried": 0,
+    "dead_lettered": 0,
+    "lease_lost": 0,
+}
+WEB_MAIL = MAIL_ZERO
+BO_MAIL = MAIL_ZERO
 CAP_REPLAY = {"state": "Captured", "replayed": True}
+
+REQUIRED_AUTH_AUDIT_STEPS = {
+    "pos/auth_replay_abort_2": "allowed",
+    "pos/auth_replay_reclass_2": "allowed",
+    "pos/auth_replay_variance_2": "allowed",
+    "pos/auth_replay_return_single_3": "allowed",
+    "pos/auth_replay_return_bundle_3": "allowed",
+    "pos/auth_revoked_operator_denied": "denied:Permission",
+}
 
 REQUIRED_REPLAY_STEPS = {
     "web/order_accept_guest": INSERTED_FALSE,
@@ -258,6 +305,13 @@ def base():
         data[f"{base_p}effects/replay_clean"] = True
         for step, val in REQUIRED_REPLAY_STEPS.items():
             data[f"{base_p}replay_results/{step}"] = val
+        for step, outcome in REQUIRED_AUTH_AUDIT_STEPS.items():
+            data[f"{base_p}auth_audit/{step}"] = {
+                "audit_rows_appended": 1,
+                "audit_outcome": outcome,
+                "authority_clock_exact": True,
+                "attempts_updated_exact": True,
+            }
     return data
 
 def check_case(name, obj, needle, forbidden=None):
@@ -302,10 +356,59 @@ null_res["new-data/boreal-pantry/replay_results/web/over_capture_settled"] = Non
 check_case("null-required-step", null_res, "expected boolean true or non-empty replay result object")
 
 auth_err = base()
-auth_err["new-data/boreal-pantry/replay_results/web/payments_poll_pending"] = {
-    "candidates": 0, "approved": 0, "auth_approved": 0, "auth_errors": 1
-}
+auth_err["new-data/boreal-pantry/replay_results/web/payments_poll_pending"] = dict(
+    PAY_POLL, auth_errors=1
+)
 check_case("payment-poll-auth-error", auth_err, "auth_errors")
+
+wrong_denial = base()
+wrong_denial["new-data/boreal-pantry/replay_results/pos/auth_revoked_operator_denied"] = {
+    "expected_rejection": "denied:Session"
+}
+check_case("wrong-denial-reason", wrong_denial, "denied:Permission")
+
+pay_activity = base()
+pay_activity["new-data/boreal-pantry/replay_results/web/payments_poll_pending"] = dict(
+    PAY_POLL, candidates=1, approved=1
+)
+check_case("payment-poll-activity", pay_activity, "candidates")
+
+for step, field in [
+    ("web/mail_process_outbox", "dead_lettered"),
+    ("web/mail_process_outbox", "lease_lost"),
+    ("bo/mail_process_outbox", "retried"),
+    ("bo/mail_process_outbox", "dead_lettered"),
+]:
+    mail_fail = base()
+    mail_fail[f"new-data/boreal-pantry/replay_results/{step}"] = dict(
+        MAIL_ZERO, **{field: 1}
+    )
+    check_case(f"mail-{step.replace('/', '-')}-{field}", mail_fail, field)
+
+mkt_contradict = base()
+mkt_contradict["new-data/boreal-pantry/replay_results/web/marketing_abandoned_cart"] = {
+    "replayed": True,
+    "outcome_kind": "enqueued_replay",
+    "outcome_replayed": True,
+    "outcome": "Enqueued { replayed: false }",
+}
+check_case("marketing-contradictory-outcome", mkt_contradict, "Enqueued replay outcome")
+
+inv_inconsistent = base()
+inv_inconsistent["new-data/boreal-pantry/invariants"] = {
+    "all_passed": True,
+    "violations": ["hidden invariant breach"],
+}
+check_case("invariant-nonempty-violations", inv_inconsistent, "invariants failed")
+
+missing_audit = base()
+del missing_audit["new-data/boreal-pantry/auth_audit/pos/auth_replay_abort_2"]
+check_case("missing-auth-audit", missing_audit, "missing required auth_audit entry")
+
+key_sentinel = "SENTINEL-PROVE-STEP-KEY-7722"
+unknown_key = base()
+unknown_key[f"new-data/boreal-pantry/replay_results/{key_sentinel}"] = {"replayed": True}
+check_case("unknown-step-key-sentinel", unknown_key, "unexpected replay_results key", forbidden=key_sentinel)
 
 gc_red = base()
 gc_red["existing-data/boreal-pantry/gift_cards/audit_preview_redacted"] = False

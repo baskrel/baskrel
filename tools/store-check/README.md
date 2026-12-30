@@ -95,7 +95,7 @@ Track 2 lives in `tools/store-check/full-year/` (`baskrel-store-full-year` and b
 - **Invariants (`invariants::evaluate_all` / `verify_all`):**
   1. Every `baskrel_inventory.balances` row satisfies `on_hand >= 0` and `on_hand >= reserved` (held claims + quarantined + uncaptured fulfilled obligations).
   2. Every quote, quote line, and revision conserves integer net/tax/gross, cumulative net captured never exceeds gross at the time of each capture revision (while post-capture returns/credits cleanly transition orders into `OrderBalance::Refund`), and order balances match `gross - net_captured`.
-  3. Zero plaintext gift-card claim secrets appear in `baskrel_mail.delivery_audit`, `baskrel_mail.outbox` (including identity, address, consent, and body columns), or `baskrel_mail.attachments.filename`, and terminal `redacted_audit` rows are scrubbed.
+  3. Zero plaintext gift-card claim secrets appear in `baskrel_mail.delivery_audit`, `baskrel_mail.outbox` (including identity, address, consent, and body columns), or `baskrel_mail.attachments` (filenames, content types, and retained bytes), and terminal `redacted_audit` rows are scrubbed.
   4. `baskrel_sequences.counters` and `allocations` stay monotonic, contiguous, and non-reused.
   5. Zero duplicate `register_close` Z-close evidence rows exist in `baskrel_evidence.records`, with intact checksums and documents.
   6. Zero negative gift-card balances, broken tax-exempt/post-tax constraints, or coupon usage/per-customer over-limits exist.
