@@ -1147,50 +1147,51 @@ fn is_valid_baskrel_table(t: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn is_safe_projected_string(s: &str) -> bool {
-    is_iso_date(s)
-        || matches!(
+const EXPECTED_SCALAR_STATES: &[(&str, &str)] = &[
+    ("b2b/coupon_usage_state", "committed"),
+    ("backoffice/inventory/reservation_state", "Captured"),
+    ("pos/shift2/partial_completed_state", "completed"),
+    ("pos/shift2/partial_aborted_state", "aborted"),
+];
+
+fn is_safe_closed_string(field: &str, s: &str) -> bool {
+    match field {
+        "audit_outcome" => matches!(s, "allowed" | "denied:Permission"),
+        "expected_rejection" => s == "denied:Permission",
+        "outcome_kind" => s == "enqueued_replay",
+        "state" => s == "Captured",
+        _ => false,
+    }
+}
+
+fn is_safe_data_string(rest: &str, s: &str) -> bool {
+    match rest {
+        "backoffice/order/accepted_day" | "backoffice/order/completed_day" => is_iso_date(s),
+        "analytics/granted_currency" => s == "CAD",
+        "b2b/coupon_usage_state" => s == "committed",
+        "backoffice/inventory/reservation_state" => s == "Captured",
+        "backoffice/mail/invoice_status" => s == "sent",
+        "backoffice/order/balance" => matches!(s, "due" | "settled" | "refund"),
+        "backoffice/order/status" => matches!(s, "open" | "cancelled" | "completed"),
+        "customer/pending_signup/status" => s == "pending",
+        "marketing/anniversary/status"
+        | "marketing/unsubscribed/trigger_status"
+        | "marketing/winback/status" => matches!(
             s,
-            "balanced"
-                | "discrepancy"
-                | "CAD"
-                | "enqueued_replay"
-                | "denied:Permission"
-                | "allowed"
-                | "Captured"
-                | "completed"
-                | "aborted"
-                | "restock"
-                | "discard"
-                | "quarantine"
-                | "internal"
-                | "customer_visible"
-                | "cash"
-                | "card"
-                | "gift_card"
-                | "capture"
-                | "captured"
-                | "sent"
-                | "suppressed"
-                | "pending"
-                | "delivered"
-                | "skipped"
-                | "converted"
-                | "unsubscribed"
-                | "active"
-                | "blocked"
-                | "approved"
-                | "rejected"
-                | "bank_transfer"
-                | "deferred"
-                | "Held"
-                | "Released"
-                | "Expired"
-                | "Refund"
-                | "Paid"
-                | "Open"
-                | "Closed"
-        )
+            "enqueued" | "dispatched" | "cleaned_up" | "suppressed" | "skipped" | "failed"
+        ),
+        "pos/shift1/reconcile_status"
+        | "pos/shift2/reconcile_before_variance"
+        | "pos/shift2/reconcile_after_variance"
+        | "pos/shift3/reconcile_status"
+        | "pos/shift4/reconcile_status" => matches!(s, "balanced" | "discrepancy"),
+        "pos/shift2/partial_completed_state" => s == "completed",
+        "pos/shift2/partial_aborted_state" => s == "aborted",
+        "pos/shift2/reclass_original_direction" => s == "capture",
+        "pos/shift2/reclass_original_status" => s == "captured",
+        "pos/shift2/reclass_original_tender" => matches!(s, "cash" | "card" | "gift_card"),
+        _ => false,
+    }
 }
 
 fn is_closed_int_field(field: &str) -> bool {
@@ -1341,13 +1342,55 @@ fn validate_state_diff_value(key: &str, value: &Value, violations: &mut Vec<Stri
     }
 }
 
+fn looks_like_effects_summary_object(map: &serde_json::Map<String, Value>) -> bool {
+    let int_hits = EFFECTS_SUMMARY_INT_FIELDS
+        .iter()
+        .filter(|f| map.contains_key(**f))
+        .count();
+    let sha_hits = EFFECTS_SUMMARY_SHA_FIELDS
+        .iter()
+        .filter(|f| map.contains_key(**f))
+        .count();
+    int_hits >= 2 || sha_hits >= 1
+}
+
 fn looks_like_state_diff_object(map: &serde_json::Map<String, Value>) -> bool {
     let has_table_diff = map.contains_key("table")
         && (map.contains_key("before_sha256") || map.contains_key("after_sha256"));
+    let has_db_diff_array = map.get("db").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter()
+            .any(|item| item.as_object().is_some_and(looks_like_state_diff_object))
+    });
+    let has_effects_member = map
+        .get("effects")
+        .and_then(Value::as_object)
+        .is_some_and(looks_like_effects_summary_object);
     let is_db_effects_pair = !map.is_empty()
         && map.keys().all(|k| matches!(k.as_str(), "db" | "effects"))
         && (map.contains_key("db") || map.contains_key("effects"));
-    has_table_diff || is_db_effects_pair
+    let has_both_db_and_effects = map.contains_key("db") && map.contains_key("effects");
+    has_table_diff
+        || looks_like_effects_summary_object(map)
+        || has_db_diff_array
+        || has_effects_member
+        || has_both_db_and_effects
+        || is_db_effects_pair
+}
+
+fn validate_data_obs(obs_label: &str, rest: &str, value: &Value, violations: &mut Vec<String>) {
+    if rest.ends_with("_state") {
+        let Some((_, expected)) = EXPECTED_SCALAR_STATES.iter().find(|(k, _)| *k == rest) else {
+            violations.push(format!("{obs_label}: unexpected unregistered *_state key"));
+            return;
+        };
+        if value.as_str() != Some(*expected) {
+            violations.push(format!(
+                "{obs_label}: expected exact scalar state string {expected}"
+            ));
+        }
+        return;
+    }
+    check_no_forbidden_raw_fields(obs_label, value, violations);
 }
 
 fn check_no_forbidden_raw_fields(key: &str, value: &Value, violations: &mut Vec<String>) {
@@ -1605,13 +1648,7 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
                 .any(|ns| rest.starts_with(ns))
             {
                 let obs_label = format!("{side}: data_obs(sha256={})", short_digest(key));
-                if rest.ends_with("_state") && (value.is_object() || value.is_array()) {
-                    violations.push(format!(
-                        "{obs_label}: unexpected non-scalar value on *_state key"
-                    ));
-                    continue;
-                }
-                check_no_forbidden_raw_fields(&obs_label, value, violations);
+                validate_data_obs(&obs_label, rest, value, violations);
                 continue;
             }
             violations.push(format!(
@@ -1658,13 +1695,7 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
                 .any(|ns| rest.starts_with(ns))
             {
                 let obs_label = format!("{side}: data_obs(sha256={})", short_digest(key));
-                if rest.ends_with("_state") && (value.is_object() || value.is_array()) {
-                    violations.push(format!(
-                        "{obs_label}: unexpected non-scalar value on *_state key"
-                    ));
-                    continue;
-                }
-                check_no_forbidden_raw_fields(&obs_label, value, violations);
+                validate_data_obs(&obs_label, rest, value, violations);
                 continue;
             }
             violations.push(format!(
@@ -1845,7 +1876,7 @@ fn project_closed_scalar(field: &str, val: &Value) -> Value {
             if (field.ends_with("_sha256") && is_sha256_hex(s))
                 || (field == "formatted" && is_valid_sequence_number(s))
                 || (field == "table" && is_valid_baskrel_table(s))
-                || is_safe_projected_string(s) =>
+                || is_safe_closed_string(field, s) =>
         {
             Value::String(s.clone())
         }
@@ -1871,14 +1902,14 @@ fn project_data_key(prefix: &str, rest: &str) -> String {
     format!("{prefix}{ns}/obs_sha256:{}", digest16(suffix))
 }
 
-fn project_data_value(value: &Value) -> Value {
+fn project_data_value(rest: &str, value: &Value) -> Value {
     match value {
         Value::Null | Value::Bool(_) => value.clone(),
-        Value::String(s) if is_safe_projected_string(s) => Value::String(s.clone()),
-        // Digest every non-allowlisted scalar (including 64-hex strings and arbitrary
-        // numbers) as well as arrays and objects with an explicit JSON type tag and
-        // canonical JSON serialization so no secret leaks and no cross-type collision
-        // can hide a regression.
+        Value::String(s) if is_safe_data_string(rest, s) => Value::String(s.clone()),
+        // Digest every non-allowlisted scalar (including dates/enums under free-text
+        // or unknown keys, 64-hex strings, and arbitrary numbers) as well as arrays
+        // and objects with an explicit JSON type tag and canonical JSON serialization
+        // so no secret leaks and no cross-type collision can hide a regression.
         _ => typed_digest(value),
     }
 }
@@ -1967,7 +1998,10 @@ pub fn project_sanitized_observations(seen: &Seen) -> Seen {
                 .iter()
                 .any(|ns| rest.starts_with(ns))
             {
-                out.insert(project_data_key(prefix, rest), project_data_value(value));
+                out.insert(
+                    project_data_key(prefix, rest),
+                    project_data_value(rest, value),
+                );
             }
         } else if let Some(prefix) = replayed_prefixes
             .iter()
@@ -1999,7 +2033,10 @@ pub fn project_sanitized_observations(seen: &Seen) -> Seen {
                 .iter()
                 .any(|ns| rest.starts_with(ns))
             {
-                out.insert(project_data_key(prefix, rest), project_data_value(value));
+                out.insert(
+                    project_data_key(prefix, rest),
+                    project_data_value(rest, value),
+                );
             }
         }
     }

@@ -1086,6 +1086,28 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
                 );
             }),
         ),
+        (
+            "r7-date-custom-label",
+            "1990-01-31",
+            true,
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/backoffice/order/custom_label".into(),
+                    serde_json::json!("1990-01-31"),
+                );
+            }),
+        ),
+        (
+            "r7-date-gift-card-claim",
+            "1990-01-31",
+            true,
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/gift_cards/claim".into(),
+                    serde_json::json!("1990-01-31"),
+                );
+            }),
+        ),
     ];
     for (label, sentinel, expect_compared, mutate) in round6_leak_vectors {
         let mut mutated = base_ok.clone();
@@ -1153,6 +1175,18 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
         "new-data/boreal-pantry/orders/totals_gross_minor".into(),
         serde_json::json!(num_marker),
     );
+    type_proj_in.insert(
+        "new-data/boreal-pantry/backoffice/order/accepted_day".into(),
+        serde_json::json!("2024-01-15"),
+    );
+    type_proj_in.insert(
+        "new-data/replayed/boreal-pantry/backoffice/order/custom_label".into(),
+        serde_json::json!("1990-01-31"),
+    );
+    type_proj_in.insert(
+        "new-data/boreal-pantry/pos/shift2/partial_completed_state".into(),
+        serde_json::json!("completed"),
+    );
     let type_proj = baskrel_store_full_year::replay::project_sanitized_observations(&type_proj_in);
     let arr_val = type_proj["new-data/boreal-pantry/backoffice/order/notes"]
         .as_str()
@@ -1166,6 +1200,9 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
     let num_val = type_proj["new-data/boreal-pantry/orders/totals_gross_minor"]
         .as_str()
         .expect("projected numeric marker");
+    let date_label_val = type_proj["new-data/replayed/boreal-pantry/backoffice/order/custom_label"]
+        .as_str()
+        .expect("projected date-shaped custom label");
     assert!(arr_val.starts_with("arr:sha256:"), "{arr_val}");
     assert!(str_val.starts_with("str:sha256:"), "{str_val}");
     assert_ne!(arr_val, str_val);
@@ -1173,6 +1210,19 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
     assert!(!hex_val.contains(hex_marker), "{hex_val}");
     assert!(num_val.starts_with("num:sha256:"), "{num_val}");
     assert!(!num_val.contains(&num_marker_text), "{num_val}");
+    assert!(
+        date_label_val.starts_with("str:sha256:"),
+        "{date_label_val}"
+    );
+    assert!(!date_label_val.contains("1990-01-31"), "{date_label_val}");
+    assert_eq!(
+        type_proj["new-data/boreal-pantry/backoffice/order/accepted_day"],
+        serde_json::json!("2024-01-15")
+    );
+    assert_eq!(
+        type_proj["new-data/boreal-pantry/pos/shift2/partial_completed_state"],
+        serde_json::json!("completed")
+    );
 
     // (i) Shared semantic false passes from codex-recheck-4.md §3 and
     //     codex-recheck-5.md §3 MUST exit 1 before the comparator runs.
@@ -1326,6 +1376,60 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
                     .and_then(Value::as_object_mut)
                     .unwrap()
                     .insert("effects_analytics_events".into(), serde_json::json!(1));
+            }),
+        ),
+        (
+            "r7-effects-envelope-with-step",
+            Box::new(|m| {
+                let env = serde_json::json!({
+                    "step": "capture",
+                    "db": [],
+                    "effects": {
+                        "moneris_http_calls": 1,
+                        "moneris_unique_charges": 1,
+                        "moneris_capture_count": 1,
+                    },
+                });
+                m.insert("new-data/boreal-pantry/pos/test".into(), env.clone());
+                m.insert("new-data/replayed/boreal-pantry/pos/test".into(), env);
+            }),
+        ),
+        (
+            "r7-bare-effects-summary",
+            Box::new(|m| {
+                let eff = serde_json::json!({
+                    "moneris_http_calls": 1,
+                    "moneris_unique_charges": 1,
+                    "moneris_capture_count": 1,
+                });
+                m.insert("new-data/boreal-pantry/pos/test".into(), eff.clone());
+                m.insert("new-data/replayed/boreal-pantry/pos/test".into(), eff);
+            }),
+        ),
+        (
+            "r7-partial-completed-state-bool",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/pos/shift2/partial_completed_state".into(),
+                    serde_json::json!(false),
+                );
+                m.insert(
+                    "new-data/replayed/boreal-pantry/pos/shift2/partial_completed_state".into(),
+                    serde_json::json!(false),
+                );
+            }),
+        ),
+        (
+            "r7-unregistered-scalar-state",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/pos/unknown_state".into(),
+                    serde_json::json!("completed"),
+                );
+                m.insert(
+                    "new-data/replayed/boreal-pantry/pos/unknown_state".into(),
+                    serde_json::json!("completed"),
+                );
             }),
         ),
     ];
