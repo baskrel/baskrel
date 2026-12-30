@@ -246,6 +246,11 @@ pub(crate) async fn insert_or_lock_submission(
 /// Replaying the same `(store, idempotency_key)` with an identical payload digest returns
 /// `replayed: true`. Mismatched payloads or rows originally created with `submit_with_mail`
 /// return `Err(Error::Conflict)`.
+///
+/// Idempotent retries deliberately allow `client_key_digest` to rotate (for example when a
+/// client's IP or session rotates across a network retry). Because replay receipts return
+/// `submission_id`, `status`, and `revision` without verifying `client_key_digest`, callers
+/// must supply unguessable, per-submission idempotency keys and rate-limit replay probes.
 pub async fn submit(
     tx: &mut Tx<'_>,
     store: u64,

@@ -14,6 +14,7 @@ CREATE TABLE baskrel_forms.submissions (
     mail_outbox_id bigint NULL CHECK (mail_outbox_id IS NULL OR mail_outbox_id > 0),
     created_at_ms bigint NOT NULL CHECK (created_at_ms >= 0),
     updated_at_ms bigint NOT NULL CHECK (updated_at_ms >= 0),
+    UNIQUE (store, id),
     UNIQUE (store, idempotency_key)
 );
 
@@ -26,7 +27,7 @@ CREATE INDEX submissions_store_kind_id_idx
 CREATE TABLE baskrel_forms.triage_events (
     id bigserial PRIMARY KEY,
     store bigint NOT NULL CHECK (store > 0),
-    submission_id bigint NOT NULL REFERENCES baskrel_forms.submissions(id),
+    submission_id bigint NOT NULL,
     from_status text NOT NULL CHECK (from_status IN ('new', 'in_progress', 'closed')),
     to_status text NOT NULL CHECK (to_status IN ('new', 'in_progress', 'closed')),
     revision bigint NOT NULL CHECK (revision >= 1),
@@ -37,7 +38,8 @@ CREATE TABLE baskrel_forms.triage_events (
     ),
     actor bigint NOT NULL CHECK (actor > 0),
     occurred_at_ms bigint NOT NULL CHECK (occurred_at_ms >= 0),
-    UNIQUE (submission_id, revision)
+    UNIQUE (submission_id, revision),
+    FOREIGN KEY (store, submission_id) REFERENCES baskrel_forms.submissions (store, id)
 );
 
 CREATE INDEX triage_events_store_submission_idx

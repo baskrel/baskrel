@@ -65,6 +65,11 @@ fn build_outbound_message(
 /// Lock order is strictly `baskrel_forms.submissions` -> `baskrel_mail.outbox`.
 /// Replaying enforces matching payload, matching `replayed` flag across both tables,
 /// and matching `mail_outbox_id` (returning `Err(Error::Conflict)` on any mismatch).
+///
+/// Idempotent retries deliberately allow `client_key_digest` to rotate (for example when a
+/// client's IP or session rotates across a network retry). Because replay receipts return
+/// `submission_id`, `status`, `revision`, and `outbox_id` without verifying `client_key_digest`,
+/// callers must supply unguessable, per-submission idempotency keys and rate-limit replay probes.
 pub async fn submit_with_mail(
     tx: &mut Tx<'_>,
     store: u64,

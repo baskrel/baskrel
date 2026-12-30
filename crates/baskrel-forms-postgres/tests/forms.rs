@@ -304,6 +304,20 @@ async fn transition_status_enforces_optimistic_lock_rules_and_audit() {
     })
     .await
     .unwrap();
+
+    // Tenant-scoped composite FK rejects a cross-store triage_events row.
+    let fk_err = sqlx::query(
+        "INSERT INTO baskrel_forms.triage_events (
+            store, submission_id, from_status, to_status,
+            revision, assigned_to, note_code, actor, occurred_at_ms
+         ) VALUES (999, $1, 'in_progress', 'closed', 5, NULL, 'cross_store', 100, 1600)",
+    )
+    .bind(submission_id)
+    .execute(&mut db)
+    .await
+    .unwrap_err();
+    let db_err = fk_err.as_database_error().expect("database error");
+    assert_eq!(db_err.code().as_deref(), Some("23503"), "got {db_err:?}");
 }
 
 #[tokio::test]
@@ -448,6 +462,29 @@ mod mail_tests {
         assert_eq!(replay.submission_id, receipt.submission_id);
         assert_eq!(replay.outbox_id, receipt.outbox_id);
 
+        // Replay with drifted ForwardingConfig (from_email or staff_to_email) -> Conflict.
+        let drifted_from = ForwardingConfig {
+            from_email: "other@store.example".to_owned(),
+            staff_to_email: valid_fwd.staff_to_email.clone(),
+        };
+        let err = transaction::<_, Error>(&mut db, async |tx| {
+            submit_with_mail(tx, 11, "mail-ok", [3u8; 32], &inquiry, &drifted_from, 3_100).await
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Conflict), "got {err:?}");
+
+        let drifted_to = ForwardingConfig {
+            from_email: valid_fwd.from_email.clone(),
+            staff_to_email: "other-staff@store.example".to_owned(),
+        };
+        let err = transaction::<_, Error>(&mut db, async |tx| {
+            submit_with_mail(tx, 11, "mail-ok", [3u8; 32], &inquiry, &drifted_to, 3_200).await
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Conflict), "got {err:?}");
+
         // Cross-adapter replay: plain submit row replayed via submit_with_mail -> Conflict.
         transaction::<_, Error>(&mut db, async |tx| {
             submit(tx, 11, "non-mail", [4u8; 32], &inquiry, 4_000).await
@@ -576,6 +613,16 @@ mod mail_tests {
         })
         .await
         .unwrap();
+
+        // Identical replay after delivery and RedactedAudit scrubbing still succeeds.
+        let post_scrub_replay = transaction::<_, Error>(&mut db, async |tx| {
+            submit_with_mail(tx, 11, "mail-ok", [9u8; 32], &inquiry, &valid_fwd, 11_000).await
+        })
+        .await
+        .unwrap();
+        assert!(post_scrub_replay.replayed);
+        assert_eq!(post_scrub_replay.submission_id, receipt.submission_id);
+        assert_eq!(post_scrub_replay.outbox_id, receipt.outbox_id);
     }
 
     #[tokio::test]
