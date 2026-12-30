@@ -1351,7 +1351,7 @@ fn looks_like_effects_summary_object(map: &serde_json::Map<String, Value>) -> bo
         .iter()
         .filter(|f| map.contains_key(**f))
         .count();
-    int_hits >= 2 || sha_hits >= 1
+    int_hits >= 1 || sha_hits >= 1
 }
 
 fn looks_like_state_diff_object(map: &serde_json::Map<String, Value>) -> bool {

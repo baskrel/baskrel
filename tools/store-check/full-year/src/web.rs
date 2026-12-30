@@ -527,7 +527,8 @@ fn anniversary_policy() -> AnniversaryPolicy {
         coupon_benefit: Benefit::FixedCart(Money::from_minor(1000, cad_bytes())),
         currency: cad_bytes(),
         minimum_spend: Some(Money::from_minor(2500, cad_bytes())),
-        coupon_ttl_sec: 30 * 86_400,
+        // Minted Feb 28 17:00 UTC, dispatched Nov 3 06:00 UTC, cleaned up Jan 1 04:59:59 UTC.
+        coupon_ttl_sec: 270 * 86_400,
         code_prefix: "BPANN".to_owned(),
         leap_day_as_feb_28: true,
         recipient_required: false,
@@ -4893,9 +4894,23 @@ async fn run_storefront_ops(
         }
     }
     // Cleanup expired anniversary coupon at year-end.
-    cleanup_expired_anniversary_coupons(&mut tx, store, m.dec_yearend / 1000, 10, m.dec_yearend)
-        .await
-        .map_err(text)?;
+    let ann_cleanup = cleanup_expired_anniversary_coupons(
+        &mut tx,
+        store,
+        m.dec_yearend / 1000,
+        10,
+        m.dec_yearend,
+    )
+    .await
+    .map_err(text)?;
+    if ann_cleanup.deleted_coupon_ids != [COUPON_ANNIVERSARY_ID]
+        || ann_cleanup.marked_triggers != 1
+        || ann_cleanup.retained_referenced != 0
+    {
+        return Err(format!(
+            "unexpected fresh anniversary cleanup report: {ann_cleanup:?}"
+        ));
+    }
     tx.commit().await.map_err(text)?;
 
     // 3. Decoupled FTS/facet search indexing in SEARCH_EXT_SCHEMA.
@@ -5392,6 +5407,21 @@ pub async fn observe(
         .await
         .map_err(text)?
         .ok_or("anniversary trigger missing")?;
+    let ann_dispatched_at_ms = ann
+        .dispatched_at_ms
+        .ok_or("anniversary trigger missing dispatched_at_ms")?;
+    let ann_coupon_expires_at = ann
+        .coupon_expires_at
+        .ok_or("anniversary trigger missing coupon_expires_at")?;
+    if !(ann.created_at_ms <= ann_dispatched_at_ms
+        && ann_dispatched_at_ms / 1_000 < ann_coupon_expires_at
+        && ann_coupon_expires_at <= m.dec_yearend / 1_000)
+    {
+        return Err(format!(
+            "anniversary coupon validity window violated: created_at_ms={}, dispatched_at_ms={}, coupon_expires_at={}, cleanup_at_ms={}",
+            ann.created_at_ms, ann_dispatched_at_ms, ann_coupon_expires_at, m.dec_yearend
+        ));
+    }
     let mail_snap = effects.mail.snapshot();
     let unsub_mail_key = format!("marketing:{}", state.unsubscribed_trigger_key);
     let unsub_delivered = mail_snap
@@ -8172,6 +8202,28 @@ mod tests {
         assert_eq!(before["gift_cards/audit_preview_redacted"], true);
         assert_eq!(before["gift_cards/multi_card_redemption/count"], 2);
         assert_eq!(before["marketing/anniversary/status"], "cleaned_up");
+        let mut ann_tx = db.begin().await.unwrap();
+        let ann = load_trigger(
+            &mut ann_tx,
+            scenario.store_id,
+            &state.anniversary_trigger_key,
+        )
+        .await
+        .unwrap()
+        .expect("anniversary trigger persisted");
+        ann_tx.rollback().await.unwrap();
+        let dispatched_at_ms = ann.dispatched_at_ms.expect("anniversary dispatched_at_ms");
+        let coupon_expires_at = ann
+            .coupon_expires_at
+            .expect("anniversary coupon_expires_at");
+        let cleanup_at_ms = scenario.milestones.dec_yearend;
+        assert!(
+            ann.created_at_ms <= dispatched_at_ms
+                && dispatched_at_ms / 1_000 < coupon_expires_at
+                && coupon_expires_at <= cleanup_at_ms / 1_000,
+            "anniversary coupon validity window violated: created_at_ms={}, dispatched_at_ms={dispatched_at_ms}, coupon_expires_at={coupon_expires_at}, cleanup_at_ms={cleanup_at_ms}",
+            ann.created_at_ms
+        );
         assert_eq!(before["seo/redirects/all_hits_recorded"], true);
         assert_eq!(before["rate_limit/pruned_buckets"], 1);
 

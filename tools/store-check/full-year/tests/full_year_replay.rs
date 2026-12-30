@@ -1432,6 +1432,41 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
                 );
             }),
         ),
+        (
+            "r8-effects-single-counter-with-step",
+            Box::new(|m| {
+                let env = serde_json::json!({
+                    "step": "mail",
+                    "effects": {
+                        "mail_unique_deliveries": 1,
+                    },
+                });
+                m.insert("new-data/boreal-pantry/pos/test".into(), env.clone());
+                m.insert("new-data/replayed/boreal-pantry/pos/test".into(), env);
+            }),
+        ),
+        (
+            "r8-bare-single-counter-effects",
+            Box::new(|m| {
+                let eff = serde_json::json!({
+                    "mail_unique_deliveries": 1,
+                });
+                m.insert("new-data/boreal-pantry/pos/test".into(), eff.clone());
+                m.insert("new-data/replayed/boreal-pantry/pos/test".into(), eff);
+            }),
+        ),
+        (
+            "r8-effects-single-counter-only",
+            Box::new(|m| {
+                let env = serde_json::json!({
+                    "effects": {
+                        "mail_unique_deliveries": 1,
+                    },
+                });
+                m.insert("new-data/boreal-pantry/pos/test".into(), env.clone());
+                m.insert("new-data/replayed/boreal-pantry/pos/test".into(), env);
+            }),
+        ),
     ];
 
     for (label, mutate) in shared_failures {
