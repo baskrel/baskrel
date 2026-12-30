@@ -222,6 +222,8 @@ dependencies = [
 name = "baskrel-carts-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-cart",
+ "serde_json",
  "sqlx",
  "tokio",
 ]

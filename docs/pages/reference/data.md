@@ -63,7 +63,7 @@ Created by `baskrel-carts-postgres`.
 | Table | Columns |
 | --- | --- |
 | `carts` | `id`, `store`, `account`, `customer`, `company`, `membership`, `revision` |
-| `lines` | `cart_id`, `variant`, `thousandths` |
+| `lines` | `cart_id`, `variant`, `thousandths`, `line_id`, `position`, `selection` |
 
 ## baskrel_catalog
 

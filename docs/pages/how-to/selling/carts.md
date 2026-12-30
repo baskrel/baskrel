@@ -58,11 +58,15 @@ async fn add_bag(db: &mut sqlx::PgConnection) -> Result<i64, Error> {
 
 After clearing a cart, reload it before adding items on another device. If the clear advanced revision 2 to 3, the empty map still belongs to revision 3. Attempting to create it again at revision zero causes a conflict.
 
-The adapter stores a single quantity per variant. If gift messages or custom options distinguish two lines of the same variant, preserve those selections separately under store control.
+The map stores one quantity per variant. If a cart contains even one configured line, `load` and `replace` return `Error::SelectionsRequired` at the current revision, including when you try to clear it. Roll back and use the selection APIs below. Keep gift messages under store control.
 
 ## Keep two sizes of one SKU separate
 
-Use `baskrel_cart::selections::Items` in memory when the lines share selling terms. Resolve all choices first, including defaults. Save the product, reviewed revision and complete values in `Some(Selection)` on each configured `Item`. Use `None` for plain merchandise. Preserve these items in your own storage if you use the variant map above. Loading that map alone loses the sizes.
+Call `load_selected(tx, owner)` for a `SelectedCart` with a revision and ordered `baskrel_cart::selections::Items` under common selling terms. Resolve all choices first, including defaults. Save the product, reviewed revision and complete values in `Some(Selection)` on each configured `Item`. Use `None` for plain merchandise. A configured line with an empty choice map still needs `Some(Selection)`.
+
+Save the complete cart with `replace_selected(tx, owner, cart.revision, &items)`. An empty collection clears it. The same revision and rollback rules apply. Preserve the returned line IDs and order across edits. A plain replacement through `replace` assigns the variant ID to each line.
+
+Before upgrading, back up the database and stop older readers and writers. Run the cart migration through `0002_selected_lines.sql` and deploy compatible readers and writers together. Existing lines keep their quantities and become plain lines in variant order with the variant ID as their line ID. The cart revision stays the same.
 
 Validate restored items with `Items::from_lines`. It rejects duplicate IDs and duplicate merchandise. Recheck stale choices against the catalogue before combining lines. Keep distinct prices or other selling terms on separate quote lines.
 
