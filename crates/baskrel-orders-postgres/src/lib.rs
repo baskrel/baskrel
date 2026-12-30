@@ -19,7 +19,7 @@ pub mod quote;
 #[cfg(feature = "inventory")]
 mod returns;
 #[cfg(feature = "inventory")]
-pub use returns::{ReturnReceipt, return_line};
+pub use returns::{BundleReturnReceipt, ReturnReceipt, return_bundle_line, return_line};
 mod revisions;
 #[cfg(feature = "inventory")]
 pub use cancellation::{CancellationReceipt, cancel};

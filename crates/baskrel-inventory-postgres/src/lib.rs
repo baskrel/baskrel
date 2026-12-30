@@ -337,7 +337,7 @@ pub use counts::{Correction, correct, load_opening, set_channel_blocked};
 mod substitution;
 pub use substitution::{Substitution, substitute};
 mod edits;
-pub use edits::{Edit, Increase, ReturnEdit, adjust, increase, record_return};
+pub use edits::{Edit, Increase, ReturnEdit, adjust, increase, record_return, record_returns};
 
 async fn set_state(db: &mut PgConnection, key: &str, state: State) -> Result<(), Error> {
     sqlx::query("UPDATE baskrel_inventory.reservations SET state=$2 WHERE request_key=$1")

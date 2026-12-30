@@ -5,7 +5,8 @@ use super::{
 };
 use baskrel_inventory::{Adjustment, AdjustmentPlan, Movement, ReturnDisposition, State};
 use baskrel_values::Quantity;
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{Acquire, PgConnection, Postgres, Transaction};
+use std::collections::HashSet;
 
 fn disposition_name(disposition: ReturnDisposition) -> &'static str {
     match disposition {
@@ -278,6 +279,138 @@ pub async fn record_return(
         value: revision,
         replayed: false,
     })
+}
+
+fn sort_and_validate_returns(edits: &[ReturnEdit]) -> Result<(i64, Vec<ReturnEdit>), Error> {
+    let Some(first) = edits.first() else {
+        return Err(Error::InvalidRecord);
+    };
+    let base_expected = first.expected;
+    if base_expected < 0 {
+        return Err(Error::InvalidRecord);
+    }
+    let mut sorted = edits.to_vec();
+    sorted.sort_by_key(|edit| edit.quantity.unit);
+    let count = i64::try_from(sorted.len()).map_err(|_| Error::InvalidRecord)?;
+    let _ = base_expected
+        .checked_add(count)
+        .ok_or(Error::InvalidRecord)?;
+
+    let mut commands = HashSet::with_capacity(sorted.len());
+    for (idx, edit) in sorted.iter().enumerate() {
+        if edit.expected != base_expected || edit.command <= 0 || !commands.insert(edit.command) {
+            return Err(Error::InvalidRecord);
+        }
+        if idx > 0 && sorted[idx - 1].quantity.unit == edit.quantity.unit {
+            return Err(Error::InvalidRecord);
+        }
+    }
+    Ok((base_expected, sorted))
+}
+
+/// Persist a multi-component captured return atomically under the reservation
+/// lock. Every edit must carry the same initial `expected` stock revision; edits
+/// are sorted canonically by [`Key`], applied in a savepoint with sequential
+/// revisions `expected + 1 ..= expected + edits.len()`, and returned in sorted
+/// [`Key`] order.
+pub async fn record_returns(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    edits: &[ReturnEdit],
+) -> Result<Vec<super::Receipt<i64>>, Error> {
+    let (base_expected, sorted) = sort_and_validate_returns(edits)?;
+    let claim = lock_request(tx, key).await?.ok_or(Error::InvalidRecord)?;
+
+    let mut replayed_revisions = Vec::with_capacity(sorted.len());
+    let mut replayed_count = 0usize;
+    for (idx, edit) in sorted.iter().enumerate() {
+        let step = ReturnEdit {
+            expected: base_expected + idx as i64,
+            ..*edit
+        };
+        if let Some(revision) = step.record().replay(tx, key, None).await? {
+            replayed_count += 1;
+            replayed_revisions.push(revision);
+        }
+    }
+    if replayed_count == sorted.len() {
+        return Ok(replayed_revisions
+            .into_iter()
+            .map(|value| super::Receipt {
+                value,
+                replayed: true,
+            })
+            .collect());
+    }
+    if replayed_count > 0 {
+        return Err(Error::KeyConflict);
+    }
+
+    if claim.lease.state != State::Captured {
+        return Err(Error::Stale);
+    }
+    check_revision(tx, key, base_expected).await?;
+    let mut current = claim.remaining.ok_or(baskrel_inventory::Error::Conflict)?;
+    for edit in &sorted {
+        if current
+            .lines()
+            .binary_search_by_key(&edit.quantity.unit, |line| line.unit)
+            .is_err()
+        {
+            return Err(baskrel_inventory::Error::UnitMismatch.into());
+        }
+    }
+
+    let positions = super::lock_keys(
+        tx,
+        key,
+        sorted
+            .iter()
+            .map(|edit| edit.quantity.unit)
+            .collect::<Vec<_>>(),
+        &current,
+        &claim.channel,
+    )
+    .await?;
+
+    let mut sp = tx.begin().await?;
+    let mut receipts = Vec::with_capacity(sorted.len());
+    let result: Result<(), Error> = async {
+        for (idx, edit) in sorted.iter().enumerate() {
+            let step = ReturnEdit {
+                expected: base_expected + idx as i64,
+                ..*edit
+            };
+            let plan = claim.lease.adjust_return(
+                &current,
+                step.quantity,
+                step.disposition,
+                positions.now,
+            )?;
+            let revision = apply_plan(&mut sp, key, step.record(), &positions, &plan).await?;
+            receipts.push(super::Receipt {
+                value: revision,
+                replayed: false,
+            });
+            match plan.remaining {
+                Some(next) => current = next,
+                None if idx + 1 == sorted.len() => break,
+                None => return Err(baskrel_inventory::Error::Conflict.into()),
+            }
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            sp.commit().await?;
+            Ok(receipts)
+        }
+        Err(err) => {
+            let _ = sp.rollback().await;
+            Err(err)
+        }
+    }
 }
 
 /// An approved positive delta for an existing, still-held stock key.

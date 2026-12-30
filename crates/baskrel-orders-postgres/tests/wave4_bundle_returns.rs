@@ -1,0 +1,1025 @@
+#![cfg(feature = "inventory")]
+
+use baskrel_cart::{Kind, Line, Promotion, quote};
+use baskrel_inventory::{Action as StockAction, ReturnDisposition};
+use baskrel_inventory_postgres::{self as stock, Key};
+use baskrel_orders::{Action, Order, Reason, Stamp};
+use baskrel_orders_postgres::{
+    BundleReturnReceipt, Command, Currency, Error, StockComponent, accept, apply, load, migrate,
+    return_bundle_line, return_line, save_stock_components,
+};
+use baskrel_postgres::transaction;
+use baskrel_tax::{Rate, RoundAt, Treatment};
+use baskrel_values::{Money, Quantity};
+use sqlx::{Connection, PgConnection};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct Cad;
+
+impl Currency for Cad {
+    fn code(self) -> &'static str {
+        "CAD"
+    }
+}
+
+fn cad(minor: i64) -> Money<Cad> {
+    Money::from_minor(minor, Cad)
+}
+
+fn qty(thousandths: i64) -> Quantity<i64> {
+    Quantity::from_thousandths(thousandths, 1)
+}
+
+fn stamp(at_ms: i64) -> Stamp {
+    Stamp { actor: 7, at_ms }
+}
+
+fn hst() -> [Rate; 1] {
+    [Rate {
+        revision_id: 11,
+        ppm: 150_000,
+        compound: false,
+    }]
+}
+
+async fn connect() -> PgConnection {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    stock::migrate(&mut db).await.unwrap();
+    db
+}
+
+async fn reservation_state(db: &mut PgConnection, key: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM baskrel_inventory.reservations WHERE request_key=$1")
+        .bind(key)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+fn bundle_order(bundle_qty: i64) -> Order<Cad, i64> {
+    let rates = hst();
+    let accepted = quote(
+        &[Line {
+            id: 1,
+            kind: Kind::Product {
+                unit_price: cad(2_000).per(1),
+                quantity: qty(bundle_qty),
+                eligible: true,
+            },
+            treatment: Treatment::Taxable(&rates),
+        }],
+        Promotion::Fixed(cad(2_000 * bundle_qty / 1_000)),
+        RoundAt::Line,
+    )
+    .unwrap();
+    let order = Order::new(accepted, stamp(10)).unwrap();
+    assert_eq!(order.totals().gross, cad(0));
+    order
+}
+
+async fn seed_completed_bundle_order(
+    db: &mut PgConnection,
+    order_id: i64,
+    key: &str,
+    bundle_qty: i64,
+    components: &[StockComponent],
+    stock_lines: &[Quantity<Key>],
+) {
+    let order = bundle_order(bundle_qty);
+    transaction(db, async |tx| {
+        accept(tx, order_id, &order).await?;
+        save_stock_components(tx, order_id, 0, components).await?;
+        stock::load_opening(tx, stock_lines).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, stock_lines)
+            .await
+            .unwrap();
+        stock::transition(tx, key, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            order_id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn whole_bundle_restock_transitions_to_restocked_and_replays() {
+    let mut db = connect().await;
+    let id = 95101;
+    let key = "w4-bundle-restock";
+    let unit_a = Key {
+        location: id,
+        variant: 10,
+    };
+    let unit_b = Key {
+        location: id,
+        variant: 20,
+    };
+    seed_completed_bundle_order(
+        &mut db,
+        id,
+        key,
+        2_000,
+        &[
+            StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 10,
+                quantity_thousandths: 2_000,
+            },
+            StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 20,
+                quantity_thousandths: 4_000,
+            },
+        ],
+        &[
+            Quantity::from_thousandths(2_000, unit_a),
+            Quantity::from_thousandths(4_000, unit_b),
+        ],
+    )
+    .await;
+
+    // Wave 1 return_line must still reject this multi-component line.
+    let w1_err = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            |_line_id, variant| Key {
+                location: id,
+                variant,
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(w1_err, Err(Error::Invalid)));
+
+    // Duplicate / missing component_commands are rejected before mutation.
+    let dup_cmd_err = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(unit_a, 501), (unit_b, 501)],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(dup_cmd_err, Err(Error::Invalid)));
+
+    let missing_cmd_err = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(unit_a, 501)],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(missing_cmd_err, Err(Error::Invalid)));
+
+    // Whole-bundle Restock (passing component_commands intentionally unsorted).
+    let receipt = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(31),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(unit_b, 502), (unit_a, 501)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt,
+        BundleReturnReceipt {
+            order_revision: 2,
+            stock_revisions: vec![(unit_a, 1), (unit_b, 2)],
+            replayed: false,
+        }
+    );
+    assert_eq!(reservation_state(&mut db, key).await, "restocked");
+
+    let pos = stock::availability(&mut db, "web", &[unit_a, unit_b])
+        .await
+        .unwrap();
+    assert_eq!(pos[&unit_a].on_hand.thousandths, 2_000);
+    assert_eq!(pos[&unit_b].on_hand.thousandths, 4_000);
+
+    let header: (String, i64, String) = sqlx::query_as(
+        "SELECT request_key, stock_revision, disposition
+         FROM baskrel_orders.returns WHERE order_id=$1 AND revision=2",
+    )
+    .bind(id)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(header, (key.into(), 2, "restock".into()));
+
+    let rows: Vec<(i64, i64, i64, i64, i64, String)> = sqlx::query_as(
+        "SELECT location_id, variant_id, stock_revision, command_id, quantity_thousandths, disposition
+         FROM baskrel_orders.return_components
+         WHERE order_id=$1 AND revision=2
+         ORDER BY location_id, variant_id",
+    )
+    .bind(id)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (id, 10, 1, 501, 2_000, "restock".into()),
+            (id, 20, 2, 502, 4_000, "restock".into()),
+        ]
+    );
+
+    // Exact replay in canonical order returns replayed=true.
+    let replay = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(31),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(unit_a, 501), (unit_b, 502)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        replay,
+        BundleReturnReceipt {
+            order_revision: 2,
+            stock_revisions: vec![(unit_a, 1), (unit_b, 2)],
+            replayed: true,
+        }
+    );
+
+    // Replay with altered command_id or disposition returns Conflict.
+    let altered_cmd = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(31),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(unit_a, 502), (unit_b, 501)],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(altered_cmd, Err(Error::Conflict)));
+
+    let altered_disp = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Discard,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(31),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(unit_a, 501), (unit_b, 502)],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(altered_disp, Err(Error::Conflict)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn whole_bundle_discard_and_quarantine_block_reversal_and_track_quarantine() {
+    let mut db = connect().await;
+
+    // Discard case.
+    let id_d = 95102;
+    let key_d = "w4-bundle-discard";
+    let da = Key {
+        location: id_d,
+        variant: 1,
+    };
+    let db_unit = Key {
+        location: id_d,
+        variant: 2,
+    };
+    seed_completed_bundle_order(
+        &mut db,
+        id_d,
+        key_d,
+        1_000,
+        &[
+            StockComponent {
+                line_id: 1,
+                location_id: id_d,
+                variant_id: 1,
+                quantity_thousandths: 1_000,
+            },
+            StockComponent {
+                line_id: 1,
+                location_id: id_d,
+                variant_id: 2,
+                quantity_thousandths: 2_000,
+            },
+        ],
+        &[
+            Quantity::from_thousandths(1_000, da),
+            Quantity::from_thousandths(2_000, db_unit),
+        ],
+    )
+    .await;
+    transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id_d,
+            Cad,
+            key_d,
+            0,
+            ReturnDisposition::Discard,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            &[(da, 101), (db_unit, 102)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(reservation_state(&mut db, key_d).await, "captured");
+    let flags_d: Vec<bool> = sqlx::query_scalar(
+        "SELECT blocks_reversal FROM baskrel_inventory.adjustments
+         WHERE request_key=$1 ORDER BY revision",
+    )
+    .bind(key_d)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(flags_d, vec![true, true]);
+    let pos_d = stock::availability(&mut db, "web", &[da, db_unit])
+        .await
+        .unwrap();
+    assert_eq!(pos_d[&da].on_hand.thousandths, 0);
+    assert_eq!(pos_d[&db_unit].on_hand.thousandths, 0);
+
+    // Quarantine case.
+    let id_q = 95103;
+    let key_q = "w4-bundle-quarantine";
+    let qa = Key {
+        location: id_q,
+        variant: 1,
+    };
+    let qb = Key {
+        location: id_q,
+        variant: 2,
+    };
+    seed_completed_bundle_order(
+        &mut db,
+        id_q,
+        key_q,
+        1_000,
+        &[
+            StockComponent {
+                line_id: 1,
+                location_id: id_q,
+                variant_id: 1,
+                quantity_thousandths: 1_000,
+            },
+            StockComponent {
+                line_id: 1,
+                location_id: id_q,
+                variant_id: 2,
+                quantity_thousandths: 2_000,
+            },
+        ],
+        &[
+            Quantity::from_thousandths(1_000, qa),
+            Quantity::from_thousandths(2_000, qb),
+        ],
+    )
+    .await;
+    transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id_q,
+            Cad,
+            key_q,
+            0,
+            ReturnDisposition::Quarantine,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            &[(qa, 201), (qb, 202)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(reservation_state(&mut db, key_q).await, "captured");
+    let flags_q: Vec<bool> = sqlx::query_scalar(
+        "SELECT blocks_reversal FROM baskrel_inventory.adjustments
+         WHERE request_key=$1 ORDER BY revision",
+    )
+    .bind(key_q)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(flags_q, vec![true, true]);
+    let pos_q = stock::availability(&mut db, "web", &[qa, qb])
+        .await
+        .unwrap();
+    assert_eq!(pos_q[&qa].on_hand.thousandths, 1_000);
+    assert_eq!(pos_q[&qa].quarantined.thousandths, 1_000);
+    assert_eq!(pos_q[&qa].available.thousandths, 0);
+    assert_eq!(pos_q[&qb].on_hand.thousandths, 2_000);
+    assert_eq!(pos_q[&qb].quarantined.thousandths, 2_000);
+    assert_eq!(pos_q[&qb].available.thousandths, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn standalone_and_bundle_sharing_child_sku_leaves_standalone_captured() {
+    let mut db = connect().await;
+    let id = 95104;
+    let key = "w4-bundle-shared-child";
+    let child_a = Key {
+        location: id,
+        variant: 1,
+    };
+    let child_b = Key {
+        location: id,
+        variant: 2,
+    };
+    let rates = hst();
+    let accepted = quote(
+        &[
+            Line {
+                id: 1,
+                kind: Kind::Product {
+                    unit_price: cad(500).per(1),
+                    quantity: qty(1_000),
+                    eligible: true,
+                },
+                treatment: Treatment::Taxable(&rates),
+            },
+            Line {
+                id: 2,
+                kind: Kind::Product {
+                    unit_price: cad(1_000).per(1),
+                    quantity: qty(1_000),
+                    eligible: true,
+                },
+                treatment: Treatment::Taxable(&rates),
+            },
+        ],
+        Promotion::Fixed(cad(1_500)),
+        RoundAt::Line,
+    )
+    .unwrap();
+    let order = Order::new(accepted, stamp(10)).unwrap();
+    assert_eq!(order.totals().gross, cad(0));
+
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        save_stock_components(
+            tx,
+            id,
+            0,
+            &[
+                StockComponent {
+                    line_id: 2,
+                    location_id: id,
+                    variant_id: 1,
+                    quantity_thousandths: 1_000,
+                },
+                StockComponent {
+                    line_id: 2,
+                    location_id: id,
+                    variant_id: 2,
+                    quantity_thousandths: 1_000,
+                },
+            ],
+        )
+        .await?;
+        let holds = [
+            Quantity::from_thousandths(2_000, child_a),
+            Quantity::from_thousandths(1_000, child_b),
+        ];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Return bundle line 2 first: leaves standalone unit of child_a captured.
+    let receipt = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 2,
+                    quantity: qty(1_000),
+                },
+            },
+            &[(child_a, 1001), (child_b, 1002)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.order_revision, 2);
+    assert_eq!(receipt.stock_revisions, vec![(child_a, 1), (child_b, 2)]);
+    assert_eq!(reservation_state(&mut db, key).await, "captured");
+
+    let rem_a: i64 = sqlx::query_scalar(
+        "SELECT remaining FROM baskrel_inventory.claim_lines
+         WHERE request_key=$1 AND location_id=$2 AND variant_id=$3",
+    )
+    .bind(key)
+    .bind(child_a.location)
+    .bind(child_a.variant)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(rem_a, 1_000);
+
+    let pos = stock::availability(&mut db, "web", &[child_a, child_b])
+        .await
+        .unwrap();
+    assert_eq!(pos[&child_a].on_hand.thousandths, 1_000);
+    assert_eq!(pos[&child_b].on_hand.thousandths, 1_000);
+
+    // Returning standalone line 1 afterwards transitions the reservation to restocked.
+    let r_standalone = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            2,
+            ReturnDisposition::Restock,
+            Command {
+                id: 3,
+                expected: 2,
+                stamp: stamp(31),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_line_id, variant| Key {
+                location: id,
+                variant,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(r_standalone.stock_revision, 3);
+    assert_eq!(reservation_state(&mut db, key).await, "restocked");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn partial_bundle_return_and_added_bundle_line_invariants() {
+    let mut db = connect().await;
+    let id = 95105;
+    let key = "w4-bundle-partial";
+    let ua = Key {
+        location: id,
+        variant: 1,
+    };
+    let ub = Key {
+        location: id,
+        variant: 2,
+    };
+    seed_completed_bundle_order(
+        &mut db,
+        id,
+        key,
+        2_000,
+        &[
+            StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 1,
+                quantity_thousandths: 2_000,
+            },
+            StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 2,
+                quantity_thousandths: 2_000,
+            },
+        ],
+        &[
+            Quantity::from_thousandths(2_000, ua),
+            Quantity::from_thousandths(2_000, ub),
+        ],
+    )
+    .await;
+
+    // Partial return (1 of 2 bundles) must be rejected with Error::Invalid before any mutation.
+    let partial_err = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            &[(ua, 701), (ub, 702)],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(partial_err, Err(Error::Invalid)));
+    let loaded: Order<Cad, i64> = transaction(&mut db, async |tx| load(tx, id, Cad).await)
+        .await
+        .unwrap();
+    assert_eq!(loaded.history().len(), 1);
+    let pos = stock::availability(&mut db, "web", &[ua, ub])
+        .await
+        .unwrap();
+    assert_eq!(pos[&ua].on_hand.thousandths, 0);
+    assert_eq!(pos[&ub].on_hand.thousandths, 0);
+
+    // Pre-completion Reduce on a bundle line causes whole-bundle return to fail with Error::Invalid.
+    let id_red = 95106;
+    let key_red = "w4-bundle-reduced";
+    let ra = Key {
+        location: id_red,
+        variant: 1,
+    };
+    let rb = Key {
+        location: id_red,
+        variant: 2,
+    };
+    let order_red = bundle_order(2_000);
+    transaction(&mut db, async |tx| {
+        accept(tx, id_red, &order_red).await?;
+        save_stock_components(
+            tx,
+            id_red,
+            0,
+            &[
+                StockComponent {
+                    line_id: 1,
+                    location_id: id_red,
+                    variant_id: 1,
+                    quantity_thousandths: 2_000,
+                },
+                StockComponent {
+                    line_id: 1,
+                    location_id: id_red,
+                    variant_id: 2,
+                    quantity_thousandths: 2_000,
+                },
+            ],
+        )
+        .await?;
+        apply(
+            tx,
+            id_red,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::Reduce {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                    reason: Reason::CustomerRequest,
+                },
+            },
+        )
+        .await?;
+        apply(
+            tx,
+            id_red,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(25),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        let holds = [
+            Quantity::from_thousandths(1_000, ra),
+            Quantity::from_thousandths(1_000, rb),
+        ];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key_red, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key_red, StockAction::Capture)
+            .await
+            .unwrap();
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let reduced_err = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id_red,
+            Cad,
+            key_red,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 3,
+                expected: 2,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(ra, 801), (rb, 802)],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(reduced_err, Err(Error::Invalid)));
+
+    // Bundle added via Action::Add (quote revision > 0) returns cleanly.
+    let id_add = 95107;
+    let key_add = "w4-bundle-added";
+    let aa = Key {
+        location: id_add,
+        variant: 1,
+    };
+    let ab = Key {
+        location: id_add,
+        variant: 2,
+    };
+    let base_zero = Order::new(
+        quote(
+            &[Line {
+                id: 1,
+                kind: Kind::Product {
+                    unit_price: cad(500).per(1),
+                    quantity: qty(1_000),
+                    eligible: true,
+                },
+                treatment: Treatment::ZeroRated,
+            }],
+            Promotion::Fixed(cad(500)),
+            RoundAt::Line,
+        )
+        .unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+    let added_quote = quote(
+        &[Line {
+            id: 2,
+            kind: Kind::Product {
+                unit_price: cad(1_000).per(1),
+                quantity: qty(1_000),
+                eligible: true,
+            },
+            treatment: Treatment::ZeroRated,
+        }],
+        Promotion::Fixed(cad(1_000)),
+        RoundAt::Line,
+    )
+    .unwrap();
+    transaction(&mut db, async |tx| {
+        accept(tx, id_add, &base_zero).await?;
+        let add_receipt = apply(
+            tx,
+            id_add,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::Add {
+                    quote: Box::new(added_quote),
+                    replace: None,
+                    reason: Reason::CustomerRequest,
+                },
+            },
+        )
+        .await?;
+        save_stock_components(
+            tx,
+            id_add,
+            add_receipt.revision,
+            &[
+                StockComponent {
+                    line_id: 2,
+                    location_id: id_add,
+                    variant_id: 1,
+                    quantity_thousandths: 1_000,
+                },
+                StockComponent {
+                    line_id: 2,
+                    location_id: id_add,
+                    variant_id: 2,
+                    quantity_thousandths: 2_000,
+                },
+            ],
+        )
+        .await?;
+        apply(
+            tx,
+            id_add,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(25),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        let holds = [
+            Quantity::from_thousandths(1_000, aa),
+            Quantity::from_thousandths(2_000, ab),
+        ];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key_add, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key_add, StockAction::Capture)
+            .await
+            .unwrap();
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let add_ret = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id_add,
+            Cad,
+            key_add,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 3,
+                expected: 2,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 2,
+                    quantity: qty(1_000),
+                },
+            },
+            &[(aa, 901), (ab, 902)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(add_ret.order_revision, 3);
+    assert_eq!(add_ret.stock_revisions, vec![(aa, 1), (ab, 2)]);
+}

@@ -515,7 +515,8 @@ pub async fn request_capture_from_authorization<
     })
 }
 
-async fn check_replay<C: Currency, U: Copy + Eq>(
+#[cfg_attr(not(feature = "inventory"), allow(dead_code))]
+pub(super) async fn check_replay<C: Currency, U: Copy + Eq>(
     tx: &mut Tx<'_>,
     id: i64,
     order: &Order<C, U>,
