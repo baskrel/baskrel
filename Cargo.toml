@@ -37,6 +37,7 @@ members = [
     "crates/baskrel-postgres",
     "crates/baskrel-*-postgres",
     "tools/store-check",
+    "tools/store-check/full-year",
 ]
 resolver = "3"
 

@@ -1,0 +1,361 @@
+{
+  "store_id": 4201,
+  "location_id": 101,
+  "register_id": 1,
+  "merchant_name": "Boreal Pantry Goods",
+  "merchant_domain": "borealpantry.example",
+  "provinces": [
+    {
+      "code": "ON",
+      "name": "Ontario",
+      "postal_code": "M5V 2T6",
+      "rates": [
+        { "code": "HST", "revision_id": 202401, "ppm": 130000, "compound": false }
+      ]
+    },
+    {
+      "code": "QC",
+      "name": "Quebec",
+      "postal_code": "H2Y 1C6",
+      "rates": [
+        { "code": "GST", "revision_id": 202402, "ppm": 50000, "compound": false },
+        { "code": "QST", "revision_id": 202403, "ppm": 99750, "compound": false }
+      ]
+    },
+    {
+      "code": "BC",
+      "name": "British Columbia",
+      "postal_code": "V6B 2W9",
+      "rates": [
+        { "code": "GST", "revision_id": 202404, "ppm": 50000, "compound": false },
+        { "code": "PST", "revision_id": 202405, "ppm": 70000, "compound": false }
+      ]
+    },
+    {
+      "code": "AB",
+      "name": "Alberta",
+      "postal_code": "T2P 1J9",
+      "rates": [
+        { "code": "GST", "revision_id": 202406, "ppm": 50000, "compound": false }
+      ]
+    },
+    {
+      "code": "NS",
+      "name": "Nova Scotia",
+      "postal_code": "B3H 3C3",
+      "rates": [
+        { "code": "HST", "revision_id": 202407, "ppm": 150000, "compound": false }
+      ]
+    }
+  ],
+  "products": [
+    {
+      "product_id": 1001,
+      "variant_id": 1001,
+      "sku": "BP-OATS-1KG",
+      "kind": "regular",
+      "title_en": "Steel-Cut Pantry Oats 1 kg",
+      "title_fr": "Avoine épointée du garde-manger 1 kg",
+      "tax_class": "zero_rated",
+      "unit_price_minor": 695,
+      "initial_on_hand": 120
+    },
+    {
+      "product_id": 1002,
+      "variant_id": 1002,
+      "sku": "BP-MAPLE-500",
+      "kind": "regular",
+      "title_en": "Amber Maple Syrup 500 mL",
+      "title_fr": "Sirop d'érable ambré 500 mL",
+      "tax_class": "zero_rated",
+      "unit_price_minor": 1495,
+      "initial_on_hand": 90
+    },
+    {
+      "product_id": 1003,
+      "variant_id": 1003,
+      "sku": "BP-HONEY-375",
+      "kind": "regular",
+      "title_en": "Wildflower Clover Honey 375 g",
+      "title_fr": "Miel de trèfle sauvage 375 g",
+      "tax_class": "zero_rated",
+      "unit_price_minor": 1150,
+      "initial_on_hand": 80
+    },
+    {
+      "product_id": 1004,
+      "variant_id": 1004,
+      "sku": "BP-TRUFFLE-12",
+      "kind": "regular",
+      "title_en": "Hazelnut Cocoa Truffles 12-Pack",
+      "title_fr": "Truffes cacao et noisettes (boîte de 12)",
+      "tax_class": "taxable",
+      "unit_price_minor": 2400,
+      "initial_on_hand": 75
+    },
+    {
+      "product_id": 1005,
+      "variant_id": 1005,
+      "sku": "BP-COFFEE-340",
+      "kind": "regular",
+      "title_en": "Northern Roast Coffee 340 g",
+      "title_fr": "Café torréfaction boréale 340 g",
+      "tax_class": "zero_rated",
+      "unit_price_minor": 1650,
+      "initial_on_hand": 100
+    },
+    {
+      "product_id": 1006,
+      "variant_id": 1006,
+      "sku": "BP-CARAMEL-250",
+      "kind": "regular",
+      "title_en": "Sea Salt Caramel Spread 250 mL",
+      "title_fr": "Tartinade caramel fleur de sel 250 mL",
+      "tax_class": "taxable",
+      "unit_price_minor": 950,
+      "initial_on_hand": 110
+    },
+    {
+      "product_id": 1007,
+      "variant_id": 1007,
+      "sku": "BP-SPARK-4PK",
+      "kind": "regular",
+      "title_en": "Spruce Tip Sparkling Water 4-Pack",
+      "title_fr": "Eau pétillante pousse d'épinette (4x)",
+      "tax_class": "taxable",
+      "unit_price_minor": 1200,
+      "initial_on_hand": 95
+    },
+    {
+      "product_id": 1008,
+      "variant_id": 1008,
+      "sku": "BP-TEA-100G",
+      "kind": "regular",
+      "title_en": "Roasted Barley Herbal Tea 100 g",
+      "title_fr": "Tisane d'orge torréfiée 100 g",
+      "tax_class": "zero_rated",
+      "unit_price_minor": 1350,
+      "initial_on_hand": 85
+    },
+    {
+      "product_id": 2001,
+      "variant_id": 2001,
+      "sku": "BP-BOX-PANTRY",
+      "kind": "bundle",
+      "title_en": "Build-Your-Own Pantry Box",
+      "title_fr": "Coffret garde-manger personnalisé",
+      "tax_class": "taxable",
+      "unit_price_minor": 4500,
+      "initial_on_hand": 0
+    },
+    {
+      "product_id": 3001,
+      "variant_id": 3001,
+      "sku": "BP-GC-5000",
+      "kind": "gift_card",
+      "title_en": "Boreal Pantry Gift Card ($50)",
+      "title_fr": "Carte-cadeau Boreal Pantry (50 $)",
+      "tax_class": "non_taxable",
+      "unit_price_minor": 5000,
+      "initial_on_hand": 0
+    }
+  ],
+  "bundles": [
+    {
+      "parent_sku": "BP-BOX-PANTRY",
+      "parent_variant_id": 2001,
+      "slots": [
+        {
+          "slot_key": "pantry_staple",
+          "min": 1,
+          "max": 2,
+          "options": [
+            { "sku": "BP-OATS-1KG", "variant_id": 1001, "quantity": 1 },
+            { "sku": "BP-MAPLE-500", "variant_id": 1002, "quantity": 1 },
+            { "sku": "BP-COFFEE-340", "variant_id": 1005, "quantity": 1 }
+          ]
+        },
+        {
+          "slot_key": "sweet_treat",
+          "min": 1,
+          "max": 2,
+          "options": [
+            { "sku": "BP-TRUFFLE-12", "variant_id": 1004, "quantity": 1 },
+            { "sku": "BP-CARAMEL-250", "variant_id": 1006, "quantity": 1 },
+            { "sku": "BP-HONEY-375", "variant_id": 1003, "quantity": 1 }
+          ]
+        }
+      ]
+    }
+  ],
+  "option_groups": [
+    {
+      "group_key": "grind_style",
+      "label_en": "Grind Style",
+      "label_fr": "Mouture",
+      "choices": [
+        { "choice_key": "whole_bean", "label_en": "Whole Bean", "label_fr": "Grains entiers", "price_delta_minor": 0 },
+        { "choice_key": "pour_over", "label_en": "Pour Over", "label_fr": "Filtre", "price_delta_minor": 0 },
+        { "choice_key": "espresso", "label_en": "Espresso", "label_fr": "Espresso", "price_delta_minor": 0 }
+      ]
+    },
+    {
+      "group_key": "gift_wrap",
+      "label_en": "Gift Wrap",
+      "label_fr": "Emballage cadeau",
+      "choices": [
+        { "choice_key": "none", "label_en": "Standard Box", "label_fr": "Boîte standard", "price_delta_minor": 0 },
+        { "choice_key": "kraft_ribbon", "label_en": "Kraft Ribbon", "label_fr": "Ruban kraft", "price_delta_minor": 350 },
+        { "choice_key": "linen_bag", "label_en": "Linen Tote", "label_fr": "Sac en lin", "price_delta_minor": 650 }
+      ]
+    }
+  ],
+  "coupons": [
+    {
+      "code": "WINTER10",
+      "kind": "percent_bps",
+      "value": 1000,
+      "min_spend_minor": 3000,
+      "max_uses": 50,
+      "valid_from_ms": 1704085200000,
+      "valid_until_ms": 1711857600000
+    },
+    {
+      "code": "FLAT500",
+      "kind": "fixed_minor",
+      "value": 500,
+      "min_spend_minor": 2500,
+      "max_uses": 100,
+      "valid_from_ms": 1704085200000,
+      "valid_until_ms": 1735707600000
+    },
+    {
+      "code": "HOLIDAY15",
+      "kind": "percent_bps",
+      "value": 1500,
+      "min_spend_minor": 6000,
+      "max_uses": 25,
+      "valid_from_ms": 1730433600000,
+      "valid_until_ms": 1735707600000
+    }
+  ],
+  "tier_schedules": [
+    {
+      "schedule_key": "oats_bulk",
+      "sku": "BP-OATS-1KG",
+      "tiers": [
+        { "min": 1, "max": 5, "unit_price_minor": 695 },
+        { "min": 6, "max": 11, "unit_price_minor": 640 },
+        { "min": 12, "max": null, "unit_price_minor": 590 }
+      ]
+    },
+    {
+      "schedule_key": "truffle_bulk",
+      "sku": "BP-TRUFFLE-12",
+      "tiers": [
+        { "min": 1, "max": 3, "unit_price_minor": 2400 },
+        { "min": 4, "max": 9, "unit_price_minor": 2200 },
+        { "min": 10, "max": null, "unit_price_minor": 1950 }
+      ]
+    }
+  ],
+  "buyers": [
+    {
+      "buyer_id": 1,
+      "name": "Maya Chen",
+      "email": "maya.chen@borealpantry.example",
+      "province": "ON",
+      "postal_code": "M5V 2T6",
+      "company": null
+    },
+    {
+      "buyer_id": 2,
+      "name": "Benoit Gagnon",
+      "email": "benoit.gagnon@borealpantry.example",
+      "province": "QC",
+      "postal_code": "H2Y 1C6",
+      "company": null
+    },
+    {
+      "buyer_id": 3,
+      "name": "Priya Nair",
+      "email": "priya.nair@borealpantry.example",
+      "province": "BC",
+      "postal_code": "V6B 2W9",
+      "company": null
+    },
+    {
+      "buyer_id": 4,
+      "name": "Caleb Brooks",
+      "email": "caleb.brooks@borealpantry.example",
+      "province": "AB",
+      "postal_code": "T2P 1J9",
+      "company": null
+    },
+    {
+      "buyer_id": 5,
+      "name": "Claire Fraser",
+      "email": "claire.fraser@borealpantry.example",
+      "province": "NS",
+      "postal_code": "B3H 3C3",
+      "company": null
+    },
+    {
+      "buyer_id": 6,
+      "name": "Cedar Bistro Purchasing",
+      "email": "cedar.bistro@borealpantry.example",
+      "province": "ON",
+      "postal_code": "M5V 2T6",
+      "company": "Cedar Bistro Ltd."
+    }
+  ],
+  "staff": [
+    {
+      "actor_id": 1,
+      "name": "Nadia Patel",
+      "email": "owner@borealpantry.example",
+      "role": "owner"
+    },
+    {
+      "actor_id": 2,
+      "name": "Owen Mercer",
+      "email": "cashier@borealpantry.example",
+      "role": "cashier"
+    },
+    {
+      "actor_id": 3,
+      "name": "Hana Sato",
+      "email": "fulfillment@borealpantry.example",
+      "role": "fulfillment"
+    },
+    {
+      "actor_id": 4,
+      "name": "David Roy",
+      "email": "finance@borealpantry.example",
+      "role": "finance"
+    }
+  ],
+  "milestones": {
+    "jan_open": 1704085200000,
+    "feb_leap_day": 1709226000000,
+    "mar_dst_spring": 1710054000000,
+    "jun_midyear": 1719763200000,
+    "nov_dst_fall": 1730613600000,
+    "dec_yearend": 1735707599000,
+    "next_year_open": 1735707600000,
+    "month_ends": [
+      [2024, 1, 31],
+      [2024, 2, 29],
+      [2024, 3, 31],
+      [2024, 4, 30],
+      [2024, 5, 31],
+      [2024, 6, 30],
+      [2024, 7, 31],
+      [2024, 8, 31],
+      [2024, 9, 30],
+      [2024, 10, 31],
+      [2024, 11, 30],
+      [2024, 12, 31]
+    ]
+  }
+}

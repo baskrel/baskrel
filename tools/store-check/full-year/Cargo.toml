@@ -1,0 +1,70 @@
+# Built standalone against archived revisions by scripts/check-store-full-year.sh,
+# so it names every dependency itself instead of inheriting from the workspace.
+[package]
+name = "baskrel-store-full-year"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+baskrel-access = { path = "../../../crates/baskrel-access" }
+baskrel-access-postgres = { path = "../../../crates/baskrel-access-postgres" }
+baskrel-cart = { path = "../../../crates/baskrel-cart" }
+baskrel-carts-postgres = { path = "../../../crates/baskrel-carts-postgres" }
+baskrel-catalog = { path = "../../../crates/baskrel-catalog" }
+baskrel-catalog-postgres = { path = "../../../crates/baskrel-catalog-postgres" }
+baskrel-companies = { path = "../../../crates/baskrel-companies" }
+baskrel-companies-postgres = { path = "../../../crates/baskrel-companies-postgres" }
+baskrel-coupons = { path = "../../../crates/baskrel-coupons" }
+baskrel-coupons-postgres = { path = "../../../crates/baskrel-coupons-postgres" }
+baskrel-customer-accounts-postgres = { path = "../../../crates/baskrel-customer-accounts-postgres", features = ["customer"] }
+baskrel-customer-postgres = { path = "../../../crates/baskrel-customer-postgres" }
+baskrel-emails = { path = "../../../crates/baskrel-emails" }
+baskrel-evidence-postgres = { path = "../../../crates/baskrel-evidence-postgres" }
+baskrel-feeds = { path = "../../../crates/baskrel-feeds" }
+baskrel-forms = { path = "../../../crates/baskrel-forms" }
+baskrel-forms-postgres = { path = "../../../crates/baskrel-forms-postgres", features = ["mail"] }
+baskrel-gift-cards-postgres = { path = "../../../crates/baskrel-gift-cards-postgres", features = ["mail"] }
+baskrel-inventory = { path = "../../../crates/baskrel-inventory" }
+baskrel-inventory-postgres = { path = "../../../crates/baskrel-inventory-postgres" }
+baskrel-invoices = { path = "../../../crates/baskrel-invoices" }
+baskrel-mail = { path = "../../../crates/baskrel-mail" }
+baskrel-mail-postgres = { path = "../../../crates/baskrel-mail-postgres" }
+baskrel-marketing = { path = "../../../crates/baskrel-marketing" }
+baskrel-marketing-postgres = { path = "../../../crates/baskrel-marketing-postgres", features = ["mail", "coupons"] }
+baskrel-media-store = { path = "../../../crates/baskrel-media-store" }
+baskrel-oauth = { path = "../../../crates/baskrel-oauth" }
+baskrel-orders = { path = "../../../crates/baskrel-orders" }
+baskrel-orders-postgres = { path = "../../../crates/baskrel-orders-postgres", features = ["inventory", "payments"] }
+baskrel-passkeys = { path = "../../../crates/baskrel-passkeys" }
+baskrel-passkeys-postgres = { path = "../../../crates/baskrel-passkeys-postgres" }
+baskrel-payments = { path = "../../../crates/baskrel-payments" }
+baskrel-payments-moneris = { path = "../../../crates/baskrel-payments-moneris" }
+baskrel-payments-postgres = { path = "../../../crates/baskrel-payments-postgres" }
+baskrel-pos = { path = "../../../crates/baskrel-pos" }
+baskrel-pos-postgres = { path = "../../../crates/baskrel-pos-postgres" }
+baskrel-postgres = { path = "../../../crates/baskrel-postgres" }
+baskrel-previews = { path = "../../../crates/baskrel-previews" }
+baskrel-pricing = { path = "../../../crates/baskrel-pricing" }
+baskrel-rate-limit = { path = "../../../crates/baskrel-rate-limit" }
+baskrel-receipts = { path = "../../../crates/baskrel-receipts" }
+baskrel-reports = { path = "../../../crates/baskrel-reports" }
+baskrel-reports-postgres = { path = "../../../crates/baskrel-reports-postgres", features = ["mail"] }
+baskrel-search = { path = "../../../crates/baskrel-search" }
+baskrel-search-postgres = { path = "../../../crates/baskrel-search-postgres" }
+baskrel-seo = { path = "../../../crates/baskrel-seo" }
+baskrel-seo-postgres = { path = "../../../crates/baskrel-seo-postgres" }
+baskrel-sequences-postgres = { path = "../../../crates/baskrel-sequences-postgres" }
+baskrel-shipping = { path = "../../../crates/baskrel-shipping" }
+baskrel-tax = { path = "../../../crates/baskrel-tax" }
+baskrel-tax-postgres = { path = "../../../crates/baskrel-tax-postgres" }
+baskrel-template-mcp = { path = "../../../crates/baskrel-template-mcp" }
+baskrel-templates-postgres = { path = "../../../crates/baskrel-templates-postgres" }
+baskrel-values = { path = "../../../crates/baskrel-values" }
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "macros"] }
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
