@@ -20,7 +20,7 @@ Prepare to archive product 41 at its current revision and send it for my confirm
 
 ## Register the allowed actions
 
-Add `baskrel_catalog_postgres::mcp::tools()` to a compatible `baskrel_mcp::Registry`. Use the actor’s authenticated store and selected profile. Start with `CatalogPermission::Read` for a viewer and confirm that discovery returns only `catalog.get_product` among the catalogue tools.
+Add `baskrel_catalog_postgres::mcp::tools()` to a compatible `baskrel_mcp::Registry`. Use the actor’s authenticated store and selected profile. Start with `CatalogPermission::Read` for a viewer and confirm that discovery returns only `catalog.get_product` and `catalog.get_variant_choices` among the catalogue tools.
 
 ```rust
 use baskrel_catalog_postgres::mcp::{CatalogCommand, CatalogSnapshot, tools};
@@ -35,7 +35,7 @@ A host loads an authoritative `CatalogSnapshot` for the action, prepares the req
 
 ## Check variants and stock
 
-Ask “List our products with their variants and current stock at location 4.” Grant `CatalogPermission::Browse` for the catalogue steps. A profile with only `Read` still sees just the product lookup.
+Ask “List our products with their variants and current stock at location 4.” Grant `CatalogPermission::Browse` for the catalogue steps. A profile with only `Read` can look up a single product and its choices.
 
 1. Call `catalog.list_products` with `{"after_product_id":"","limit":20}`. Use the last product ID as decimal text for the next page. Return IDs and titles within the staff member's scope. The host sets visibility flags and enforces record and field restrictions on every call.
 2. For product 41, call `catalog.list_variants` with `{"product_id":41}`. Use `catalog.get_variant` with `{"variant_id":4101}` to check its SKU and revision. Check access to the parent product even on a direct variant lookup.
@@ -43,6 +43,24 @@ Ask “List our products with their variants and current stock at location 4.”
 4. For a shop that stocks variant 4101 under the same inventory ID, call `inventory.get_stock` with `{"location_id":4,"variant_id":4101}`. If offers share a balance, use the shop's authorized physical stock key. Check the [channel and holds](availability.md) before interpreting the result. A missing balance means the quantity is unknown.
 
 Enable `mcp` on `baskrel-inventory-postgres` and register [stock_tools()](../../reference/operations/staff-tools.md#inventory) in its own typed registry. Grant `InventoryPermission::ReadStock` separately. Without it the stock tool stays hidden and a direct call returns `UnknownTool`. Never include stock in a catalogue reply.
+
+## Review a choice change
+
+Ask “Which sizes do we offer in red for product 41?” Call `catalog.get_variant_choices` with `{"product_id":41}`. In the host’s `complete_async` handler, pass the transaction, permit and access check to `mcp::get_variant_choices`. Allow the result only if the actor can see the product, every assigned variant and all definition fields.
+
+The reply gives `product_id`, the choice `revision` and two fields marked `untrusted`. Parse `choices_json.text` for the ordered definition. In `groups_json.text`, find the groups containing red under each variant ID. Only combine values within one group. A size can be offered even when sold out. Check [stock](#check-variants-and-stock) separately.
+
+1. To change the default size to M, copy the entire `choices_json.text` value and change only `default` on the size attribute. Call `catalog.replace_variant_choices` with that string as `choices_json`, the integer `product_id` and the choice revision as decimal text in `expected_revision`. Use an empty revision only for creation. This workflow needs `Read` for lookup and `ReplaceVariantChoices` for the proposal. Grant each separately from `UpsertVariant`.
+2. The host loads the current record into `CatalogSnapshot.variant_choices` under lock. Use `None` only for a confirmed absence. Check access to both the current and proposed assignments. Show the complete replacement on the independent approval page after `review_for_approval` succeeds. Rebuild the command under lock again at confirmation.
+3. Pass only the confirmed command’s store, choices and expected revision, the authenticated actor and server time to `upsert_variant_choices` in the approval transaction. On a conflict, roll back, read again and request fresh review.
+
+For example, suppose product 41 has just two sizes on variant 4101, currently defaults to S and has choice revision 1. The replacement arguments look like this.
+
+```json
+{"product_id":41,"expected_revision":"1","choices_json":"{\"attributes\":[{\"key\":\"size\",\"values\":[\"S\",\"M\"],\"default\":\"M\",\"global\":false}],\"variants\":[{\"variant_id\":4101,\"values\":{}}]}"}
+```
+
+Each choice JSON string is limited to 32,768 characters. A missing, unchecked, restricted or oversized definition returns `Unavailable` without partial results. For an unchecked definition, use the authorized [inspection and repair steps](../../reference/products/catalogue.md#review-existing-definitions). For larger definitions, use the direct adapter with the same scope and review checks.
 
 ## Read and change a title
 

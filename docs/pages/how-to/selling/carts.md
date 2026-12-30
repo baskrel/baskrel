@@ -58,7 +58,28 @@ async fn add_bag(db: &mut sqlx::PgConnection) -> Result<i64, Error> {
 
 After clearing a cart, reload it before adding items on another device. If the clear advanced revision 2 to 3, the empty map still belongs to revision 3. Attempting to create it again at revision zero causes a conflict.
 
-The adapter stores a single quantity per variant. If gift messages or custom options distinguish two lines of the same variant, preserve those selections separately under store control.
+The map stores one quantity per variant. If a cart contains even one configured line, `load` and `replace` return `Error::SelectionsRequired` at the current revision, including when you try to clear it. Roll back and use the selection APIs below. Keep gift messages under store control.
+
+## Keep two sizes of one SKU separate
+
+Call `load_selected(tx, owner)` for a `SelectedCart` with a revision and ordered `baskrel_cart::selections::Items` under common selling terms. For a new selection, call `prepared.resolve(&input, true)` to fill missing defaults. For a saved selection, call `prepared.resolve(&selection.values, false)` on the current definition. Require the same product and winning variant ID. If a value is missing, the winner changes or a plain line now needs choices, ask the shopper to review it before merging or saving. Save the product, reviewed revision and complete values in `Some(Selection)` on each configured `Item`. Use `None` for plain merchandise. A configured line with an empty choice map still needs `Some(Selection)`.
+
+Save the complete cart with `replace_selected(tx, owner, cart.revision, &items)`. An empty collection clears it. The same revision and rollback rules apply. Preserve the returned line IDs and order across edits. A plain replacement through `replace` assigns the variant ID to each line.
+
+Before upgrading, back up the database and stop older readers and writers. Run the cart migration through `0002_selected_lines.sql` and deploy compatible readers and writers together. Existing lines keep their quantities and become plain lines in variant order with the variant ID as their line ID. The cart revision stays the same.
+
+Validate restored items with `Items::from_lines`. It rejects duplicate IDs and duplicate merchandise. Recheck stale choices against the catalogue before combining lines. Keep distinct prices or other selling terms on separate quote lines.
+
+For [product 41](../products/variants.md#match-a-size-to-a-variant), start with these two lines at choice revision 1. Save and reload the cart. Expect both rows in order.
+
+| Line ID | Variant | Complete values | Thousandths |
+| --- | --- | --- | ---: |
+| 10 | 4101 | red, S | 1,000 |
+| 11 | 4101 | red, M | 1,000 |
+
+Before merging, pass the full proposed basket to [`review_items`](../../reference/products/catalogue.md#read-offers-for-a-sale). Give an addition a fresh ID. Each line must pass the selling increment. Both sizes together must meet the minimum and maximum for 4101. If you set a maximum of two, a third shirt exceeds it even when every line passes individually.
+
+With the example’s original unrestricted maximum, try adding another red S with `put`. The quantity on line 10 increases, even if S came from the default. To edit line 11, pass ID 11 and its new total. If the shopper switches M to S, resolve it first. The quantities combine on line 10, `put` returns 10 and `remove(11)` now fails. Use the returned ID. Start again with the original two lines for the [checkout example](checkout.md#try-two-sizes-on-one-stock-balance).
 
 ## Rebuild the quote
 

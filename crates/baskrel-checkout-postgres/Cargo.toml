@@ -14,3 +14,19 @@ sqlx.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+baskrel-cart = { path = "../baskrel-cart" }
+baskrel-carts-postgres = { path = "../baskrel-carts-postgres" }
+baskrel-catalog-postgres = { path = "../baskrel-catalog-postgres" }
+baskrel-inventory = { path = "../baskrel-inventory" }
+baskrel-inventory-postgres = { path = "../baskrel-inventory-postgres" }
+baskrel-orders = { path = "../baskrel-orders" }
+baskrel-orders-postgres = { path = "../baskrel-orders-postgres", features = ["inventory", "payments"] }
+baskrel-payments-postgres = { path = "../baskrel-payments-postgres" }
+baskrel-postgres = { path = "../baskrel-postgres" }
+baskrel-pricing = { path = "../baskrel-pricing" }
+baskrel-tax = { path = "../baskrel-tax" }
+baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+baskrel-search = { path = "../baskrel-search" }
+baskrel-search-postgres = { path = "../baskrel-search-postgres" }

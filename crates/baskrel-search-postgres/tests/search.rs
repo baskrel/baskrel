@@ -1,14 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
+use baskrel_catalog::choices::{Attribute, Prepared, VariantChoice};
 use baskrel_postgres::transaction;
+use baskrel_search::catalogue::{CatalogueQuery, Context, Mode, Projection, TextScope};
 use baskrel_search::{
-    Availability, Dictionary, FacetCount, FacetFilter, SearchDocument, SearchQuery, SortOrder,
-    Visibility,
+    Availability, Dictionary, FacetBuckets, FacetCount, FacetFilter, SearchDocument, SearchQuery,
+    SortOrder, Visibility,
 };
 use baskrel_search_postgres::{
-    Error, ExtensionConfig, UpsertOutcome, delete, install_extensions, migrate, probe_extensions,
-    search, upsert,
+    Change, Error, ExtensionConfig, SearchPool, UpsertOutcome, activate, begin_build, claim,
+    complete_scan, delete, enqueue, finish, freshness, install_extensions, lock_for_stage, migrate,
+    probe_extensions, publish, retire, search, search_limits, set_search_limits, stage, upsert,
 };
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 
 fn set(items: &[&str]) -> BTreeSet<String> {
@@ -79,6 +84,561 @@ async fn connect_isolated(db_name: &str) -> (String, PgConnection) {
     migrate(&mut db).await.unwrap();
     migrate(&mut db).await.unwrap();
     (url, db)
+}
+
+async fn wait_for_session(db: &mut PgConnection, condition: &'static str) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !sqlx::query_scalar::<_, bool>(condition)
+            .fetch_one(&mut *db)
+            .await
+            .unwrap()
+        {}
+    })
+    .await
+    .unwrap_or_else(|_| panic!("session condition never held: {condition}"));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cancelled_search_never_holds_checkout_capacity() {
+    const DISCONNECTED: &str = "SELECT NOT EXISTS (SELECT FROM pg_stat_activity
+        WHERE datname = current_database() AND application_name = 'managed')";
+    let (url, mut observer) = connect_isolated("search_cancel").await;
+    let mut edit = observer.begin().await.unwrap();
+    set_search_limits(&mut edit, 1, 1, 2000).await.unwrap();
+    edit.commit().await.unwrap();
+
+    let checkout = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut purchase = checkout.begin().await.unwrap();
+    let dedicated = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(&format!("{url}&application_name=managed"))
+        .await
+        .unwrap();
+    let pool = SearchPool::new(dedicated.clone());
+    let query = SearchQuery::storefront_default(1);
+    let ext = ExtensionConfig::default();
+
+    // The warm pool skips its ping. Poll once to send BEGIN, then withhold the reply.
+    let mut starting = Box::pin(pool.documents(&query, &ext));
+    std::future::poll_fn(|cx| {
+        assert!(starting.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    wait_for_session(&mut observer,
+        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+         AND application_name = 'managed' AND state = 'idle in transaction' AND query LIKE 'BEGIN%')"
+    ).await;
+    drop(starting);
+    wait_for_session(&mut observer, DISCONNECTED).await;
+    assert_eq!(pool.active(), 0);
+
+    let mut blocker = PgConnection::connect(&url).await.unwrap();
+    let mut lock = blocker.begin().await.unwrap();
+    sqlx::query("LOCK TABLE baskrel_search.documents IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let worker = pool.clone();
+    let blocked = tokio::spawn(async move {
+        worker
+            .documents(
+                &SearchQuery::storefront_default(1),
+                &ExtensionConfig::default(),
+            )
+            .await
+    });
+    wait_for_session(
+        &mut observer,
+        "SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+          WHERE datname = current_database() AND application_name = 'managed'
+            AND wait_event_type = 'Lock' AND locktype = 'advisory' AND objid > 0 AND granted)",
+    )
+    .await;
+    assert_eq!(pool.active(), 1);
+    let invalid = SearchQuery {
+        limit: 0,
+        ..query.clone()
+    };
+    assert!(matches!(
+        pool.documents(&invalid, &ext).await,
+        Err(Error::Invalid(_))
+    ));
+    let overflow = pool.clone().documents(&query, &ext).await;
+    assert!(matches!(overflow, Err(Error::Busy)));
+    sqlx::query("CREATE TEMP TABLE checkout_receipt AS SELECT 1 AS id")
+        .execute(&mut *purchase)
+        .await
+        .unwrap();
+    let checkout_committed = purchase.commit().await.is_ok();
+    blocked.abort();
+    assert!(blocked.await.unwrap_err().is_cancelled());
+
+    wait_for_session(&mut observer, DISCONNECTED).await;
+    let slow = tokio::time::timeout(Duration::from_secs(1), pool.documents(&query, &ext))
+        .await
+        .expect("total deadline must beat the 2 s policy");
+    assert!(matches!(slow, Err(Error::Timeout)));
+    lock.rollback().await.unwrap();
+    wait_for_session(
+        &mut observer,
+        "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+         AND application_name = 'managed' AND xact_start IS NOT NULL)",
+    )
+    .await;
+    let (idle_open_transactions, abandoned_slots): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE state LIKE 'idle in transaction%'),
+                count(*) FILTER (WHERE locktype = 'advisory' AND objid > 0)
+           FROM pg_stat_activity LEFT JOIN pg_locks USING (pid)
+          WHERE datname = current_database() AND application_name = 'managed'",
+    )
+    .fetch_one(&mut observer)
+    .await
+    .unwrap();
+    assert_eq!(
+        (pool.active(), idle_open_transactions, abandoned_slots),
+        (0, 0, 0)
+    );
+    let next_search = pool.documents(&query, &ext).await;
+    assert!(checkout_committed && next_search.is_ok());
+
+    let held = dedicated.acquire().await.unwrap();
+    let unavailable = tokio::time::timeout(Duration::from_secs(1), pool.documents(&query, &ext))
+        .await
+        .expect("total deadline must include acquisition");
+    assert!(matches!(unavailable, Err(Error::Timeout)));
+    assert_eq!(pool.active(), 0);
+    drop(held);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn managed_clones_shed_excess_before_reading_a_blocked_policy() {
+    let (url, mut admin) = connect_isolated("search_local_cap").await;
+    let pool = SearchPool::new(
+        PgPoolOptions::new()
+            .max_connections(3)
+            .connect(&url)
+            .await
+            .unwrap(),
+    );
+    let clone = pool.clone();
+    let query = SearchQuery::storefront_default(1);
+    let catalogue = CatalogueQuery::storefront(shirt().0);
+    let ext = ExtensionConfig::default();
+
+    for (revision, cap) in [(1, 1), (2, 2), (3, 1)] {
+        let mut edit = admin.begin().await.unwrap();
+        set_search_limits(&mut edit, revision, cap, 250)
+            .await
+            .unwrap();
+        edit.commit().await.unwrap();
+        clone.catalogue(&catalogue, &ext).await.unwrap();
+
+        let mut lock = admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE baskrel_search.search_limits IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let mut first = Box::pin(pool.documents(&query, &ext));
+        let mut second = Box::pin(clone.documents(&query, &ext));
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            let result = second.as_mut().poll(cx);
+            if cap == 1 {
+                assert!(matches!(result, std::task::Poll::Ready(Err(Error::Busy))));
+            } else {
+                assert!(result.is_pending());
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(pool.active(), cap as usize);
+        lock.rollback().await.unwrap();
+        first.await.unwrap();
+        if cap == 2 {
+            second.await.unwrap();
+        }
+        assert_eq!(pool.active(), 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn delayed_policy_read_leaves_only_remaining_time_for_admission() {
+    let (url, mut admin) = connect_isolated("search_delayed_admission").await;
+    sqlx::raw_sql(
+        "ALTER TABLE baskrel_search.search_limits RENAME TO policy;
+         CREATE VIEW baskrel_search.search_limits AS
+         SELECT policy.* FROM baskrel_search.policy, pg_sleep(0.18)",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+
+    // Stall the ownership check after the policy read has spent most of the budget.
+    let mut lock = admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE pg_catalog.pg_locks IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut observer = PgConnection::connect(&url).await.unwrap();
+    let blocked = tokio::spawn(async move {
+        pool.documents(
+            &SearchQuery::storefront_default(1),
+            &ExtensionConfig::default(),
+        )
+        .await
+    });
+    wait_for_session(
+        &mut observer,
+        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+         AND wait_event_type = 'Lock' AND cardinality(pg_blocking_pids(pid)) > 0)",
+    )
+    .await;
+    assert!(matches!(blocked.await.unwrap(), Err(Error::Timeout)));
+
+    // A disconnected backend still waiting for the original 300 ms would block edits.
+    tokio::time::timeout(
+        Duration::from_millis(90),
+        wait_for_session(
+            &mut observer,
+            "SELECT pg_try_advisory_xact_lock(1112755020, 0)",
+        ),
+    )
+    .await
+    .expect("the shared policy lock outlived the managed deadline");
+    lock.rollback().await.unwrap();
+}
+
+async fn expose_statement_settings(admin: &mut PgConnection) {
+    // Observe the transaction settings from inside the actual search statement.
+    sqlx::query(
+        "CREATE VIEW baskrel_search.documents AS
+         SELECT 1::bigint AS store, pg_backend_pid()::bigint AS doc_id,
+                current_setting('transaction_read_only') AS title,
+                setting::bigint AS updated_at_ms, NULL::text AS sku,
+                'public'::text AS visibility, 'in_stock'::text AS availability,
+                NULL::bigint AS price_cents, NULL::text AS currency,
+                '{}'::text[] AS categories, '{}'::text[] AS tags
+           FROM pg_show_all_settings() WHERE name = 'statement_timeout'",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn managed_search_reuses_clean_connections_and_keeps_stricter_limits() {
+    let (url, mut admin) = connect_isolated("search_reuse").await;
+    let dedicated = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&dedicated)
+        .await
+        .unwrap();
+    sqlx::query("SET statement_timeout = 100")
+        .execute(&dedicated)
+        .await
+        .unwrap();
+    let pool = SearchPool::new(dedicated);
+    let query = SearchQuery::storefront_default(1);
+    let ext = ExtensionConfig::default();
+
+    sqlx::query("ALTER TABLE baskrel_search.documents RENAME TO original_documents")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let failed = pool.documents(&query, &ext).await;
+    assert!(
+        matches!(failed, Err(Error::Database(sqlx::Error::Database(e))) if e.code().as_deref() == Some("42P01"))
+    );
+
+    expose_statement_settings(&mut admin).await;
+    for _ in 0..2 {
+        let result = pool.documents(&query, &ext).await.unwrap();
+        let hit = &result.hits[0];
+        assert_eq!(hit.doc_id, pid as u64);
+        assert_eq!(hit.title, "on");
+        assert_eq!(hit.updated_at_ms, 100);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn only_an_admin_can_change_live_limits() {
+    let (url, mut owner) = connect_isolated("search_limits").await;
+    sqlx::raw_sql(
+        "CREATE ROLE limits_admin LOGIN;
+         CREATE ROLE limits_worker LOGIN;
+         GRANT USAGE ON SCHEMA baskrel_search TO limits_admin, limits_worker;
+         GRANT SELECT ON baskrel_search.search_limits TO limits_admin, limits_worker;
+         GRANT UPDATE ON baskrel_search.search_limits TO limits_admin;",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+
+    let admin_url = url.replace("postgresql://postgres@", "postgresql://limits_admin@");
+    let mut admin = PgConnection::connect(&admin_url).await.unwrap();
+    let mut tx = admin.begin().await.unwrap();
+    let initial = search_limits(&mut tx).await.unwrap();
+    assert_eq!(
+        (
+            initial.max_concurrent,
+            initial.statement_timeout_ms,
+            initial.revision
+        ),
+        (2, 250, 1)
+    );
+    let updated = set_search_limits(&mut tx, initial.revision, 8, 175)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let worker_url = url.replace("postgresql://postgres@", "postgresql://limits_worker@");
+    let mut worker = PgConnection::connect(&worker_url).await.unwrap();
+    let mut tx = worker.begin().await.unwrap();
+    let reloaded = search_limits(&mut tx).await.unwrap();
+    assert_eq!(reloaded, updated);
+    assert_eq!(
+        (
+            reloaded.max_concurrent,
+            reloaded.statement_timeout_ms,
+            reloaded.revision
+        ),
+        (8, 175, 2)
+    );
+    let denied = set_search_limits(&mut tx, initial.revision, 2, 250).await;
+    assert!(
+        matches!(denied, Err(Error::Database(sqlx::Error::Database(e))) if e.code().as_deref() == Some("42501"))
+    );
+    tx.rollback().await.unwrap();
+
+    let mut tx = admin.begin().await.unwrap();
+    let stale = set_search_limits(&mut tx, initial.revision, 2, 250).await;
+    assert!(matches!(stale, Err(Error::Conflict)));
+    for (cap, timeout) in [(0, 250), (2, 0), (u32::MAX, 250), (2, u32::MAX)] {
+        let invalid = set_search_limits(&mut tx, updated.revision, cap, timeout).await;
+        assert!(matches!(invalid, Err(Error::Invalid(_))));
+    }
+    assert_eq!(search_limits(&mut tx).await.unwrap(), updated);
+    tx.rollback().await.unwrap();
+
+    sqlx::query("DELETE FROM baskrel_search.search_limits")
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    let mut tx = worker.begin().await.unwrap();
+    assert!(matches!(
+        search_limits(&mut tx).await,
+        Err(Error::InvalidState)
+    ));
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn admission_is_global_and_reentrant() {
+    let (url, mut admin) = connect_isolated("search_admission").await;
+    let mut a = PgConnection::connect(&url).await.unwrap();
+    let mut b = PgConnection::connect(&url).await.unwrap();
+    let mut c = PgConnection::connect(&url).await.unwrap();
+    let ext = ExtensionConfig::default();
+    let query = SearchQuery::storefront_default(1);
+    let mut staff = query.clone();
+    staff.include_hidden = true;
+
+    let mut first = a.begin().await.unwrap();
+    let mut repeat = b.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = 50")
+        .execute(&mut *repeat)
+        .await
+        .unwrap();
+    assert_eq!(search(&mut first, &query, &ext).await.unwrap().total, 0);
+    search(&mut repeat, &staff, &ext).await.unwrap();
+    let mut other = c.begin().await.unwrap();
+    let invalid = SearchQuery {
+        limit: 0,
+        ..query.clone()
+    };
+    assert!(matches!(
+        search(&mut other, &invalid, &ext).await,
+        Err(Error::Invalid(_))
+    ));
+    // A different resource in the same namespace cannot stand in for a valid slot.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, 99)")
+        .bind(i32::from_be_bytes(*b"BSKL"))
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let third = search(&mut other, &staff, &ext).await;
+    assert!(matches!(third, Err(Error::Busy)));
+    other.rollback().await.unwrap();
+
+    first.rollback().await.unwrap();
+    search(&mut repeat, &query, &ext).await.unwrap();
+    let held_by_repeat_caller: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid()
+         AND locktype = 'advisory' AND objsubid = 2 AND objid > 0 AND granted",
+    )
+    .fetch_one(&mut *repeat)
+    .await
+    .unwrap();
+    assert_eq!(held_by_repeat_caller, 1);
+    let restored_timeout_ms: i32 =
+        sqlx::query_scalar("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
+            .fetch_one(&mut *repeat)
+            .await
+            .unwrap();
+    assert_eq!(restored_timeout_ms, 50);
+    let mut other = c.begin().await.unwrap();
+    search(&mut other, &query, &ext).await.unwrap();
+
+    let mut edit = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = 50")
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    assert!(matches!(
+        set_search_limits(&mut edit, 1, 1, 250).await,
+        Err(Error::Timeout)
+    ));
+    edit.rollback().await.unwrap();
+    other.rollback().await.unwrap();
+    repeat.commit().await.unwrap();
+
+    let mut edit = admin.begin().await.unwrap();
+    let after_drain = set_search_limits(&mut edit, 1, 1, 250).await.unwrap();
+    assert_eq!(after_drain.max_concurrent, 1);
+    let mut other = c.begin().await.unwrap();
+    assert!(matches!(
+        search(&mut other, &query, &ext).await,
+        Err(Error::Busy)
+    ));
+    other.rollback().await.unwrap();
+    edit.commit().await.unwrap();
+
+    let mut holder = a.begin().await.unwrap();
+    search(&mut holder, &staff, &ext).await.unwrap();
+    let mut other = c.begin().await.unwrap();
+    assert!(matches!(
+        search(&mut other, &query, &ext).await,
+        Err(Error::Busy)
+    ));
+    other.rollback().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1, 2000)")
+            .bind(pid)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+    );
+    let mut fresh = PgConnection::connect(&url).await.unwrap();
+    let mut tx = fresh.begin().await.unwrap();
+    let after_disconnect = search(&mut tx, &query, &ext).await;
+    assert!(after_disconnect.is_ok());
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn policy_edits_require_a_fresh_transaction_without_a_search_slot() {
+    let (_, mut db) = connect_isolated("search_transactions").await;
+    let query = SearchQuery::storefront_default(1);
+    let ext = ExtensionConfig::default();
+
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        search(&mut tx, &query, &ext).await,
+        Err(Error::InvalidState)
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        set_search_limits(&mut tx, 1, 1, 100).await,
+        Err(Error::InvalidState)
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    search(&mut tx, &query, &ext).await.unwrap();
+    assert!(matches!(
+        set_search_limits(&mut tx, 1, 1, 100).await,
+        Err(Error::Busy)
+    ));
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn blocked_search_obeys_the_stricter_statement_timeout() {
+    let (url, mut admin) = connect_isolated("search_timeout").await;
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    let query = SearchQuery::storefront_default(1);
+    let ext = ExtensionConfig::default();
+
+    sqlx::query("ALTER TABLE baskrel_search.documents RENAME TO original_documents")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    expose_statement_settings(&mut admin).await;
+    for (revision, policy, caller) in [(1, 2000, 50), (2, 50, 0)] {
+        let mut edit = admin.begin().await.unwrap();
+        set_search_limits(&mut edit, revision, 1, policy)
+            .await
+            .unwrap();
+        edit.commit().await.unwrap();
+        sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+            .bind(caller.to_string())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let result = search(&mut tx, &query, &ext).await.unwrap();
+        assert_eq!(result.hits[0].updated_at_ms, 50);
+        tx.commit().await.unwrap();
+
+        let mut blocker = admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE baskrel_search.documents IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            search(&mut tx, &query, &ext),
+        )
+        .await
+        .expect("the database should cancel the blocked statement first");
+        assert!(matches!(result, Err(Error::Timeout)));
+        tx.rollback().await.unwrap();
+        blocker.rollback().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -576,6 +1136,10 @@ async fn custom_extension_schema_works_for_non_superuser_with_empty_search_path(
     .await
     .unwrap();
 
+    sqlx::query("GRANT SELECT ON baskrel_search.search_limits TO search_reader")
+        .execute(&mut admin)
+        .await
+        .unwrap();
     let reader_url = db_url.replace("postgresql://postgres@", "postgresql://search_reader@");
     let mut reader = PgConnection::connect(&reader_url).await.unwrap();
     let ext = ExtensionConfig::with_schema("search_ext").unwrap();
@@ -1223,4 +1787,1648 @@ async fn delete_tombstones_block_stale_and_current_upserts_and_serialize_concurr
     .await
     .unwrap();
     assert_eq!(final_count, 0);
+}
+
+fn axis(key: &str, values: &[&str]) -> Attribute {
+    Attribute {
+        key: key.into(),
+        values: values.iter().map(|s| s.to_string()).collect(),
+        default: None,
+        global: false,
+    }
+}
+
+fn shirt() -> (Context, SearchDocument, Vec<SearchDocument>, Prepared) {
+    let context = Context {
+        store: 1,
+        channel: "web".into(),
+        currency: *b"TST",
+    };
+    let shared = doc(
+        1,
+        41,
+        1,
+        None,
+        "Shirt",
+        "",
+        Visibility::Public,
+        Availability::InStock,
+        None,
+        &["clothing"],
+        &["summer"],
+        &[],
+        5,
+    );
+    let wildcard = SearchDocument {
+        doc_id: 4101,
+        sku: Some("SHIRT".into()),
+        price_cents: Some(1200),
+        currency: Some(*b"TST"),
+        ..shared.clone()
+    };
+    let exact = SearchDocument {
+        doc_id: 4102,
+        sku: Some("SHIRT-RED-XL".into()),
+        price_cents: Some(900),
+        availability: Availability::OutOfStock,
+        ..wildcard.clone()
+    };
+    (
+        context,
+        shared,
+        vec![wildcard, exact],
+        shirt_choices(&["red", "blue"]),
+    )
+}
+
+fn shirt_choices(colours: &[&str]) -> Prepared {
+    Prepared::new(
+        41,
+        &[axis("colour", colours), axis("size", &["S", "M", "XL"])],
+        &[
+            VariantChoice {
+                variant_id: 4101,
+                values: BTreeMap::new(),
+            },
+            VariantChoice {
+                variant_id: 4102,
+                values: BTreeMap::from([
+                    ("colour".into(), "red".into()),
+                    ("size".into(), "XL".into()),
+                ]),
+            },
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn projection_is_atomic_and_scoped() {
+    async fn snapshot(db: &mut PgConnection, channel: &str) -> Option<(i64, i64, i64, i64)> {
+        sqlx::query_as(
+            "SELECT generation,count(DISTINCT variant),count(ordinal),count(DISTINCT product)
+            FROM baskrel_search.products
+            LEFT JOIN baskrel_search.offers USING (store,channel,currency,build,product)
+            LEFT JOIN baskrel_search.offer_groups USING (store,channel,currency,build,product,variant)
+            WHERE channel=$1 AND store=1 AND currency='TST' AND build=1 AND product=41
+            GROUP BY generation",
+        )
+        .bind(channel)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    }
+    let (_, mut db) = connect_isolated("search_projection").await;
+    let (context, shared, variants, choices) = shirt();
+    let projection = |context: Context, generation, variants| {
+        Projection::from_catalogue(
+            context,
+            generation,
+            shared.clone(),
+            variants,
+            Some(&choices),
+        )
+    };
+    let web = projection(context.clone(), 1, variants.clone()).unwrap();
+    let other = projection(
+        Context {
+            channel: "shop".into(),
+            ..context.clone()
+        },
+        1,
+        variants.clone(),
+    )
+    .unwrap();
+    let ext = ExtensionConfig::default();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE catalogue_publisher;
+        GRANT USAGE ON SCHEMA baskrel_search TO catalogue_publisher;
+        GRANT SELECT, INSERT, UPDATE ON baskrel_search.product_revisions, baskrel_search.product_generations TO catalogue_publisher;
+        GRANT SELECT ON baskrel_search.search_builds TO catalogue_publisher;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON baskrel_search.products TO catalogue_publisher;
+        GRANT SELECT, INSERT ON baskrel_search.offers, baskrel_search.offer_groups TO catalogue_publisher;
+        SET LOCAL ROLE catalogue_publisher",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for p in [&web, &other] {
+        assert_eq!(
+            publish(&mut tx, p, Dictionary::Simple, &ext).await.unwrap(),
+            UpsertOutcome::Applied { revision: 1 }
+        );
+    }
+    tx.commit().await.unwrap();
+    let before = snapshot(&mut db, "web").await;
+    let before_other = snapshot(&mut db, "shop").await;
+    let (_, variant_rows, group_rows, summary_rows) = before.unwrap();
+    assert_eq!((variant_rows, group_rows, summary_rows), (2, 3, 1));
+    assert_eq!(before_other, before);
+
+    // The hidden exception still wins red XL, so the wildcard cannot sell it.
+    let hidden = projection(
+        context.clone(),
+        2,
+        vec![SearchDocument {
+            attributes: attrs(&[("fabric", &["cotton"])]),
+            ..variants[0].clone()
+        }],
+    )
+    .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    // Simulate an older summary that highlighted the now-hidden exception.
+    sqlx::query(
+        r#"UPDATE baskrel_search.products SET representative_variant=4102,
+        sku='SHIRT-RED-XL', price_cents=900, availability='out_of_stock',
+        availability_buckets=ARRAY['out_of_stock'], attributes='{"fabric":["silk"]}'
+        WHERE channel='web'"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    publish(&mut tx, &hidden, Dictionary::English, &ext)
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&mut tx, "web").await, Some((2, 1, 2, 1)));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            r#"SELECT title='Shirt' AND search_vector @@ to_tsquery('english','shirt')
+        AND NOT (search_vector @@ to_tsquery('english','red | cotton'))
+        AND representative_variant IS NOT DISTINCT FROM 4101
+        AND attributes @> '{"fabric":["cotton"]}'
+        AND NOT ('out_of_stock'=ANY(availability_buckets))
+        AND NOT (attributes @> '{"fabric":["silk"]}')
+        FROM baskrel_search.products WHERE channel='web'"#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            r#"SELECT search_vector @@ to_tsquery('english','red & cotton')
+        AND ordinary_text LIKE '%cotton%' AND ordinary_text NOT LIKE '%red%'
+        AND ordinary_vector @@ to_tsquery('english','cotton')
+        AND NOT (ordinary_vector @@ to_tsquery('english','red'))
+        AND attributes @> '{"fabric":["cotton"]}' AND price_cents=1200 AND availability='in_stock'
+        FROM baskrel_search.offers WHERE channel='web'"#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            r#"SELECT EXISTS(SELECT FROM baskrel_search.offer_groups
+        WHERE channel='web' AND attributes @> '{"colour":["red"],"size":["XL"]}')"#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    let after_rollback = snapshot(&mut db, "web").await;
+    assert_eq!(after_rollback, before);
+
+    let withdrawal = projection(context.clone(), 3, vec![]).unwrap();
+    let mut tx = db.begin().await.unwrap();
+    publish(&mut tx, &withdrawal, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert_eq!(
+        publish(&mut tx, &web, Dictionary::Simple, &ext)
+            .await
+            .unwrap(),
+        UpsertOutcome::Stale {
+            current_revision: 3
+        }
+    );
+    assert_eq!(
+        publish(&mut tx, &withdrawal, Dictionary::Simple, &ext)
+            .await
+            .unwrap(),
+        UpsertOutcome::AlreadyCurrent { revision: 3 }
+    );
+    tx.commit().await.unwrap();
+    let after_old_retry = snapshot(&mut db, "web").await;
+    let untouched_channel = snapshot(&mut db, "shop").await;
+    assert_eq!(after_old_retry, None);
+    assert_eq!(untouched_channel, before_other);
+
+    let rejected = |variant| projection(context.clone(), 4, vec![variant]);
+    let private = rejected(SearchDocument {
+        visibility: Visibility::Hidden,
+        ..variants[0].clone()
+    });
+    let mixed_currency = rejected(SearchDocument {
+        currency: Some(*b"USD"),
+        ..variants[0].clone()
+    });
+    assert!(private.is_err() && mixed_currency.is_err());
+    let simple =
+        Projection::from_catalogue(context, 4, shared.clone(), vec![shared], None).unwrap();
+    assert_eq!(simple.offers()[0].groups(), &[BTreeMap::new()]);
+    install_extensions(&mut db, "search_ext").await.unwrap();
+    let extensions = ExtensionConfig::with_schema("search_ext").unwrap();
+    let mut tx = db.begin().await.unwrap();
+    publish(&mut tx, &simple, Dictionary::Simple, &extensions)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot(&mut db, "web").await, Some((4, 1, 1, 1)));
+}
+
+#[test]
+fn projection_preserves_choice_ownership() {
+    let (context, shared, variants, choices) = shirt();
+    let projection = |context: Context, generation, variants| {
+        Projection::from_catalogue(
+            context,
+            generation,
+            shared.clone(),
+            variants,
+            Some(&choices),
+        )
+    };
+    let rejected = |variant| projection(context.clone(), 4, vec![variant]);
+    assert!(
+        rejected(SearchDocument {
+            attributes: attrs(&[("size", &["S"])]),
+            ..variants[0].clone()
+        })
+        .is_err()
+    );
+    assert!(
+        rejected(SearchDocument {
+            tags: set(&["different"]),
+            ..variants[0].clone()
+        })
+        .is_err()
+    );
+    assert!(projection(context.clone(), 4, vec![variants[0].clone(); 2]).is_err());
+    assert!(
+        Projection::from_catalogue(
+            context.clone(),
+            4,
+            SearchDocument {
+                doc_id: 42,
+                ..shared.clone()
+            },
+            variants.clone(),
+            Some(&choices)
+        )
+        .is_err()
+    );
+
+    let shadow = Prepared::new(
+        41,
+        &[Attribute {
+            key: "size".into(),
+            values: vec!["XL".into()],
+            default: None,
+            global: false,
+        }],
+        &[
+            VariantChoice {
+                variant_id: 4101,
+                values: BTreeMap::new(),
+            },
+            VariantChoice {
+                variant_id: 4102,
+                values: BTreeMap::from([("size".into(), "XL".into())]),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(
+        Projection::from_catalogue(
+            context.clone(),
+            4,
+            shared.clone(),
+            vec![variants[0].clone()],
+            Some(&shadow)
+        )
+        .unwrap()
+        .offers()
+        .is_empty()
+    );
+}
+
+async fn index_product(db: &mut PgConnection, projection: Projection) {
+    let mut tx = db.begin().await.unwrap();
+    publish(
+        &mut tx,
+        &projection,
+        Dictionary::Simple,
+        &ExtensionConfig::default(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn summary_matches_grouped_results() {
+    let (url, mut db) = connect_isolated("search_summary").await;
+    let (context, shared, mut variants, choices) = shirt();
+    variants[1].updated_at_ms = 10;
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, shared.clone(), variants, Some(&choices))
+            .unwrap(),
+    )
+    .await;
+    let hat = SearchDocument {
+        doc_id: 42,
+        title: "Hat".into(),
+        categories: set(&["clothing", "hats"]),
+        tags: set(&["summer", "new"]),
+        availability: Availability::Backorder,
+        attributes: attrs(&[("colour", &["red", "green"])]),
+        ..shared.clone()
+    };
+    let sold = SearchDocument {
+        doc_id: 4201,
+        availability: Availability::OutOfStock,
+        price_cents: Some(500),
+        currency: Some(context.currency),
+        ..hat.clone()
+    };
+    let backorder = SearchDocument {
+        doc_id: 4202,
+        ..hat.clone()
+    };
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, hat, vec![sold, backorder], None).unwrap(),
+    )
+    .await;
+    let coat = SearchDocument {
+        doc_id: 43,
+        title: "Coat".into(),
+        tags: set(&["winter"]),
+        availability: Availability::OutOfStock,
+        ..shared
+    };
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, coat.clone(), vec![coat], None).unwrap(),
+    )
+    .await;
+
+    // A summary query must not even require permission to read the underlying offers.
+    sqlx::raw_sql(
+        "CREATE ROLE summary_reader;
+        GRANT USAGE ON SCHEMA baskrel_search TO summary_reader;
+        GRANT SELECT ON baskrel_search.search_limits, baskrel_search.products, baskrel_search.refresh_work, baskrel_search.search_builds TO summary_reader",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let reader = PgPoolOptions::new()
+        .after_connect(|db, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE summary_reader").execute(db).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    let reader = SearchPool::new(reader);
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let ext = ExtensionConfig::default();
+    let compare = async |q: &CatalogueQuery| {
+        assert!(q.uses_summary());
+        let summary = reader.catalogue(q, &ext).await.unwrap();
+        // Selecting every availability forces grouping without changing the set of offers.
+        let mut reference = q.clone();
+        reference.query.facets.availability = BTreeSet::from([
+            Availability::InStock,
+            Availability::Backorder,
+            Availability::OutOfStock,
+        ]);
+        assert!(!reference.uses_summary());
+        let grouped = pool.catalogue(&reference, &ext).await.unwrap();
+        assert_eq!(summary, grouped);
+        summary
+    };
+    let mut q = CatalogueQuery::storefront(context);
+    let browse = compare(&q).await;
+    assert_eq!(browse.total, 3);
+    assert_eq!(browse.hits[1].variant, 4202);
+    assert_eq!(browse.hits[1].hit.price_cents, None);
+    assert_eq!(browse.hits[2].hit.availability, Availability::OutOfStock);
+    q.query.facets.categories = set(&["clothing"]);
+    q.query.facets.tags = set(&["summer"]);
+    q.query.sort = SortOrder::TitleAsc;
+    assert_eq!(compare(&q).await.hits[0].product, 42);
+    q.query.sort = SortOrder::UpdatedDesc;
+    q.query.limit = 1;
+    assert_eq!(compare(&q).await.hits[0].hit.updated_at_ms, 10);
+    q.query.offset = 2;
+    assert!(compare(&q).await.hits.is_empty());
+    q.query.offset = 0;
+    q.text_scope = TextScope::Shared;
+    q.query.text = Some("shirt".into());
+    assert_eq!(compare(&q).await.total, 1);
+    q.query.text = Some("shirtt".into());
+    q.query.fuzzy_threshold = Some(0.15);
+    assert_eq!(compare(&q).await.total, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn filters_observe_one_winning_group() {
+    let (url, mut db) = connect_isolated("search_winners").await;
+    let (context, shared, mut variants, choices) = shirt();
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let ext = ExtensionConfig::default();
+    let mut q = CatalogueQuery::storefront(context.clone());
+    variants[0].title = "Basic".into();
+    variants[1].updated_at_ms = 10;
+    let other = SearchDocument {
+        doc_id: 42,
+        title: "Hat".into(),
+        updated_at_ms: 8,
+        ..variants[0].clone()
+    };
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, other.clone(), vec![other], None).unwrap(),
+    )
+    .await;
+    let project = |context, generation, docs| {
+        Projection::from_catalogue(context, generation, shared.clone(), docs, Some(&choices))
+            .unwrap()
+    };
+    index_product(&mut db, project(context.clone(), 1, variants.clone())).await;
+    let hidden = Context {
+        channel: "shop".into(),
+        ..context
+    };
+    index_product(
+        &mut db,
+        project(hidden.clone(), 1, vec![variants[0].clone()]),
+    )
+    .await;
+
+    q.query.facets.attributes = attrs(&[("colour", &["red"])]);
+    let red_products = pool.catalogue(&q, &ext).await.unwrap();
+    q.mode = Mode::Variant;
+    let red_variants = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!((red_products.total, red_variants.total), (1, 2));
+    assert_eq!(red_products.hits[0].variant, 4101);
+    assert_eq!(red_products.hits[0].hit.title, "Shirt");
+    assert_eq!(red_products.hits[0].hit.doc_id, 41);
+    assert_eq!(red_products.hits[0].hit.updated_at_ms, 10);
+    assert_eq!(red_variants.hits[0].hit.doc_id, 4101);
+    assert_eq!(red_products.hits[0].hit.price_cents, Some(1200));
+    assert_eq!(red_variants.hits[0].hit.title, "Basic");
+
+    q.mode = Mode::Product;
+    q.query
+        .facets
+        .attributes
+        .insert("size".into(), set(&["XL"]));
+    let red_xl = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(red_xl.hits[0].variant, 4102);
+    assert_eq!(red_xl.hits[0].hit.availability, Availability::OutOfStock);
+    assert_eq!(red_xl.hits[0].hit.price_cents, Some(900));
+    let hidden_xl = pool
+        .catalogue(
+            &CatalogueQuery {
+                context: hidden,
+                ..q.clone()
+            },
+            &ext,
+        )
+        .await
+        .unwrap();
+    q.query.facets.availability.insert(Availability::InStock);
+    let red_xl_available = pool.catalogue(&q, &ext).await.unwrap();
+    q.query.facets.availability.clear();
+    q.query.facets.currency = Some(*b"TST");
+    q.query.facets.min_price_cents = Some(1000);
+    let wrong_price = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(
+        (red_xl_available.total, wrong_price.total, hidden_xl.total),
+        (0, 0, 0)
+    );
+
+    q.query.facets.attributes.clear();
+    q.query.limit = 1;
+    q.query.sort = SortOrder::UpdatedDesc;
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().hits[0].product, 42);
+    q.query.facets.min_price_cents = None;
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().hits[0].product, 41);
+    q.query.sort = SortOrder::TitleAsc;
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().hits[0].product, 42);
+    q.query.sort = SortOrder::PriceAsc;
+    let first_page = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!((first_page.total, first_page.hits[0].product), (2, 41));
+    q.query.offset = 3;
+    let past_end = pool.catalogue(&q, &ext).await.unwrap();
+    assert!(past_end.hits.is_empty());
+    assert_eq!(past_end.total, 2);
+    assert_eq!(past_end.facets, first_page.facets);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn indexed_offer_values_are_candidates_until_one_group_matches() {
+    let (url, mut db) = connect_isolated("search_candidate_values").await;
+    let (context, mut shared, mut variants, choices) = shirt();
+    shared.attributes = attrs(&[("trim", &["red", "gold"])]);
+    variants[0].attributes = shared.attributes.clone();
+    // The exact winner is hidden. Red and XL remain individually reachable.
+    variants.truncate(1);
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, shared, variants, Some(&choices)).unwrap(),
+    )
+    .await;
+    let mut q = CatalogueQuery::storefront(context);
+    q.query.facets.attributes =
+        attrs(&[("trim", &["red"]), ("colour", &["red"]), ("size", &["XL"])]);
+    let candidates: Vec<i64> =
+        sqlx::query_scalar("SELECT variant FROM baskrel_search.offers WHERE attributes @> $1")
+            .bind(sqlx::types::Json(&q.query.facets.attributes))
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(candidates, [4101]);
+
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let ext = ExtensionConfig::default();
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().total, 0);
+    q.query
+        .facets
+        .attributes
+        .insert("colour".into(), set(&["blue"]));
+    let blue = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(blue.total, 1);
+    assert_eq!(
+        blue.facets.attributes["trim"],
+        [FacetCount {
+            value: "red".into(),
+            count: 1
+        }]
+    );
+    assert_eq!(blue.facets.attributes["colour"][0].value, "blue");
+    q.query.text = Some("red".into());
+    // Ordinary text can match the trim without reviving the hidden colour.
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().facets, blue.facets);
+    q.text_scope = TextScope::Shared;
+    q.query
+        .facets
+        .attributes
+        .insert("colour".into(), set(&["blue", "red"]));
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().facets, blue.facets);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn catalogue_rejects_unsafe_scope_before_admission() {
+    let (url, mut db) = connect_isolated("search_catalogue_scope").await;
+    let ext = ExtensionConfig::default();
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let q = CatalogueQuery::storefront(shirt().0);
+    let mut tx = db.begin().await.unwrap();
+    set_search_limits(&mut tx, 1, 1, 250).await.unwrap();
+    assert!(matches!(pool.catalogue(&q, &ext).await, Err(Error::Busy)));
+    for edit in [
+        |q: &mut SearchQuery| q.include_hidden = true,
+        |q: &mut SearchQuery| q.include_archived = true,
+        |q: &mut SearchQuery| q.store = 2,
+        |q: &mut SearchQuery| q.facets.currency = Some(*b"USD"),
+        |q: &mut SearchQuery| q.limit = 201,
+        |q: &mut SearchQuery| q.text = Some("shirt ".repeat(17)),
+    ] {
+        let mut invalid = q.clone();
+        edit(&mut invalid.query);
+        assert!(matches!(
+            pool.catalogue(&invalid, &ext).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    tx.rollback().await.unwrap();
+}
+
+type FacetIds = BTreeMap<String, BTreeSet<u64>>;
+
+fn counted(ids: FacetIds) -> Vec<FacetCount> {
+    let mut counts: Vec<_> = ids
+        .into_iter()
+        .map(|(value, ids)| FacetCount {
+            value,
+            count: ids.len() as u64,
+        })
+        .collect();
+    counts.sort_by_key(|c| (std::cmp::Reverse(c.count), c.value.clone()));
+    counts
+}
+
+fn enumerate(
+    selections: &[(u64, SearchDocument)],
+    q: &CatalogueQuery,
+) -> (Vec<(u64, u64)>, u64, FacetBuckets) {
+    let filter = &q.query.facets;
+    let mut cards = BTreeMap::new();
+    let mut categories = FacetIds::new();
+    let mut tags = FacetIds::new();
+    let mut availability = FacetIds::new();
+    let mut attributes = BTreeMap::<String, FacetIds>::new();
+    let preference = |d: &SearchDocument| {
+        let tier = match d.availability {
+            Availability::InStock => 0,
+            Availability::Backorder => 1,
+            Availability::OutOfStock => 2,
+        };
+        (tier, d.price_cents.is_none(), d.price_cents, d.doc_id)
+    };
+    for (product, d) in selections {
+        if !baskrel_search::matches_facets(d, filter) {
+            continue;
+        }
+        let id = if q.mode == Mode::Product {
+            *product
+        } else {
+            d.doc_id
+        };
+        let card = cards.entry(id).or_insert((*product, d));
+        if preference(d) < preference(card.1) {
+            card.1 = d;
+        }
+        for (values, allowed, counts) in [
+            (&d.categories, &filter.categories, &mut categories),
+            (&d.tags, &filter.tags, &mut tags),
+        ] {
+            for v in values {
+                if allowed.is_empty() || allowed.contains(v) {
+                    counts.entry(v.clone()).or_default().insert(id);
+                }
+            }
+        }
+        availability
+            .entry(d.availability.as_str().into())
+            .or_default()
+            .insert(id);
+        for (key, values) in &d.attributes {
+            for v in values {
+                if filter
+                    .attributes
+                    .get(key)
+                    .is_none_or(|allowed| allowed.contains(v))
+                {
+                    attributes
+                        .entry(key.clone())
+                        .or_default()
+                        .entry(v.clone())
+                        .or_default()
+                        .insert(id);
+                }
+            }
+        }
+    }
+    let page = cards
+        .values()
+        .skip(q.query.offset as usize)
+        .take(q.query.limit as usize)
+        .map(|(p, d)| (*p, d.doc_id))
+        .collect();
+    (
+        page,
+        cards.len() as u64,
+        FacetBuckets {
+            categories: counted(categories),
+            tags: counted(tags),
+            availability: counted(availability),
+            attributes: attributes
+                .into_iter()
+                .map(|(k, v)| (k, counted(v)))
+                .collect(),
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn enumerated_answers_match_both_modes() {
+    let (url, mut db) = connect_isolated("search_enumerated").await;
+    let (context, mut shared, _, _) = shirt();
+    shared.categories = set(&["clothing", "shirts"]);
+    shared.tags = set(&["summer", "new"]);
+    let mut seed = 0x00ba_5ea5u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 16
+    };
+    let mut selections = Vec::new();
+    let colours = ["red", "blue"];
+    let sizes = ["S", "M", "XL"];
+    for product in 1..=5 {
+        shared.doc_id = product;
+        let exception = (colours[next() as usize % 2], sizes[next() as usize % 3]);
+        let mut offers = Vec::new();
+        for i in 0..2 {
+            let price = [None, Some(900), Some(1200)][next() as usize % 3];
+            offers.push(SearchDocument {
+                doc_id: product * 100 + i,
+                price_cents: price,
+                currency: price.map(|_| context.currency),
+                availability: [
+                    Availability::Backorder,
+                    Availability::OutOfStock,
+                    Availability::InStock,
+                ][next() as usize % 3],
+                attributes: attrs(&[(
+                    "material",
+                    if i == 0 {
+                        &["linen", "cotton"]
+                    } else {
+                        &["wool"]
+                    },
+                )]),
+                ..shared.clone()
+            });
+        }
+        // Evaluate every complete selection directly, without consulting Prepared or its groups.
+        for colour in colours {
+            for size in sizes {
+                let mut winner = offers[usize::from((colour, size) == exception)].clone();
+                winner
+                    .attributes
+                    .extend(attrs(&[("colour", &[colour]), ("size", &[size])]));
+                selections.push((product, winner));
+            }
+        }
+        let choices = Prepared::new(
+            product as i64,
+            &[axis("colour", &colours), axis("size", &sizes)],
+            &[
+                VariantChoice {
+                    variant_id: offers[0].doc_id as i64,
+                    values: BTreeMap::new(),
+                },
+                VariantChoice {
+                    variant_id: offers[1].doc_id as i64,
+                    values: BTreeMap::from([
+                        ("colour".into(), exception.0.into()),
+                        ("size".into(), exception.1.into()),
+                    ]),
+                },
+            ],
+        )
+        .unwrap();
+        index_product(
+            &mut db,
+            Projection::from_catalogue(context.clone(), 1, shared.clone(), offers, Some(&choices))
+                .unwrap(),
+        )
+        .await;
+    }
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let mut q = CatalogueQuery::storefront(context);
+    q.query.limit = 2;
+    for filter in [
+        FacetFilter::default(),
+        FacetFilter {
+            currency: Some(*b"TST"),
+            ..Default::default()
+        },
+        FacetFilter {
+            attributes: attrs(&[
+                ("colour", &["red"]),
+                ("size", &["XL", "M"]),
+                ("material", &["linen"]),
+            ]),
+            categories: set(&["shirts"]),
+            tags: set(&["new"]),
+            ..Default::default()
+        },
+        FacetFilter {
+            attributes: attrs(&[("colour", &["blue", "red"]), ("size", &["S"])]),
+            availability: BTreeSet::from([Availability::InStock, Availability::Backorder]),
+            ..Default::default()
+        },
+        FacetFilter {
+            currency: Some(*b"TST"),
+            max_price_cents: Some(900),
+            ..Default::default()
+        },
+    ] {
+        q.query.facets = filter;
+        for mode in [Mode::Product, Mode::Variant] {
+            q.mode = mode;
+            for offset in (0..=10).step_by(2) {
+                q.query.offset = offset;
+                let expected = enumerate(&selections, &q);
+                let result = pool
+                    .catalogue(&q, &ExtensionConfig::default())
+                    .await
+                    .unwrap();
+                let actual_ids = result
+                    .hits
+                    .iter()
+                    .map(|h| (h.product, h.variant))
+                    .collect::<Vec<_>>();
+                assert_eq!((actual_ids, result.total, result.facets), expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn text_requires_compatible_values() {
+    let (url, mut db) = connect_isolated("search_choice_text").await;
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    install_extensions(&mut db, "search_ext").await.unwrap();
+    let choices = shirt_choices(&["red", "blue", "Crème Roses", "rose"]);
+    let (context, mut shared, mut variants, _) = shirt();
+    variants[1].sku = Some("SPECIAL".into());
+    let mut generation = 0;
+    for ext in [
+        ExtensionConfig::default(),
+        ExtensionConfig::with_schema("search_ext").unwrap(),
+    ] {
+        for dictionary in [Dictionary::Simple, Dictionary::English] {
+            let mut q = CatalogueQuery::storefront(context.clone());
+            q.query.dictionary = dictionary.clone();
+            let search = async |q: &CatalogueQuery, text: &str| {
+                let mut query = q.clone();
+                query.query.text = Some(text.into());
+                pool.catalogue(&query, &ext).await.unwrap()
+            };
+            let mut project = async |generation, title: &str| {
+                shared.title = title.into();
+                let projection = Projection::from_catalogue(
+                    context.clone(),
+                    generation,
+                    shared.clone(),
+                    variants.clone(),
+                    Some(&choices),
+                )
+                .unwrap();
+                let mut tx = db.begin().await.unwrap();
+                publish(&mut tx, &projection, dictionary.clone(), &ext)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            };
+            generation += 2;
+            project(generation - 1, "Shirt").await;
+            q.query.facets.attributes = attrs(&[("colour", &["blue"])]);
+            let red_with_blue_filter = search(&q, "red").await;
+            q.query.facets.attributes.clear();
+            let red_and_blue = search(&q, "red blue").await;
+            assert_eq!((red_with_blue_filter.total, red_and_blue.total), (0, 0));
+            let red_xl = search(&q, "red XL").await;
+            let sixteen = format!("{}red XL", "shirt ".repeat(14));
+            assert_eq!(search(&q, &sixteen).await.hits[0].variant, 4102);
+            assert_eq!(red_xl.hits[0].variant, 4102);
+            let red = search(&q, "red").await;
+            assert_eq!(
+                red.facets.attributes["colour"],
+                [FacetCount {
+                    value: "red".into(),
+                    count: 1
+                }]
+            );
+            assert!(red.hits[0].hit.score > 0.0);
+            let text = if dictionary == Dictionary::English {
+                "the shirt creme rose"
+            } else {
+                "shirt creme roses"
+            };
+            let multiword = search(&q, text).await;
+            assert_eq!(
+                multiword.facets.attributes["colour"][0].value,
+                "Crème Roses"
+            );
+            q.query.facets.attributes = attrs(&[("colour", &["Crème Roses"])]);
+            assert_eq!(
+                search(&q, text).await.hits[0].hit.score,
+                multiword.hits[0].hit.score
+            );
+            q.query.dictionary = Dictionary::English;
+            assert_eq!(
+                search(&q, "rose").await.total,
+                u64::from(dictionary == Dictionary::English)
+            );
+            q.query.dictionary = dictionary.clone();
+            q.query.facets.attributes.clear();
+            assert_eq!(search(&q, "special").await.hits[0].variant, 4102);
+            q.text_scope = TextScope::Shared;
+            assert_eq!(search(&q, "special").await.total, 0);
+            q.text_scope = TextScope::All;
+            q.query.dictionary = Dictionary::Custom("unused_missing_config".into());
+            let no_tokens = search(&q, "!!!").await;
+            q.query.dictionary = dictionary.clone();
+            assert_eq!(search(&q, "rroses").await.total, 0);
+            q.query.fuzzy_threshold = Some(0.05);
+            q.mode = Mode::Variant;
+            assert_eq!(search(&q, text).await.total, 2);
+            q.query.facets.availability.insert(Availability::InStock);
+            let fuzzy_multiword = search(&q, text).await;
+            assert_eq!(
+                fuzzy_multiword.facets.attributes["colour"],
+                multiword.facets.attributes["colour"]
+            );
+            q.mode = Mode::Product;
+            q.query.facets.availability.clear();
+            assert_eq!(search(&q, "rroses").await.total, 1);
+            q.query.facets.attributes = attrs(&[("colour", &["blue"])]);
+            assert_eq!(search(&q, "rroses").await.total, 0);
+            q.query.facets.attributes = attrs(&[("colour", &["red"]), ("size", &["XL"])]);
+            q.query.facets.availability.insert(Availability::InStock);
+            let fuzzy_with_impossible_filters = search(&q, "shirtt").await;
+            assert_eq!(
+                (no_tokens.total, fuzzy_with_impossible_filters.total),
+                (0, 0)
+            );
+            q.query.facets = FacetFilter::default();
+            q.query.fuzzy_threshold = None;
+            project(generation, "Red Blue Shirt").await;
+            let shared_title = search(&q, "red blue").await;
+            assert_eq!((multiword.total, shared_title.total), (1, 1));
+            q.text_scope = TextScope::Shared;
+            assert_eq!(search(&q, "red blue").await.total, 1);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn catalogue_extension_similarity_beyond_trigram_cap() {
+    let (url, mut db) = connect_isolated("search_long_text").await;
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    install_extensions(&mut db, "search_ext").await.unwrap();
+    let ext = ExtensionConfig::with_schema("search_ext").unwrap();
+    let (context, mut shared, _, _) = shirt();
+    shared.body = (0..1000).map(|i| format!("{i} ")).collect();
+    shared.body.push_str("zucchini");
+    let projection = Projection::from_catalogue(
+        context.clone(),
+        1,
+        shared.clone(),
+        vec![shared.clone()],
+        None,
+    )
+    .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    publish(&mut tx, &projection, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    upsert(&mut tx, &shared, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut q = CatalogueQuery::storefront(context);
+    q.query.text = Some("xucchini".into());
+    q.query.fuzzy_threshold = Some(0.001);
+    let tokens = baskrel_search::query_tokens(q.query.text.as_deref().unwrap())
+        .unwrap()
+        .join(" ");
+    let postgres: Vec<String> = sqlx::query_scalar("SELECT search_ext.show_trgm($1)")
+        .bind(&tokens)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(
+        postgres.into_iter().collect::<BTreeSet<_>>(),
+        baskrel_search::trigrams(&tokens)
+    );
+    let documents = pool.documents(&q.query, &ext).await.unwrap();
+    assert_eq!(documents.total, 1);
+    for scope in [TextScope::Shared, TextScope::All] {
+        q.text_scope = scope;
+        let result = pool.catalogue(&q, &ext).await.unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.hits[0].hit.score, documents.hits[0].score);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn withdrawal_beats_a_late_refresh() {
+    let (url, mut db) = connect_isolated("search_withdrawal").await;
+    let maintenance = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let reader = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let ext = ExtensionConfig::default();
+    let (ctx, shared, offers, choices) = shirt();
+    let project = |generation, offers| {
+        Projection::from_catalogue(
+            ctx.clone(),
+            generation,
+            shared.clone(),
+            offers,
+            Some(&choices),
+        )
+        .unwrap()
+    };
+    index_product(&mut db, project(8, offers.clone())).await;
+    let mut q = CatalogueQuery::storefront(ctx.clone());
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 1);
+    sqlx::raw_sql(
+        "CREATE TABLE publication (visible boolean);
+         CREATE ROLE refresh_source;
+         GRANT USAGE ON SCHEMA baskrel_search TO refresh_source;
+         GRANT INSERT ON baskrel_search.refresh_work TO refresh_source;
+         GRANT INSERT, UPDATE ON publication TO refresh_source;
+         SET ROLE refresh_source",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let mut source = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO publication VALUES (true)")
+        .execute(&mut *source)
+        .await
+        .unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Rebuild)
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+
+    let mut worker = maintenance.begin().await.unwrap();
+    let work = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    assert_eq!(work.generation, 9);
+    let reread = async |tx: &mut baskrel_search_postgres::Tx<'_>, generation| {
+        let visible: bool = sqlx::query_scalar("SELECT visible FROM publication")
+            .fetch_one(&mut **tx)
+            .await
+            .unwrap();
+        project(generation, if visible { offers.clone() } else { vec![] })
+    };
+    let old = reread(&mut worker, work.generation).await;
+    let mut source = db.begin().await.unwrap();
+    sqlx::query("UPDATE publication SET visible=false")
+        .execute(&mut *source)
+        .await
+        .unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Withdraw)
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    let cards = reader.catalogue(&q, &ext).await.unwrap();
+    q.mode = Mode::Variant;
+    let variants = reader.catalogue(&q, &ext).await.unwrap();
+    assert_eq!((cards.total, variants.total), (0, 0));
+    assert!(cards.facets.attributes.is_empty());
+    assert_eq!(variants.facets, FacetBuckets::default());
+    let mut competing = maintenance.begin().await.unwrap();
+    assert!(claim(&mut competing, 2).await.unwrap().is_empty());
+    competing.rollback().await.unwrap();
+
+    finish(&mut worker, &work, &old, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    worker.commit().await.unwrap();
+    q.mode = Mode::Product;
+    let after_worker = reader.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(after_worker.total, 0);
+
+    let mut worker = maintenance.begin().await.unwrap();
+    let withdrawal = claim(&mut worker, 2).await.unwrap().pop().unwrap();
+    assert_eq!(withdrawal.events[0].1, Change::Withdraw);
+    assert!(
+        finish(&mut worker, &withdrawal, &old, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    worker.rollback().await.unwrap();
+    let mut worker = maintenance.begin().await.unwrap();
+    let mut altered = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    altered.events[0].1 = Change::Offer(4101);
+    let current = reread(&mut worker, altered.generation).await;
+    assert!(
+        finish(&mut worker, &altered, &current, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    worker.rollback().await.unwrap();
+
+    let mut worker = maintenance.begin().await.unwrap();
+    let retry = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    let current = reread(&mut worker, retry.generation).await;
+    assert!(
+        finish(&mut worker, &withdrawal, &current, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    worker.rollback().await.unwrap();
+    for commit in [false, true] {
+        let mut worker = maintenance.begin().await.unwrap();
+        let retry = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+        let current = reread(&mut worker, retry.generation).await;
+        finish(&mut worker, &retry, &current, Dictionary::Simple, &ext)
+            .await
+            .unwrap();
+        if commit {
+            worker.commit().await.unwrap();
+        } else {
+            worker.rollback().await.unwrap();
+        }
+        assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+    }
+    sqlx::query("RESET ROLE").execute(&mut db).await.unwrap();
+    index_product(&mut db, old).await;
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+    // An inventory update after deletion must leave the tombstone intact.
+    let mut source = db.begin().await.unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Offer(4102))
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    let mut worker = maintenance.begin().await.unwrap();
+    let pending = claim(&mut worker, 2).await.unwrap();
+    assert_eq!(pending[0].events.len(), 1);
+    let current = reread(&mut worker, pending[0].generation).await;
+    finish(&mut worker, &pending[0], &current, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    worker.commit().await.unwrap();
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn event_ids_are_not_commit_order() {
+    let (url, mut db) = connect_isolated("search_events").await;
+    let maintenance = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let ext = ExtensionConfig::default();
+    let (ctx, shared, mut offers, choices) = shirt();
+    let project = |generation, offers| {
+        Projection::from_catalogue(
+            ctx.clone(),
+            generation,
+            shared.clone(),
+            offers,
+            Some(&choices),
+        )
+        .unwrap()
+    };
+    index_product(&mut db, project(1, offers.clone())).await;
+    // Physical group versions must survive an offer-only refresh.
+    let groups = async |db: &mut PgConnection| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM baskrel_search.offer_groups ORDER BY variant,ordinal",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let groups_before = groups(&mut db).await;
+    sqlx::raw_sql(
+        "CREATE TABLE balance (units integer); INSERT INTO balance VALUES (1);
+        CREATE TABLE price (cents bigint); INSERT INTO price VALUES (900)",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let stock = async |tx: &mut baskrel_search_postgres::Tx<'_>, units: i32| {
+        sqlx::query("UPDATE balance SET units=$1")
+            .bind(units)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+        for offer in &offers {
+            enqueue(tx, &ctx, 41, Change::Offer(offer.doc_id))
+                .await
+                .unwrap();
+        }
+    };
+    let mut source = db.begin().await.unwrap();
+    stock(&mut source, 2).await;
+    source.rollback().await.unwrap();
+    let mut late = db.begin().await.unwrap();
+    stock(&mut late, 0).await;
+    let late_id: i64 = sqlx::query_scalar("SELECT min(id) FROM baskrel_search.refresh_work")
+        .fetch_one(&mut *late)
+        .await
+        .unwrap();
+
+    let mut prices = PgConnection::connect(&url).await.unwrap();
+    let mut price = prices.begin().await.unwrap();
+    sqlx::query("UPDATE price SET cents=800")
+        .execute(&mut *price)
+        .await
+        .unwrap();
+    enqueue(&mut price, &ctx, 41, Change::Offer(4102))
+        .await
+        .unwrap();
+    price.commit().await.unwrap();
+    let mut worker = maintenance.begin().await.unwrap();
+    let batch = claim(&mut worker, 8).await.unwrap();
+    assert_eq!(batch.len(), 1);
+    let price = &batch[0];
+    assert_eq!(price.events.len(), 1);
+    assert!(price.events[0].0 > late_id);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT units FROM balance")
+            .fetch_one(&mut *worker)
+            .await
+            .unwrap(),
+        1
+    );
+    offers[1].price_cents = sqlx::query_scalar("SELECT cents FROM price")
+        .fetch_one(&mut *worker)
+        .await
+        .unwrap();
+    let priced = project(price.generation, offers.clone());
+    late.commit().await.unwrap();
+    finish(&mut worker, price, &priced, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    worker.commit().await.unwrap();
+
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT price_cents FROM baskrel_search.offers WHERE variant=4102"
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap(),
+        800
+    );
+
+    let mut worker = maintenance.begin().await.unwrap();
+    let batch = claim(&mut worker, 1).await.unwrap();
+    assert_eq!(batch[0].events.len(), 1);
+    worker.rollback().await.unwrap();
+    let mut worker = maintenance.begin().await.unwrap();
+    let batch = claim(&mut worker, 8).await.unwrap();
+    assert_eq!(batch.len(), 1);
+    let retry = &batch[0];
+    let retry_ids: Vec<_> = retry.events.iter().map(|&(id, _)| id).collect();
+    assert!(retry_ids.contains(&late_id));
+    assert_eq!(retry_ids.len(), 2);
+    assert_eq!(retry.generation, price.generation + 1);
+    let units: i32 = sqlx::query_scalar("SELECT units FROM balance")
+        .fetch_one(&mut *worker)
+        .await
+        .unwrap();
+    assert_eq!(units, 0);
+    for offer in &mut offers {
+        offer.availability = Availability::Backorder;
+        offer.updated_at_ms = 17;
+    }
+    let refreshed = project(retry.generation, offers);
+    finish(&mut worker, retry, &refreshed, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    worker.commit().await.unwrap();
+    let groups_after = groups(&mut db).await;
+    assert_eq!(groups_before, groups_after);
+    let remaining_events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM baskrel_search.refresh_work")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(remaining_events, 0);
+    let reader = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let mut q = CatalogueQuery::storefront(ctx);
+    let cards = reader.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(cards.hits[0].variant, 4102);
+    assert_eq!(cards.hits[0].hit.price_cents, Some(800));
+    assert_eq!(cards.hits[0].hit.updated_at_ms, 17);
+    q.mode = Mode::Variant;
+    let variants = reader.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(variants.total, 2);
+    assert!(
+        variants
+            .hits
+            .iter()
+            .all(|v| v.hit.availability == Availability::Backorder)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cutover_preserves_late_deletions() {
+    let (url, mut db) = connect_isolated("search_cutover").await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let reader = SearchPool::new(pool.clone());
+    let ext = ExtensionConfig::default();
+    let (ctx, shared, mut offers, choices) = shirt();
+    let shirt = |generation, variants| {
+        Projection::from_catalogue(
+            ctx.clone(),
+            generation,
+            shared.clone(),
+            variants,
+            Some(&choices),
+        )
+        .unwrap()
+    };
+    let hat = |generation, visible| {
+        let doc = SearchDocument {
+            doc_id: 42,
+            title: "Hat".into(),
+            ..shared.clone()
+        };
+        let offers = if visible { vec![doc.clone()] } else { vec![] };
+        Projection::from_catalogue(ctx.clone(), generation, doc, offers, None).unwrap()
+    };
+    let both = async || {
+        let mut q = CatalogueQuery::storefront(ctx.clone());
+        let cards = reader.catalogue(&q, &ext).await.unwrap();
+        q.mode = Mode::Variant;
+        (cards, reader.catalogue(&q, &ext).await.unwrap())
+    };
+    let previous = shirt(5, offers.clone());
+    index_product(&mut db, previous.clone()).await;
+    let mut authoritative = both().await;
+    authoritative.0.hits[0].hit.price_cents = Some(1100);
+    authoritative
+        .1
+        .hits
+        .iter_mut()
+        .find(|h| h.variant == 4101)
+        .unwrap()
+        .hit
+        .price_cents = Some(1100);
+    index_product(&mut db, hat(1, true)).await;
+    let before = both().await;
+    let original_live = 1;
+    let mut tx = db.begin().await.unwrap();
+    let build = begin_build(&mut tx, &ctx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    let generation = lock_for_stage(&mut tx, &ctx, build, 42).await.unwrap();
+    let old = hat(generation, true);
+    stage(&mut tx, build, &old, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(both().await, before);
+    let mut tx = db.begin().await.unwrap();
+    let premature = activate(&mut tx, &ctx, original_live, build).await;
+    tx.rollback().await.unwrap();
+    for protected in [original_live, build] {
+        let mut tx = db.begin().await.unwrap();
+        assert!(retire(&mut tx, &ctx, protected, 1).await.is_err());
+        tx.rollback().await.unwrap();
+    }
+
+    // A price event reaches a product the scan has not yet visited.
+    offers[0].price_cents = Some(1100);
+    let mut source = pool.begin().await.unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Offer(4101))
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    let mut worker = pool.begin().await.unwrap();
+    let work = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    finish(
+        &mut worker,
+        &work,
+        &shirt(work.generation, offers.clone()),
+        Dictionary::Simple,
+        &ext,
+    )
+    .await
+    .unwrap();
+    worker.commit().await.unwrap();
+    let prices: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT build,price_cents FROM baskrel_search.products WHERE product=41 ORDER BY build",
+    )
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(prices, [(original_live, 1100), (build, 1100)]);
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        stage(&mut tx, build, &previous, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let generation = lock_for_stage(&mut tx, &ctx, build, 41).await.unwrap();
+    stage(
+        &mut tx,
+        build,
+        &shirt(generation, offers),
+        Dictionary::Simple,
+        &ext,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut source = pool.begin().await.unwrap();
+    enqueue(&mut source, &ctx, 42, Change::Withdraw)
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    assert_eq!(both().await, authoritative);
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        freshness(&mut tx, &ctx).await.unwrap(),
+        (1, Some(_))
+    ));
+    complete_scan(&mut tx, &ctx, build).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(activate(&mut tx, &ctx, original_live, build).await.is_err());
+    tx.rollback().await.unwrap();
+
+    let mut worker = pool.begin().await.unwrap();
+    let deletion = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    finish(
+        &mut worker,
+        &deletion,
+        &hat(deletion.generation, false),
+        Dictionary::Simple,
+        &ext,
+    )
+    .await
+    .unwrap();
+    worker.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        stage(&mut tx, build, &old, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(both().await, authoritative);
+    let mut tx = db.begin().await.unwrap();
+    activate(&mut tx, &ctx, original_live, build).await.unwrap();
+    tx.rollback().await.unwrap();
+    let live = async |db: &mut PgConnection| {
+        sqlx::query_scalar::<_, i64>("SELECT live FROM baskrel_search.search_builds")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    let live_after_abort = live(&mut db).await;
+    let mut tx = db.begin().await.unwrap();
+    let stale_switch = activate(&mut tx, &ctx, build, build).await;
+    tx.rollback().await.unwrap();
+    assert!(premature.is_err() && stale_switch.is_err());
+    assert_eq!(live_after_abort, original_live);
+    let mut tx = db.begin().await.unwrap();
+    activate(&mut tx, &ctx, original_live, build).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(live(&mut db).await, build);
+    assert_eq!(both().await, authoritative);
+    for n in [1, 1, 0] {
+        let mut tx = db.begin().await.unwrap();
+        assert_eq!(retire(&mut tx, &ctx, original_live, 1).await.unwrap(), n);
+        tx.commit().await.unwrap();
+    }
+    index_product(&mut db, old).await;
+    let after_switch = both().await;
+    let mut tx = db.begin().await.unwrap();
+    let lag = freshness(&mut tx, &ctx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(after_switch, authoritative);
+    assert_eq!(lag, (0, None));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn first_build_distinguishes_unseen_products_from_old_withdrawals() {
+    let (url, mut db) = connect_isolated("search_first_build").await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let reader = SearchPool::new(pool.clone());
+    let ext = ExtensionConfig::default();
+    let (ctx, shared, offers, choices) = shirt();
+    let q = CatalogueQuery::storefront(ctx.clone());
+    let old = |generation, visible| {
+        let doc = SearchDocument {
+            doc_id: 42,
+            ..shared.clone()
+        };
+        let variants = if visible { vec![doc.clone()] } else { vec![] };
+        Projection::from_catalogue(ctx.clone(), generation, doc, variants, None).unwrap()
+    };
+    index_product(&mut db, old(9, false)).await;
+
+    let stock_update = async || {
+        let mut source = pool.begin().await.unwrap();
+        enqueue(&mut source, &ctx, 41, Change::Offer(4101))
+            .await
+            .unwrap();
+        source.commit().await.unwrap();
+        let mut worker = pool.begin().await.unwrap();
+        let work = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+        let p = Projection::from_catalogue(
+            ctx.clone(),
+            work.generation,
+            shared.clone(),
+            offers.clone(),
+            Some(&choices),
+        )
+        .unwrap();
+        finish(&mut worker, &work, &p, Dictionary::Simple, &ext)
+            .await
+            .unwrap();
+        worker.commit().await.unwrap();
+        assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+    };
+    stock_update().await;
+    let mut tx = db.begin().await.unwrap();
+    let build = begin_build(&mut tx, &ctx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        stage(&mut tx, build, &old(9, true), Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+
+    stock_update().await;
+    let mut tx = db.begin().await.unwrap();
+    let generation = lock_for_stage(&mut tx, &ctx, build, 41).await.unwrap();
+    let p = Projection::from_catalogue(
+        ctx.clone(),
+        generation,
+        shared.clone(),
+        offers,
+        Some(&choices),
+    )
+    .unwrap();
+    stage(&mut tx, build, &p, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    complete_scan(&mut tx, &ctx, build).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    activate(&mut tx, &ctx, 1, build).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM baskrel_search.products WHERE build=$1 AND product=41"
+        )
+        .bind(build)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap(),
+        1
+    );
+    // Checkout can still commit a withdrawal while cutover holds the context lock.
+    let mut source = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='500ms'")
+        .execute(&mut *source)
+        .await
+        .unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Withdraw)
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+    let mut worker = pool.begin().await.unwrap();
+    let withdrawal = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    let withdrawn = Projection::from_catalogue(
+        ctx.clone(),
+        withdrawal.generation,
+        shared.clone(),
+        vec![],
+        Some(&choices),
+    )
+    .unwrap();
+    finish(
+        &mut worker,
+        &withdrawal,
+        &withdrawn,
+        Dictionary::Simple,
+        &ext,
+    )
+    .await
+    .unwrap();
+    worker.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    retire(&mut tx, &ctx, 1, 8).await.unwrap();
+    assert_eq!(
+        publish(&mut tx, &old(8, true), Dictionary::Simple, &ext)
+            .await
+            .unwrap(),
+        UpsertOutcome::Stale {
+            current_revision: 9
+        }
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
 }

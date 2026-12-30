@@ -9,6 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+baskrel-cart = { path = "../baskrel-cart" }
+serde_json = "1"
 sqlx.workspace = true
 
 [dev-dependencies]

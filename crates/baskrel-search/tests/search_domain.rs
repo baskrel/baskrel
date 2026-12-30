@@ -13,6 +13,57 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
+#[test]
+fn summary_requires_shared_predicates() {
+    use baskrel_search::catalogue::{CatalogueQuery, Context, Mode, TextScope};
+
+    let mut browse = CatalogueQuery::storefront(Context {
+        store: 1,
+        channel: "web".into(),
+        currency: *b"TST",
+    });
+    assert!(browse.uses_summary());
+    browse.query.facets.categories = set(&["clothing"]);
+    browse.query.facets.tags = set(&["summer"]);
+    for sort in [
+        SortOrder::Relevance,
+        SortOrder::TitleAsc,
+        SortOrder::UpdatedDesc,
+    ] {
+        browse.query.sort = sort;
+        assert!(browse.uses_summary());
+    }
+    let mut general_text = browse.clone();
+    general_text.query.text = Some("Shirt".into());
+    let mut shared_text = general_text.clone();
+    shared_text.text_scope = TextScope::Shared;
+    let mut variant = browse.clone();
+    variant.mode = Mode::Variant;
+    assert!(browse.uses_summary() && shared_text.uses_summary());
+    assert!(!general_text.uses_summary() && !variant.uses_summary());
+
+    let mut stock = shared_text.clone();
+    stock
+        .query
+        .facets
+        .availability
+        .insert(Availability::InStock);
+    let mut size = shared_text.clone();
+    size.query
+        .facets
+        .attributes
+        .insert("size".into(), set(&["XL"]));
+    let mut price = shared_text;
+    price.query.facets.currency = Some(*b"TST");
+    assert!(!price.uses_summary());
+    for sort in [SortOrder::PriceAsc, SortOrder::PriceDesc] {
+        price.query.sort = sort;
+        assert!(!price.uses_summary());
+    }
+    price.query.facets.min_price_cents = Some(1000);
+    assert!(!stock.uses_summary() && !size.uses_summary() && !price.uses_summary());
+}
+
 fn sample_doc() -> SearchDocument {
     let mut attributes = BTreeMap::new();
     attributes.insert("flavor".to_owned(), set(&["vanilla", "caramel"]));

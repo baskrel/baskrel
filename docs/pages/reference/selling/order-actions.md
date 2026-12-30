@@ -54,6 +54,20 @@ The PostgreSQL adapter loads one order by ID with `load`. It has no function to 
 
 An order holds its prices, tax and history. It holds no buyer name, email or address. Keep those in your application, keyed by the order ID. Notes are stored separately. Fetch them with `baskrel_orders_postgres::list_notes`, which returns internal and customer-visible notes together, and [filter by visibility](../../how-to/selling/notes.md) before you show them to a buyer.
 
+## Recorded choices
+
+For `accept_selected` and each new quote on `apply_selected`, supply a `LineChoices` map keyed by the quote’s `u64` line IDs. The host decides which products need choices from trusted [catalogue review](../products/catalogue.md#read-offers-for-a-sale). The order adapter alone cannot infer this from prices.
+
+| Line | Entry |
+| --- | --- |
+| Configured product | `Some(Purchase)` with variant, original SKU, selection (product, choice revision and complete values) and ordered `(key, key label, value label)` triples. Use codes when no separate labels exist. |
+| Plain product or custom line | `None` |
+| Shipping or fee | Omit the key |
+
+With inventory enabled use `increase_selected` or `substitute_selected` for [eligible changes](../../how-to/selling/edits.md). A substitution still requires distinct keys. For a size correction on the same balance, use a new line and reduce the original where allowed. Keep the original purchase intact. A retry that changes a selection or omits a saved purchase conflicts even at the same price.
+
+For one authorized order, `line_history(tx, id, through)` returns configured purchases as `(creation_revision, line_id, purchase)` through the inclusive revision in revision and quote order. Check remaining quantities separately. Older orders have no recorded choices. Never reconstruct them from today’s defaults.
+
 ## Revision checks
 
 `Order::preview` applies an action to an isolated copy. `Order::apply` compares the expected revision to history length. The stamp requires a nonzero actor and a time no earlier than the previous stamp. `Stale` indicates a version mismatch. `Audit` indicates invalid actor or chronology. `Outstanding` prevents completion while payment remains unresolved or the balance is unsettled.

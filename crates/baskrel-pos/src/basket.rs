@@ -1,12 +1,12 @@
 //! Counter basket lifecycle, synchronous barcode lookup trait, and exact quoting.
 
 use crate::Error;
-use baskrel_cart::{Kind, Line, Promotion, Quote};
+use baskrel_cart::{Kind, Line, Promotion, Quote, selections::Selection};
 use baskrel_coupons::{Context, Rule};
 use baskrel_tax::{RoundAt, Treatment};
 use baskrel_values::{ArithmeticError, ExactAmount, Money, Quantity};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Lifecycle status of a counter basket. Parking never reserves inventory or coupon usage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +139,17 @@ impl BasketLine {
         Ok(())
     }
 
+    fn validate_selection(&self, selection: &Selection) -> Result<(), Error> {
+        match self.kind {
+            BasketLineKind::Catalog { product_id, .. }
+                if selection.valid() && i64::try_from(product_id) == Ok(selection.product) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+
     fn base_minor(&self) -> Result<i64, Error> {
         let unit_price = match &self.kind {
             BasketLineKind::Catalog {
@@ -207,6 +218,8 @@ pub struct CounterBasket {
     status: BasketStatus,
     revision: u64,
     lines: Vec<BasketLine>,
+    #[serde(default)]
+    selections: BTreeMap<u64, Selection>,
     coupon_id: Option<u64>,
     manual_override: Option<ManualDiscountOverride>,
     customer_id: Option<u64>,
@@ -225,6 +238,7 @@ impl CounterBasket {
             status: BasketStatus::Active,
             revision: 0,
             lines: Vec::new(),
+            selections: BTreeMap::new(),
             coupon_id: None,
             manual_override: None,
             customer_id: None,
@@ -274,6 +288,7 @@ impl CounterBasket {
             status,
             revision,
             lines,
+            selections: BTreeMap::new(),
             coupon_id,
             manual_override,
             customer_id,
@@ -303,6 +318,29 @@ impl CounterBasket {
 
     pub fn lines(&self) -> &[BasketLine] {
         &self.lines
+    }
+
+    pub fn selection(&self, id: u64) -> Option<&Selection> {
+        self.selections.get(&id)
+    }
+
+    /// Attach saved selections once after rehydration, retaining the stored revision.
+    pub fn restore_selections(&mut self, items: BTreeMap<u64, Selection>) -> Result<(), Error> {
+        if !self.selections.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let mut matched = 0;
+        for line in &self.lines {
+            if let Some(selection) = items.get(&line.line_id) {
+                line.validate_selection(selection)?;
+                matched += 1;
+            }
+        }
+        if matched != items.len() {
+            return Err(Error::Invalid);
+        }
+        self.selections = items;
+        Ok(())
     }
 
     pub fn coupon_id(&self) -> Option<u64> {
@@ -350,6 +388,14 @@ impl CounterBasket {
         Ok(())
     }
 
+    pub fn add_selected(&mut self, line: BasketLine, selection: Selection) -> Result<(), Error> {
+        line.validate_selection(&selection)?;
+        let id = line.line_id;
+        self.add_line(line)?;
+        self.selections.insert(id, selection);
+        Ok(())
+    }
+
     pub fn remove_line(&mut self, line_id: u64) -> Result<BasketLine, Error> {
         self.require_active()?;
         let index = self
@@ -379,6 +425,7 @@ impl CounterBasket {
         };
         let next_rev = self.next_revision()?;
         let removed = self.lines.remove(index);
+        self.selections.remove(&line_id);
         if clear_override {
             self.manual_override = None;
         }

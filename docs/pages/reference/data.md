@@ -64,18 +64,18 @@ Created by `baskrel-carts-postgres`.
 | Table | Columns |
 | --- | --- |
 | `carts` | `id`, `store`, `account`, `customer`, `company`, `membership`, `revision` |
-| `lines` | `cart_id`, `variant`, `thousandths` |
+| `lines` | `cart_id`, `variant`, `thousandths`, `line_id`, `position`, `selection` |
 
 ## baskrel_catalog
 
-Created by `baskrel-catalog-postgres`.
+Created by `baskrel-catalog-postgres`. Migration 0008 adds nullable `verified_revision` to `variant_choices`. A null value means the definition needs [review](products/catalogue.md#review-existing-definitions) before sale or indexing.
 
 | Table | Columns |
 | --- | --- |
 | `products` | `store`, `product_id`, `slug`, `title`, `status`, `tax_class`, `revision`, `updated_by`, `updated_at_ms`, `description`, `short_description`, `purchase_note` |
 | `variants` | `store`, `variant_id`, `product_id`, `sku`, `currency`, `regular_price_minor`, `sale_price_minor`, `shipping_class`, `selling_unit`, `step_thousandths`, `pieces_per_unit`, `min_thousandths`, `max_thousandths`, `status`, `revision`, `updated_by`, `updated_at_ms`, `description` |
 | `barcodes` | `store`, `code`, `product_id`, `variant_id` |
-| `variant_choices` | `store`, `product_id`, `attributes`, `variants`, `revision`, `updated_by`, `updated_at_ms` |
+| `variant_choices` | `store`, `product_id`, `attributes`, `variants`, `revision`, `updated_by`, `updated_at_ms`, `verified_revision` |
 | `taxonomy_terms` | `store`, `term_id`, `taxonomy`, `slug`, `label`, `revision`, `updated_by`, `updated_at_ms`, `parent_id`, `position`, `description`, `thumbnail_id` |
 | `product_terms` | `store`, `product_id`, `term_id` |
 | `product_upsells` | `store`, `product_id`, `target_product_id`, `position` |
@@ -224,7 +224,7 @@ Created by `baskrel-oauth-postgres`.
 
 ## baskrel_orders
 
-Created by `baskrel-orders-postgres`.
+Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actions.md#recorded-choices), left join `line_choices` to `quote_lines` on `(order_id, revision, line_id)` using the quote’s creation revision. Keep plain and older lines with no match. Each `purchase` holds the selection and ordered display labels. Expanding the labels or joining multiple stock components can multiply report totals. Aggregate back to one record per line before summing money or quantities. `line_promises` records the original revision 0 split. Actual fulfilment needs separate evidence.
 
 | Table | Columns |
 | --- | --- |
@@ -236,6 +236,9 @@ Created by `baskrel-orders-postgres`.
 | `substitutions` | `order_id`, `revision`, `request_key`, `stock_revision` |
 | `cancellations` | `order_id`, `revision`, `request_key`, `stock_revision`, `expired` |
 | `increases` | `order_id`, `revision`, `request_key`, `stock_revision` |
+| `promise_claims` | `order_id`, `request_key`, `channel`, `expires_ms` |
+| `line_promises` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `immediate`, `deferred`, `obligation` |
+| `line_choices` | `order_id`, `revision`, `line_id`, `purchase` |
 | `line_metadata` | `order_id`, `revision`, `line_id`, `description`, `sku`, `label` |
 | `line_stock_components` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `quantity_thousandths` |
 | `notes` | `order_id`, `note_id`, `visibility`, `actor`, `recorded_ms`, `body` |
@@ -272,7 +275,7 @@ Created by `baskrel-payments-postgres`.
 
 ## baskrel_pos
 
-Created by `baskrel-pos-postgres`.
+Created by `baskrel-pos-postgres`. Migration 0003 adds nullable JSONB columns. `basket_lines.selection` stores a configured line’s complete values, product and revision. For configured basket retries, `sales.basket_terms` stores either coupon inputs (eligible line IDs in order, plain product and variant IDs, categories, sale flags and customer roles) or the manual override target, amount and authorizer. It stays null without a coupon or manual override. Receipt text and override reasons stay out of this column. Restrict access to these fields. Read receipt choices from `baskrel_orders.line_choices`.
 
 | Table | Columns |
 | --- | --- |
@@ -281,8 +284,8 @@ Created by `baskrel-pos-postgres`.
 | `operator_shifts` | `store_id`, `shift_id`, `register_id`, `session_id`, `operator_person`, `started_at_ms`, `ended_at_ms`, `request_key` |
 | `cash_movements` | `store_id`, `movement_id`, `session_id`, `kind`, `amount_minor`, `reason`, `actor`, `at_ms`, `request_key` |
 | `baskets` | `store_id`, `basket_id`, `register_id`, `status`, `revision`, `coupon_id`, `manual_override_json`, `customer_id`, `customer_roles` |
-| `basket_lines` | `store_id`, `basket_id`, `line_index`, `line_id`, `description`, `quantity_units`, `line_kind`, `product_id`, `variant_id`, `sku`, `label`, `unit_price_minor`, `tax_class`, `categories_json`, `on_sale`, `eligible`, `discountable`, `returnable`, `unit_id` |
-| `sales` | `store_id`, `order_id`, `register_id`, `opened_session_id`, `completed_session_id`, `basket_id`, `basket_revision`, `customer_id`, `currency`, `state`, `channel`, `stock_reservation_key`, `shortfall_keys_json`, `coupon_id`, `coupon_request_key`, `gift_card_request_key`, `order_gross_minor`, `cash_rounding_delta_minor`, `created_at_ms`, `settled_at_ms`, `request_key`, `complete_request_key`, `abort_request_key` |
+| `basket_lines` | `store_id`, `basket_id`, `line_index`, `line_id`, `description`, `quantity_units`, `line_kind`, `product_id`, `variant_id`, `sku`, `label`, `unit_price_minor`, `tax_class`, `categories_json`, `on_sale`, `eligible`, `discountable`, `returnable`, `unit_id`, `selection` |
+| `sales` | `store_id`, `order_id`, `register_id`, `opened_session_id`, `completed_session_id`, `basket_id`, `basket_revision`, `customer_id`, `currency`, `state`, `channel`, `stock_reservation_key`, `shortfall_keys_json`, `coupon_id`, `coupon_request_key`, `gift_card_request_key`, `order_gross_minor`, `cash_rounding_delta_minor`, `created_at_ms`, `settled_at_ms`, `request_key`, `complete_request_key`, `abort_request_key`, `basket_terms` |
 | `sale_legs` | `store_id`, `request_key`, `order_id`, `session_id`, `register_id`, `leg_kind`, `cash_rounding_increment_minor`, `rounding_delta_minor`, `cash_applied_minor`, `cash_collected_minor`, `change_minor`, `tenders_json`, `recorded_at_ms` |
 | `return_receipts` | `store_id`, `request_key`, `order_id`, `order_revision`, `final_order_revision`, `order_command_id`, `session_id`, `register_id`, `line_id`, `quantity_thousandths`, `disposition`, `refund_amount_minor`, `refund_allocations_json`, `variance_ids_json`, `variance_reason`, `post_close`, `at_ms` |
 | `abort_receipts` | `store_id`, `request_key`, `order_id`, `session_id`, `register_id`, `order_revision`, `final_order_revision`, `reason`, `refunds_json`, `variance_ids_json`, `variance_reason`, `post_close`, `at_ms` |
@@ -314,13 +317,21 @@ Created by `baskrel-reports-postgres`.
 
 ## baskrel_search
 
-Created by `baskrel-search-postgres`.
+Created by `baskrel-search-postgres`. Generic documents and catalogue builds share the [database limits](products/search.md#store-search-limits). For the catalogue, `offers.attributes` combines reachable values across groups. Only `offer_groups` preserves the winning combinations. [Catalogue reads](products/search.md#browse-the-public-catalogue) apply the live build and pending withdrawals to both cards and counts.
 
 | Table | Columns |
 | --- | --- |
 | `documents` | `store`, `doc_id`, `revision`, `sku`, `title`, `body`, `visibility`, `availability`, `price_cents`, `currency`, `categories`, `tags`, `normalized_text`, `trigrams`, `dictionary`, `search_vector`, `updated_at_ms` |
 | `document_attributes` | `store`, `doc_id`, `attr_key`, `attr_value` |
 | `document_revisions` | `store`, `doc_id`, `revision`, `deleted`, `updated_at_ms` |
+| `search_limits` | `singleton`, `max_concurrent`, `statement_timeout_ms`, `revision` |
+| `product_revisions` | `store`, `channel`, `currency`, `build`, `product`, `generation`, `deleted` |
+| `products` | `store`, `channel`, `currency`, `build`, `product`, `generation`, `title`, `representative_variant`, `sku`, `price_cents`, `availability`, `availability_buckets`, `attributes`, `categories`, `tags`, `updated_at_ms`, `dictionary`, `normalized_text`, `trigrams`, `search_vector` |
+| `offers` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `sku`, `title`, `price_cents`, `availability`, `updated_at_ms`, `attributes`, `choice_text`, `ordinary_text`, `ordinary_vector`, `normalized_text`, `trigrams`, `search_vector` |
+| `offer_groups` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `ordinal`, `attributes` |
+| `refresh_work` | `id`, `store`, `channel`, `currency`, `product`, `withdrawal`, `variant`, `created_at_ms` |
+| `search_builds` | `store`, `channel`, `currency`, `live`, `staging`, `scan_complete` |
+| `product_generations` | `store`, `channel`, `currency`, `product`, `generation`, `withdrawn` |
 
 ## baskrel_seo
 

@@ -1,6 +1,6 @@
 # Prompts for your assistant
 
-Copy a prompt, replace the fictional names and numbers with yours and send it to your assistant. This page has one prompt for every MCP tool that ships with Baskrel.
+Copy a prompt, replace the fictional names and numbers with yours and send it to your assistant. For sizes, colours, prices and stock, go to [Manage product variations](#manage-product-variations).
 
 **Staff prompts work only if your store registers the tool.** The starter Storefront has no staff tools. A developer must [connect a staff assistant](../how-to/operations/staff-mcp.md), register each tool and grant your profile its permission. You see only the tools your active profile allows.
 
@@ -116,14 +116,6 @@ Change the title of product 42 to Canvas Field Tote, keeping its slug, descripti
 
 ```text
 Look up product 42, then prepare to archive it at its current revision for my review.
-```
-
-### `catalog.upsert_variant`
-
-`UpsertVariant`, routine.
-
-```text
-I want to change the regular price of variant 311 on product 42 to 24.00 Canadian dollars. Ask me for its current revision and every other field, then show me the full record before you save it.
 ```
 
 ### `catalog.archive_variant`
@@ -438,3 +430,43 @@ Prepare my previewed change to the counter receipt for my review.
 | `Unavailable` | The store could not read your access or the record. Ask the person who runs the store. |
 
 For exact arguments, see [staff tool names and arguments](operations/staff-tools.md).
+
+## Manage product variations
+
+Use these with the [Core staff tools](../how-to/products/staff-tools.md#review-a-choice-change). The starter Storefront connector supplies only [`get_stock`](../how-to/storefront/stock-agent.md), which reads stock and price for one SKU and cannot inspect or edit assignments. The examples use [product 41](../how-to/products/variants.md#match-a-size-to-a-variant). Choose the prompt that fits the current catalogue. Creating a hidden variant and assigning an existing active variant are separate tasks.
+
+### `catalog.get_variant_choices`
+
+`Read`, routine. Add `Browse` to check the SKUs and prices, and `InventoryPermission::ReadStock` to check inventory.
+
+```text
+Which sizes do we sell for product 41? Use catalog.get_variant_choices. Show each colour’s sizes, defaults, winning variant IDs and the choice revision. Use catalog.list_variants and catalog.get_variant to check status and regular and sale prices with currency. Ask me if a mapping is unclear. Make no changes.
+```
+
+```text
+Use inventory.get_stock to check the physical keys for variants 4101 and 4102 at location 4. Confirm the channel and show available and on-hand quantities separately. Count a shared balance only once. Mark a missing balance unknown. Do not change inventory.
+```
+
+### `catalog.upsert_variant`
+
+`UpsertVariant`, routine. Add `Browse` for variant reads. A save can take effect immediately. The request to wait gives you a chance to review it in chat.
+
+```text
+Prepare a hidden variant 4102 on product 41. Use SKU SHIRT-RED-XL, description “Red shirt, XL”, CAD 10.00 regular, no sale, pickup shipping class, sold as each, one piece per unit, step and minimum one unit, no maximum. Ask me to confirm that the ID and SKU are unused. Stop if any detail is missing. Show me the full record and wait for my approval before using catalog.upsert_variant to create it. Read it back with its revision. Leave stock and assignments alone.
+```
+
+```text
+Read variant 4101 of product 41 with catalog.get_variant. If the currency is CAD, prepare a regular price of CAD 12.00. Preserve every other field, including any sale price. Ask if data is missing or the sale would be invalid. Show me the full record and wait for my approval. Save with catalog.upsert_variant using the reviewed variant revision. On conflict stop and ask again. Read back the prices and new revision.
+```
+
+### `catalog.replace_variant_choices`
+
+`ReplaceVariantChoices`, confirm. Add `Read` to fetch the complete definition and `Browse` to check the variants. A chat reply cannot confirm this change. Review the whole proposal on the store’s approval page. If a read returns `Unavailable`, stop and ask authorized staff to check access, size and verification. Never infer that there are no assignments.
+
+```text
+Read product 41 with catalog.get_variant_choices. Change only the size default from S to M. Keep the value order, global flags, all other fields and every assignment. Ask me if the current default differs or M is missing. Show the change and wait for my go-ahead. Propose the complete definition with catalog.replace_variant_choices using the latest reviewed choice revision. On conflict stop for fresh review. After staff confirmation, read back the defaults and revision.
+```
+
+```text
+Read product 41’s latest choices and verify active variants 4101 and 4102. Keep 4101 as the wildcard for every size and colour except red XL. Assign red XL exactly to 4102 even when sold out. Preserve all unrelated fields and assignments. Flag overlaps and ask me about any ambiguity. Show me every changed combination and wait for my go-ahead. Propose the full definition with catalog.replace_variant_choices at the reviewed choice revision. Stop on conflict. After staff confirmation, read back which IDs own red S, red M, red XL and blue XL. Leave prices and stock alone.
+```

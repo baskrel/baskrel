@@ -214,12 +214,16 @@ dependencies = [
  "baskrel-pricing",
  "baskrel-tax",
  "baskrel-values",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "baskrel-carts-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-cart",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
@@ -230,6 +234,7 @@ version = "0.45.0"
 dependencies = [
  "baskrel-pricing",
  "baskrel-values",
+ "serde",
 ]
 
 [[package]]
@@ -237,6 +242,7 @@ name = "baskrel-catalog-postgres"
 version = "0.45.0"
 dependencies = [
  "baskrel-access",
+ "baskrel-cart",
  "baskrel-catalog",
  "baskrel-invoices",
  "baskrel-mcp",
@@ -254,6 +260,22 @@ dependencies = [
 name = "baskrel-checkout-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-cart",
+ "baskrel-carts-postgres",
+ "baskrel-catalog-postgres",
+ "baskrel-inventory",
+ "baskrel-inventory-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
+ "baskrel-payments-postgres",
+ "baskrel-postgres",
+ "baskrel-pricing",
+ "baskrel-search",
+ "baskrel-search-postgres",
+ "baskrel-tax",
+ "baskrel-values",
+ "serde",
+ "serde_json",
  "sha2",
  "sqlx",
  "tokio",
@@ -572,6 +594,8 @@ dependencies = [
  "baskrel-tax",
  "baskrel-tax-postgres",
  "baskrel-values",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
@@ -759,6 +783,7 @@ dependencies = [
 name = "baskrel-search"
 version = "0.45.0"
 dependencies = [
+ "baskrel-catalog",
  "serde",
  "unicode-normalization",
 ]
@@ -767,8 +792,11 @@ dependencies = [
 name = "baskrel-search-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-catalog",
  "baskrel-postgres",
  "baskrel-search",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
@@ -2978,7 +3006,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx-core",
+ "sqlx-mysql",
  "sqlx-postgres",
+ "sqlx-sqlite",
  "syn 2.0.119",
  "thiserror 2.0.21",
  "tokio",

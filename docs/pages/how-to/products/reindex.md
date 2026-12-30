@@ -1,6 +1,20 @@
 # Rebuild search during catalogue edits
 
-Use this procedure when a **Core PostgreSQL** shop needs to regenerate product search documents while editors keep changing prices and withdrawing offers. The goal is to keep a late copy of yesterday’s catalogue from undoing today’s edits. The starter [Storefront catalogue](search.md#try-the-starter-catalogue) has no separate search index to rebuild.
+The starter [Storefront catalogue](search.md#try-the-starter-catalogue) has no separate index. Core’s catalogue and generic documents have independent indexes. If your shop serves both, run both procedures.
+
+## Rebuild product and variant results
+
+For `SearchPool::catalogue`, [register a staging build](../../reference/products/search.md#rebuild-during-catalogue-traffic) for each public context. Start recording [source events](../../reference/products/search.md#refresh-changed-products) before scanning. Check that hiding a variant immediately suppresses the whole product and counts while its withdrawal is pending. Stop traffic if the old index cannot enforce that rule.
+
+1. On a bounded maintenance pool, lock each product with `lock_for_stage`, reread current sources and `stage` at the returned generation in one transaction. Save progress only on commit. On failure roll back, discard the batch and resume with fresh reads. Pause the scan if checkout slows.
+2. Check all source pages, offers, groups and counts against staging. Compare [the red XL example](search.md#choose-what-one-result-means) in both modes. Normal queries still read the live build. Only mark the scan complete after [checking staging directly](../../reference/products/search.md#check-a-staging-build).
+3. Drain pending work and activate with the observed live ID. On conflict roll back and check build IDs and queue state again. Recheck public results after the switch. Retire the old build in batches. To repair a bad switch, suppress unsafe results and rebuild from source. A retired build cannot be reactivated.
+
+**Earlier development indexes** with only ordinary attributes in `offers.attributes` need a full source rebuild before serving traffic. Stop older readers, workers and publishers together. A stock refresh alone cannot restore choice filters.
+
+## Rebuild generic documents
+
+Use the following steps for `search` or `SearchPool::documents` while editors keep changing prices and withdrawing offers. Generic `upsert` and `delete` leave the separate catalogue index unchanged.
 
 ## Choose what shoppers can see
 

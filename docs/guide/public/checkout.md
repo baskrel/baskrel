@@ -28,6 +28,20 @@ Which coupons expire this month? If the store registers the coupons.list staff t
 
 Stores can save a customer’s selections and check current prices when the customer returns. At checkout, the store can confirm the reviewed terms and reserve the stock in one database transaction. If another buyer takes the last unit, the customer can review what changed.
 
+## Will changing the default size change a saved cart?
+
+For product 41, the shopper saves red S and red M on separate lines. Changing the default to M leaves both sizes intact. Adding another red S increases only the small line. Both quantities count towards the same variant’s order limit. If a size disappears or moves to another variant, ask the shopper to choose again. Older carts may need a size before checkout.
+
+## Can I return just the medium shirt?
+
+Yes. In a Core checkout that saves choices, one red S and one red M can share one hold for two shirts. If only one remains, the whole sale fails under strict stock rules. A shop that allows backorders can ask the buyer to agree which size will arrive later.
+
+After a lost response, the store can check the original submission and recover its receipt without taking stock twice. The receipt still shows both sizes after a rename. Staff should verify delivery, then return the medium by its original line. The small stays on the order. If an older receipt has no recorded size, check the original sales documents.
+
+## Can a parked basket keep two sizes of one shirt?
+
+Yes. A register using Core selections can park small and medium on separate lines even when they share one SKU. The cashier can check each size after resuming. The register rechecks both lines before sale. Use the size on the original receipt to choose the line to return.
+
 ## Handle an interruption
 
 A lost connection after payment can leave a shopper unsure whether to try again. A store using Baskrel’s payment records can look up the original attempt and reconcile it with its payment provider before asking for another payment.

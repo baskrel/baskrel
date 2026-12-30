@@ -14,6 +14,7 @@ mcp = ["dep:baskrel-access", "dep:baskrel-mcp"]
 
 [dependencies]
 baskrel-access = { path = "../baskrel-access", optional = true }
+baskrel-cart = { path = "../baskrel-cart" }
 baskrel-catalog = { path = "../baskrel-catalog" }
 baskrel-mcp = { path = "../baskrel-mcp", optional = true }
 baskrel-media-store = { path = "../baskrel-media-store" }

@@ -12471,3 +12471,728 @@ async fn fix_pass_4_regressions() {
         assert_collision_not_deadlock(&err_b, "two-abort-gc-b");
     }
 }
+
+fn shirt_basket(store: u64, basket_id: u64) -> CounterBasket {
+    let mut basket = CounterBasket::new(basket_id, store, 1).unwrap();
+    for (id, size) in [(7, "S"), (8, "M")] {
+        let mut line = catalog_line(id, 4101, 1200, 1);
+        if let BasketLineKind::Catalog {
+            product_id, sku, ..
+        } = &mut line.kind
+        {
+            *product_id = 41;
+            *sku = "SHIRT".into();
+        }
+        basket
+            .add_selected(
+                line,
+                baskrel_cart::selections::Selection {
+                    product: 41,
+                    revision: 1,
+                    values: [
+                        ("size".into(), size.into()),
+                        ("colour".into(), "red".into()),
+                    ]
+                    .into(),
+                },
+            )
+            .unwrap();
+    }
+    basket
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn parked_sizes_are_distinct() {
+    let mut db = connect_all().await;
+    let store = 194_100;
+    let mut tx = db.begin().await.unwrap();
+    register_device(&mut tx, &register_cfg(store, 1))
+        .await
+        .unwrap();
+    let basket = shirt_basket(store, 1);
+    save_basket(&mut tx, &basket, None).await.unwrap();
+    park_basket(&mut tx, store, 1).await.unwrap();
+    let mut resumed = resume_basket(&mut tx, store, 1).await.unwrap();
+    assert_eq!(resumed.selection(7).unwrap().values["size"], "S");
+    assert_eq!(resumed.selection(8).unwrap().values["size"], "M");
+    let rev = resumed.revision();
+    resumed.remove_line(7).unwrap();
+    resumed.add_line(custom_line(7, 500, 1)).unwrap();
+    save_basket(&mut tx, &resumed, Some(rev)).await.unwrap();
+    assert_eq!(load_basket(&mut tx, store, 1).await.unwrap(), resumed);
+    sqlx::query(
+        "UPDATE baskrel_pos.basket_lines SET product_id=42 WHERE store_id=$1 AND line_id=8",
+    )
+    .bind(store as i64)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert!(matches!(
+        load_basket(&mut tx, store, 1).await,
+        Err(Error::Pos(baskrel_pos::Error::Invalid))
+    ));
+    tx.rollback().await.unwrap();
+}
+
+async fn counter_catalog(db: &mut PgConnection, store: u64) {
+    use baskrel_catalog_postgres::*;
+    migrate(db).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    for (product_id, slug) in [(41, "shirt"), (4201, "plain")] {
+        let product = ProductInput {
+            product_id,
+            slug: slug.into(),
+            title: slug.into(),
+            description: String::new(),
+            short_description: String::new(),
+            purchase_note: String::new(),
+            status: ProductStatus::Published,
+            tax_class: "std".into(),
+        };
+        upsert_product(&mut tx, store, &product, None, 7, 1000)
+            .await
+            .unwrap();
+    }
+    for (product_id, variant_id, sku) in [
+        (41, 4101, "SHIRT"),
+        (41, 4102, "SHIRT-RED-XL"),
+        (4201, 4201, "SKU-4201"),
+    ] {
+        let variant = VariantInput {
+            product_id,
+            variant_id,
+            sku: sku.into(),
+            description: String::new(),
+            currency: *b"CAD",
+            regular_price_minor: 1200,
+            sale_price_minor: None,
+            shipping_class: "parcel".into(),
+            selling_unit: "each".into(),
+            step_thousandths: 1000,
+            pieces_per_unit: 1,
+            min_thousandths: 1000,
+            max_thousandths: None,
+            status: VariantStatus::Active,
+        };
+        upsert_variant(&mut tx, store, &variant, None, 7, 1000)
+            .await
+            .unwrap();
+    }
+    let choices = VariantChoices {
+        product_id: 41,
+        attributes: vec![
+            Attribute {
+                key: "size".into(),
+                values: vec!["S".into(), "M".into(), "XL".into()],
+                default: Some("S".into()),
+                global: false,
+            },
+            Attribute {
+                key: "colour".into(),
+                values: vec!["red".into(), "blue".into()],
+                default: None,
+                global: false,
+            },
+        ],
+        variants: vec![
+            VariantChoice {
+                variant_id: 4101,
+                values: Default::default(),
+            },
+            VariantChoice {
+                variant_id: 4102,
+                values: [
+                    ("size".into(), "XL".into()),
+                    ("colour".into(), "red".into()),
+                ]
+                .into(),
+            },
+        ],
+    };
+    upsert_variant_choices(&mut tx, store, &choices, None, 7, 1000)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+// The host reviews new sales in the command transaction and retains the exact result for retries.
+async fn review_counter(
+    tx: &mut Transaction<'_, Postgres>,
+    basket: &CounterBasket,
+) -> orders::LineChoices {
+    let mut lines = orders::LineChoices::new();
+    let mut items = Vec::new();
+    for line in basket.lines() {
+        lines.insert(line.line_id, None);
+        if let BasketLineKind::Catalog { variant_id, .. } = line.kind {
+            items.push(baskrel_cart::selections::Item {
+                id: line.line_id,
+                variant: variant_id as i64,
+                thousandths: i64::from(line.quantity_units) * 1000,
+                selection: basket.selection(line.line_id).cloned(),
+            });
+        }
+    }
+    for checked in baskrel_catalog_postgres::review_items(tx, basket.store(), &items)
+        .await
+        .unwrap()
+    {
+        let line = basket
+            .lines()
+            .iter()
+            .find(|l| l.line_id == checked.item.id)
+            .unwrap();
+        let BasketLineKind::Catalog {
+            product_id,
+            sku,
+            unit_price_minor,
+            tax_class,
+            ..
+        } = &line.kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(*product_id as i64, checked.product.product_id);
+        assert_eq!(sku, &checked.variant.sku);
+        assert_eq!(tax_class, &checked.product.tax_class);
+        assert_eq!(
+            Money::from_minor(*unit_price_minor, *b"CAD"),
+            checked.variant.effective_price().unwrap()
+        );
+        if let Some(selection) = checked.item.selection {
+            let display = checked
+                .keys
+                .into_iter()
+                .map(|key| (key.clone(), key.clone(), selection.values[&key].clone()))
+                .collect();
+            lines.insert(
+                line.line_id,
+                Some(orders::Purchase {
+                    variant: checked.item.variant,
+                    sku: checked.variant.sku,
+                    selection,
+                    display,
+                }),
+            );
+        }
+    }
+    lines
+}
+
+fn check_shirt_report(order: &Order<Cad, i64>, original_gross: i64) {
+    use baskrel_reports::{Cell, Column, Definition, Fact, Kind, Schema};
+    let schema = Schema::new(
+        "sales",
+        vec![
+            Column::new("quantity", "Quantity", Kind::Integer),
+            Column::new("gross", "Gross", Kind::Cents),
+        ],
+    )
+    .unwrap();
+    let definition = Definition {
+        dataset: "sales".into(),
+        columns: vec!["quantity".into(), "gross".into()],
+        group_by: vec![],
+        labels: Default::default(),
+        filters: Default::default(),
+        sort: None,
+        calculations: vec![],
+    };
+    let facts = order.original().lines.iter().map(|line| Fact {
+        id: line.id.to_string(),
+        cells: vec![
+            Cell::Number(order.remaining(line.id).unwrap().thousandths / 1000),
+            Cell::Number(line.assessment.gross.minor),
+        ],
+    });
+    let table = schema.run(&definition, |_| true, facts).unwrap();
+    assert_eq!(
+        table.totals,
+        [Cell::Number(2), Cell::Number(original_gross)]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn counter_replay_cannot_swap_sizes() {
+    use baskrel_pos_postgres::checkout::commit_selected_sale;
+    let mut db = connect_all().await;
+    let store = 194_101;
+    let mut cfg = register_cfg(store, 1);
+    cfg.location_id = 194_101;
+    let key = StockKey {
+        location: cfg.location_id,
+        variant: 4101,
+    };
+    let plain = StockKey {
+        variant: 4201,
+        ..key
+    };
+    let now = db_now_ms(&mut db).await;
+    let catalog = tender_catalog();
+    let coupons = FakeCouponUsage::default();
+    let cards = FakeGiftCards::default();
+    counter_catalog(&mut db, store).await;
+    let rule = Rule::new(42, Cad, Benefit::Percent(1000));
+    coupons.register_rule(store, &rule, 1, true);
+    let ctx = Context {
+        now: (now + 1).div_euclid(1000),
+        roles: Some(&["member"]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(2400, Cad)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    let parked = transaction(&mut db, async |tx| {
+        register_device(tx, &cfg).await?;
+        open_session(
+            tx,
+            &OpenSessionRequest {
+                session_id: 1,
+                config: &cfg,
+                actor: 7,
+                at_ms: now,
+                local_day: "2026-03-07",
+                opening_float_minor: Some(0),
+                request_key: "open-shirts",
+            },
+        )
+        .await?;
+        stock::load_opening(
+            tx,
+            &[
+                Quantity::from_thousandths(10_000, key),
+                Quantity::from_thousandths(1000, plain),
+            ],
+        )
+        .await?;
+        let mut basket = shirt_basket(store, 1);
+        basket.set_customer(Some(123), Some(vec!["member".into()]))?;
+        basket.set_coupon(42)?;
+        save_basket(tx, &basket, None).await?;
+        park_basket(tx, store, 1).await?;
+        resume_basket(tx, store, 1).await
+    })
+    .await
+    .unwrap();
+
+    let mut mixed = Vec::new();
+    for id in [2, 3, 4] {
+        let mut basket = shirt_basket(store, id);
+        basket.add_line(custom_line(9, 500, 1)).unwrap();
+        if id == 2 {
+            basket
+                .set_customer(Some(123), Some(vec!["member".into()]))
+                .unwrap();
+            basket.set_coupon(42).unwrap();
+        } else if id == 4 {
+            basket
+                .set_manual_override(ManualDiscountOverride {
+                    target: DiscountTarget::Cart,
+                    amount_minor: 200,
+                    authorized_by: 7,
+                    at_ms: now,
+                    reason: "Private override note".into(),
+                })
+                .unwrap();
+        }
+        mixed.push(
+            transaction(&mut db, async |tx| {
+                save_basket(tx, &basket, None).await?;
+                park_basket(tx, store, id).await?;
+                resume_basket(tx, store, id).await
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    let mut direct = shirt_basket(store, 1);
+    direct.add_line(custom_line(9, 500, 1)).unwrap();
+    direct
+        .add_line(catalog_line(u64::MAX, 4201, 1200, 1))
+        .unwrap();
+    for (basket, basket_id, order_id, request_key) in [
+        (&parked, Some(1), 194_101, "parked-shirts"),
+        (&mixed[0], Some(2), 194_104, "discounted-mixed-shirts"),
+        (&mixed[1], Some(3), 194_105, "mixed-shirts"),
+        (&mixed[2], Some(4), 194_106, "overridden-mixed-shirts"),
+        (&direct, None, 194_102, "direct-shirts"),
+    ] {
+        let coupon_rule = basket.coupon_id().map(|_| (&rule, &ctx));
+        let quote = quote_basket::<Cad, i64>(
+            basket,
+            Cad,
+            RoundAt::Line,
+            |_| Ok(Treatment::Exempt),
+            coupon_rule,
+        )
+        .unwrap();
+        let stamp = Stamp {
+            actor: 7,
+            at_ms: now + 1,
+        };
+        let order = Order::new(quote.cart_quote, stamp).unwrap();
+        let gross = order.totals().gross.minor;
+        let entries = [TenderSplitEntry {
+            tender_code: "cash".into(),
+            amount_minor: gross,
+            external_ref: None,
+            gift_card_digest: None,
+            payment_id: order_id as u64,
+        }];
+        let mut stock_lines = vec![
+            StockLine {
+                line_id: 7,
+                stock: Quantity::from_thousandths(1000, key),
+            },
+            StockLine {
+                line_id: 8,
+                stock: Quantity::from_thousandths(1000, key),
+            },
+        ];
+        if basket_id.is_none() {
+            stock_lines.push(StockLine {
+                line_id: u64::MAX,
+                stock: Quantity::from_thousandths(1000, plain),
+            });
+        }
+        let req = CommitSaleRequest {
+            store,
+            register_id: 1,
+            session_id: 1,
+            basket_id,
+            expected_basket_revision: basket_id.map(|_| basket.revision()),
+            order_id,
+            order: &order,
+            line_metadata: &metadata_from_quote(&quote.line_metadata),
+            channel: "pos",
+            stock_lines: &stock_lines,
+            bundle_lines: &[],
+            stock_expires_ms: now + 600_000,
+            shortfall_overrides: &[],
+            coupon: basket.coupon_id().map(|coupon_id| CouponCommitSpec {
+                coupon_id,
+                customer_id: Some(123),
+                expected_rule_revision: Some(1),
+            }),
+            coupon_rule,
+            tier_purchase: None,
+            entries: &entries,
+            catalog: &catalog,
+            rounding: CashRoundingPolicy::Exact,
+            base_command_id: 1,
+            stamp,
+            request_key,
+        };
+        let permit = || {
+            basket.manual_override().map(|ov| {
+                mint_permit(
+                    store,
+                    7,
+                    PosCommand {
+                        permission: PosPermission::ManualDiscountOverride,
+                        store,
+                        register_id: 1,
+                        session_id: 1,
+                        expected_revision: basket.revision(),
+                        order_id: Some(order_id as u64),
+                        amount_minor: Some(ov.amount_minor),
+                        effect: Some(PosCommandEffect::ManualOverride {
+                            target: ov.target,
+                            amount_minor: ov.amount_minor,
+                            currency: *b"CAD",
+                        }),
+                    },
+                )
+            })
+        };
+        let commit = async |db: &mut PgConnection,
+                            request: &CommitSaleRequest<'_, Cad, i64>,
+                            lines: &orders::LineChoices| {
+            transaction(db, async |tx| {
+                commit_selected_sale(
+                    tx,
+                    request,
+                    lines,
+                    &coupons,
+                    &cards,
+                    &DenyAllBundles,
+                    permit(),
+                )
+                .await
+            })
+            .await
+        };
+        let legacy = async |db: &mut PgConnection| {
+            transaction(db, async |tx| {
+                commit_sale(tx, &req, &coupons, &cards, &DenyAllBundles, NO_PERMIT).await
+            })
+            .await
+        };
+        let mut tx = db.begin().await.unwrap();
+        let reviewed = review_counter(&mut tx, basket).await;
+        tx.rollback().await.unwrap();
+        let mut swapped = reviewed.clone();
+        swapped.insert(7, reviewed[&8].clone());
+        swapped.insert(8, reviewed[&7].clone());
+        if basket_id.is_some() {
+            assert!(legacy(&mut db).await.is_err());
+            assert!(matches!(
+                commit(
+                    &mut db,
+                    &CommitSaleRequest {
+                        expected_basket_revision: Some(2),
+                        ..req
+                    },
+                    &reviewed
+                )
+                .await,
+                Err(Error::Stale)
+            ));
+            assert!(commit(&mut db, &req, &swapped).await.is_err());
+            let mut wrong = reviewed.clone();
+            wrong
+                .get_mut(&7)
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .selection
+                .product = 42;
+            assert!(commit(&mut db, &req, &wrong).await.is_err());
+        } else {
+            let mut fractional = order.original().clone();
+            let baskrel_cart::Kind::Product { quantity, .. } = &mut fractional.lines[0].kind else {
+                unreachable!()
+            };
+            quantity.thousandths = 500;
+            let mut bad_stock = stock_lines.clone();
+            bad_stock[0].stock.thousandths = 500;
+            let half = CommitSaleRequest {
+                order: &Order::new(fractional, stamp).unwrap(),
+                stock_lines: &bad_stock,
+                ..req
+            };
+            assert!(matches!(
+                commit(&mut db, &half, &reviewed).await,
+                Err(Error::Invalid)
+            ));
+
+            bad_stock[0].stock = Quantity::from_thousandths(1000, plain);
+            assert!(matches!(
+                commit(
+                    &mut db,
+                    &CommitSaleRequest {
+                        stock_lines: &bad_stock,
+                        ..req
+                    },
+                    &reviewed
+                )
+                .await,
+                Err(Error::Invalid)
+            ));
+        }
+
+        let receipt = transaction(&mut db, async |tx| {
+            let current = review_counter(tx, basket).await;
+            assert_eq!(current, reviewed);
+            commit_selected_sale(
+                tx,
+                &req,
+                &current,
+                &coupons,
+                &cards,
+                &DenyAllBundles,
+                permit(),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(receipt.state, SaleState::Completed);
+        assert_eq!(
+            receipt.settlement.as_ref().unwrap().order_gross_minor,
+            gross
+        );
+        assert_eq!(
+            receipt.stock_state,
+            Some(baskrel_inventory::State::Captured)
+        );
+        let mut tx = db.begin().await.unwrap();
+        let original_order = orders::load::<Cad, i64>(&mut tx, order_id, Cad)
+            .await
+            .unwrap();
+        let history = orders::line_history(&mut tx, order_id, 0).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].2.display[0].2, "S");
+        assert_eq!(history[1].2.display[0].2, "M");
+        assert_eq!(
+            orders::load_line_metadata(&mut tx, order_id, 0)
+                .await
+                .unwrap(),
+            req.line_metadata
+        );
+        if let Some(id) = basket_id {
+            if id == 1 {
+                assert_eq!(gross, 2160);
+                check_shirt_report(&original_order, gross);
+            } else {
+                let evidence: Option<String> = sqlx::query_scalar("SELECT basket_terms::text FROM baskrel_pos.sales WHERE store_id=$1 AND order_id=$2")
+                    .bind(store as i64).bind(order_id).fetch_one(&mut *tx).await.unwrap();
+                if id != 3 {
+                    let evidence = evidence.unwrap();
+                    assert!(
+                        !evidence.contains("4101"),
+                        "duplicated the accepted variant"
+                    );
+                    for private in [
+                        "Private override note",
+                        "Gift wrap",
+                        "Gift Wrap",
+                        "WRAP",
+                        "Item 4101",
+                        "Product 4101",
+                    ] {
+                        assert!(
+                            !evidence.contains(private),
+                            "receipt text leaked into replay evidence"
+                        );
+                    }
+                } else {
+                    assert!(evidence.is_none());
+                }
+            }
+            sqlx::query("DELETE FROM baskrel_pos.baskets WHERE store_id=$1 AND basket_id=$2")
+                .bind(store as i64)
+                .bind(id as i64)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query(
+                "UPDATE baskrel_catalog.variants SET sku='RENAMED'
+                         WHERE store=$1 AND variant_id=4101",
+            )
+            .bind(store as i64)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert!(legacy(&mut db).await.is_err());
+        assert!(commit(&mut db, &req, &swapped).await.is_err());
+        let mut changed_metadata = req.line_metadata.to_vec();
+        changed_metadata[0].sku = Some("RENAMED".into());
+        assert!(
+            commit(
+                &mut db,
+                &CommitSaleRequest {
+                    line_metadata: &changed_metadata,
+                    ..req
+                },
+                &reviewed
+            )
+            .await
+            .is_err()
+        );
+        if basket.manual_override().is_some() {
+            let denied = transaction(&mut db, async |tx| {
+                commit_selected_sale(
+                    tx,
+                    &req,
+                    &reviewed,
+                    &coupons,
+                    &cards,
+                    &DenyAllBundles,
+                    NO_PERMIT,
+                )
+                .await
+            })
+            .await;
+            assert!(matches!(
+                denied,
+                Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+            ));
+        }
+        let retry = commit(&mut db, &req, &reviewed).await.unwrap();
+        assert!(retry.replayed && retry.order_replayed && retry.stock_replayed == Some(true));
+        assert_eq!(retry.order_revision, receipt.order_revision);
+        assert_eq!(retry.settlement, receipt.settlement);
+        let retry_order = transaction(&mut db, async |tx| {
+            orders::load::<Cad, i64>(tx, order_id, Cad).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(retry_order.original(), original_order.original());
+        assert_eq!(retry_order.totals(), original_order.totals());
+        assert_eq!(retry_order.history().len(), original_order.history().len());
+    }
+    let mut tx = db.begin().await.unwrap();
+    let components = orders::load_stock_components(&mut tx, 194_101, 0)
+        .await
+        .unwrap();
+    let returned = return_pos_line(
+        &mut tx,
+        &PosReturnRequest {
+            store,
+            session_id: 1,
+            order_id: 194_101,
+            currency: Cad,
+            line_id: 7,
+            quantity: Quantity::from_thousandths(1000, 1_i64),
+            disposition: ReturnDisposition::Restock,
+            expected_order_revision: 2,
+            expected_stock_revision: 0,
+            catalog: &catalog,
+            refund_payment_ids: &[194_103],
+            variance_ids: &[],
+            variance_reason: None,
+            base_command_id: 10,
+            stamp: Stamp {
+                actor: 7,
+                at_ms: now + 2,
+            },
+            request_key: "return-small",
+        },
+        &cards,
+        return_permit(
+            store,
+            1,
+            1,
+            2,
+            194_101,
+            7,
+            1000,
+            ReturnDisposition::Restock,
+            1080,
+            vec![(194_101, "cash".into(), 1080, 1080)],
+            7,
+        ),
+        |line_id, _| {
+            let c = components.iter().find(|c| c.line_id == line_id).unwrap();
+            StockKey {
+                location: c.location_id,
+                variant: c.variant_id,
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let order = orders::load::<Cad, i64>(&mut tx, 194_101, Cad)
+        .await
+        .unwrap();
+    let history = orders::line_history(&mut tx, 194_101, returned.order_revision)
+        .await
+        .unwrap();
+    assert_eq!(history[0].2.sku, "SHIRT");
+    let remaining: Vec<_> = history
+        .iter()
+        .filter(|(_, id, _)| order.remaining(*id).unwrap().thousandths > 0)
+        .map(|(_, _, purchase)| &purchase.selection.values["size"])
+        .collect();
+    assert_eq!(remaining, ["M"]);
+    assert_eq!(order.totals().gross.minor, 1080);
+    tx.commit().await.unwrap();
+}

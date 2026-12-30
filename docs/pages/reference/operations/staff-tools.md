@@ -35,6 +35,8 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. For brow
 | `catalog.get_variant` | `variant_id` | `Browse`, routine |
 | `catalog.list_categories` | none | `Browse`, routine |
 | `catalog.get_product` | `product_id` | `Read`, routine |
+| `catalog.get_variant_choices` | `product_id` | `Read`, routine |
+| `catalog.replace_variant_choices` | `product_id`, `choices_json`, `expected_revision` | `ReplaceVariantChoices`, confirm |
 | `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class`, `expected_revision` | `UpsertProduct`, routine |
 | `catalog.archive_product` | `product_id`, `expected_revision` | `ArchiveProduct`, confirm |
 | `catalog.upsert_variant` | `variant_json`, `expected_revision` | `UpsertVariant`, routine |
@@ -47,6 +49,8 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. For brow
 | `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor`, `expected_revision` | `UpsertFeeOverride`, routine |
 
 Use `list_products_page` with a limit of 1–500. Supply empty text for the first page or the last positive product ID in decimal (up to 20 digits, within signed 64-bit range). Dispatch the other reads to `list_variants_for_product`, `load_variant` and `list_taxonomy_terms` respectively. Filter terms to `CATEGORY_TAXONOMY`. Apply visibility, parent and field access checks before projecting any results.
+
+For [variant choices](../../how-to/products/staff-tools.md#review-a-choice-change), use the definition’s own revision. Encode the complete ordered `attributes` and `variants` arrays in one JSON object string. Each choice JSON field has a 32,768 character limit. Keep the whole [HTTP request](mcp.md) within 64 KiB after encoding.
 
 Include `description` in `variant_json`. For both upserts, an empty string clears a description or purchase note. See [catalogue text limits](../products/catalogue.md#text-limits).
 

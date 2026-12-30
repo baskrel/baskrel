@@ -2,7 +2,7 @@
 
 Start with the search your shop uses. The **starter Storefront** filters its loaded catalogue. A **custom Core integration** can index products with `baskrel-search` and `baskrel-search-postgres` for ranked matches, typo tolerance and counts by filter.
 
-If your shop already has an index, [rebuild it during catalogue edits](reindex.md), [investigate a missing result](#diagnose-a-missing-result) or [check a stock reading](freshness.md).
+For existing indexes, [choose the rebuild procedure](reindex.md). You can also [investigate a missing result](#diagnose-a-missing-result) or [check a stock reading](freshness.md).
 
 ## Try the starter catalogue
 
@@ -18,13 +18,25 @@ On a dedicated migration connection, run `baskrel_search_postgres::migrate`. Use
 
 ## Choose what one result means
 
-Decide whether a result opens a product page or a particular SKU. Give each result one stable `doc_id` within the store. Two indexed sizes count as two results even when both have the same parent. For a single product card, project the publicly eligible variants into one document and make the price and availability labels reflect that choice. If only the small size comes in red, combining both sizes and both colours in one document can match a large red item you don't sell. Index each valid combination separately when those filters must hold together.
+Use `SearchPool::catalogue` when a shopper can filter by size or colour. Start with [product 41](variants.md#match-a-size-to-a-variant) in an isolated test catalogue. Give search its own pool, [set the store limits](../../reference/products/search.md#store-search-limits) and use a trusted public context for one store, channel and currency.
 
-For [saved variant choices](variants.md#match-a-size-to-a-variant), start with `stored.choices.attributes_for(variant_id)?` to build `SearchDocument.attributes`. A row that accepts any colour includes every declared colour. If an earlier row claims medium blue, check `resolve` for each combination and index medium blue only under the winning variant. Recheck visibility and availability, then refresh the index when choices or their order change.
+1. Call `load_variant_choices(tx, store, 41)`. On `ReviewRequired`, withdraw the product until [review](../../reference/products/catalogue.md#review-existing-definitions) succeeds. With `Ok(None)`, pass no definition. Otherwise use `Prepared::new` on the verified attributes and **all** assignments, including hidden variants.
+2. [Publish](../../reference/products/search.md#publish-a-public-product) a shared document for 41 and public offer documents for 4101 and 4102. Pass the prepared choices to `Projection::from_catalogue`. It keeps winning groups together for you. Keep the sold-out 4102 in the public list. If you hide it, omit its offer and keep its assignment. Never flatten `attributes_for` into a list of purchasable combinations.
+3. Start with `CatalogueQuery::storefront(context)` from `baskrel_search::catalogue`. Set `q.query.facets.attributes` to the desired sets and call `pool.catalogue(&q, &extensions).await?`. Repeat with `q.mode = Mode::Variant`. Set `q.query.facets.availability` to just `Availability::InStock` for the last check.
+
+| Filters | Product cards | Matching variant IDs |
+| --- | --- | --- |
+| `colour = red` | 1, showing 4101’s price and availability | 4101, 4102 |
+| `colour = red` and `size = XL` | 1, showing sold-out 4102 | 4102 |
+| `colour = red` and `size = XL` and in stock | 0 | None |
+
+With red selected, expect one count each for S, M and XL in product mode. A filter for S or M returns one variant because both belong to 4101. Choices, price and availability must all match one offer. A blue XL in stock cannot qualify a red XL. The [card’s representative](../../reference/products/search.md#browse-the-public-catalogue) can change with the filters. Resolve the shopper’s actual selection before adding to cart.
+
+Use [durable refresh work](freshness.md#refresh-the-card-and-the-search-result) for source changes and [measure checkout under load](../operations/performance.md#protect-checkout-from-search-traffic) before switching traffic.
 
 ## Build the searchable record
 
-For a dessert shop, construct a `SearchDocument` from approved catalogue and inventory data. Use a monotonic search revision that changes whenever a contributing field changes. A price or stock edit can leave the parent product revision unchanged.
+The rest of this example uses `SearchPool::documents` for a custom index that counts one result per `doc_id`. It reads a separate set of generic documents. For a dessert shop, construct a `SearchDocument` from approved catalogue and inventory data. Use a monotonic search revision that changes whenever a contributing field changes. A price or stock edit can leave the parent product revision unchanged.
 
 | Field | Example |
 | --- | --- |
@@ -44,11 +56,13 @@ Set `updated_at_ms` from a trusted source. Exclude private descriptions, unpubli
 
 ## Offer a filtered search
 
-This fragment uses the example store in a search transaction. Supply `tx` and set `currency` to `*b"TST"` for this offer. Derive the store ID from server context in a real shop.
+Reserve a dedicated SQLx `PgPool` for search and keep checkout connections separate. At startup, wrap the search pool once with `baskrel_search_postgres::SearchPool::new`. Share clones as `pool` below. The [300 ms request deadline](../../reference/products/search.md#store-search-limits) includes waiting for a connection.
+
+Set `currency` to `*b"TST"` for this offer. Derive the store ID from server context in a real shop.
 
 ```rust
 use baskrel_search::{Dictionary, SearchQuery, SortOrder};
-use baskrel_search_postgres::{ExtensionConfig, search};
+use baskrel_search_postgres::ExtensionConfig;
 
 let mut query = SearchQuery::storefront_default(1);
 query.dictionary = Dictionary::French;
@@ -57,7 +71,7 @@ query.facets.categories.insert("desserts".into());
 query.facets.currency = Some(currency);
 query.facets.max_price_cents = Some(1500);
 query.sort = SortOrder::PriceAsc;
-let page = search(tx, &query, &ExtensionConfig::default()).await?;
+let page = pool.documents(&query, &ExtensionConfig::default()).await?;
 ```
 
 With this one document, expect `page.total == 1` and a hit for Crème Brûlée. The `flavor` bucket includes caramel with count 1. Try these changes one at a time.
@@ -98,7 +112,8 @@ Use this option if you want PostgreSQL's `unaccent` and an additional similarity
 
 ## Keep browsing during a failure
 
-- **Only one extension is present.** Even a browse request in configured mode checks both extensions. Roll back a failed operation, probe again in a fresh transaction and resolve the [extension error](../../reference/products/search.md#postgresql-extensions-and-errors). If the installed one is in the intended schema, rerun installation there to add the missing one.
+- **Search is busy or timed out.** On `Error::Busy` or `Error::Timeout`, keep the shopper’s filters and offer a manual retry. Never show zero matches, broaden the query, use a checkout connection or retry automatically.
+- **Only one extension is present.** Even a browse request in configured mode checks both extensions. Roll back any borrowed transaction that failed. Probe again in a fresh transaction and resolve the [extension error](../../reference/products/search.md#postgresql-extensions-and-errors). If the installed one is in the intended schema, rerun installation there to add the missing one.
 - **Extensions are unavailable.** The adapter won't switch modes for you. If the index is current, you can explicitly use default settings with no text to offer filtered browsing. For text search, confirm the index was built with matching settings or rebuild before relying on the results.
 - **The index is unreachable or publication is uncertain.** Offer a verified public catalogue from your application if available. Otherwise report search as unavailable. Avoid showing stale cards, counts or a misleading zero-results message.
 

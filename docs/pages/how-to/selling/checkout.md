@@ -36,19 +36,23 @@ async fn review(db: &mut sqlx::PgConnection, secret: &[u8; 32]) -> Result<(), Er
 
 ## Finalize the order and session together
 
-Within `baskrel_postgres::transaction`, reauthorize the buyer and call `lock(tx, &key, expected_version)`. Check the saved review against current prices, availability and delivery terms. Require renewed acceptance for material changes.
+Within `baskrel_postgres::transaction`, reauthorize the buyer and look up the immutable receipt by owner and command. Return a prior result only for an exact match with the original reviewed payload. Reuse the original stamp, terms, line IDs and selections on retry. Do this before consulting a possibly expired session or today’s catalogue.
 
-Build `Order::new(quote, stamp)` and assign a stable order ID. Pass the pristine order to `baskrel_orders_postgres::accept`. Branch on its result before creating any new claims.
+For a new purchase, call `lock(tx, &key, expected_version)`. Check owner, version, contents and deadlines against the saved review. For a signed-in cart, compare its owner, revision and ordered lines and clear only that revision in this transaction. For a guest, validate the submitted lines against the locked review.
+
+Call [`review_items`](../../reference/products/catalogue.md#read-offers-for-a-sale) on the complete basket. Keep the values and display order the buyer saw. A changed default alone leaves saved sizes intact. Ask for fresh review on a changed winner, missing choice or changed terms. Recheck channel, eligibility, prices, delivery and stock. Requote each line under the store’s promotion, tax and rounding rules. Two lines can split discounts and rounding differently from one combined line.
+
+Build `Order::new(quote, stamp)` and assign a stable order ID. Pass the pristine order to `baskrel_orders_postgres::accept` for plain merchandise. For configured products, call [`accept_selected`](../../reference/transactions.md#acceptance-and-revisions) with the reviewed choices and display labels. Branch on its result before creating any new claims.
 
 | Result | Next step |
 | --- | --- |
 | `Ok(true)` | Save the original line records below, link the reservation to this order and reserve any [coupon use](coupons.md) and [gift allocation](gift-cards.md) in the transaction. Follow the [order-first locking rules](../../reference/transactions.md). |
-| `Ok(false)` | The quote and acceptance stamp [match the saved order](../../reference/transactions.md#acceptance-and-revisions). A retry cannot fill in a missing tax code. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
+| `Ok(false)` | The quote, choices and acceptance stamp [match the saved order](../../reference/transactions.md#acceptance-and-revisions). A retry cannot fill in a missing tax code. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
 | `Err(Error::Conflict)` | The order ID already identifies different terms or a different stamp. Roll back and investigate the identity collision. |
 
 ### Preserve the original sale
 
-Use quote revision `0` at acceptance. Save the display facts with `save_line_metadata` if receipts need the original descriptions, SKUs and labels. Supply one nonblank description per included line and submit the complete set together. A later rename in the catalog should leave this receipt intact.
+Use quote revision `0` at acceptance. Save the display facts with `save_line_metadata` if receipts need the original descriptions, SKUs and labels. Any SKU you supply must match the saved purchase for that line. Supply one nonblank description per included line and submit the complete set together. A later rename in the catalog should leave this receipt intact.
 
 Save the physical allocation with `save_stock_components_classified` before adding payment or other order revisions. For example, order 820 contains two loose mugs on line 11 and one gift set on line 12. The set includes one of the same mugs and two coasters. At location 3, reserve **three mugs and two coasters**. Preserve each line’s contribution separately.
 
@@ -88,6 +92,23 @@ After all waits, replace the review with your receipt payload using `replace` on
 Suppose two workers receive version 31. The first stores the receipt and commits. The second loses the version check. Roll it back and use `load` to read the new snapshot. Return the same receipt only after checking buyer ownership and matching the original submission.
 
 If `load` returns `None`, check the store’s durable order identity before starting another review. An expired session alone says nothing about an earlier commit. Run `purge` in batches of 1–1,000 rows. It skips locked sessions across all namespaces, so a later pass may find more expired rows.
+
+## Try two sizes on one stock balance
+
+The [variant checkout example](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-checkout-postgres/examples/variant_checkout.rs) sells a small and a medium shirt from one SKU. The host authenticates the guest or account member and checks its durable receipt by owner and command **before reading live offers**. An exact retry can recover after the session expires or the SKU changes. A retry that swaps sizes fails. A worker that loses the session lock race checks the durable receipt again.
+
+For [product 41](../products/variants.md#match-a-size-to-a-variant), expect red S on line 10 and red M on line 11. Both use SHIRT at CAD 10.00 each plus 5% tax, for CAD 21.00. Check these outcomes in the example.
+
+1. The host calls `accept_selected` with [`LineChoices`](../../reference/selling/order-actions.md#recorded-choices) and then `reserve_reviewed` with one `Promise` per original product line, all in the same transaction. Both lines use variant 4101 at one location. Expect two allocations of 1,000 thousandths and one hold of 2,000. Skip the separate allocation writes above.
+2. Use the orders adapter’s `inventory` feature and standalone products with a one-to-one stock mapping. Reject unsupported conversions. With strict stock, one shirt left for two fails the whole transaction. Red XL can draw only on 4102. For [backorders](../products/backorders.md), agree on the immediate and deferred quantities by line with the buyer. The host must check `load_promises` against actual fulfilment for each line before completion or return. A changed split needs fresh review. Check the offer deadline even on a fully deferred sale with no hold.
+3. Save the owner, command, original payload and order ID as a durable receipt and close the session atomically. Roll back all writes on failure. If you maintain [catalogue search](../products/freshness.md#refresh-the-card-and-the-search-result), enqueue the stock change here and index it outside checkout.
+4. After a SKU rename, read `line_history(tx, 94102, 0)` for the saved-cart sale. Expect SHIRT and the original sizes in purchase order. Use those facts for picking and receipts. [Return only the medium](returns.md#return-the-medium-shirt) once delivered.
+
+Run the ignored integration test in a fresh disposable cluster. It covers both buyers, one combined hold, a lost response and a return of the medium shirt. The separate example binary demonstrates a single saved-cart sale. The identities, predictable secrets and receipt tables are disposable fixtures. The host owns authentication, durable receipts and payload versioning in a store.
+
+```sh
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-checkout-postgres --example variant_checkout
+```
 
 ## Verify the race
 

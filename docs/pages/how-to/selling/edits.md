@@ -116,7 +116,9 @@ pub async fn remove_one_mug(
 
 Enable `inventory` on the orders adapter. Recheck permissions and the trusted reservation. For an increase or substitution pass the approved `Command`, expected stock revision and mapping to the adapter in one transaction. The adapter locks the order first and pairs both histories using the command ID.
 
-Suppose the green mug substitution starts at order revision 4 and inventory revision 1. The receipt gives `order_revision = 5` and `stock_revision = 2`. The replacement is line 13, variant 72 at location 3. On first acceptance, save this allocation **before committing**.
+If the buyer chose options, use `increase_selected` or `substitute_selected`. Pass the same arguments and a final `&LineChoices` [classifying the new quote alone](../../reference/transactions.md#acceptance-and-revisions). The store must map each line to its physical stock key, which can differ from the catalogue variant. A selected substitution checks any saved source components for a single declared standalone allocation matching the original quantity and key. These operations save the new standalone allocation automatically. Retry with the same choices and labels. Omitting them through `increase` or `substitute` conflicts.
+
+For plain `increase` and `substitute`, save the new allocation yourself. Suppose the green mug substitution starts at order revision 4 and inventory revision 1. The receipt gives `order_revision = 5` and `stock_revision = 2`. The replacement is line 13, variant 72 at location 3. On first acceptance, save this allocation **before committing**.
 
 ```rust
 use baskrel_orders_postgres::{StockComponent, save_stock_components_classified};

@@ -322,3 +322,58 @@ async fn custom_line_cannot_satisfy_stock_bearing_check_for_increase() {
     .unwrap();
     assert_eq!(rows, [(31, 1000, 1000)]);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn increase_pairs_choices_and_allocation_with_the_increment() {
+    let id = 440006;
+    let key = "selected-increase";
+    let mut db = pair(id, key).await;
+    let lines = new_shirt("M");
+    for replay in [false, true] {
+        let receipt = transaction(&mut db, async |tx| {
+            orders::increase_selected(tx, id, Cash, key, 0, add(31, 650), mapping(id), &lines).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                receipt.order_revision,
+                receipt.stock_revision,
+                receipt.replayed
+            ),
+            (1, 1, replay)
+        );
+    }
+    let changed = transaction(&mut db, async |tx| {
+        orders::increase_selected(
+            tx,
+            id,
+            Cash,
+            key,
+            0,
+            add(31, 650),
+            mapping(id),
+            &new_shirt("S"),
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(changed, Err(Error::Conflict)));
+    let legacy = transaction(&mut db, async |tx| increase(tx, id, key).await).await;
+    assert!(matches!(legacy, Err(Error::Conflict)));
+    transaction(&mut db, async |tx| {
+        assert_eq!(
+            orders::line_history(tx, id, 1).await?,
+            [(1, 2, lines[&2].clone().unwrap())]
+        );
+        assert_eq!(
+            orders::load_stock_components(tx, id, 1).await?,
+            [component(id, 2, 31)]
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    verify_increased(&mut db, id, key).await;
+}

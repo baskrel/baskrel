@@ -6,6 +6,14 @@ A customer wants five boxes. Two can ship now and the customer agrees to wait fo
 
 The default policy is `OversellPolicy::Strict`. For the chosen location and variant, authorize `set_backorder_allowed(tx, key, "web", true)`. Read `oversell_policy` for the same key and channel. A block on that channel still prevents a new obligation. The counter retains its own setting.
 
+## Keep the reviewed split by line
+
+Which size can ship now if two sizes draw on the last shirt? With the orders adapter’s `inventory` feature, call `reserve_reviewed(tx, id, claim, channel, expires_ms, &lines)` in the same transaction as [order acceptance](../../reference/transactions.md#acceptance-and-revisions), before any other stock allocation or order edit. This call saves the full standalone stock components and creates the hold and obligations. Skip the separate writes below.
+
+Pass one `Promise` per original product. Omit custom lines, shipping and fees. Use a trusted physical key with the purchased variant and the same unit scale. For size S on line 7 use `now: 1000, later: 0, obligation: None`. For size M on line 8 use `now: 0, later: 1000, obligation: Some("910-M".into())`. Use a fresh store-wide claim and a distinct nonblank obligation ID for each deferred line. Keep the claim even if everything is deferred and no hold exists.
+
+Core checks the totals under balance locks. Roll back on any error and seek fresh review for changed terms. For a retry verify the original receipt, then supply the original claim, channel, expiry and promises. Read `load_promises(tx, id)` in line ID order to match each allocation or cancellation to the original obligation and stock key. Releasing a reservation does not cancel obligations. Handle those separately.
+
 ## Record only the shortage
 
 1. Use the current stock commitments and `baskrel_inventory::split_demand` to calculate the split. For 5,000 requested and 2,000 available thousandths, expect 2,000 to reserve and 3,000 unmet.

@@ -2,9 +2,11 @@
 //! Parking never reserves inventory or touches coupon usage.
 
 use crate::{Error, Tx, is_unique_violation, parse_u64_text, positive_i64, require_read_committed};
+use baskrel_cart::selections::Selection;
 use baskrel_pos::basket::{
     BasketLine, BasketLineKind, BasketStatus, CounterBasket, ManualDiscountOverride,
 };
+use std::collections::BTreeMap;
 
 fn status_name(status: BasketStatus) -> &'static str {
     match status {
@@ -19,30 +21,32 @@ async fn load_lines(
     tx: &mut Tx<'_>,
     store_id: i64,
     basket_id: i64,
-) -> Result<Vec<BasketLine>, Error> {
-    type Row = (
-        String,
-        String,
-        i32,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        i64,
-        String,
-        Option<String>,
-        Option<bool>,
-        Option<bool>,
-        Option<bool>,
-        Option<bool>,
-        String,
-    );
+) -> Result<(Vec<BasketLine>, BTreeMap<u64, Selection>), Error> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        line_id: String,
+        description: String,
+        quantity_units: i32,
+        line_kind: String,
+        product_id: Option<String>,
+        variant_id: Option<String>,
+        sku: String,
+        label: String,
+        unit_price_minor: i64,
+        tax_class: String,
+        categories_json: Option<String>,
+        on_sale: Option<bool>,
+        eligible: Option<bool>,
+        discountable: Option<bool>,
+        returnable: Option<bool>,
+        unit_id: String,
+        selection: Option<String>,
+    }
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT line_id::text, description, quantity_units, line_kind,
                 product_id::text, variant_id::text, sku, label, unit_price_minor,
                 tax_class, categories_json::text, on_sale, eligible,
-                discountable, returnable, unit_id::text
+                discountable, returnable, unit_id::text, selection::text
          FROM baskrel_pos.basket_lines
          WHERE store_id = $1 AND basket_id = $2
          ORDER BY line_index",
@@ -53,7 +57,8 @@ async fn load_lines(
     .await?;
 
     let mut lines = Vec::with_capacity(rows.len());
-    for (
+    let mut selections = BTreeMap::new();
+    for Row {
         line_id,
         description,
         quantity_units,
@@ -70,7 +75,8 @@ async fn load_lines(
         discountable,
         returnable,
         unit_id,
-    ) in rows
+        selection,
+    } in rows
     {
         let line_id = parse_u64_text(&line_id)?;
         let quantity_units = u32::try_from(quantity_units).map_err(|_| Error::Invalid)?;
@@ -103,6 +109,12 @@ async fn load_lines(
             },
             _ => return Err(Error::Invalid),
         };
+        if let Some(raw) = selection {
+            selections.insert(
+                line_id,
+                serde_json::from_str(&raw).map_err(|_| Error::Invalid)?,
+            );
+        }
         lines.push(BasketLine {
             line_id,
             description,
@@ -110,7 +122,7 @@ async fn load_lines(
             kind,
         });
     }
-    Ok(lines)
+    Ok((lines, selections))
 }
 
 async fn load_basket_inner(
@@ -158,7 +170,7 @@ async fn load_basket_inner(
         "discarded" => BasketStatus::Discarded,
         _ => return Err(Error::Invalid),
     };
-    let lines = load_lines(tx, store_id, basket_id).await?;
+    let (lines, selections) = load_lines(tx, store_id, basket_id).await?;
     let coupon_id = coupon_id
         .map(|cid| u64::try_from(cid).map_err(|_| Error::Invalid))
         .transpose()?;
@@ -172,7 +184,7 @@ async fn load_basket_inner(
         .map(|raw| serde_json::from_str::<Vec<String>>(&raw).map_err(|_| Error::Invalid))
         .transpose()?;
     let rev_u64 = u64::try_from(revision).map_err(|_| Error::Invalid)?;
-    let basket = CounterBasket::rehydrate(
+    let mut basket = CounterBasket::rehydrate(
         u64::try_from(basket_id).map_err(|_| Error::Invalid)?,
         u64::try_from(store_id).map_err(|_| Error::Invalid)?,
         u64::try_from(register_id).map_err(|_| Error::Invalid)?,
@@ -184,6 +196,7 @@ async fn load_basket_inner(
         customer_id,
         customer_roles,
     )?;
+    basket.restore_selections(selections)?;
     Ok((basket, revision, status))
 }
 
@@ -368,10 +381,10 @@ pub async fn save_basket(
             "INSERT INTO baskrel_pos.basket_lines
              (store_id, basket_id, line_index, line_id, description, quantity_units,
               line_kind, product_id, variant_id, sku, label, unit_price_minor, tax_class,
-              categories_json, on_sale, eligible, discountable, returnable, unit_id)
+              categories_json, on_sale, eligible, discountable, returnable, unit_id, selection)
              VALUES ($1, $2, $3, $4::text::numeric, $5, $6,
                      $7, $8::text::numeric, $9::text::numeric, $10, $11, $12, $13,
-                     $14::text::jsonb, $15, $16, $17, $18, $19::text::numeric)",
+                     $14::text::jsonb, $15, $16, $17, $18, $19::text::numeric, $20::text::jsonb)",
         )
         .bind(store_id)
         .bind(basket_id)
@@ -392,6 +405,13 @@ pub async fn save_basket(
         .bind(discountable)
         .bind(returnable)
         .bind(unit_id)
+        .bind(
+            basket
+                .selection(line.line_id)
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| Error::Invalid)?,
+        )
         .execute(&mut **tx)
         .await?;
     }

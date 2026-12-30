@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod catalogue;
 pub mod query;
 
 pub use query::{

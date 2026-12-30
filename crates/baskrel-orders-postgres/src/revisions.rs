@@ -1,6 +1,6 @@
 use super::{
-    Currency, Error, StockComponent, Tx, is_bundle_line, load, load_stock_components,
-    metadata::has_bundle_declaration, quote,
+    Currency, Error, LineChoices, StockComponent, Tx, choices, is_bundle_line, load,
+    load_stock_components, metadata::has_bundle_declaration, quote,
 };
 use baskrel_cart::Kind as LineKind;
 #[cfg(feature = "payments")]
@@ -432,20 +432,44 @@ pub async fn apply<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     currency: C,
     command: Command<C, U>,
 ) -> Result<Receipt, Error> {
+    let lines = plain_addition(&command);
+    apply_selected(tx, id, currency, command, &lines).await
+}
+
+fn plain_addition<C: Copy, U: Copy>(command: &Command<C, U>) -> LineChoices {
+    match &command.action {
+        Action::Add { quote, .. } => choices::plain(quote),
+        _ => LineChoices::new(),
+    }
+}
+
+/// Classify only the new quote on an addition. Other actions take an empty map.
+pub async fn apply_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    command: Command<C, U>,
+    lines: &LineChoices,
+) -> Result<Receipt, Error> {
     let order = load(tx, id, currency).await?;
-    if let Some(revision) = check_replay(tx, id, &order, &command).await? {
-        return Ok(Receipt {
-            revision,
-            replayed: true,
-        });
-    }
-    if let Action::Return { line_id, .. } = command.action
-        && let Ok((quote_revision, original_quantity)) =
+    if let Action::Return { line_id, .. } = command.action {
+        if !lines.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if let Some(revision) = check_replay(tx, id, &order, &command).await? {
+            return Ok(Receipt {
+                revision,
+                replayed: true,
+            });
+        }
+        if let Ok((quote_revision, original_quantity)) =
             quote_revision_and_quantity(&order, line_id)
-    {
-        ensure_ordinary_return_allowed(tx, id, quote_revision, line_id, original_quantity).await?;
+        {
+            ensure_ordinary_return_allowed(tx, id, quote_revision, line_id, original_quantity)
+                .await?;
+        }
     }
-    apply_locked(tx, id, order, command).await
+    apply_locked_selected(tx, id, order, command, lines).await
 }
 
 /// Reconcile a verified provider fact against the latest locked order.
@@ -645,7 +669,6 @@ pub async fn request_capture_from_authorization<
     })
 }
 
-#[cfg_attr(not(feature = "inventory"), allow(dead_code))]
 pub(super) async fn check_replay<C: Currency, U: Copy + Eq>(
     tx: &mut Tx<'_>,
     id: i64,
@@ -685,13 +708,33 @@ pub(super) async fn check_replay<C: Currency, U: Copy + Eq>(
     Ok(Some(revision))
 }
 
+#[cfg(any(feature = "inventory", feature = "payments"))]
 pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    order: Order<C, U>,
+    command: Command<C, U>,
+) -> Result<Receipt, Error> {
+    let lines = plain_addition(&command);
+    apply_locked_selected(tx, id, order, command, &lines).await
+}
+
+async fn apply_locked_selected<C: Currency, U: Copy + Eq + Into<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
     mut order: Order<C, U>,
     command: Command<C, U>,
+    lines: &LineChoices,
 ) -> Result<Receipt, Error> {
+    if let Action::Add { quote, .. } = &command.action {
+        choices::validate(quote, lines)?;
+    } else if !lines.is_empty() {
+        return Err(Error::Invalid);
+    }
     if let Some(revision) = check_replay(tx, id, &order, &command).await? {
+        if matches!(command.action, Action::Add { .. }) {
+            choices::check_replay(tx, id, revision, lines).await?;
+        }
         return Ok(Receipt {
             revision,
             replayed: true,
@@ -705,8 +748,32 @@ pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
         return Err(Error::Conflict);
     }
     let revision = append(tx, id, command.id, &order).await?;
+    choices::save(tx, id, revision, lines).await?;
     Ok(Receipt {
         revision,
         replayed: false,
     })
+}
+
+#[cfg(feature = "inventory")]
+pub(super) async fn apply_stock_edit<C: Currency, U: Copy + Eq + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    order: Order<C, U>,
+    command: Command<C, U>,
+    lines: &LineChoices,
+    add: Quantity<baskrel_inventory_postgres::Key>,
+) -> Result<Receipt, Error> {
+    let receipt = apply_locked_selected(tx, id, order, command, lines).await?;
+    if !receipt.replayed {
+        let component = StockComponent {
+            line_id: *lines.keys().next().ok_or(Error::Invalid)?,
+            location_id: add.unit.location,
+            variant_id: add.unit.variant,
+            quantity_thousandths: add.thousandths,
+        };
+        crate::save_stock_components_classified(tx, id, receipt.revision, &[component], &[])
+            .await?;
+    }
+    Ok(receipt)
 }

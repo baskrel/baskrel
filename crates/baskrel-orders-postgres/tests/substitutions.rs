@@ -730,3 +730,237 @@ async fn substituting_a_custom_source_line_fails_and_leaves_product_reservation_
 
 #[path = "orders/increases.rs"]
 mod increases;
+
+fn new_shirt(size: &str) -> orders::LineChoices {
+    [(
+        2,
+        Some(orders::Purchase {
+            variant: 4101,
+            sku: "SHIRT".into(),
+            selection: baskrel_cart::selections::Selection {
+                product: 41,
+                revision: 1,
+                values: [
+                    ("size".into(), size.into()),
+                    ("colour".into(), "blue".into()),
+                ]
+                .into(),
+            },
+            display: vec![
+                ("size".into(), "Size".into(), size.into()),
+                ("colour".into(), "Colour".into(), "Blue".into()),
+            ],
+        }),
+    )]
+    .into()
+}
+
+fn component(id: i64, line_id: u64, variant_id: i64) -> orders::StockComponent {
+    orders::StockComponent {
+        line_id,
+        location_id: id,
+        variant_id,
+        quantity_thousandths: 1000,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn substitution_replays_original_selection() {
+    let id = 190005;
+    let key = "selected-swap";
+    let mut db = held(id, key).await;
+    let source = [component(id, 1, 31)];
+    transaction(&mut db, async |tx| {
+        orders::save_stock_components_classified(tx, id, 0, &source, &[]).await
+    })
+    .await
+    .unwrap();
+    let map = |_, variant| Key {
+        location: id,
+        variant,
+    };
+    let command = |n: i64, action| Command {
+        id: n + 7,
+        expected: n as usize,
+        stamp: Stamp {
+            actor: 2,
+            at_ms: n + 20,
+        },
+        action,
+    };
+    let swap = || {
+        command(
+            0,
+            Action::Add {
+                quote: Box::new(product(2, 32, 0)),
+                replace: Some((1, Quantity::from_thousandths(1000, 31))),
+                reason: Reason::CustomerRequest,
+            },
+        )
+    };
+    let lines = new_shirt("XL");
+    let same = |line, _| map(line, 31);
+    let same_key = transaction(&mut db, async |tx| {
+        orders::substitute_selected(tx, id, Cash, key, 0, swap(), same, &lines).await
+    })
+    .await;
+    let receipt = transaction(&mut db, async |tx| {
+        orders::substitute_selected(tx, id, Cash, key, 0, swap(), map, &lines).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            receipt.order_revision,
+            receipt.stock_revision,
+            receipt.replayed
+        ),
+        (1, 1, false)
+    );
+    let swapped_retry = transaction(&mut db, async |tx| {
+        orders::substitute_selected(tx, id, Cash, key, 0, swap(), map, &new_shirt("S")).await
+    })
+    .await;
+    assert!(same_key.is_err() && swapped_retry.is_err());
+    assert!(matches!(swapped_retry, Err(Error::Conflict)));
+    let after_substitution = transaction(&mut db, async |tx| {
+        assert_eq!(orders::load_stock_components(tx, id, 0).await?, source);
+        assert_eq!(
+            orders::load_stock_components(tx, id, 1).await?,
+            [component(id, 2, 32)]
+        );
+        orders::line_history(tx, id, 1).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(after_substitution, [(1, 2, lines[&2].clone().unwrap())]);
+
+    transaction(&mut db, async |tx| {
+        orders::apply(tx, id, Cash, command(1, Action::Complete)).await?;
+        stock::transition(tx, key, baskrel_inventory::Action::Capture)
+            .await
+            .map_err(Error::Stock)
+    })
+    .await
+    .unwrap();
+    transaction(&mut db, async |tx| {
+        orders::return_line(
+            tx,
+            id,
+            Cash,
+            key,
+            1,
+            baskrel_inventory::ReturnDisposition::Restock,
+            command(
+                2,
+                Action::Return {
+                    line_id: 2,
+                    quantity: Quantity::from_thousandths(500, 32),
+                },
+            ),
+            map,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let after_return = transaction(&mut db, async |tx| {
+        let replay = orders::substitute_selected(tx, id, Cash, key, 0, swap(), map, &lines).await?;
+        assert_eq!(
+            replay,
+            SubstitutionReceipt {
+                replayed: true,
+                ..receipt
+            }
+        );
+        let order: Order<Cash, i64> = orders::load(tx, id, Cash).await?;
+        assert_eq!(order.remaining(2)?.thousandths, 500);
+        orders::line_history(tx, id, 3).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(after_return, after_substitution);
+    let legacy = transaction(&mut db, async |tx| {
+        orders::substitute(tx, id, Cash, key, 0, swap(), map).await
+    })
+    .await;
+    assert!(matches!(legacy, Err(Error::Conflict)));
+    let remap = |line, variant| map(line, variant + 1);
+    let changed_mapping = transaction(&mut db, async |tx| {
+        orders::substitute_selected(tx, id, Cash, key, 0, swap(), remap, &lines).await
+    })
+    .await;
+    assert!(changed_mapping.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn selected_substitution_cannot_consume_stock_from_another_line() {
+    let id = 190006;
+    let key = "selected-source";
+    let mut db = connect().await;
+    orders::migrate(&mut db).await.unwrap();
+    stock::migrate(&mut db).await.unwrap();
+    let map = |variant| Key {
+        location: id,
+        variant,
+    };
+    let original = [1, 3].map(|line| Line {
+        id: line,
+        kind: Kind::Product {
+            unit_price: Money::from_minor(400, Cash).per(31),
+            quantity: Quantity::from_thousandths(1000, 31),
+            eligible: false,
+        },
+        treatment: Treatment::ZeroRated,
+    });
+    let stamp = Stamp {
+        actor: 1,
+        at_ms: 10,
+    };
+    let order = Order::<Cash, i64>::new(
+        quote(&original, Promotion::None, RoundAt::Line).unwrap(),
+        stamp,
+    )
+    .unwrap();
+    let source = [component(id, 1, 31), component(id, 3, 32)];
+    let amounts = [31, 32].map(|variant| Quantity::from_thousandths(1000, map(variant)));
+    transaction(&mut db, async |tx| {
+        orders::accept(tx, id, &order).await?;
+        orders::save_stock_components_classified(tx, id, 0, &source, &[]).await?;
+        stock::load_opening(tx, &[amounts[0], Quantity::from_thousandths(2000, map(32))])
+            .await
+            .map_err(Error::Stock)?;
+        stock::reserve(tx, key, "web", i64::MAX, &amounts)
+            .await
+            .map_err(Error::Stock)
+    })
+    .await
+    .unwrap();
+    let swap = Command {
+        id: 7,
+        expected: 0,
+        stamp,
+        action: Action::Add {
+            quote: Box::new(product(2, 31, 400)),
+            replace: Some((3, Quantity::from_thousandths(1000, 31))),
+            reason: Reason::CustomerRequest,
+        },
+    };
+    let result = transaction(&mut db, async |tx| {
+        orders::substitute_selected(
+            tx,
+            id,
+            Cash,
+            key,
+            0,
+            swap,
+            |line, _| map(if line == 3 { 31 } else { 32 }),
+            &new_shirt("M"),
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Invalid)), "{result:?}");
+}
