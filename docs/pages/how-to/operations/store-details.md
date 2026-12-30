@@ -6,8 +6,8 @@ WooCommerce keeps these in General settings. In Baskrel each one lives with the 
 | --- | --- | --- |
 | Store name and address | `merchant_entity` in the [site settings](../../reference/discovery/tools.md) saved by `baskrel-seo-postgres` | Staff edit it, with approval |
 | Address a parcel ships from | The packing slip for that parcel | Your application supplies it for each slip |
-| Countries you deliver to | The [shipping zones](../selling/shipping-zones.md) your application stores | Add or remove a zone rule |
-| Currency | The [currency type](../../reference/values.md) in your application | Change the code. Accepted orders keep the currency they were placed in |
+| Countries you deliver to | The zones in your [saved shipping settings](../selling/shipping-zones.md#save-shipping-settings-in-postgresql) | Add or remove a zone rule and save the complete settings |
+| Currency | The [currency type](../../reference/values.md) in your application, and `currency` in the saved shipping settings | Change both together. Accepted orders keep the currency they were placed in |
 
 ## Ask your assistant
 

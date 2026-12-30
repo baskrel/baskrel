@@ -34,6 +34,7 @@ The starter Storefront keeps its own order journal and uses none of these tables
 | [`baskrel-search-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-search-postgres/migrations) | `baskrel_search` | `_baskrel_search_migrations` | `&mut PgConnection` |
 | [`baskrel-seo-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-seo-postgres/migrations) | `baskrel_seo` | `_baskrel_seo_migrations` | `&mut PgConnection` |
 | [`baskrel-sequences-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-sequences-postgres/migrations) | `baskrel_sequences` | `_baskrel_sequences_migrations` | `&mut PgConnection` |
+| [`baskrel-shipping-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-shipping-postgres/migrations) | `baskrel_shipping` | `_baskrel_shipping_migrations` | `&mut PgConnection` |
 | [`baskrel-tax-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-tax-postgres/migrations) | `baskrel_tax` | `_baskrel_tax_migrations` | `&mut PgConnection` |
 | [`baskrel-templates-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-templates-postgres/migrations) | `baskrel_templates` | `_baskrel_templates_migrations` | `&mut PgConnection` |
 
@@ -339,6 +340,14 @@ Created by `baskrel-sequences-postgres`.
 | --- | --- |
 | `counters` | `store_id`, `sequence_name`, `prefix`, `min_width`, `start_at`, `next_value` |
 | `allocations` | `store_id`, `sequence_name`, `request_key`, `allocated_value`, `formatted` |
+
+## baskrel_shipping
+
+Created by `baskrel-shipping-postgres`.
+
+| Table | Columns |
+| --- | --- |
+| `settings` | `store`, `revision`, `settings` |
 
 ## baskrel_tax
 

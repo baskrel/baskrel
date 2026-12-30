@@ -1,0 +1,19 @@
+[package]
+name = "baskrel-shipping-postgres"
+description = "Versioned shipping zones, services and free shipping exclusions for PostgreSQL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-shipping = { path = "../baskrel-shipping", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-values = { path = "../baskrel-values" }
+tokio.workspace = true

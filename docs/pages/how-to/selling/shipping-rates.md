@@ -104,6 +104,18 @@ Call `evaluate_free_shipping(&policy, &items)`. Use unique positive line IDs and
 
 If several items fail, the decision identifies the lowest matching line ID. The item class wins over the parent class on the same line. Check again after removing the item. An empty basket yields `EmptyCart`. Stop checkout there.
 
+## Quote from saved settings
+
+Load the [store’s settings](shipping-zones.md#save-shipping-settings-in-postgresql) once per quote. Use the zones, rates and exclusions from that same revision. For the example above, use `*b"XTS"` in place of `"XTS"` for saved rates and basket amounts. Check that the basket currency matches the settings.
+
+1. Build `ZoneTable::new(settings.zones)` and `FreeShippingPolicy::new(settings.excluded_classes)`. Stop on any error or missing settings.
+2. Evaluate the basket’s classes and call `resolve_and_quote` with the table, destination, confirmed merchandise, free delivery eligibility, `&settings.rates` and trusted current time.
+3. For QC, H2X 9Z9 in the [sample table](shipping-zones.md#build-the-coverage-table), check that zone 4 wins. With class 9 excluded and all four sample rates still active, a $60.00 basket containing class 9 gets services 10, 20 and 30 before account restrictions. Pickup should still point to location 7.
+
+The settings revision guards edits. You still supply each rate’s revision and absolute expiry. Advance the rate revision when its terms change. Reloading a rate preserves its deadline.
+
+`load` reads a snapshot without locking out editors. At order acceptance, coordinate with settings writers in your application and reload the settings before recomputing the offer. Use trusted time after any lock waits.
+
 ## Show and revalidate the selection
 
 1. Supply confirmed merchandise after applicable discounts, excluding freight. A $5.00 coupon on $54.99 brings spend below service 40’s threshold.

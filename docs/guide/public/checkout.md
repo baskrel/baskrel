@@ -14,6 +14,12 @@ Ask an authorized operator to open the accepted order and check each tax code an
 
 A store using Core tax schedules can list schedules for each known tax class and check start times against next month’s boundaries in the store’s time zone. Ask the operator for the affected regions, postal prefixes and rate codes. The store can export the definitions as CSV. An import adds new schedules and rejects the whole file if any window overlaps another for the same place and class. Only future schedules can be deleted. Accepted orders keep their original tax amounts.
 
+## Which delivery rates apply to Quebec?
+
+Check the postal code as well as the province. For example, a store may offer a local courier for codes beginning with H2X and a provincial service elsewhere in Quebec. Only the most specific matching zone supplies rates. Check the basket after discounts, any bulky items excluded from free delivery and the buyer’s account restrictions. Ask the store to confirm the current offers at checkout.
+
+Stores can save zones, rates, pickup location IDs and free delivery exclusions together in PostgreSQL. If two operators edit the same revision, the second must reload and review the first change before saving again.
+
 ## Review coupons
 
 Which coupons expire this month? If the store registers the coupons.list staff tool and grants your profile List, ask your assistant to check every page of the store’s coupons. Compare expiry times in the store’s time zone and flag inactive codes. Usage includes reserved and committed uses. Released holds do not count. Looking up a known code requires a separate permission.

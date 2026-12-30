@@ -11,6 +11,7 @@ pub enum ArithmeticError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Money<C> {
     pub minor: i64,
     pub currency: C,
