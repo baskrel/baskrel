@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod eligibility;
+pub mod zones;
 
 use baskrel_values::{ExactAmount, Money};
 use std::time::SystemTime;

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
+use crate::zones::ComputedOffer;
 use crate::{Error, Offer, Rate, Request};
 
 const MAX_TIER_LEN: usize = 64;
@@ -114,6 +115,25 @@ impl ShippingEligibilityPolicy {
         Ok(rule)
     }
 
+    fn filter_by_service<T: Copy>(
+        &self,
+        tier: &str,
+        standing: AccountStanding,
+        offers: &[T],
+        service_id: impl Fn(&T) -> u64,
+    ) -> Result<Vec<T>, Error> {
+        let rule = self.resolve_rule(tier, standing)?;
+        let filtered: Vec<T> = offers
+            .iter()
+            .copied()
+            .filter(|offer| rule.allowed_services.contains(&service_id(offer)))
+            .collect();
+        if filtered.is_empty() {
+            return Err(Error::Unavailable);
+        }
+        Ok(filtered)
+    }
+
     /// Filter offers for `tier` and `standing`, preserving input order.
     pub fn filter_offers<C: Copy>(
         &self,
@@ -121,16 +141,17 @@ impl ShippingEligibilityPolicy {
         standing: AccountStanding,
         offers: &[Offer<C>],
     ) -> Result<Vec<Offer<C>>, Error> {
-        let rule = self.resolve_rule(tier, standing)?;
-        let filtered: Vec<Offer<C>> = offers
-            .iter()
-            .copied()
-            .filter(|offer| rule.allowed_services.contains(&offer.rate.service))
-            .collect();
-        if filtered.is_empty() {
-            return Err(Error::Unavailable);
-        }
-        Ok(filtered)
+        self.filter_by_service(tier, standing, offers, |offer| offer.rate.service)
+    }
+
+    /// Filter computed offers for `tier` and `standing`, preserving input order.
+    pub fn filter_computed_offers<C: Copy>(
+        &self,
+        tier: &str,
+        standing: AccountStanding,
+        offers: &[ComputedOffer<C>],
+    ) -> Result<Vec<ComputedOffer<C>>, Error> {
+        self.filter_by_service(tier, standing, offers, |offer| offer.rate.service)
     }
 
     /// Verify that `service` is eligible for `tier` and `standing`.
