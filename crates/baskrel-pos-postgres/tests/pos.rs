@@ -7064,6 +7064,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
     // 3. C2/C4: coupon provenance checks (missing quote, Applied::Fixed with coupon,
     //    manual PerLine override disguised as coupon, mismatched quote reduction).
     let rule_c = Rule::new(901, Cad, Benefit::Percent(1_000));
+    coupons.register_rule(store, &rule_c, 1, true);
     let ctx_c = Context {
         now: (t0 + 200).div_euclid(1_000),
         roles: Some(&[]),
@@ -7158,7 +7159,8 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
     .await;
     assert!(matches!(fixed_with_coupon, Err(Error::Conflict)));
 
-    // Basket carrying coupon_id = 901 rejects manual line override (settled: Some(_)) and missing quote.
+    // Basket carrying coupon_id = 901 rejects manual line override (mismatched settled amount),
+    // whole-minor settled: None bypass, and missing quote.
     let mut b_coup = CounterBasket::new(903, store, register_id).unwrap();
     b_coup
         .add_line(catalog_line(1, var_a as u64, 1_000, 1))
@@ -7174,7 +7176,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
     b_line_ov
         .set_manual_override(ManualDiscountOverride {
             target: DiscountTarget::Line { line_id: 1 },
-            amount_minor: 100,
+            amount_minor: 150,
             reason: "Manual line".into(),
             authorized_by: 7,
             at_ms: t0 + 210,
@@ -7225,7 +7227,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
-                    amount_minor: 900,
+                    amount_minor: 850,
                     external_ref: None,
                     gift_card_digest: None,
                     payment_id: 910_103,
@@ -7248,6 +7250,85 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
     })
     .await;
     assert!(matches!(line_ov_as_coupon, Err(Error::Conflict)));
+
+    // Whole-minor coupon quote attempting settled: None bypass is rejected with Error::Conflict.
+    let q_unsettled_bypass = baskrel_cart::quote(
+        &[baskrel_cart::Line {
+            id: 1,
+            kind: baskrel_cart::Kind::Product {
+                unit_price: Money::from_minor(1_000, Cad).per(1_i64),
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                eligible: true,
+            },
+            treatment: Treatment::Exempt,
+        }],
+        baskrel_cart::Promotion::PerLine {
+            reductions: &[(1_u64, ExactAmount::from(Money::from_minor(100, Cad)))],
+            settled: None,
+        },
+        RoundAt::Line,
+    )
+    .unwrap();
+    let ord_unsettled_bypass = Order::new(
+        q_unsettled_bypass,
+        Stamp {
+            actor: 7,
+            at_ms: t0 + 215,
+        },
+    )
+    .unwrap();
+    let bypass_err = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: Some(903),
+                expected_basket_revision: Some(b_coup.revision()),
+                order_id: 910_003,
+                order: &ord_unsettled_bypass,
+                line_metadata: &meta_fixed,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_a),
+                }],
+                bundle_lines: &[],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: Some(CouponCommitSpec {
+                    coupon_id: 901,
+                    customer_id: None,
+                    expected_rule_revision: Some(1),
+                }),
+                coupon_rule: Some((&rule_c, &ctx_c)),
+                tier_purchase: None,
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 900,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 910_103,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 215,
+                },
+                request_key: "sale-910003-unsettled-bypass",
+            },
+            &coupons,
+            &gift_cards,
+            &DenyAllBundles,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(bypass_err, Err(Error::Conflict)));
 
     // Missing coupon_rule rejected with Error::Invalid.
     let q_valid_c = quote_basket::<Cad, i64>(
@@ -7320,7 +7401,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
     .await;
     assert!(matches!(missing_quote_err, Err(Error::Invalid)));
 
-    // Basketless Applied::PerLine { settled: None } with coupon: None rejected as Unauthorized.
+    // Basketless Applied::PerLine with coupon: None rejected as Unauthorized.
     let per_line_no_coupon = transaction(&mut db, async |tx| {
         commit_sale(
             tx,
@@ -9372,7 +9453,7 @@ async fn fix_pass_3_regressions() {
         &cart_ba,
         baskrel_cart::Promotion::PerLine {
             reductions: &forged_red,
-            settled: None,
+            settled: Some(Money::from_minor(100, Cad)),
         },
         RoundAt::Line,
     )
@@ -9468,7 +9549,7 @@ async fn fix_pass_3_regressions() {
         &cart_ba,
         baskrel_cart::Promotion::PerLine {
             reductions: &valid_red,
-            settled: None,
+            settled: Some(Money::from_minor(100, Cad)),
         },
         RoundAt::Line,
     )
@@ -11096,7 +11177,7 @@ async fn fix_pass_4_regressions() {
             &cart_ba,
             baskrel_cart::Promotion::PerLine {
                 reductions: &reds,
-                settled: None,
+                settled: Some(Money::from_minor(red_b + red_a, Cad)),
             },
             RoundAt::Line,
         )

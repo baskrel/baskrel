@@ -664,11 +664,18 @@ pub fn quote_basket<'a, C: Copy + Eq, U: Copy + Eq + From<i64>>(
             .zip(coupon_quote.reductions)
             .map(|(line, reduction)| (line.id, reduction))
             .collect();
+        let settled = if coupon_quote.total.scaled() % ExactAmount::<C>::SCALE == 0 {
+            let total_minor = i64::try_from(coupon_quote.total.scaled() / ExactAmount::<C>::SCALE)
+                .map_err(|_| Error::Arithmetic(ArithmeticError::Overflow))?;
+            Some(Money::from_minor(total_minor, currency))
+        } else {
+            None
+        };
         let cart_quote = baskrel_cart::quote(
             &cart_lines,
             Promotion::PerLine {
                 reductions: &reductions,
-                settled: None,
+                settled,
             },
             rounding,
         )?;

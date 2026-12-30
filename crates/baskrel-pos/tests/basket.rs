@@ -375,3 +375,56 @@ fn basket_increments_revision_on_mutations_and_binds_customer() {
     .unwrap();
     assert_eq!(rehydrated, basket);
 }
+
+#[test]
+fn whole_minor_capped_coupon_preserves_cap_via_allocated_settlement() {
+    let mut basket = CounterBasket::new(5, 1, 10).unwrap();
+    for line_id in 1..=4_u64 {
+        basket
+            .add_line(BasketLine {
+                line_id,
+                description: format!("Tax-exempt item {line_id}"),
+                quantity_units: 1,
+                kind: BasketLineKind::Catalog {
+                    product_id: 500 + line_id,
+                    variant_id: 600 + line_id,
+                    sku: format!("EXEMPT-{line_id}"),
+                    label: format!("Item {line_id}"),
+                    unit_price_minor: 125,
+                    tax_class: "exempt".to_owned(),
+                    categories: vec![10],
+                    on_sale: false,
+                    eligible: true,
+                    unit_id: 1,
+                },
+            })
+            .unwrap();
+    }
+    let mut rule = Rule::new(77, CAD, Benefit::FixedProduct(Money::from_minor(200, CAD)));
+    rule.minimum = Some(Money::from_minor(500, CAD));
+    rule.cap = Some(Money::from_minor(499, CAD));
+    let ctx = Context {
+        now: 1_000,
+        roles: Some(&[]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(500, CAD)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    basket.set_coupon(rule.id).unwrap();
+
+    let quoted =
+        quote_basket::<[u8; 3], i64>(&basket, CAD, RoundAt::Line, treatment, Some((&rule, &ctx)))
+            .unwrap();
+    assert_eq!(
+        quoted.cart_quote.promotion,
+        Applied::PerLine {
+            total: ExactAmount::from(Money::from_minor(499, CAD)),
+            settled: Some(Money::from_minor(499, CAD)),
+        }
+    );
+    assert_eq!(quoted.cart_quote.totals.discount.minor, 499);
+    assert_eq!(quoted.cart_quote.totals.gross.minor, 1);
+}
