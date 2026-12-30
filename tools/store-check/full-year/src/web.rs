@@ -1537,6 +1537,19 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     {
         return Err("delegated company checkout resolved wrong scope or membership".to_owned());
     }
+    // Decision 011: revalidate the locked grant against PostgreSQL clock_timestamp()
+    // after potentially blocking order/company lock waits and before commit.
+    let rechecked = authority
+        .lock(&mut tx, &bearer_token)
+        .await
+        .map_err(text)?
+        .ok_or("delegation expired or revoked after lock waits")?;
+    if rechecked.id() != delegation.id()
+        || rechecked.subject() != subject
+        || !rechecked.allows(OAUTH_SCOPE)
+    {
+        return Err("delegation binding or scope changed after lock waits".to_owned());
+    }
     tx.commit().await.map_err(text)?;
 
     // Tx D: block account, revoke OAuth grants & company memberships, and commit.
@@ -1895,7 +1908,7 @@ async fn run_guest_exact_order(
     )
     .map_err(text)?;
     let gross = order.totals().gross;
-    accept_order(&mut tx, ORDER_GUEST_EXACT, &order)
+    let guest_accepted = accept_order(&mut tx, ORDER_GUEST_EXACT, &order)
         .await
         .map_err(text)?;
     save_line_metadata(
@@ -1912,7 +1925,7 @@ async fn run_guest_exact_order(
     .await
     .map_err(text)?;
     let lease_exp = stock_expiry_ms(scenario);
-    reserve_stock(
+    let guest_res = reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_GUEST_EXACT}"),
         WEB_CHANNEL,
@@ -1928,7 +1941,7 @@ async fn run_guest_exact_order(
     .await
     .map_err(text)?;
     let provider_order_id = format!("bp-web-{ORDER_GUEST_EXACT}");
-    start_authorize(
+    let auth_started = start_authorize(
         &mut tx,
         ORDER_GUEST_EXACT,
         AUTH_OP_GUEST,
@@ -1943,6 +1956,12 @@ async fn run_guest_exact_order(
     )
     .await
     .map_err(text)?;
+    if !guest_accepted || guest_res.replayed || guest_res.value != StockState::Held || !auth_started
+    {
+        return Err(format!(
+            "fresh guest preauth receipt mismatch: accepted={guest_accepted} res={guest_res:?} started={auth_started}"
+        ));
+    }
     tx.commit().await.map_err(text)?;
 
     // External Moneris calls strictly outside DB transaction with monotonic whole-second timestamps.
@@ -1984,7 +2003,7 @@ async fn run_guest_exact_order(
         account: MONERIS_ACCOUNT.to_owned(),
         amount: gross,
     };
-    request_capture_from_authorization::<Cad, i64>(
+    let req_receipt = request_capture_from_authorization::<Cad, i64>(
         &mut tx,
         ORDER_GUEST_EXACT,
         Cad,
@@ -2002,6 +2021,11 @@ async fn run_guest_exact_order(
     )
     .await
     .map_err(text)?;
+    if req_receipt.replayed {
+        return Err(
+            "guest capture request already persisted; refusing initial dispatch".to_owned(),
+        );
+    }
     tx.commit().await.map_err(text)?;
 
     let cap_call_ms = now_ms + 3_000;
@@ -2468,7 +2492,11 @@ async fn run_gift_card_issue_and_redeem(
             pay_r.replayed, comp_r.replayed
         ));
     }
+    // Commit verified order settlement before acquiring gift-card issuance locks
+    // so payment and gift-card locks never invert in one transaction (Spec §3).
+    tx.commit().await.map_err(text)?;
 
+    let mut tx = db.begin().await.map_err(text)?;
     let cards: Vec<GiftCard> = state
         .gift_card_digests
         .iter()
@@ -2524,6 +2552,11 @@ async fn run_gift_card_issue_and_redeem(
         )
         .await
         .map_err(text)?;
+        if receipt.replayed {
+            return Err(format!(
+                "fresh gift-card mail enqueue unexpectedly replayed for idx={idx}"
+            ));
+        }
         outbox_ids.push(receipt.outbox_id);
     }
     // Commit gift-card issuance + mail enqueue independently before redemption (lock ordering).
@@ -2723,11 +2756,11 @@ async fn run_over_capture_order(
     )
     .map_err(text)?;
     let auth_amount = order.totals().gross; // 2780 minor
-    accept_order(&mut tx, ORDER_OVER_CAPTURE, &order)
+    let over_accepted = accept_order(&mut tx, ORDER_OVER_CAPTURE, &order)
         .await
         .map_err(text)?;
     let provider_order_id = format!("bp-web-{ORDER_OVER_CAPTURE}");
-    start_authorize(
+    let auth_started = start_authorize(
         &mut tx,
         ORDER_OVER_CAPTURE,
         AUTH_OP_OVER_CAP,
@@ -2742,6 +2775,11 @@ async fn run_over_capture_order(
     )
     .await
     .map_err(text)?;
+    if !over_accepted || !auth_started {
+        return Err(format!(
+            "fresh over-capture authorize mismatch: accepted={over_accepted} started={auth_started}"
+        ));
+    }
     tx.commit().await.map_err(text)?;
 
     let gateway = moneris_gateway(&effects.moneris)?;
@@ -2831,7 +2869,7 @@ async fn run_over_capture_order(
         amount: new_gross,
     };
     let cap_req_ms = now_ms + 3_000;
-    request_capture_from_authorization::<Cad, i64>(
+    let req_receipt = request_capture_from_authorization::<Cad, i64>(
         &mut tx,
         ORDER_OVER_CAPTURE,
         Cad,
@@ -2849,6 +2887,9 @@ async fn run_over_capture_order(
     )
     .await
     .map_err(text)?;
+    if req_receipt.replayed {
+        return Err("over-capture request already persisted; refusing initial dispatch".to_owned());
+    }
     tx.commit().await.map_err(text)?;
 
     effects.set_now_ms(now_ms + 4_000);
@@ -3128,11 +3169,11 @@ async fn run_uncertain_capture_order(
     )
     .map_err(text)?;
     let gross = order.totals().gross;
-    accept_order(&mut tx, ORDER_UNCERTAIN_CAPTURE, &order)
+    let unc_accepted = accept_order(&mut tx, ORDER_UNCERTAIN_CAPTURE, &order)
         .await
         .map_err(text)?;
     let provider_order_id = format!("bp-web-{ORDER_UNCERTAIN_CAPTURE}");
-    start_authorize(
+    let auth_started = start_authorize(
         &mut tx,
         ORDER_UNCERTAIN_CAPTURE,
         AUTH_OP_UNCERTAIN,
@@ -3147,6 +3188,11 @@ async fn run_uncertain_capture_order(
     )
     .await
     .map_err(text)?;
+    if !unc_accepted || !auth_started {
+        return Err(format!(
+            "fresh uncertain-capture authorize mismatch: accepted={unc_accepted} started={auth_started}"
+        ));
+    }
     tx.commit().await.map_err(text)?;
 
     let gateway = moneris_gateway(&effects.moneris)?;
@@ -3181,7 +3227,7 @@ async fn run_uncertain_capture_order(
         account: MONERIS_ACCOUNT.to_owned(),
         amount: gross,
     };
-    request_capture_from_authorization::<Cad, i64>(
+    let req_receipt = request_capture_from_authorization::<Cad, i64>(
         &mut tx,
         ORDER_UNCERTAIN_CAPTURE,
         Cad,
@@ -3199,6 +3245,11 @@ async fn run_uncertain_capture_order(
     )
     .await
     .map_err(text)?;
+    if req_receipt.replayed {
+        return Err(
+            "uncertain-capture request already persisted; refusing initial dispatch".to_owned(),
+        );
+    }
     tx.commit().await.map_err(text)?;
 
     // Fault injection: gateway accepts completion, then drops the ACK!
@@ -3382,7 +3433,7 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
         },
     )
     .map_err(text)?;
-    accept_order(&mut tx, ORDER_BUNDLE_RETURN, &order)
+    let bundle_accepted = accept_order(&mut tx, ORDER_BUNDLE_RETURN, &order)
         .await
         .map_err(text)?;
     let components: Vec<StockComponent> = expanded
@@ -3413,11 +3464,11 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
         })
         .collect();
     let lease_exp = stock_expiry_ms(scenario);
-    reserve_stock(&mut tx, &res_key, WEB_CHANNEL, lease_exp, &demand)
+    let bundle_res = reserve_stock(&mut tx, &res_key, WEB_CHANNEL, lease_exp, &demand)
         .await
         .map_err(text)?;
     capture_stock_checked(&mut tx, &res_key, false).await?;
-    apply_order::<Cad, i64>(
+    let pay_r = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_BUNDLE_RETURN,
         Cad,
@@ -3437,7 +3488,7 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
     )
     .await
     .map_err(text)?;
-    apply_order::<Cad, i64>(
+    let comp_r = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_BUNDLE_RETURN,
         Cad,
@@ -3453,6 +3504,17 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
     )
     .await
     .map_err(text)?;
+    if !bundle_accepted
+        || bundle_res.replayed
+        || bundle_res.value != StockState::Held
+        || pay_r.replayed
+        || comp_r.replayed
+    {
+        return Err(format!(
+            "fresh bundle receipt mismatch: accepted={bundle_accepted} res={bundle_res:?} pay={} complete={}",
+            pay_r.replayed, comp_r.replayed
+        ));
+    }
 
     let oats_key = StockKey {
         location: loc,
@@ -3635,7 +3697,7 @@ async fn run_option_addon_order(
         },
     )
     .map_err(text)?;
-    accept_order(&mut tx, ORDER_OPTION_ADDON, &order)
+    let opt_accepted = accept_order(&mut tx, ORDER_OPTION_ADDON, &order)
         .await
         .map_err(text)?;
     let resolved = resolve_and_bind_options(
@@ -3678,7 +3740,7 @@ async fn run_option_addon_order(
     .await
     .map_err(text)?;
     let lease_exp = stock_expiry_ms(scenario);
-    reserve_stock(
+    let opt_res = reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_OPTION_ADDON}"),
         WEB_CHANNEL,
@@ -3694,7 +3756,7 @@ async fn run_option_addon_order(
     .await
     .map_err(text)?;
     capture_stock_checked(&mut tx, &format!("web-res-{ORDER_OPTION_ADDON}"), false).await?;
-    apply_order::<Cad, i64>(
+    let pay_r = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_OPTION_ADDON,
         Cad,
@@ -3714,7 +3776,7 @@ async fn run_option_addon_order(
     )
     .await
     .map_err(text)?;
-    apply_order::<Cad, i64>(
+    let comp_r = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_OPTION_ADDON,
         Cad,
@@ -3730,6 +3792,17 @@ async fn run_option_addon_order(
     )
     .await
     .map_err(text)?;
+    if !opt_accepted
+        || opt_res.replayed
+        || opt_res.value != StockState::Held
+        || pay_r.replayed
+        || comp_r.replayed
+    {
+        return Err(format!(
+            "fresh option/add-on receipt mismatch: accepted={opt_accepted} res={opt_res:?} pay={} complete={}",
+            pay_r.replayed, comp_r.replayed
+        ));
+    }
     tx.commit().await.map_err(text)?;
 
     // Verify signed RetrievalToken access against MemoryMediaStore.
@@ -3820,12 +3893,12 @@ async fn run_returns_and_credit_order(
     )
     .map_err(text)?;
     let gross = order.totals().gross;
-    accept_order(&mut tx, ORDER_RETURNS_CREDIT, &order)
+    let ret_accepted = accept_order(&mut tx, ORDER_RETURNS_CREDIT, &order)
         .await
         .map_err(text)?;
     let res_key = format!("web-res-{ORDER_RETURNS_CREDIT}");
     let lease_exp = stock_expiry_ms(scenario);
-    reserve_stock(
+    let ret_res = reserve_stock(
         &mut tx,
         &res_key,
         WEB_CHANNEL,
@@ -3858,7 +3931,7 @@ async fn run_returns_and_credit_order(
     .map_err(text)?;
     let provider_order_id = format!("bp-web-{ORDER_RETURNS_CREDIT}");
     let preauth_amt = cad(gross.minor + 200); // delayed under-capture: capture `gross` < preauth
-    start_authorize(
+    let auth_started = start_authorize(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         AUTH_OP_RETURNS,
@@ -3873,6 +3946,11 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
+    if !ret_accepted || ret_res.replayed || ret_res.value != StockState::Held || !auth_started {
+        return Err(format!(
+            "fresh returns preauth receipt mismatch: accepted={ret_accepted} res={ret_res:?} started={auth_started}"
+        ));
+    }
     tx.commit().await.map_err(text)?;
 
     let gateway = moneris_gateway(&effects.moneris)?;
@@ -3907,7 +3985,7 @@ async fn run_returns_and_credit_order(
         account: MONERIS_ACCOUNT.to_owned(),
         amount: gross,
     };
-    request_capture_from_authorization::<Cad, i64>(
+    let req_receipt = request_capture_from_authorization::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         Cad,
@@ -3925,6 +4003,11 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
+    if req_receipt.replayed {
+        return Err(
+            "returns capture request already persisted; refusing initial dispatch".to_owned(),
+        );
+    }
     tx.commit().await.map_err(text)?;
 
     effects.set_now_ms(now_ms + 3_000);
@@ -4243,10 +4326,10 @@ async fn run_backorder_lifecycle(
         },
     )
     .map_err(text)?;
-    accept_order(&mut tx, ORDER_BACKORDER_DEPLETE, &dep_order)
+    let dep_accepted = accept_order(&mut tx, ORDER_BACKORDER_DEPLETE, &dep_order)
         .await
         .map_err(text)?;
-    reserve_stock(
+    let dep_res = reserve_stock(
         &mut tx,
         BACKORDER_DEPLETE_RES_KEY,
         WEB_CHANNEL,
@@ -4256,7 +4339,7 @@ async fn run_backorder_lifecycle(
     .await
     .map_err(text)?;
     capture_stock_checked(&mut tx, BACKORDER_DEPLETE_RES_KEY, false).await?;
-    apply_order::<Cad, i64>(
+    let dep_pay = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_BACKORDER_DEPLETE,
         Cad,
@@ -4276,7 +4359,7 @@ async fn run_backorder_lifecycle(
     )
     .await
     .map_err(text)?;
-    apply_order::<Cad, i64>(
+    let dep_comp = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_BACKORDER_DEPLETE,
         Cad,
@@ -4301,8 +4384,22 @@ async fn run_backorder_lifecycle(
             depleted[&key].available.thousandths
         ));
     }
+    if !dep_accepted
+        || dep_res.replayed
+        || dep_res.value != StockState::Held
+        || dep_pay.replayed
+        || dep_comp.replayed
+    {
+        return Err(format!(
+            "fresh backorder depletion receipt mismatch: accepted={dep_accepted} res={dep_res:?} pay={} complete={}",
+            dep_pay.replayed, dep_comp.replayed
+        ));
+    }
+    // Commit depletion separately before accepting competing backorder orders (Spec §3 lock order).
+    tx.commit().await.map_err(text)?;
 
-    // 2. Record two competing backorder obligations (seq 1: 5 units, seq 2: 4 units).
+    // 2. Accept BOTH competing backorder orders before acquiring inventory/payment locks.
+    let mut tx = db.begin().await.map_err(text)?;
     let qty_1 = Quantity::from_thousandths(units(5), key);
     let qty_2 = Quantity::from_thousandths(units(4), key);
     let q1 = build_product_quote(
@@ -4323,13 +4420,6 @@ async fn run_backorder_lifecycle(
         },
     )
     .map_err(text)?;
-    accept_order(&mut tx, ORDER_BACKORDER, &order1)
-        .await
-        .map_err(text)?;
-    record_obligation(&mut tx, &state.backorder_request_key, WEB_CHANNEL, qty_1)
-        .await
-        .map_err(text)?;
-
     let q2 = build_product_quote(
         vec![unit_product_line(
             1,
@@ -4348,10 +4438,16 @@ async fn run_backorder_lifecycle(
         },
     )
     .map_err(text)?;
-    accept_order(&mut tx, ORDER_BACKORDER_2, &order2)
+    let ord1_accepted = accept_order(&mut tx, ORDER_BACKORDER, &order1)
         .await
         .map_err(text)?;
-    record_obligation(
+    let ord2_accepted = accept_order(&mut tx, ORDER_BACKORDER_2, &order2)
+        .await
+        .map_err(text)?;
+    let bo1_rec = record_obligation(&mut tx, &state.backorder_request_key, WEB_CHANNEL, qty_1)
+        .await
+        .map_err(text)?;
+    let bo2_rec = record_obligation(
         &mut tx,
         &state.backorder_second_request_key,
         WEB_CHANNEL,
@@ -4362,7 +4458,7 @@ async fn run_backorder_lifecycle(
 
     // 3. Receive a partial restock of 7 units and allocate strictly FIFO (5 to #1, 2 to #2).
     let restock_qty = Quantity::from_thousandths(units(7), key);
-    correct_stock(
+    let corr = correct_stock(
         &mut tx,
         BACKORDER_COUNT_KEY,
         StockCorrection {
@@ -4407,7 +4503,7 @@ async fn run_backorder_lifecycle(
     if cap.value.fulfilled != qty_1 {
         return Err("backorder #1 fulfilled quantity mismatch".to_owned());
     }
-    apply_order::<Cad, i64>(
+    let bo_pay = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_BACKORDER,
         Cad,
@@ -4427,7 +4523,7 @@ async fn run_backorder_lifecycle(
     )
     .await
     .map_err(text)?;
-    apply_order::<Cad, i64>(
+    let bo_comp = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_BACKORDER,
         Cad,
@@ -4443,6 +4539,27 @@ async fn run_backorder_lifecycle(
     )
     .await
     .map_err(text)?;
+    if !ord1_accepted
+        || !ord2_accepted
+        || bo1_rec.replayed
+        || bo2_rec.replayed
+        || corr.replayed
+        || allocated.replayed
+        || cap.replayed
+        || bo_pay.replayed
+        || bo_comp.replayed
+    {
+        return Err(format!(
+            "fresh backorder receipt mismatch: ord1={ord1_accepted} ord2={ord2_accepted} bo1={} bo2={} corr={} alloc={} cap={} pay={} complete={}",
+            bo1_rec.replayed,
+            bo2_rec.replayed,
+            corr.replayed,
+            allocated.replayed,
+            cap.replayed,
+            bo_pay.replayed,
+            bo_comp.replayed
+        ));
+    }
     tx.commit().await.map_err(text)?;
     Ok(())
 }
@@ -5911,6 +6028,9 @@ pub async fn replay(
             let inserted = accept_order(&mut tx, ORDER_GUEST_EXACT, &guest_order)
                 .await
                 .map_err(text)?;
+            if inserted {
+                return Err("guest order replay unexpectedly inserted row".to_owned());
+            }
             tx.commit().await.map_err(text)?;
             Ok(json!({ "inserted": inserted }))
         })
@@ -5949,6 +6069,140 @@ pub async fn replay(
         .await?
     {
         results.push(("order.reserve.guest".into(), val));
+    }
+
+    // 1b. Guest capture request, reconciliation, and completion retries (zero external dispatch).
+    if let Some(val) = recorder
+        .run(db, "web/order_guest_capture_request", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            lock_order_row(&mut tx, ORDER_GUEST_EXACT).await?;
+            let ord = load_order::<Cad, i64>(&mut tx, ORDER_GUEST_EXACT, Cad)
+                .await
+                .map_err(text)?;
+            let guest_gross = ord.totals().gross;
+            let (auth_order_id, captured_pay_id): (i64, Option<String>) = sqlx::query_as(
+                "SELECT order_id, captured_payment_id::text
+                 FROM baskrel_payments.authorizations
+                 WHERE authorization_id = $1::text::numeric",
+            )
+            .bind(AUTH_OP_GUEST.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(text)?;
+            if auth_order_id != ORDER_GUEST_EXACT
+                || captured_pay_id.as_deref() != Some(PAY_GUEST_CAPTURE.to_string().as_str())
+            {
+                return Err(format!(
+                    "guest auth {AUTH_OP_GUEST} linkage mismatch: order={auth_order_id} captured_payment_id={captured_pay_id:?}"
+                ));
+            }
+            let req_cap = request_capture_from_authorization::<Cad, i64>(
+                &mut tx,
+                ORDER_GUEST_EXACT,
+                Cad,
+                AUTH_OP_GUEST,
+                OverCapturePolicy::none(),
+                OrderCommand {
+                    id: 1_030_001,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.jan_open + 2_000,
+                    },
+                    action: OrderAction::RequestCapture(baskrel_orders::payments::Attempt {
+                        id: PAY_GUEST_CAPTURE,
+                        account: MONERIS_ACCOUNT.to_owned(),
+                        amount: guest_gross,
+                    }),
+                },
+            )
+            .await
+            .map_err(text)?;
+            if !req_cap.replayed {
+                return Err("guest capture request replay unexpectedly executed fresh".to_owned());
+            }
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": req_cap.replayed }))
+        })
+        .await?
+    {
+        results.push(("order.guest_capture_request".into(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "web/order_guest_reconcile", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            lock_order_row(&mut tx, ORDER_GUEST_EXACT).await?;
+            let ord = load_order::<Cad, i64>(&mut tx, ORDER_GUEST_EXACT, Cad)
+                .await
+                .map_err(text)?;
+            let guest_gross = ord.totals().gross;
+            let res = ord
+                .history()
+                .iter()
+                .find_map(|r| match &r.action {
+                    OrderAction::ResolveCapture(resolution) => Some(resolution.clone()),
+                    _ => None,
+                })
+                .ok_or("missing ResolveCapture on guest order")?;
+            if res.attempt.id != PAY_GUEST_CAPTURE || res.attempt.amount != guest_gross {
+                return Err(format!(
+                    "guest ResolveCapture attempt mismatch: id={} amount={:?}",
+                    res.attempt.id, res.attempt.amount
+                ));
+            }
+            let rec = reconcile_order::<Cad, i64>(
+                &mut tx,
+                ORDER_GUEST_EXACT,
+                1_030_002,
+                Stamp {
+                    actor,
+                    at_ms: m.jan_open + 4_000,
+                },
+                res,
+            )
+            .await
+            .map_err(text)?;
+            if !rec.replayed {
+                return Err("guest reconciliation replay unexpectedly executed fresh".to_owned());
+            }
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": rec.replayed }))
+        })
+        .await?
+    {
+        results.push(("order.guest_reconcile".into(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "web/order_guest_complete", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            lock_order_row(&mut tx, ORDER_GUEST_EXACT).await?;
+            let comp = apply_order::<Cad, i64>(
+                &mut tx,
+                ORDER_GUEST_EXACT,
+                Cad,
+                OrderCommand {
+                    id: 1_030_003,
+                    expected: 2,
+                    stamp: Stamp {
+                        actor: fulfillment_actor(scenario),
+                        at_ms: m.jan_open + 60_000,
+                    },
+                    action: OrderAction::Complete,
+                },
+            )
+            .await
+            .map_err(text)?;
+            if !comp.replayed {
+                return Err("guest completion replay unexpectedly executed fresh".to_owned());
+            }
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": comp.replayed }))
+        })
+        .await?
+    {
+        results.push(("order.guest_complete".into(), val));
     }
 
     // 2. B2B order acceptance, reservation/capture replay, coupon reserve/commit, payment, and completion replay.
@@ -6194,6 +6448,79 @@ pub async fn replay(
         .await?
     {
         results.push(("gift_cards.issue".into(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "web/gift_card_issue_payment", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            lock_order_row(&mut tx, ORDER_GIFT_CARD_ISSUE).await?;
+            let ord = load_order::<Cad, i64>(&mut tx, ORDER_GIFT_CARD_ISSUE, Cad)
+                .await
+                .map_err(text)?;
+            let pay_r = apply_order::<Cad, i64>(
+                &mut tx,
+                ORDER_GIFT_CARD_ISSUE,
+                Cad,
+                OrderCommand {
+                    id: 1_030_020,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.mar_dst_spring,
+                    },
+                    action: OrderAction::Payment(baskrel_orders::payments::Payment {
+                        id: 1_021_003,
+                        kind: baskrel_orders::payments::Kind::Capture,
+                        amount: ord.totals().gross,
+                    }),
+                },
+            )
+            .await
+            .map_err(text)?;
+            if !pay_r.replayed {
+                return Err(
+                    "gift-card issuance payment replay unexpectedly executed fresh".to_owned(),
+                );
+            }
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": pay_r.replayed }))
+        })
+        .await?
+    {
+        results.push(("gift_cards.issue_payment".into(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "web/gift_card_issue_complete", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            lock_order_row(&mut tx, ORDER_GIFT_CARD_ISSUE).await?;
+            let comp_r = apply_order::<Cad, i64>(
+                &mut tx,
+                ORDER_GIFT_CARD_ISSUE,
+                Cad,
+                OrderCommand {
+                    id: 1_030_021,
+                    expected: 1,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.mar_dst_spring + 1_000,
+                    },
+                    action: OrderAction::Complete,
+                },
+            )
+            .await
+            .map_err(text)?;
+            if !comp_r.replayed {
+                return Err(
+                    "gift-card issuance completion replay unexpectedly executed fresh".to_owned(),
+                );
+            }
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": comp_r.replayed }))
+        })
+        .await?
+    {
+        results.push(("gift_cards.issue_complete".into(), val));
     }
 
     if let Some(val) = recorder
@@ -7176,7 +7503,6 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            tx.commit().await.map_err(text)?;
             let outcome_replayed =
                 matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
             if !outcome_replayed {
@@ -7185,6 +7511,7 @@ pub async fn replay(
                     r.outcome
                 ));
             }
+            tx.commit().await.map_err(text)?;
             Ok(json!({
                 "replayed": outcome_replayed,
                 "outcome_kind": "enqueued_replay",
@@ -7229,7 +7556,6 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            tx.commit().await.map_err(text)?;
             let outcome_replayed =
                 matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
             if !outcome_replayed {
@@ -7238,6 +7564,7 @@ pub async fn replay(
                     r.outcome
                 ));
             }
+            tx.commit().await.map_err(text)?;
             Ok(json!({
                 "replayed": outcome_replayed,
                 "outcome_kind": "enqueued_replay",
@@ -7282,7 +7609,6 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            tx.commit().await.map_err(text)?;
             let outcome_replayed =
                 matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
             if !outcome_replayed {
@@ -7291,6 +7617,7 @@ pub async fn replay(
                     r.outcome
                 ));
             }
+            tx.commit().await.map_err(text)?;
             Ok(json!({
                 "replayed": outcome_replayed,
                 "outcome_kind": "enqueued_replay",
@@ -7334,7 +7661,6 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            tx.commit().await.map_err(text)?;
             let outcome_replayed =
                 matches!(ann.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
             if !outcome_replayed {
@@ -7343,6 +7669,7 @@ pub async fn replay(
                     ann.outcome
                 ));
             }
+            tx.commit().await.map_err(text)?;
             Ok(json!({
                 "replayed": outcome_replayed,
                 "deleted": ann_cleanup.deleted_coupon_ids.len(),
