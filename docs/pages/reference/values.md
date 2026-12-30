@@ -29,7 +29,7 @@ Other `ArithmeticError` variants include `CurrencyMismatch`, `UnitMismatch` and 
 
 [Pricing schedules](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-pricing/src/lib.rs) use inclusive thresholds in minor units. The first threshold is zero, subsequent thresholds increase strictly and each discount is at most 10,000 basis points.
 
-[Tax](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-tax/src/lib.rs) uses `Treatment::Taxable` with one or more rates, or a distinct `ZeroRated`, `Exempt` or `CustomerExempt` treatment. A rate has a positive revision ID unique within the line and a value of 1 to 1,000,000 ppm. Reusing a revision across lines requires identical terms.
+[Tax](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-tax/src/lib.rs) uses `Treatment::Taxable` with one or more rates, or a distinct `ZeroRated`, `Exempt` or `CustomerExempt` treatment. A rate has a positive revision ID unique within the line and a value of 1 to 1,000,000 ppm. Reusing a revision across lines requires identical terms, including the [optional tax code](selling/tax-calculation.md#treatment-and-rate-order).
 
 - `RoundAt::Subtotal` (recommended default for new stores) rounds the aggregate tax half up, then distributes residual units by largest remainder.
 - `RoundAt::Line` rounds each tax component. Inclusive ties round down and exclusive ties round up.

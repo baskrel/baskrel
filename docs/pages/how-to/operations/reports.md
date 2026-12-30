@@ -69,7 +69,7 @@ struct Dollar;
 
 fn main() {
     let cents = |amount| Money::from_minor(amount, Dollar);
-    let rates = [Rate { revision_id: 7, ppm: 50_000, compound: false }];
+    let rates = [Rate { revision_id: 7, code: None, ppm: 50_000, compound: false }];
     let line = |id, price, count: i64| Line {
         id,
         kind: LineKind::Product {

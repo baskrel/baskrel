@@ -30,7 +30,7 @@ fn cents(amount: i64) -> Money<Dollar> {
 }
 
 fn two_mugs() -> Quote<Dollar, &'static str> {
-    let rates = [Rate { revision_id: 7, ppm: 50_000, compound: false }];
+    let rates = [Rate { revision_id: 7, code: None, ppm: 50_000, compound: false }];
     let line = Line {
         id: 1,
         kind: Kind::Product {

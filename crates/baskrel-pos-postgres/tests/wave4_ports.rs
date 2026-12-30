@@ -89,6 +89,7 @@ const NO_PERMIT: Option<Authorized<PosCommand>> = None;
 fn rate_std() -> [Rate; 1] {
     [Rate {
         revision_id: 201,
+        code: None,
         ppm: 150_000,
         compound: false,
     }]
@@ -97,6 +98,7 @@ fn rate_std() -> [Rate; 1] {
 fn rate_reduced() -> [Rate; 1] {
     [Rate {
         revision_id: 202,
+        code: None,
         ppm: 50_000,
         compound: false,
     }]

@@ -8,6 +8,30 @@ use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
+// Older snapshots lack codes. Ignore only those missing labels, never change the saved quote.
+pub(super) fn matches_replay<C: Copy + Eq, U: Copy + Eq>(
+    saved: &Quote<C, U>,
+    incoming: &Quote<C, U>,
+) -> bool {
+    if saved == incoming {
+        return true;
+    }
+    let mut retry = incoming.clone();
+    for (old, new) in saved.lines.iter().zip(&mut retry.lines) {
+        for (a, b) in old
+            .assessment
+            .components
+            .iter()
+            .zip(&mut new.assessment.components)
+        {
+            if a.rate.code.is_none() {
+                b.rate.code = None;
+            }
+        }
+    }
+    saved == &retry
+}
+
 fn status_name(status: Status) -> &'static str {
     match status {
         Status::Taxable => "taxable",
@@ -77,7 +101,8 @@ fn validate<C: Copy + Eq, U: Copy + Eq>(quote: &Quote<C, U>) -> Result<(), Error
             Kind::Shipping(price) | Kind::Fee(price) => price,
         };
         let a = &line.assessment;
-        if line.base.currency != currency
+        if a.components.iter().any(|part| !part.rate.is_valid())
+            || line.base.currency != currency
             || line.reduction.currency != currency
             || [price, line.discount, a.net, a.tax, a.gross]
                 .iter()
@@ -257,8 +282,8 @@ async fn save_line<C: Copy, U: Copy + Into<i64>>(
         let ppm = i32::try_from(c.rate.ppm).map_err(|_| Error::Invalid)?;
         sqlx::query(
             "INSERT INTO baskrel_orders.quote_components
-            (order_id,revision,line_index,component_index,rate_id,ppm,compound,amount)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            (order_id,revision,line_index,component_index,rate_id,ppm,compound,amount,rate_code)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
         )
         .bind(order_id)
         .bind(revision)
@@ -268,6 +293,7 @@ async fn save_line<C: Copy, U: Copy + Into<i64>>(
         .bind(ppm)
         .bind(c.rate.compound)
         .bind(c.amount.minor)
+        .bind(&c.rate.code)
         .execute(&mut **tx)
         .await?;
     }
@@ -393,7 +419,7 @@ async fn lines<C: Copy + Eq, U: Copy + Eq + From<i64>>(
         lines.push(decode_line(&row, currency)?);
     }
     let rates = sqlx::query(
-        "SELECT line_index,rate_id,ppm,compound,amount FROM baskrel_orders.quote_components
+        "SELECT line_index,rate_id,ppm,compound,amount,rate_code FROM baskrel_orders.quote_components
         WHERE order_id=$1 AND revision=$2 ORDER BY line_index,component_index",
     )
     .bind(order_id)
@@ -405,6 +431,7 @@ async fn lines<C: Copy + Eq, U: Copy + Eq + From<i64>>(
         let line = lines.get_mut(pos).ok_or(Error::Invalid)?;
         let rate = Rate {
             revision_id: row.try_get("rate_id")?,
+            code: row.try_get("rate_code")?,
             ppm: row
                 .try_get::<i32, _>("ppm")?
                 .try_into()

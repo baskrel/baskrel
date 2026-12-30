@@ -570,6 +570,7 @@ dependencies = [
  "baskrel-postgres",
  "baskrel-pricing",
  "baskrel-tax",
+ "baskrel-tax-postgres",
  "baskrel-values",
  "sqlx",
  "tokio",

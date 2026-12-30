@@ -230,7 +230,7 @@ Created by `baskrel-orders-postgres`.
 | `orders` | `order_id`, `currency`, `actor`, `accepted_ms`, `revision` |
 | `quotes` | `order_id`, `revision`, `line_count`, `component_count`, `rounding`, `coupon`, `tier_minimum`, `basis_points`, `spend_basis`, `spend_scaled`, `merchandise`, `discount`, `shipping`, `fees`, `net`, `tax`, `gross`, `per_line_scaled`, `per_line_settled` |
 | `quote_lines` | `order_id`, `revision`, `line_index`, `line_id`, `kind`, `price`, `unit`, `thousandths`, `eligible`, `base_scaled`, `reduction_scaled`, `discount`, `tax_status`, `net`, `tax`, `gross`, `returnable` |
-| `quote_components` | `order_id`, `revision`, `line_index`, `component_index`, `rate_id`, `ppm`, `compound`, `amount` |
+| `quote_components` | `order_id`, `revision`, `line_index`, `component_index`, `rate_id`, `ppm`, `compound`, `amount`, `rate_code` |
 | `revisions` | `order_id`, `revision`, `command_id`, `actor`, `recorded_ms`, `kind`, `reason`, `line_id`, `quantity`, `unit`, `net`, `tax`, `gross`, `amount_minor` |
 | `substitutions` | `order_id`, `revision`, `request_key`, `stock_revision` |
 | `cancellations` | `order_id`, `revision`, `request_key`, `stock_revision`, `expired` |

@@ -10,6 +10,7 @@ fn cash(n: i64) -> Cash {
 }
 const RATES: [Rate; 1] = [Rate {
     revision_id: 7,
+    code: None,
     ppm: 50_000,
     compound: false,
 }];

@@ -18,6 +18,7 @@ fn at(t: i64) -> Stamp {
 fn sale() -> Order<u8, u8> {
     let rates = [Rate {
         revision_id: 71,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];

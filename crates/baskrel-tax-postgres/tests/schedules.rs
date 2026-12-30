@@ -163,6 +163,8 @@ async fn multi_province_and_tax_class_resolution_feeds_baskrel_tax() -> Result<(
     )
     .await?;
     assert_eq!(r2.rates.len(), 2);
+    assert_eq!(r2.rates[0].code.as_deref(), Some("FED"));
+    assert_eq!(r2.rates[1].code.as_deref(), Some("PROV"));
     assert_eq!(r2.rates[0].ppm, 50_000);
     assert_eq!(r2.rates[1].ppm, 99_750);
     let inv_r2 = calc(&r2, 10_000);

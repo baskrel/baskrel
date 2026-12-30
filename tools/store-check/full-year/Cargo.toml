@@ -4,6 +4,7 @@
 name = "baskrel-store-full-year"
 version = "0.0.0"
 edition = "2024"
+build = "../build.rs"
 rust-version = "1.101"
 publish = false
 license = "MIT"

@@ -15,6 +15,7 @@ fn measured(price: i64, grams: i64) -> Amount {
 }
 const RATES: [Rate; 1] = [Rate {
     revision_id: 1,
+    code: None,
     ppm: 50_000,
     compound: false,
 }];
@@ -193,9 +194,10 @@ fn successive_measured_returns_reconcile_each_settled_compound_tax() {
         };
         let grams = 101 + i64::from(draw(899));
         let rates = [
-            RATES[0],
+            RATES[0].clone(),
             Rate {
                 revision_id: 2,
+                code: None,
                 ppm: 1 + draw(150_000),
                 compound: true,
             },
@@ -215,7 +217,7 @@ fn successive_measured_returns_reconcile_each_settled_compound_tax() {
                     .credit(previous as u64, through as u64, grams as u64)
                     .unwrap();
                 let parts = [&credit.components[0], &credit.components[1]];
-                assert_eq!(parts.map(|p| p.rate), rates, "case {case}");
+                assert_eq!(parts.map(|p| &p.rate), rates.each_ref(), "case {case}");
                 assert_eq!(
                     credit.tax.minor,
                     parts[0].amount.minor + parts[1].amount.minor

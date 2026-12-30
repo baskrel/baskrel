@@ -42,7 +42,7 @@ fn main() {
     let discount =
         ExactAmount::from_scaled(price.scaled() * 1_500 / 10_000, price.currency).unwrap();
 
-    let rates = [Rate { revision_id: 7, ppm: 50_000, compound: false }];
+    let rates = [Rate { revision_id: 7, code: None, ppm: 50_000, compound: false }];
     let bag = ExactLine {
         amount: price,
         discount,

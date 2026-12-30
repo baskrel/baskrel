@@ -20,6 +20,7 @@ fn kind_and_line_remain_copy_and_custom_only_cart_quotes() {
 
     let rates = [Rate {
         revision_id: 1,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];
@@ -86,11 +87,13 @@ fn per_line_coupon_reduction_applies_exact_shares_and_rejects_invalid_targets() 
     let rates = [
         Rate {
             revision_id: 1,
+            code: None,
             ppm: 50_000,
             compound: false,
         },
         Rate {
             revision_id: 2,
+            code: None,
             ppm: 99_750,
             compound: false,
         },
@@ -279,6 +282,7 @@ fn per_line_fixed_discount_reconciles_fractional_cents_across_lines() {
 fn per_line_reduction_rejects_currency_mismatch() {
     let rates = [Rate {
         revision_id: 1,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];
@@ -322,6 +326,7 @@ fn per_line_reduction_rejects_currency_mismatch() {
 fn custom_lines_respect_discountable_in_fixed_and_tiered_promotions_and_spend_basis() {
     let rates = [Rate {
         revision_id: 1,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];
@@ -408,6 +413,7 @@ fn custom_lines_respect_discountable_in_fixed_and_tiered_promotions_and_spend_ba
 fn custom_lines_reject_zero_and_negative_quantities() {
     let rates = [Rate {
         revision_id: 1,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];
