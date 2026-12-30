@@ -61,12 +61,7 @@ pub async fn substitute(
             .lease
             .replace_hold(&current, &proposed, &positions.balances, positions.now)?;
     let add = change.add;
-    let remaining = accepted
-        .lines()
-        .iter()
-        .find(|q| q.unit == add.unit)
-        .ok_or(Error::InvalidRecord)?
-        .thousandths;
+    let remaining = positions.queue_hold_increase(tx, &accepted, add).await?;
     let plan = AdjustmentPlan {
         remaining: Some(accepted),
         quarantine,

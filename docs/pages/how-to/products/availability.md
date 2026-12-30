@@ -39,6 +39,12 @@ Check `blocked` independently. A block reduces availability to zero for that cha
 
 If inventory says three but checkout offers fewer, inspect the store’s channel rules and [selling limits](variants.md). A minimum of four boxes would prevent the sale. The demo’s walk-in allocation is a separate store rule. The adapter’s channel block stops the entire offer on that channel.
 
+## Find items to reorder
+
+After [setting thresholds](counts.md#set-a-low-stock-threshold), call `low_stock(&mut db, 4)` to list variants at or below their threshold at location 4. Compare each row’s `available.thousandths` with its `threshold`. Use `available.unit.variant` to look up the SKU. A blocked channel alone never puts an item on the list.
+
+With [staff inventory access](../../reference/operations/staff-tools.md#inventory), ask “What do I need to reorder this week at location 4?” The tool shows current shortages against your settings. It does not forecast demand.
+
 ## Pause or resume a channel
 
 To suspend new web sales for a damaged batch, authorize the change and call `set_channel_blocked(tx, key, "web", true)` inside a transaction. Repeat the query after commit. Expect zero available online. Compare the counter channel against its own policy.

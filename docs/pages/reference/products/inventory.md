@@ -16,6 +16,18 @@ The [inventory adapter](https://github.com/baskrel/baskrel/blob/main/crates/bask
 
 `availability` collapses duplicate keys and omits absent balances. `location_availability` returns every balance at one location. A channel policy can restrict the shopper’s offer further.
 
+## Low-stock alerts
+
+[`set_low_stock_threshold`](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-inventory-postgres/src/low_stock.rs) takes an optional positive variant ID and an optional nonnegative threshold. [Set a default or override](../../how-to/products/counts.md#set-a-low-stock-threshold) only after running inventory migration 0008 and checking runtime grants.
+
+`low_stock` returns `LowStock` rows in variant order for one location. Free stock is on-hand less live holds, allocated uncaptured obligations and quarantine, floored at zero. Channel blocks affect selling, independent of replenishment. The read is advisory. It reads balances first and then thresholds, so concurrent changes can make a result stale.
+
+An inventory write queues a `LowStockAlert` in the same transaction when free stock moves from above to at or below the threshold under the balance lock. A new hold, increase, replacement, downward correction, backorder allocation or counter sale can do this. Capturing an existing hold or retrying a command adds no duplicate. Restocking, cancelling or letting a hold expire can bring stock back above the threshold. Alerts describe the crossing even if stock recovers before delivery.
+
+1. In a worker transaction, call `take_low_stock_alert(tx)`. It takes one pending alert, skipping locked entries. If it returns `None`, poll again later.
+2. Use `alert.stock.available` and `alert.stock.threshold` to prepare a staff notice. Key it by store and `alert.id`. Save the notice to your durable outbox in the same transaction. Roll back on any error to restore the pending alert.
+3. Commit before sending. The application owns recipients, delivery and retries. Use the same dispatch key for every attempt.
+
 ## Reservation transitions
 
 The [lifecycle](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-inventory/src/lifecycle.rs) treats a held reservation as expired at or after its deadline. These rows describe a valid request after authorization and stock checks.

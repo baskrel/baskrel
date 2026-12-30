@@ -408,7 +408,9 @@ dependencies = [
 name = "baskrel-inventory-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
  "baskrel-inventory",
+ "baskrel-mcp",
  "baskrel-postgres",
  "baskrel-values",
  "sqlx",

@@ -258,6 +258,7 @@ pub async fn allocate_restock_to_obligations(
         if available < total_allocated {
             return Err(baskrel_inventory::Error::Shortage.into());
         }
+        super::low_stock::queue_crossing(tx, unit, available, available - total_allocated).await?;
     }
     sqlx::query(
         "INSERT INTO baskrel_inventory.restock_allocations
@@ -608,6 +609,13 @@ pub async fn capture_counter_shortfall(
         .await?;
     }
 
+    super::low_stock::queue_crossing(
+        tx,
+        unit,
+        on_hand - reserved.thousandths,
+        plan.after.on_hand.thousandths - reserved.thousandths,
+    )
+    .await?;
     set_stock(tx, plan.after.on_hand).await?;
     sqlx::query(
         "INSERT INTO baskrel_inventory.movements (request_key,location_id,variant_id,kind,delta)

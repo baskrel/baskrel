@@ -39,7 +39,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Sorting by popularity | None. [Tracked](https://github.com/baskrel/baskrel/issues/27) | Not included |
 | Grouped products | None. Use [fixed-price bundles](../how-to/products/bundles.md) or link items in your templates. | Not included |
 | External products | None. Link out from your storefront templates. | Not included |
-| Low-stock alerts | None. [Tracked](https://github.com/baskrel/baskrel/issues/18) | Not included |
+| Low-stock alerts | [Thresholds and queued alerts](../how-to/products/counts.md#set-a-low-stock-threshold). The application delivers staff notices. | Core |
 | Back-in-stock notices | None. Not planned for Core. | Not included |
 | Product CSV export | None. [Tracked](https://github.com/baskrel/baskrel-storefront/issues/9) | Not included |
 

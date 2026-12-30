@@ -46,6 +46,16 @@ Include `description` in `variant_json`. For both upserts, an empty string clear
 
 A product status is `published`, `hidden` or `archived`. A variant status is `active`, `hidden` or `archived`. The routine upsert tools cannot archive a record. `fee_minor` is text holding an amount in the smallest currency unit. The JSON shapes are in the [catalogue tool source](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs).
 
+## Inventory
+
+Enable `mcp` on `baskrel-inventory-postgres` and register `mcp::tools()`.
+
+| Tool | Inputs | Permission |
+| --- | --- | --- |
+| `inventory.list_low_stock` | `location_id` | `ListLowStock`, routine |
+
+The grant covers every location in the authenticated store. Supply the trusted store ID as the snapshot and check any tighter location policy before execution. Call [`low_stock`](../products/inventory.md#low-stock-alerts) on that store's connection with the authorized command's location. Return each variant ID with its free quantity and threshold in thousandths. Preserve large integers as decimal text.
+
 ## Search engine pages and redirects
 
 The `mcp` feature on `baskrel-seo-postgres` exposes `mcp::seo_tools()`.

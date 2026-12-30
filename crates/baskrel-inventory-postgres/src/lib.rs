@@ -7,6 +7,14 @@ use baskrel_inventory::{Action, Balance, Change, Demand, Movement, Reservation, 
 use baskrel_values::Quantity;
 use sqlx::{PgConnection, Postgres, Transaction};
 
+#[cfg(feature = "mcp")]
+pub mod mcp;
+
+mod low_stock;
+pub use low_stock::{
+    LowStock, LowStockAlert, low_stock, set_low_stock_threshold, take_low_stock_alert,
+};
+
 mod availability;
 pub use availability::{Availability, availability, location_availability};
 
@@ -311,7 +319,9 @@ pub async fn reserve(
     .bind(lease.expires_ms)
     .execute(&mut **tx)
     .await?;
-    for line in demand.lines() {
+    for (line, balance) in demand.lines().iter().zip(&positions.balances) {
+        let free = balance.on_hand.thousandths - balance.reserved.thousandths;
+        low_stock::queue_crossing(tx, line.unit, free, free - line.thousandths).await?;
         sqlx::query(
             "INSERT INTO baskrel_inventory.lines (request_key,location_id,variant_id,quantity)
                      VALUES ($1,$2,$3,$4)",

@@ -34,7 +34,7 @@ pub async fn availability(
     let keys: BTreeSet<_> = keys.iter().copied().collect();
     let (locations, variants): (Vec<_>, Vec<_>) =
         keys.into_iter().map(|k| (k.location, k.variant)).unzip();
-    read(db, channel, None, &locations, &variants).await
+    read(db, Some(channel), None, &locations, &variants).await
 }
 
 /// Read every balance at one trusted location from a single statement snapshot.
@@ -43,7 +43,7 @@ pub async fn location_availability(
     channel: &str,
     location: i64,
 ) -> Result<BTreeMap<Key, Availability>, Error> {
-    read(db, channel, Some(location), &[], &[]).await
+    read(db, Some(channel), Some(location), &[], &[]).await
 }
 
 #[derive(sqlx::FromRow)]
@@ -61,8 +61,11 @@ struct Row {
 }
 
 impl Row {
-    fn position(&self, key: Key, channel: &str) -> Result<Availability, Error> {
-        let blocked = self.blocked_channels.iter().any(|c| c == channel);
+    fn position(&self, key: Key, channel: Option<&str>) -> Result<Availability, Error> {
+        let blocked = self
+            .blocked_channels
+            .iter()
+            .any(|c| Some(c.as_str()) == channel);
         let committed = self
             .quarantined
             .checked_add(self.obligation_held)
@@ -109,9 +112,9 @@ impl Row {
     }
 }
 
-async fn read(
+pub(super) async fn read(
     db: &mut PgConnection,
-    channel: &str,
+    channel: Option<&str>,
     location: Option<i64>,
     locations: &[i64],
     variants: &[i64],
