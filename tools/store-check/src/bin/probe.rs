@@ -1,5 +1,5 @@
 //! Identical store code, built against each compared revision. It uses only
-//! interfaces of 0.43.0, except where `cfg(baskrel_counts)` says otherwise.
+//! interfaces of 0.43.0, except where build.rs detects newer migrations.
 //! Arguments: `old|new DUMP CASE_FILE...`. Prints one JSON object of
 //! observations. No argument or setting names a database: each run makes its
 //! own PostgreSQL cluster, starts its server as a child and removes both.
@@ -135,6 +135,8 @@ fn rates(ppm: &[u32]) -> Vec<Rate> {
     ppm.iter()
         .map(|&ppm| Rate {
             revision_id: i64::from(ppm),
+            #[cfg(baskrel_rate_code)]
+            code: None,
             ppm,
             compound: false,
         })

@@ -48,6 +48,7 @@ fn main() {
     let at = |at_ms| Stamp { actor: 11, at_ms };
     let rates = [Rate {
         revision_id: 7,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];

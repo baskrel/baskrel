@@ -10,14 +10,30 @@ pub use credit::Credit;
 pub use exact_allocation::allocate_exact_discount;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rate {
     /// Positive immutable identifier, unique within a line.
     pub revision_id: i64,
+    /// Display code captured with this revision, absent for unnamed or legacy rates.
+    /// When present, use 1–64 printable ASCII bytes without surrounding spaces.
+    pub code: Option<String>,
     /// Parts per million, e.g. 99_750 represents 9.975%.
     pub ppm: u32,
     /// Apply after ordinary rates and earlier compound rates in the supplied order.
     pub compound: bool,
+}
+
+impl Rate {
+    /// Check an individual rate before calculation or storage.
+    pub fn is_valid(&self) -> bool {
+        self.revision_id > 0
+            && (1..=1_000_000).contains(&self.ppm)
+            && self.code.as_ref().is_none_or(|code| {
+                (1..=64).contains(&code.len())
+                    && code.trim() == code
+                    && code.bytes().all(|b| (b' '..=b'~').contains(&b))
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +143,7 @@ fn add(a: i64, b: i64) -> Result<i64, Error> {
 fn validate<'a, C: Eq>(
     line: &ExactLine<'a, C>,
     currency: &C,
-    known: &mut HashMap<i64, Rate>,
+    known: &mut HashMap<i64, &'a Rate>,
 ) -> Result<(Status, &'a [Rate]), Error> {
     if &line.amount.currency != currency || &line.discount.currency != currency {
         return Err(Error::Currency);
@@ -143,9 +159,8 @@ fn validate<'a, C: Eq>(
         Treatment::Taxable(rates) => rates,
     };
     let mut seen = HashSet::new();
-    for &rate in rates {
-        if rate.revision_id <= 0
-            || !(1..=1_000_000).contains(&rate.ppm)
+    for rate in rates {
+        if !rate.is_valid()
             || !seen.insert(rate.revision_id)
             || known
                 .insert(rate.revision_id, rate)
@@ -180,7 +195,7 @@ impl<'a, C: Copy + Eq> Line<'a, C> {
 }
 
 impl<'a, C: Copy + Eq> ExactLine<'a, C> {
-    fn draft(&self, currency: C, known: &mut HashMap<i64, Rate>) -> Result<Draft<'a>, Error> {
+    fn draft(&self, currency: C, known: &mut HashMap<i64, &'a Rate>) -> Result<Draft<'a>, Error> {
         let (status, rates) = validate(self, &currency, known)?;
         let basis = self
             .amount
@@ -209,7 +224,7 @@ impl Draft<'_> {
         let cash = |v| Money::from_minor(v, currency);
         let mut components = Vec::new();
         let mut tax = 0;
-        for (&rate, &raw) in self.rates.iter().zip(&self.micros) {
+        for (rate, &raw) in self.rates.iter().zip(&self.micros) {
             let cents = match &mut subtotal {
                 Some(parts) => parts.next().ok_or(Error::InconsistentRounding)?,
                 None => {
@@ -218,7 +233,7 @@ impl Draft<'_> {
                 }
             };
             components.push(Component {
-                rate,
+                rate: rate.clone(),
                 amount: cash(cents),
             });
             tax = add(tax, cents)?;

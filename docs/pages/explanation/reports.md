@@ -24,7 +24,7 @@ Core has **one built-in dataset**, `register_close_reconciliation`, which compar
 | Variations | Same line facts, keyed by variant SKU. | Same as Products. |
 | Categories | Add a category column from your own mapping. | A product in two categories appears twice if you emit two facts, and totals then count it twice. |
 | Coupons | Your own dataset over orders that used a coupon. | No ready dataset. An order's quote records the discount, not the coupon code. |
-| Taxes | One fact per line and tax component, grouped by rate revision. | No ready dataset. Your store maps a revision ID to a tax name. |
+| Taxes | One fact per line and tax component, grouped by rate revision. | No ready dataset. Use the [saved code](../how-to/selling/tax.md#show-each-tax-on-an-order) when available. Older records may have only the revision ID. |
 | Stock | `location_availability` returns every stock balance at one location. | Use [`low_stock`](../how-to/products/availability.md#find-items-to-reorder) for the reorder list. Add SKUs and names from the catalogue. |
 | Customers | Your own dataset, if your store records who placed each order. | An accepted order carries no customer ID. |
 | Downloads | None. | Core has no downloadable products. |

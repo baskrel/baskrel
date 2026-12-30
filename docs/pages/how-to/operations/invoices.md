@@ -50,6 +50,8 @@ For new quotes, pass [`RoundAt::Subtotal`](../../reference/selling/tax-calculati
 4. Set `Policy::required_fields` and `required_columns` outside the editable template. The example requires number, issue date, seller, description and quantity. Every invoice template must include items, subtotal, adjustments, total and the amount column. Requiring adjustments in the policy also requires at least one actual adjustment.
 5. Render the PDF, save its bytes and issued inputs with the order reference, and commit the issue and any [queued email](mail.md) together. Roll back on failure. Release the document only after commit.
 
+To print each tax on a net subtotal, sum [settled components](../selling/tax.md#show-each-tax-on-an-order) by rate revision. For each revision, put the saved code or a label such as `Tax revision 7` in `Adjustment::label` and the signed cents in `amount_minor`. These rows replace the combined tax adjustment. If the line amounts already include tax, adding the rows would charge it twice.
+
 Check your mapping with two independent changes to the fictional invoice. Restore the original before each check.
 
 | Changed input in cents | Sum of lines | `reconciles()` | `itemized_reconciles()` | Issuance decision |

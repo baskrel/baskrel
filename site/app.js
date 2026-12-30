@@ -52,7 +52,7 @@ const scenarios = {
 
 <span class="tok-kw">let</span> price  = Money::<span class="tok-fn">from_minor</span>(<span class="tok-num">1200</span>, <span class="tok-str">"CAD"</span>).<span class="tok-fn">per</span>(<span class="tok-str">"kg"</span>);
 <span class="tok-kw">let</span> amount = price.<span class="tok-fn">exact_total</span>(Quantity::<span class="tok-fn">from_thousandths</span>(<span class="tok-num">250</span>, <span class="tok-str">"kg"</span>)).<span class="tok-fn">unwrap</span>();
-<span class="tok-kw">let</span> rates  = [Rate { revision_id: <span class="tok-num">1</span>, ppm: <span class="tok-num">50_000</span>, compound: <span class="tok-kw">false</span> }];
+<span class="tok-kw">let</span> rates  = [Rate { revision_id: <span class="tok-num">1</span>, code: None, ppm: <span class="tok-num">50_000</span>, compound: <span class="tok-kw">false</span> }];
 <span class="tok-kw">let</span> bill   = <span class="tok-fn">calculate_exact</span>(&amp;[ExactLine {
     amount, discount: Money::<span class="tok-fn">from_minor</span>(<span class="tok-num">0</span>, <span class="tok-str">"CAD"</span>).<span class="tok-fn">into</span>(),
     mode: Mode::Exclusive, treatment: Treatment::Taxable(&amp;rates),

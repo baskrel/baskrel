@@ -218,6 +218,8 @@ fn ontario_rates(scenario: &Scenario) -> Outcome<Vec<TaxRate>> {
         .iter()
         .map(|r| TaxRate {
             revision_id: r.revision_id,
+            #[cfg(baskrel_rate_code)]
+            code: None,
             ppm: r.ppm,
             compound: r.compound,
         })

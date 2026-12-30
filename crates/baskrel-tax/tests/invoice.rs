@@ -8,6 +8,7 @@ fn cash(cents: i64) -> Amount {
 fn rate(id: i64, ppm: u32, compound: bool) -> Rate {
     Rate {
         revision_id: id,
+        code: None,
         ppm,
         compound,
     }
@@ -35,8 +36,11 @@ fn tax_is_on_the_discounted_line_and_keeps_each_revision() {
     );
     let parts = &bill.lines[0].components;
     assert_eq!(
-        parts.iter().map(|c| (c.rate, c.amount)).collect::<Vec<_>>(),
-        [(rates[0], cash(100)), (rates[1], cash(200))]
+        parts
+            .iter()
+            .map(|c| (&c.rate, c.amount))
+            .collect::<Vec<_>>(),
+        [(&rates[0], cash(100)), (&rates[1], cash(200))]
     );
 }
 
@@ -155,6 +159,22 @@ fn invalid_inputs_and_inconsistent_revisions_fail_the_entire_invoice() {
     }
     check(product(-1, &rates), Error::Amount);
     for invalid in [
+        Rate {
+            code: Some("FED".into()),
+            ..rate(1, 10_000, false)
+        },
+        Rate {
+            code: Some("  ".into()),
+            ..rate(2, 1, false)
+        },
+        Rate {
+            code: Some("FED\nLOCAL".into()),
+            ..rate(2, 1, false)
+        },
+        Rate {
+            code: Some("x".repeat(65)),
+            ..rate(2, 1, false)
+        },
         rate(0, 1, false),
         rate(2, 0, false),
         rate(2, 1_000_001, false),
@@ -167,7 +187,7 @@ fn invalid_inputs_and_inconsistent_revisions_fail_the_entire_invoice() {
             Err(Error::Rate)
         );
     }
-    let duplicate = [rates[0]; 2];
+    let duplicate = [rates[0].clone(), rates[0].clone()];
     assert_eq!(
         calculate(&[product(1, &duplicate)], RoundAt::Line),
         Err(Error::Rate)
@@ -280,9 +300,9 @@ fn partial_credits_reverse_each_original_component_exactly_once() {
                     assert!(credit.tax.minor <= 0 && credit.net.minor <= 0);
                     assert_eq!(credit.components.len(), 2);
                 }
-                for (i, &rate) in rates.iter().enumerate() {
-                    assert_eq!(a.components[i].rate, rate);
-                    assert_eq!(b.components[i].rate, rate);
+                for (i, rate) in rates.iter().enumerate() {
+                    assert_eq!(a.components[i].rate, *rate);
+                    assert_eq!(b.components[i].rate, *rate);
                     assert_eq!(
                         line.components[i].amount.minor
                             + a.components[i].amount.minor

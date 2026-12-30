@@ -24,6 +24,7 @@ fn at(t: i64) -> Stamp {
 fn tax_rates() -> [Rate; 1] {
     [Rate {
         revision_id: 71,
+        code: None,
         ppm: 50_000,
         compound: false,
     }]

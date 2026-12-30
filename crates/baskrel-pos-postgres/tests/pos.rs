@@ -71,6 +71,7 @@ impl Currency for Cad {
 fn rate_hst() -> [Rate; 1] {
     [Rate {
         revision_id: 101,
+        code: None,
         ppm: 150_000,
         compound: false,
     }]
