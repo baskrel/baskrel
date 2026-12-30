@@ -1,11 +1,21 @@
 use crate::rules::{StoredRule, decode_rule_json, normalize_code};
 use crate::tier_store::{StoredTierSchedule, decode_tier_schedule_json};
 use baskrel_access::{Actor, Operation, Permission, Protection};
-use baskrel_coupons::Rule;
 use baskrel_coupons::tier::TierDiscountRule;
+use baskrel_coupons::{Benefit, Rule};
 use baskrel_mcp::{Arguments, Error as McpError, Input, Tool};
 use std::collections::BTreeSet;
 
+/// Permissions for coupon MCP tools.
+///
+/// `UpsertRule` and `UpsertTierSchedule` stay `Routine` only for creating or
+/// making non-deactivating, non-loosening updates: `prepare` rejects
+/// deactivating an active rule (forcing `coupons.deactivate_rule` under
+/// `Confirm`), deactivating an active tier schedule, and high-impact rule edits
+/// (`Benefit::Percent(10_000)`, removing or raising `usage_limit` or
+/// `per_customer_limit`, and removing or extending `expires_at`). Hosts must
+/// populate [`CouponSnapshot`] from the locked database row inside the
+/// enclosing transaction before invoking `complete` or `complete_async`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum CouponPermission {
@@ -179,6 +189,33 @@ fn prepare_lookup(snapshot: &CouponSnapshot, args: &Arguments) -> Result<CouponC
     })
 }
 
+fn is_loosened_opt<T: Ord>(previous: Option<T>, next: Option<T>) -> bool {
+    match (previous, next) {
+        (Some(_), None) => true,
+        (Some(old), Some(new)) => new > old,
+        _ => false,
+    }
+}
+
+fn is_high_impact_rule_edit(
+    existing: Option<&StoredRule>,
+    next: &Rule<[u8; 3]>,
+    active: bool,
+) -> bool {
+    if matches!(next.benefit, Benefit::Percent(10_000)) {
+        return true;
+    }
+    let Some(prev) = existing else {
+        return false;
+    };
+    if prev.active && !active {
+        return true;
+    }
+    is_loosened_opt(prev.rule.usage_limit, next.usage_limit)
+        || is_loosened_opt(prev.rule.per_customer_limit, next.per_customer_limit)
+        || is_loosened_opt(prev.rule.expires_at, next.expires_at)
+}
+
 fn prepare_upsert_rule(
     snapshot: &CouponSnapshot,
     args: &Arguments,
@@ -197,6 +234,9 @@ fn prepare_upsert_rule(
             .as_ref()
             .map(|r| (r.store, r.rule.id, r.revision)),
     )?;
+    if is_high_impact_rule_edit(snapshot.rule.as_ref(), &rule, active) {
+        return Err(McpError::InvalidArguments);
+    }
     Ok(CouponCommand {
         store,
         action: CouponAction::UpsertRule {
@@ -251,6 +291,9 @@ fn prepare_upsert_tier_schedule(
             .as_ref()
             .map(|s| (s.store, s.schedule.id, s.revision)),
     )?;
+    if snapshot.tier_schedule.as_ref().is_some_and(|s| s.active) && !active {
+        return Err(McpError::InvalidArguments);
+    }
     Ok(CouponCommand {
         store,
         action: CouponAction::UpsertTierSchedule {
@@ -271,6 +314,13 @@ fn prepare_cleanup(snapshot: &CouponSnapshot, args: &Arguments) -> Result<Coupon
     })
 }
 
+/// Build the closed set of coupon MCP tools.
+///
+/// `coupons.upsert_rule` rejects deactivating active rules (use
+/// `coupons.deactivate_rule` with `Confirm`) and rejects high-impact edits
+/// (`Percent(10_000)`, removing or raising usage/per-customer limits, or
+/// removing/extending expiry). `coupons.upsert_tier_schedule` likewise rejects
+/// deactivating an active schedule under `Routine`.
 pub fn tools() -> Vec<Tool<CouponCommand, CouponSnapshot>> {
     vec![
         Tool {

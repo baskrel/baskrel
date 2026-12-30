@@ -401,3 +401,171 @@ async fn cleanup_deletes_only_unreferenced_expired_single_use_rules() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cleanup_skips_locked_rule_and_survives_concurrent_reserve_without_fk_violation() {
+    let mut setup = connect().await;
+    let store = 741_104;
+    let usage = PgCouponUsageStore;
+
+    let single_expired = |id: u64| {
+        let mut rule = Rule::new(id, *b"CAD", Benefit::Percent(500));
+        rule.usage_limit = Some(1);
+        rule.expires_at = Some(100);
+        rule
+    };
+
+    transaction(&mut setup, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "LOCKED_401",
+            &single_expired(401),
+            true,
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        upsert_rule(
+            tx,
+            store,
+            "FREE_402",
+            &single_expired(402),
+            true,
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Part 1: SKIP LOCKED skips row held by in-flight reserve_usage, deletes unheld row, then retains after commit.
+    let mut holder = connect().await;
+    let mut cleaner = connect().await;
+    let mut holder_tx = holder.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *holder_tx)
+        .await
+        .unwrap();
+    usage
+        .reserve_usage(
+            &mut holder_tx,
+            &CouponUsageRequest {
+                store,
+                order_id: 401,
+                coupon_id: 401,
+                customer_id: Some(1),
+                expected_rule_revision: Some(1),
+                request_key: "hold-401".into(),
+                at_ms: 99_999,
+            },
+        )
+        .await
+        .unwrap();
+
+    let first_report = transaction(&mut cleaner, async |tx| {
+        cleanup_expired_single_use(tx, store, 100, 2).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        first_report,
+        CleanupReport {
+            deleted_ids: vec![402],
+            retained_referenced: 0,
+        }
+    );
+    holder_tx.commit().await.unwrap();
+
+    let second_report = transaction(&mut cleaner, async |tx| {
+        cleanup_expired_single_use(tx, store, 100, 2).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        second_report,
+        CleanupReport {
+            deleted_ids: vec![],
+            retained_referenced: 1,
+        }
+    );
+
+    // Part 2: Concurrent reserve_usage vs cleanup_expired_single_use never aborts with 23503.
+    transaction(&mut setup, async |tx| {
+        for id in 500..530 {
+            upsert_rule(
+                tx,
+                store,
+                &format!("RACE_{id}"),
+                &single_expired(id),
+                true,
+                None,
+                1,
+                1_000,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let mut reserver = connect().await;
+    let (reserves, cleanups) = tokio::join!(
+        async {
+            let mut outcomes = Vec::new();
+            for id in 500..530 {
+                let res = transaction(&mut reserver, async |tx| {
+                    usage
+                        .reserve_usage(
+                            tx,
+                            &CouponUsageRequest {
+                                store,
+                                order_id: id,
+                                coupon_id: id,
+                                customer_id: Some(1),
+                                expected_rule_revision: Some(1),
+                                request_key: format!("race-{id}"),
+                                at_ms: 99_999,
+                            },
+                        )
+                        .await
+                        .map_err(Error::Usage)
+                })
+                .await;
+                outcomes.push((id, res));
+            }
+            outcomes
+        },
+        async {
+            let mut all_deleted = Vec::new();
+            for _ in 0..30 {
+                let report = transaction(&mut cleaner, async |tx| {
+                    cleanup_expired_single_use(tx, store, 100, 100).await
+                })
+                .await
+                .unwrap();
+                all_deleted.extend(report.deleted_ids);
+            }
+            all_deleted
+        }
+    );
+
+    for (id, outcome) in reserves {
+        match outcome {
+            Ok(_) => assert!(
+                !cleanups.contains(&id),
+                "reserved rule {id} must not be deleted"
+            ),
+            Err(Error::Usage(baskrel_coupons::usage::UsageError::Missing)) => assert!(
+                cleanups.contains(&id),
+                "missing rule {id} should have been deleted by cleanup"
+            ),
+            other => panic!("unexpected concurrent reserve outcome for {id}: {other:?}"),
+        }
+    }
+}

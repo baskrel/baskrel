@@ -276,6 +276,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         "expected_revision": ""
     })
     .to_string();
+    let mut stored_tier = None;
     let tier_reply = registry
         .begin(
             staff(&mut access, admin),
@@ -307,11 +308,148 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
             })
             .await
             .unwrap();
+            stored_tier = Some(stored.clone());
             Ok([("revision", Field::Integer(stored.revision as i64))].into())
         })
         .await
         .unwrap();
     assert_eq!(tier_reply.result()["structuredContent"]["revision"], 1);
+    let tier_snapshot = CouponSnapshot {
+        store,
+        rule: None,
+        tier_schedule: stored_tier,
+    };
+
+    // Routine upsert_rule cannot deactivate an active rule (must use Confirm deactivate_rule).
+    let deactivate_via_upsert = json!({
+        "code": "save10",
+        "rule_json": rule_json,
+        "active": false,
+        "expected_revision": "1"
+    })
+    .to_string();
+    let deactivate_res = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &deactivate_via_upsert,
+        )
+        .unwrap()
+        .complete(100, &lookup_snapshot, |_| {
+            panic!("deactivation via upsert_rule must not execute")
+        });
+    assert!(matches!(deactivate_res, Err(McpError::InvalidArguments)));
+
+    // Routine upsert_tier_schedule cannot deactivate an active schedule.
+    let deactivate_tier = json!({
+        "schedule_json": schedule_json,
+        "active": false,
+        "expected_revision": "1"
+    })
+    .to_string();
+    let deactivate_tier_res = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_tier_schedule",
+            &deactivate_tier,
+        )
+        .unwrap()
+        .complete(100, &tier_snapshot, |_| {
+            panic!("deactivation via upsert_tier_schedule must not execute")
+        });
+    assert!(matches!(
+        deactivate_tier_res,
+        Err(McpError::InvalidArguments)
+    ));
+
+    // Routine upsert_rule rejects high-impact edits: 100% discount, removed/raised limits, extended/removed expiry.
+    let mut base_rule_val: serde_json::Value = serde_json::from_str(&rule_json).unwrap();
+    let mut hundred_pct = base_rule_val.clone();
+    hundred_pct["benefit"] = json!({ "Percent": 10_000 });
+    let mut hundred_new = hundred_pct.clone();
+    hundred_new["id"] = json!(702);
+
+    let mut no_usage_limit = base_rule_val.clone();
+    no_usage_limit["usage_limit"] = json!(null);
+    let mut raised_usage_limit = base_rule_val.clone();
+    raised_usage_limit["usage_limit"] = json!(5);
+    let mut extended_expiry = base_rule_val.clone();
+    extended_expiry["expires_at"] = json!(200);
+    let mut removed_expiry = base_rule_val.clone();
+    removed_expiry["expires_at"] = json!(null);
+
+    for (snapshot, expected_revision, candidate) in [
+        (&empty_snapshot, "", hundred_new),
+        (&lookup_snapshot, "1", hundred_pct),
+        (&lookup_snapshot, "1", no_usage_limit),
+        (&lookup_snapshot, "1", raised_usage_limit),
+        (&lookup_snapshot, "1", extended_expiry),
+        (&lookup_snapshot, "1", removed_expiry),
+    ] {
+        let args = json!({
+            "code": "save10",
+            "rule_json": candidate.to_string(),
+            "active": true,
+            "expected_revision": expected_revision
+        })
+        .to_string();
+        let res = registry
+            .begin(staff(&mut access, admin), "coupons.upsert_rule", &args)
+            .unwrap()
+            .complete(100, snapshot, |_| {
+                panic!("high-impact edit must not execute as Routine")
+            });
+        assert!(
+            matches!(res, Err(McpError::InvalidArguments)),
+            "expected rejection for {candidate}"
+        );
+    }
+
+    // Per-customer limit removal/raise is also rejected as high-impact.
+    let mut pc_snapshot = lookup_snapshot.clone();
+    pc_snapshot.rule.as_mut().unwrap().rule.per_customer_limit = Some(1);
+    let mut raised_pc = base_rule_val.clone();
+    raised_pc["per_customer_limit"] = json!(2);
+    for candidate in [base_rule_val.clone(), raised_pc] {
+        let args = json!({
+            "code": "save10",
+            "rule_json": candidate.to_string(),
+            "active": true,
+            "expected_revision": "1"
+        })
+        .to_string();
+        let res = registry
+            .begin(staff(&mut access, admin), "coupons.upsert_rule", &args)
+            .unwrap()
+            .complete(100, &pc_snapshot, |_| {
+                panic!("per_customer_limit loosening must not execute as Routine")
+            });
+        assert!(matches!(res, Err(McpError::InvalidArguments)));
+    }
+
+    // Routine non-deactivating edit (tightening discount, keeping limits and expiry) succeeds.
+    base_rule_val["benefit"] = json!({ "Percent": 500 });
+    let routine_edit_args = json!({
+        "code": "save10",
+        "rule_json": base_rule_val.to_string(),
+        "active": true,
+        "expected_revision": "1"
+    })
+    .to_string();
+    let routine_edit_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &routine_edit_args,
+        )
+        .unwrap()
+        .complete(100, &lookup_snapshot, |permit| {
+            let (_, cmd) = permit.into_parts();
+            assert!(matches!(cmd.action, CouponAction::UpsertRule { .. }));
+            Ok([("ok", Field::Flag(true))].into())
+        })
+        .unwrap();
+    assert_eq!(routine_edit_reply.result()["structuredContent"]["ok"], true);
 
     // Deactivation requires Confirm (returns pending approval challenge, does not execute).
     let deactivate_reply = registry
