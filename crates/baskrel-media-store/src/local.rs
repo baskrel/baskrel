@@ -1,4 +1,13 @@
 //! Content-addressed local filesystem media store with atomic writes and symlink rejection.
+//!
+//! # Trust boundary
+//!
+//! `std::fs` does not expose portable `openat` with `O_DIRECTORY | O_NOFOLLOW` without `unsafe`
+//! or extra crates, so path-based checks in [`LocalMediaStore::get`] and
+//! [`LocalMediaStore::delete`] have an inherent TOCTOU window against a hostile local principal
+//! with concurrent write access to `root`. Always ensure `root`, `sha256`, and shard directories
+//! are owned by and writable only by the trusted service account; symlink checks protect against
+//! accidental or static misconfiguration, not untrusted concurrent local writers.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -13,6 +22,13 @@ const HASH_DIR_NAME: &str = "sha256";
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Local filesystem [`MediaStore`] storing blobs at `<root>/sha256/<hh>/<64-hex>`.
+///
+/// # Trust boundary
+///
+/// `root`, `sha256`, and shard directories must be owned by and writable only by the trusted
+/// service account (not untrusted local principals). Because `std::fs` lacks portable `openat`
+/// (`O_DIRECTORY | O_NOFOLLOW`), symlink checks guard against accidental or static
+/// misconfiguration rather than a hostile principal with concurrent write access to `root`.
 #[derive(Debug)]
 pub struct LocalMediaStore {
     root: PathBuf,
@@ -71,13 +87,15 @@ impl LocalMediaStore {
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                fs::create_dir(dir).map_err(|create_err| {
-                    if create_err.kind() == ErrorKind::AlreadyExists {
-                        Error::InvalidPath
-                    } else {
-                        Error::Storage("failed to create media shard directory".to_string())
+                match fs::create_dir(dir) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {}
+                    Err(_) => {
+                        return Err(Error::Storage(
+                            "failed to create media shard directory".to_string(),
+                        ));
                     }
-                })?;
+                }
                 let meta = fs::symlink_metadata(dir).map_err(|_| Error::InvalidPath)?;
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(Error::InvalidPath);
@@ -244,6 +262,9 @@ impl MediaStore for LocalMediaStore {
             .map_err(|_| Error::Storage("failed to inspect media object".to_string()))?;
         if !opened_meta.is_file() || !same_inode(&lstat_meta, &opened_meta) {
             return Err(Error::InvalidPath);
+        }
+        if opened_meta.len() > self.policy.max_bytes as u64 {
+            return Err(Error::TooLarge);
         }
 
         let limit = self.policy.max_bytes.saturating_add(1) as u64;

@@ -487,3 +487,45 @@ fn local_store_rejects_symlinks_and_never_leaks_root_path() {
     assert_eq!(err, Error::InvalidPath);
     assert!(!err.to_string().contains(&link_root.display().to_string()));
 }
+
+#[test]
+fn local_store_handles_concurrent_put_on_fresh_root() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let policy = all_types_policy(1024);
+    let media =
+        Arc::new(validate_upload(&policy, "art.png", Some("image/png"), png_bytes()).unwrap());
+    let thread_count = 8;
+
+    for round in 0..32 {
+        let dir = TempDir::new(&format!("concurrent-{round}"));
+        let store = Arc::new(LocalMediaStore::new(dir.path().clone(), policy.clone()).unwrap());
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let handles: Vec<_> = (0..thread_count)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let media = Arc::clone(&media);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    store.put(&media)
+                })
+            })
+            .collect();
+
+        let mut stored_count = 0usize;
+        for handle in handles {
+            let result = handle
+                .join()
+                .expect("thread finished")
+                .expect("put succeeded");
+            assert_eq!(result.digest, media.digest());
+            if !result.deduplicated {
+                stored_count += 1;
+            }
+        }
+        assert!(stored_count >= 1);
+        assert!(store.exists(media.digest()).unwrap());
+    }
+}
