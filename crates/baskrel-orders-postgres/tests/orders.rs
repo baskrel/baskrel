@@ -692,8 +692,8 @@ fn shirt(size: &str) -> Purchase {
     }
 }
 
-fn shirts() -> Order<Cash, i64> {
-    let lines = [7, u64::MAX].map(|id| Line {
+fn shirt_line(id: u64) -> Line<'static, Cash, i64> {
+    Line {
         id,
         kind: Kind::Product {
             unit_price: Money::from_minor(1000, Cash::A).per(3),
@@ -701,7 +701,11 @@ fn shirts() -> Order<Cash, i64> {
             eligible: false,
         },
         treatment: Treatment::ZeroRated,
-    });
+    }
+}
+
+fn shirts() -> Order<Cash, i64> {
+    let lines = [7, u64::MAX].map(shirt_line);
     Order::new(
         quote(&lines, Promotion::None, RoundAt::Line).unwrap(),
         stamp(10),
@@ -936,4 +940,97 @@ async fn concurrent_sizes_bind_one_winner_in_quote_order() {
         .await
         .unwrap();
     assert_eq!(history, vec![(0, u64::MAX, high), (0, 7, low)]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn added_selection_belongs_to_creation_revision() {
+    use baskrel_orders_postgres::apply_selected;
+
+    let id = 22416;
+    let mut db = db().await;
+    let small = shirt("S");
+    let original = vec![(0, 7, small.clone())];
+    let initial = [(7, Some(small)), (u64::MAX, None)].into();
+    sell(&mut db, id, &shirts(), &initial).await.unwrap();
+    let mut large = shirt("XL");
+    large
+        .selection
+        .values
+        .insert("colour".into(), "blue".into());
+    large.display[1].2 = "Blue".into();
+    let lines = LineChoices::from([(9, Some(large.clone())), (10, None)]);
+    let product = shirt_line(9);
+    let custom = Line {
+        id: 10,
+        kind: Kind::Custom {
+            unit_price: Money::from_minor(200, Cash::A).per(3),
+            quantity: Quantity::from_thousandths(1000, 3),
+            discountable: false,
+            returnable: false,
+        },
+        treatment: Treatment::ZeroRated,
+    };
+    let addition = quote(&[product, custom], Promotion::None, RoundAt::Line).unwrap();
+    let add = || {
+        command(
+            1,
+            0,
+            Action::Add {
+                quote: Box::new(addition.clone()),
+                replace: None,
+                reason: Reason::CustomerRequest,
+            },
+        )
+    };
+    for invalid in [
+        [(9, None)].into(),
+        [(9, None), (10, Some(large.clone()))].into(),
+        [(9, None), (10, None), (7, None)].into(),
+    ] {
+        let result = transaction(&mut db, async |tx| {
+            apply_selected(tx, id, Cash::A, add(), &invalid).await
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Invalid)));
+    }
+    let receipt = transaction(&mut db, async |tx| {
+        apply_selected(tx, id, Cash::A, add(), &lines).await
+    })
+    .await
+    .unwrap();
+    assert_eq!((receipt.revision, receipt.replayed), (1, false));
+    let reduce = || {
+        command(
+            2,
+            1,
+            Action::Reduce {
+                line_id: 9,
+                quantity: Quantity::from_thousandths(500, 3),
+                reason: Reason::CustomerRequest,
+            },
+        )
+    };
+    let relabel = transaction(&mut db, async |tx| {
+        apply_selected(tx, id, Cash::A, reduce(), &lines).await
+    })
+    .await;
+    assert!(matches!(relabel, Err(Error::Invalid)));
+    transaction(&mut db, async |tx| apply(tx, id, Cash::A, reduce()).await)
+        .await
+        .unwrap();
+    let (at_zero, at_one, replay) = transaction(&mut db, async |tx| {
+        let at_zero = line_history(tx, id, 0).await?;
+        let at_one = line_history(tx, id, 1).await?;
+        assert_eq!(line_history(tx, id, 2).await?, at_one);
+        let replay = apply_selected(tx, id, Cash::A, add(), &lines).await?;
+        Ok::<_, Error>((at_zero, at_one, replay))
+    })
+    .await
+    .unwrap();
+    assert_eq!((replay.revision, replay.replayed), (1, true));
+    assert_eq!(at_zero, original);
+    assert_eq!(at_one.last().unwrap(), &(1, 9, large));
+    let legacy_replay = transaction(&mut db, async |tx| apply(tx, id, Cash::A, add()).await).await;
+    assert!(matches!(legacy_replay, Err(Error::Conflict)));
 }
