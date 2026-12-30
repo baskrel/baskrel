@@ -9,6 +9,7 @@
 //! are owned by and writable only by the trusted service account; symlink checks protect against
 //! accidental or static misconfiguration, not untrusted concurrent local writers.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,11 +30,18 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// service account (not untrusted local principals). Because `std::fs` lacks portable `openat`
 /// (`O_DIRECTORY | O_NOFOLLOW`), symlink checks guard against accidental or static
 /// misconfiguration rather than a hostile principal with concurrent write access to `root`.
-#[derive(Debug)]
 pub struct LocalMediaStore {
     root: PathBuf,
     canonical_root: PathBuf,
     policy: UploadPolicy,
+}
+
+impl fmt::Debug for LocalMediaStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalMediaStore")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalMediaStore {
@@ -141,6 +149,37 @@ impl LocalMediaStore {
         (hash_dir, shard_dir, target, hex)
     }
 
+    fn read_bounded_same_inode(
+        &self,
+        path: &Path,
+        lstat_meta: &fs::Metadata,
+    ) -> Result<Vec<u8>, Error> {
+        let file = File::open(path)
+            .map_err(|_| Error::Storage("failed to open media object".to_string()))?;
+        let opened_meta = file
+            .metadata()
+            .map_err(|_| Error::Storage("failed to inspect media object".to_string()))?;
+        if !opened_meta.is_file() || !same_inode(lstat_meta, &opened_meta) {
+            return Err(Error::InvalidPath);
+        }
+        if opened_meta.len() > self.policy.max_bytes as u64 {
+            return Err(Error::TooLarge);
+        }
+
+        let limit = self.policy.max_bytes.saturating_add(1) as u64;
+        let mut bytes = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Storage("failed to read media object".to_string()))?;
+        if bytes.is_empty() {
+            return Err(Error::Empty);
+        }
+        if bytes.len() > self.policy.max_bytes {
+            return Err(Error::TooLarge);
+        }
+        Ok(bytes)
+    }
+
     fn check_existing_target(
         &self,
         target: &Path,
@@ -152,10 +191,20 @@ impl LocalMediaStore {
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(Error::InvalidPath);
                 }
+                let bytes = match self.read_bounded_same_inode(target, &meta) {
+                    Ok(bytes) => bytes,
+                    Err(Error::Empty | Error::TooLarge) => return Err(Error::InvalidDigest),
+                    Err(err) => return Err(err),
+                };
+                if MediaDigest::from_bytes(&bytes) != digest
+                    || sniff_media_type(&bytes) != Some(media_type)
+                {
+                    return Err(Error::InvalidDigest);
+                }
                 Ok(Some(StoredObject {
                     digest,
                     media_type,
-                    byte_len: meta.len(),
+                    byte_len: bytes.len() as u64,
                     deduplicated: true,
                 }))
             }
@@ -218,29 +267,30 @@ impl MediaStore for LocalMediaStore {
         }
 
         let tmp_path = self.write_temp_file(&shard_dir, &hex, media.bytes())?;
-        match self.check_existing_target(&target, media.digest(), media.media_type()) {
-            Ok(Some(existing)) => {
+        // Use hard_link (atomic create-if-not-exists) so concurrent writers never replace an
+        // already-committed inode while another caller verifies its digest and magic bytes.
+        match fs::hard_link(&tmp_path, &target) {
+            Ok(()) => {
                 let _ = fs::remove_file(&tmp_path);
-                return Ok(existing);
+                Ok(StoredObject {
+                    digest: media.digest(),
+                    media_type: media.media_type(),
+                    byte_len: media.byte_len() as u64,
+                    deduplicated: false,
+                })
             }
-            Ok(None) => {}
-            Err(err) => {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(err);
+                self.check_existing_target(&target, media.digest(), media.media_type())?
+                    .ok_or_else(|| {
+                        Error::Storage("media object disappeared during commit".to_string())
+                    })
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(Error::Storage("failed to commit media object".to_string()))
             }
         }
-
-        if fs::rename(&tmp_path, &target).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(Error::Storage("failed to commit media object".to_string()));
-        }
-
-        Ok(StoredObject {
-            digest: media.digest(),
-            media_type: media.media_type(),
-            byte_len: media.byte_len() as u64,
-            deduplicated: false,
-        })
     }
 
     fn get(
@@ -255,29 +305,7 @@ impl MediaStore for LocalMediaStore {
         let Some((path, lstat_meta)) = self.inspect_existing_object(digest)? else {
             return Ok(None);
         };
-        let file = File::open(&path)
-            .map_err(|_| Error::Storage("failed to open media object".to_string()))?;
-        let opened_meta = file
-            .metadata()
-            .map_err(|_| Error::Storage("failed to inspect media object".to_string()))?;
-        if !opened_meta.is_file() || !same_inode(&lstat_meta, &opened_meta) {
-            return Err(Error::InvalidPath);
-        }
-        if opened_meta.len() > self.policy.max_bytes as u64 {
-            return Err(Error::TooLarge);
-        }
-
-        let limit = self.policy.max_bytes.saturating_add(1) as u64;
-        let mut bytes = Vec::new();
-        file.take(limit)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::Storage("failed to read media object".to_string()))?;
-        if bytes.is_empty() {
-            return Err(Error::Empty);
-        }
-        if bytes.len() > self.policy.max_bytes {
-            return Err(Error::TooLarge);
-        }
+        let bytes = self.read_bounded_same_inode(&path, &lstat_meta)?;
         let actual_digest = MediaDigest::from_bytes(&bytes);
         if actual_digest != digest {
             return Err(Error::InvalidDigest);

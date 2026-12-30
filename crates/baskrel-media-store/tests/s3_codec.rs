@@ -30,12 +30,58 @@ fn validated_png() -> baskrel_media_store::ValidatedMedia {
 }
 
 #[test]
-fn s3_config_debug_redacts_secret_access_key() {
+fn s3_config_debug_redacts_credentials_and_unsafe_endpoint_parts() {
     let cfg = test_config();
     let debug = format!("{cfg:?}");
     assert!(!debug.contains(&cfg.secret_access_key));
+    assert!(!debug.contains(&cfg.access_key_id));
     assert!(debug.contains("redacted"));
     assert!(debug.contains("test-bucket"));
+
+    for unsafe_endpoint in [
+        "https://user:secretpass@s3.example.test/proxy",
+        "https://s3.example.test/proxy?token=supersecret",
+        "https://s3.example.test/proxy#fragsecret",
+        "not-a-url?rawsecret=1",
+    ] {
+        let mut unsafe_cfg = test_config();
+        unsafe_cfg.endpoint = unsafe_endpoint.to_string();
+        let rendered = format!("{unsafe_cfg:?}");
+        assert!(!rendered.contains("secretpass"), "leaked in {rendered}");
+        assert!(!rendered.contains("supersecret"), "leaked in {rendered}");
+        assert!(!rendered.contains("fragsecret"), "leaked in {rendered}");
+        assert!(!rendered.contains("rawsecret"), "leaked in {rendered}");
+        assert!(
+            rendered.contains("<redacted>"),
+            "expected redaction in {rendered}"
+        );
+    }
+
+    let mut path_cfg = test_config();
+    path_cfg.endpoint = "https://s3.example.test/private-prefix".to_string();
+    let rendered = format!("{path_cfg:?}");
+    assert!(rendered.contains("https://s3.example.test"));
+    assert!(
+        !rendered.contains("private-prefix"),
+        "path leaked in {rendered}"
+    );
+}
+
+#[test]
+fn s3_codec_preserves_percent_escapes_in_endpoint_path() {
+    let mut cfg = test_config();
+    cfg.endpoint = "https://s3.ca-central-1.example.test:8443/my%20proxy/".to_string();
+    let codec = S3Codec::new(cfg).unwrap();
+    let digest = MediaDigest::from_bytes(&png_bytes());
+    let expected_digest = "218ad85a233eff829618a6865ab681222b734c62d35a32b3eabd5c37d8945f86";
+    let req = codec.build_get(digest, AMZ_DATE).unwrap();
+    assert_eq!(
+        req.uri().to_string(),
+        format!(
+            "https://s3.ca-central-1.example.test:8443/my%20proxy/test-bucket/sha256/21/{expected_digest}"
+        )
+    );
+    assert!(!req.uri().to_string().contains("%2520"));
 }
 
 #[test]

@@ -33,10 +33,29 @@ impl fmt::Debug for S3Config {
         f.debug_struct("S3Config")
             .field("bucket", &self.bucket)
             .field("region", &self.region)
-            .field("endpoint", &self.endpoint)
-            .field("access_key_id", &self.access_key_id)
+            .field("endpoint", &safe_endpoint_origin(&self.endpoint))
+            .field("access_key_id", &"<redacted>")
             .field("secret_access_key", &"<redacted>")
             .finish()
+    }
+}
+
+fn safe_endpoint_origin(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(url)
+            if matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none() =>
+        {
+            match (url.host_str(), url.port()) {
+                (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+                (Some(host), None) => format!("{}://{host}", url.scheme()),
+                _ => "<redacted>".to_string(),
+            }
+        }
+        _ => "<redacted>".to_string(),
     }
 }
 
@@ -211,12 +230,9 @@ impl S3Codec {
     fn object_canonical_uri(&self, digest: MediaDigest) -> String {
         let hex = digest.to_hex();
         let base_path = self.endpoint.path().trim_end_matches('/');
-        let raw_path = format!(
-            "{base_path}/{}/sha256/{}/{hex}",
-            self.config.bucket,
-            &hex[..2]
-        );
-        aws_uri_encode_path(&raw_path)
+        let encoded_base = aws_uri_encode_path_preserving_escapes(base_path);
+        let object_path = format!("/{}/sha256/{}/{hex}", self.config.bucket, &hex[..2]);
+        format!("{encoded_base}{}", aws_uri_encode_path(&object_path))
     }
 
     fn build_signed_request(
@@ -310,6 +326,33 @@ fn validate_amz_date(amz_date: &str) -> Result<&str, Error> {
         return Err(Error::InvalidPolicy);
     }
     Ok(&amz_date[..8])
+}
+
+fn aws_uri_encode_path_preserving_escapes(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1].to_ascii_uppercase() as char);
+            out.push(bytes[i + 2].to_ascii_uppercase() as char);
+            i += 3;
+        } else if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+            i += 1;
+        } else {
+            out.push('%');
+            out.push_str(&hex::encode_upper([byte]));
+            i += 1;
+        }
+    }
+    out
 }
 
 fn aws_uri_encode_path(path: &str) -> String {

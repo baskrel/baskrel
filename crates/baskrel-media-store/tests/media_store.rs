@@ -322,6 +322,36 @@ fn memory_store_deduplicates_and_enforces_token_checks() {
         .unwrap()
         .expect("object exists");
     assert_eq!(fetched.bytes(), png_bytes().as_slice());
+    let expected_filename = format!("{}.png", media.digest().to_hex());
+    assert_eq!(fetched.filename(), expected_filename);
+    assert_ne!(fetched.filename(), "art.png");
+
+    // Uploader B deduplicating uploader A's bytes never learns uploader A's filename.
+    let uploader_a = validate_upload(
+        &policy,
+        "secret-client-invoice.png",
+        Some("image/png"),
+        png_bytes(),
+    )
+    .unwrap();
+    let uploader_b =
+        validate_upload(&policy, "generic.png", Some("image/png"), png_bytes()).unwrap();
+    store.delete(media.digest()).unwrap();
+    assert!(!store.put(&uploader_a).unwrap().deduplicated);
+    assert!(store.put(&uploader_b).unwrap().deduplicated);
+    let fetched_b = store
+        .get(&key, 10, &token, &scope, 999)
+        .unwrap()
+        .expect("object exists");
+    assert_eq!(fetched_b.filename(), expected_filename);
+    assert!(!fetched_b.filename().contains("secret-client-invoice"));
+
+    // Debug output omits filenames and raw payload bytes.
+    let store_debug = format!("{store:?}");
+    assert!(store_debug.contains("object_count"));
+    assert!(!store_debug.contains("secret-client-invoice"));
+    assert!(!store_debug.contains("generic.png"));
+    assert!(!store_debug.contains("137")); // 0x89 PNG magic byte in decimal debug output
 
     // Exact expiry boundary is expired.
     assert_eq!(
@@ -402,13 +432,22 @@ fn local_store_persists_content_addressed_layout_and_verifies_integrity() {
     assert_eq!(got.media_type(), MediaType::Pdf);
     assert_eq!(got.digest(), media.digest());
 
-    // Tampered file on disk must fail digest check without leaking root path.
+    // Tampered file on disk must fail digest check on both get and deduplicating put without leaking root path.
     fs::write(&expected_path, png_bytes()).unwrap();
+    let store_debug = format!("{store:?}");
+    assert!(!store_debug.contains(&dir.path().display().to_string()));
+    let err = store.put(&media).unwrap_err();
+    assert_eq!(err, Error::InvalidDigest);
+    assert!(!err.to_string().contains(&dir.path().display().to_string()));
     let err = store
         .get(&key, 1, &token, &RetrievalScope::CatalogPublic, 499)
         .unwrap_err();
     assert_eq!(err, Error::InvalidDigest);
     assert!(!err.to_string().contains(&dir.path().display().to_string()));
+
+    // Empty corrupted file on disk must also fail put with InvalidDigest.
+    fs::write(&expected_path, b"").unwrap();
+    assert_eq!(store.put(&media).unwrap_err(), Error::InvalidDigest);
 
     assert!(store.delete(media.digest()).unwrap());
     assert!(!store.delete(media.digest()).unwrap());

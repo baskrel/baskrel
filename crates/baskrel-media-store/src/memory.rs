@@ -1,23 +1,34 @@
 //! In-memory deterministic content-addressed media store for tests and disposable demos.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Mutex;
 
 use crate::token::{RetrievalScope, RetrievalToken, SigningKey};
 use crate::validate::{MediaDigest, MediaType, ValidatedMedia};
 use crate::{Error, MediaStore, StoredObject};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct StoredEntry {
     media_type: MediaType,
-    filename: String,
     bytes: Vec<u8>,
 }
 
 /// Deterministic `BTreeMap`-backed [`MediaStore`] guarded by a [`Mutex`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemoryMediaStore {
     objects: Mutex<BTreeMap<MediaDigest, StoredEntry>>,
+}
+
+impl fmt::Debug for MemoryMediaStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("MemoryMediaStore");
+        match self.objects.lock() {
+            Ok(map) => s.field("object_count", &map.len()),
+            Err(_) => s.field("object_count", &"<poisoned>"),
+        };
+        s.finish()
+    }
 }
 
 impl MemoryMediaStore {
@@ -52,7 +63,6 @@ impl MediaStore for MemoryMediaStore {
             digest,
             StoredEntry {
                 media_type: media.media_type(),
-                filename: media.filename().to_string(),
                 bytes: media.bytes().to_vec(),
             },
         );
@@ -75,10 +85,11 @@ impl MediaStore for MemoryMediaStore {
         let digest = token.verify(key, store, expected_scope, now_sec)?;
         let map = self.lock_objects()?;
         Ok(map.get(&digest).map(|entry| {
+            let filename = format!("{}.{}", digest.to_hex(), entry.media_type.extension());
             ValidatedMedia::from_verified_bytes(
                 digest,
                 entry.media_type,
-                entry.filename.clone(),
+                filename,
                 entry.bytes.clone(),
             )
         }))
