@@ -117,6 +117,8 @@ impl Default for Template {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     pub required_fields: Vec<Field>,
+    /// In trade invoices, requiring [`Column::FinalUnitPrice`] keeps it visible
+    /// even without discounts. Lines without a final price use their unit price.
     pub required_columns: Vec<Column>,
 }
 
