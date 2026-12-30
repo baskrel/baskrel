@@ -79,13 +79,11 @@ fn check_store_full_year_script_scrubs_ambient_env_and_rejects_bad_args() {
     assert_eq!(stdout["ok"], false);
     let executed = fs::read_to_string(&marker).expect("read stub execution marker");
     assert!(executed.contains("executed"), "git stub never executed");
-    if log.exists() {
-        let leaked = fs::read_to_string(&log).expect("read leaked env log");
-        assert!(
-            leaked.is_empty(),
-            "ambient env leaked to subprocess: {leaked}"
-        );
-    }
+    let leaked = fs::read_to_string(&log).expect("read leaked env log");
+    assert!(
+        leaked.is_empty(),
+        "ambient env leaked to subprocess: {leaked}"
+    );
 
     let expected_out = Command::new(&script)
         .env("PATH", &path)
@@ -166,6 +164,90 @@ fn full_year_probe_refuses_pg_env_vars() {
         .output()
         .expect("run probe invalid mode");
     assert_eq!(bad_mode.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
+    use baskrel_store_full_year::invariants::EffectsCheckpoint;
+
+    let root = repo_root();
+    let probe = env!("CARGO_BIN_EXE_baskrel-store-full-year-probe");
+    let dir = temp_dir("sentinel-streams");
+    let mail_sentinel = "SENTINEL-MAIL-KEY-7731";
+    let flag_sentinel = "SENTINEL-FLAG-VALUE-8842";
+
+    // (a) Changed mail-effect key emitted via EffectsCheckpoint::diff_json() into baskrel-store-compare.
+    let before = EffectsCheckpoint::default();
+    let mut after = EffectsCheckpoint::default();
+    after
+        .mail
+        .delivered_idempotency_keys
+        .push(mail_sentinel.to_owned());
+    let old_cmp = dir.join("old_cmp.json");
+    let new_cmp = dir.join("new_cmp.json");
+    let old_doc = serde_json::json!({
+        "new-data/boreal-pantry/effects/unexpected_new_effects_summary": before.diff_json()
+    });
+    let new_doc = serde_json::json!({
+        "new-data/boreal-pantry/effects/unexpected_new_effects_summary": after.diff_json()
+    });
+    fs::write(&old_cmp, old_doc.to_string()).expect("write old_cmp");
+    fs::write(&new_cmp, new_doc.to_string()).expect("write new_cmp");
+    let cmp_out = Command::new("cargo")
+        .current_dir(&root)
+        .args([
+            "run",
+            "--quiet",
+            "--locked",
+            "-p",
+            "baskrel-store-check",
+            "--bin",
+            "baskrel-store-compare",
+            "--",
+            "--old",
+            old_cmp.to_str().expect("old_cmp path"),
+            "--new",
+            new_cmp.to_str().expect("new_cmp path"),
+            "--old-revision",
+            "HEAD",
+            "--old-version",
+            "0.44.0",
+            "--new-revision",
+            "HEAD",
+            "--new-version",
+            "0.44.0",
+            "--new-tree",
+            root.to_str().expect("root"),
+        ])
+        .output()
+        .expect("run baskrel-store-compare");
+    assert_eq!(cmp_out.status.code(), Some(1), "{cmp_out:?}");
+    let cmp_stdout = String::from_utf8_lossy(&cmp_out.stdout);
+    let cmp_stderr = String::from_utf8_lossy(&cmp_out.stderr);
+    assert!(!cmp_stdout.contains(mail_sentinel), "{cmp_stdout}");
+    assert!(!cmp_stderr.contains(mail_sentinel), "{cmp_stderr}");
+
+    // (b) Malformed replay-flag value passed to `verify-report`.
+    let bad_flag_doc = serde_json::json!({
+        "new-data/boreal-pantry/replay_results/bo/order_complete": { "replayed": flag_sentinel }
+    });
+    let bad_flag = dir.join("bad_flag.json");
+    fs::write(&bad_flag, bad_flag_doc.to_string()).expect("write bad_flag");
+    let ver_out = Command::new(probe)
+        .args([
+            "verify-report",
+            bad_flag.to_str().expect("bad_flag path"),
+            bad_flag.to_str().expect("bad_flag path"),
+        ])
+        .output()
+        .expect("run verify-report");
+    assert_eq!(ver_out.status.code(), Some(1), "{ver_out:?}");
+    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
+    let ver_stderr = String::from_utf8_lossy(&ver_out.stderr);
+    assert!(!ver_stdout.contains(flag_sentinel), "{ver_stdout}");
+    assert!(!ver_stderr.contains(flag_sentinel), "{ver_stderr}");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -138,12 +138,110 @@ run 1 "$candidate" HEAD
 differs new-data/boreal-pantry/pos/shift2/shortfall_web_on_hand
 differs new-data/boreal-pantry/invariants
 
-echo "semantic proofs: shared invariant failure, shared replay refusal, and restored-data external effects"
+echo "semantic proofs: complete baseline plus invariant, refusal, missing, null, auth_errors, redaction, sentinel, and effect failures"
 probe_bin="$root/target/store-check-full-year/$candidate/debug/baskrel-store-full-year-probe"
 [[ -x "$probe_bin" ]] || { echo "FAILED: missing candidate probe binary $probe_bin" >&2; exit 1; }
 python3 -I - "$probe_bin" "$scratch" <<'PY'
 import json, os, subprocess, sys
 probe, scratch = sys.argv[1], sys.argv[2]
+
+REQUIRED_TRUE_OBS = [
+    "gift_cards/secret_audit_clean",
+    "gift_cards/audit_preview_redacted",
+    "backoffice/mail/invoice_chronology_valid",
+    "backoffice/digests/mail_chronology_valid",
+    "orders/bundle/return_deltas_verified",
+    "orders/returns_credit/stock_deltas_verified",
+    "pos/shift1/tenders_exact_verified",
+    "pos/shift2/reconcile_non_variance_balanced",
+    "pos/non_variance_all_days_balanced",
+]
+
+BOOL_TRUE = True
+INSERTED_FALSE = {"inserted": False}
+REPLAYED_TRUE = {"replayed": True}
+APPLIED_FALSE = {"applied": False}
+SEQ_REPLAYED = {"created": False, "replayed": True, "formatted": "ORD-000001"}
+GC_ISSUE = {"replayed": True, "order_inserted": False, "balances_checked": True, "issued_count": 2}
+EXPECTED_REJ = {"expected_rejection": "denied:Permission"}
+MKT_ENQ = {"replayed": True, "outcome": "Enqueued { replayed: true }"}
+ANN_CLEAN = {"replayed": True, "deleted": 0, "outcome": "Enqueued { replayed: true }"}
+PAY_POLL = {"candidates": 0, "approved": 0, "auth_approved": 0, "auth_errors": 0}
+WEB_MAIL = {"sent": 0, "suppressed": 0}
+BO_MAIL = {"claimed": 0, "sent": 0}
+CAP_REPLAY = {"state": "Captured", "replayed": True}
+
+REQUIRED_REPLAY_STEPS = {
+    "web/order_accept_guest": INSERTED_FALSE,
+    "web/b2b_coupon_and_stock": REPLAYED_TRUE,
+    "web/gift_card_issue": GC_ISSUE,
+    "web/gift_card_mail_enqueue": REPLAYED_TRUE,
+    "web/gift_card_multi_redeem": REPLAYED_TRUE,
+    "web/over_capture_settled": REPLAYED_TRUE,
+    "web/uncertain_capture_settled": REPLAYED_TRUE,
+    "web/order_return_bundle": REPLAYED_TRUE,
+    "web/order_returns_and_refund_settled": REPLAYED_TRUE,
+    "web/inventory_backorder_record": REPLAYED_TRUE,
+    "web/marketing_abandoned_cart": MKT_ENQ,
+    "web/marketing_winback": MKT_ENQ,
+    "web/marketing_unsubscribed": MKT_ENQ,
+    "web/marketing_anniversary_and_cleanup": ANN_CLEAN,
+    "web/payments_poll_pending": PAY_POLL,
+    "web/mail_process_outbox": WEB_MAIL,
+    "web/forms_submit_retry": REPLAYED_TRUE,
+    "bo/sequence_order": SEQ_REPLAYED,
+    "bo/sequence_invoice": SEQ_REPLAYED,
+    "bo/sequence_credit_note": SEQ_REPLAYED,
+    "bo/order_accept_and_notes": INSERTED_FALSE,
+    "bo/inventory_adjust": REPLAYED_TRUE,
+    "bo/order_reduce": REPLAYED_TRUE,
+    "bo/order_payment": REPLAYED_TRUE,
+    "bo/order_complete": REPLAYED_TRUE,
+    "bo/mail_invoice_enqueue": REPLAYED_TRUE,
+    "bo/monthly_order_04": REPLAYED_TRUE,
+    "bo/monthly_order_05": REPLAYED_TRUE,
+    "bo/monthly_order_07": REPLAYED_TRUE,
+    "bo/monthly_order_08": REPLAYED_TRUE,
+    "bo/monthly_order_09": REPLAYED_TRUE,
+    "bo/monthly_order_10": REPLAYED_TRUE,
+    "bo/digest_daily_2024-02-29": REPLAYED_TRUE,
+    "bo/digest_weekly_2024-W09": REPLAYED_TRUE,
+    "bo/digest_daily_2024-03-10": REPLAYED_TRUE,
+    "bo/digest_daily_2024-11-03": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-01": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-02": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-03": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-04": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-05": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-06": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-07": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-08": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-09": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-10": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-11": REPLAYED_TRUE,
+    "bo/digest_monthly_2024-12": REPLAYED_TRUE,
+    "bo/digest_audit": REPLAYED_TRUE,
+    "bo/mail_process_outbox": BO_MAIL,
+    "pos/register_device": BOOL_TRUE,
+    "pos/open_session_1": BOOL_TRUE,
+    "pos/shift_1_start": BOOL_TRUE,
+    "pos/cash_movement_1": BOOL_TRUE,
+    "pos/shift1_main_sale": BOOL_TRUE,
+    "pos/shift2_shortfall_sale": BOOL_TRUE,
+    "pos/shift2_partial_leg1": BOOL_TRUE,
+    "pos/shift2_partial_leg2": BOOL_TRUE,
+    "pos/auth_replay_abort_2": REPLAYED_TRUE,
+    "pos/auth_replay_reclass_2": REPLAYED_TRUE,
+    "pos/auth_replay_variance_2": REPLAYED_TRUE,
+    "pos/auth_replay_return_single_3": REPLAYED_TRUE,
+    "pos/auth_replay_return_bundle_3": REPLAYED_TRUE,
+    "pos/auth_revoked_operator_denied": EXPECTED_REJ,
+    "pos/direct_replay_abort_2": REPLAYED_TRUE,
+    "pos/direct_replay_reclass_2": APPLIED_FALSE,
+    "pos/evidence_immutability": BOOL_TRUE,
+    "pos/archive_z_close_conflict": BOOL_TRUE,
+    "inventory_capture_replay": CAP_REPLAY,
+}
 
 def base():
     data = {}
@@ -154,32 +252,69 @@ def base():
         "existing-data/replayed/boreal-pantry/",
     ]:
         data[f"{prefix}invariants"] = {"all_passed": True, "violations": [], "summary": {}}
+        for obs in REQUIRED_TRUE_OBS:
+            data[f"{prefix}{obs}"] = True
     for base_p in ["new-data/boreal-pantry/", "existing-data/boreal-pantry/"]:
         data[f"{base_p}effects/replay_clean"] = True
-        data[f"{base_p}replay_results/order_accept"] = {"inserted": False}
+        for step, val in REQUIRED_REPLAY_STEPS.items():
+            data[f"{base_p}replay_results/{step}"] = val
     return data
 
-def check_case(name, obj, needle):
+def check_case(name, obj, needle, forbidden=None):
     p = os.path.join(scratch, f"{name}.json")
     with open(p, "w") as f:
         json.dump(obj, f)
     res = subprocess.run([probe, "verify-report", p, p], capture_output=True, text=True)
     assert res.returncode == 1, f"{name}: expected exit 1, got {res.returncode}: {res.stdout} {res.stderr}"
     assert needle in res.stderr, f"{name}: missing {needle!r} in stderr: {res.stderr}"
+    if forbidden:
+        assert forbidden not in res.stdout and forbidden not in res.stderr, (
+            f"{name}: sentinel leaked! stdout={res.stdout} stderr={res.stderr}"
+        )
     print(f"semantic proof ({name}): exit 1 ({needle})")
+
+clean_path = os.path.join(scratch, "semantic-clean.json")
+with open(clean_path, "w") as f:
+    json.dump(base(), f)
+clean_res = subprocess.run([probe, "verify-report", clean_path, clean_path], capture_output=True, text=True)
+assert clean_res.returncode == 0, f"semantic-clean failed: {clean_res.stdout} {clean_res.stderr}"
+print("semantic proof (clean complete baseline): exit 0")
 
 inv = base()
 inv["new-data/boreal-pantry/invariants"] = {"all_passed": False, "violations": ["bad"]}
 check_case("shared-invariant-failure", inv, "invariants failed")
 
 ref = base()
-ref["existing-data/boreal-pantry/replay_results/order_accept"] = {"refused": "boom"}
+ref["existing-data/boreal-pantry/replay_results/web/order_accept_guest"] = {"refused": "boom"}
 check_case("shared-replay-refusal", ref, "unexpected replay refusal")
 
 eff = base()
 eff["existing-data/boreal-pantry/effects/replay_clean"] = False
 eff["existing-data/boreal-pantry/effects/unexpected_new_effects"] = True
 check_case("restored-external-effects", eff, "unexpected_new_effects")
+
+missing = base()
+del missing["existing-data/boreal-pantry/replay_results/web/over_capture_settled"]
+check_case("missing-required-step", missing, "missing required replay result")
+
+null_res = base()
+null_res["new-data/boreal-pantry/replay_results/web/over_capture_settled"] = None
+check_case("null-required-step", null_res, "expected boolean true or non-empty replay result object")
+
+auth_err = base()
+auth_err["new-data/boreal-pantry/replay_results/web/payments_poll_pending"] = {
+    "candidates": 0, "approved": 0, "auth_approved": 0, "auth_errors": 1
+}
+check_case("payment-poll-auth-error", auth_err, "auth_errors")
+
+gc_red = base()
+gc_red["existing-data/boreal-pantry/gift_cards/audit_preview_redacted"] = False
+check_case("gift-card-unredacted", gc_red, "audit_preview_redacted")
+
+sentinel = "SENTINEL-PROVE-FLAG-9911"
+malformed = base()
+malformed["new-data/boreal-pantry/replay_results/bo/order_complete"] = {"replayed": sentinel}
+check_case("malformed-flag-sentinel", malformed, "expected boolean true", forbidden=sentinel)
 PY
 
 echo "All full-year defects were caught."

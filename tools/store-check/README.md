@@ -103,7 +103,7 @@ Track 2 lives in `tools/store-check/full-year/` (`baskrel-store-full-year` and b
 
 ### Core-owned adapter boundaries (no `crates/` changes in Track 2)
 
-- **Wall-clock fields in Core adapters:** All caller-supplied lease expiries in `web`, `backoffice`, and `pos` use deterministic scenario-derived horizons. Core adapters themselves still populate reservation creation timestamps, backorder obligation timestamps, shortfall timestamps, and OAuth issuance timestamps via PostgreSQL `clock_timestamp()` and generate random OAuth authorization-code digests, so literal cross-cluster byte-for-byte DB equality excludes those Core-owned operational fields.
+- **Wall-clock fields in Core adapters:** All caller-supplied lease expiries in `web`, `backoffice`, and `pos` use deterministic scenario-derived horizons. Core adapters themselves still populate reservation creation timestamps, backorder obligation timestamps, shortfall timestamps, and OAuth issuance/redemption timestamps via PostgreSQL `clock_timestamp()` and generate random OAuth authorization-code and bearer-token digests, so literal cross-cluster byte-for-byte DB equality excludes those Core-owned operational fields.
 - **Gift-card claim mail lifecycle:** Core's `baskrel-gift-cards-postgres::mail_delivery` stores claim-link URLs in pending `baskrel_mail.outbox` rows and scrubs them on terminal delivery under `Sensitivity::RedactedAudit`. Track 2 verifies terminal redaction across outbox, delivery audit, and attachment fields; dispatch-time opaque claim-token resolution or envelope encryption would require a Core adapter change.
 
 Track 2 caches builds separately under `target/store-check-full-year/`.
