@@ -17,6 +17,10 @@ use baskrel_search::{
 };
 use sqlx::{AssertSqlSafe, Executor, PgConnection, Postgres, QueryBuilder, Row, Transaction};
 
+mod limits;
+
+pub use limits::{SearchLimits, search_limits, set_search_limits};
+
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
 const MAX_UPSERT_ATTEMPTS: usize = 16;
@@ -28,6 +32,7 @@ pub enum Error {
     Database(sqlx::Error),
     Invalid(baskrel_search::Error),
     InvalidState,
+    Conflict,
     MissingExtension,
     ExtensionSchemaMismatch,
 }
@@ -37,6 +42,7 @@ impl fmt::Display for Error {
         match self {
             Self::Database(err) => write!(f, "search database error: {err}"),
             Self::Invalid(err) => write!(f, "invalid search input: {err}"),
+            Self::Conflict => f.write_str("search limits revision conflict"),
             Self::InvalidState => f.write_str("invalid persisted search state"),
             Self::MissingExtension => f.write_str("required search extension is not installed"),
             Self::ExtensionSchemaMismatch => {
@@ -51,7 +57,10 @@ impl std::error::Error for Error {
         match self {
             Self::Database(err) => Some(err),
             Self::Invalid(err) => Some(err),
-            Self::InvalidState | Self::MissingExtension | Self::ExtensionSchemaMismatch => None,
+            Self::Conflict
+            | Self::InvalidState
+            | Self::MissingExtension
+            | Self::ExtensionSchemaMismatch => None,
         }
     }
 }

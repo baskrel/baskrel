@@ -4,6 +4,20 @@ The [search domain](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-
 
 `migrate` creates the [search schema](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/migrations/0001_search.sql). The application controls authentication, store selection, visibility flags and database grants. `search`, `upsert`, `delete` and `probe_extensions` borrow the caller's PostgreSQL transaction. None publishes catalogue edits automatically.
 
+## Store search limits
+
+Migration `0002_search_limits.sql` creates one policy per store database at revision 1. The following example shows its defaults in a host configuration file. Core stores these settings but does not yet enforce them during search. It reads no configuration file.
+
+```toml
+[search]
+max_concurrent = 2
+statement_timeout_ms = 250
+```
+
+Give workers and the dedicated administrator role `USAGE` on `baskrel_search` and `SELECT` on `baskrel_search.search_limits`. Reserve `UPDATE` on that table for the administrator role. Check existing blanket grants. Never write settings on worker startup.
+
+Read `search_limits(tx).await?` to show the administrator both values and the current revision. After authorizing the edit in the host, call `set_search_limits(tx, expected, max_concurrent, statement_timeout_ms).await?` using the revision the administrator saw. Each limit must be between 1 and 2,147,483,647. Commit the transaction to save both values at the returned revision. A missing row on read returns `Error::InvalidState`.
+
 ## Indexed fields
 
 | Field | Contract |
@@ -89,6 +103,7 @@ Extension schemas and custom dictionary names use `validate_sql_ident`. Names co
 
 | Adapter error | Meaning and response |
 | --- | --- |
+| `Conflict` | No policy row matched the expected revision. Roll back, reload the policy and review the change before submitting again. |
 | `Invalid` | Wraps the domain error. For example, price sorting without a currency gives `Invalid(InvalidFacet)`. Correct the input before retrying. |
 | `ExtensionSchemaMismatch` | At least one extension is elsewhere. This check takes precedence over a missing extension. Inspect both locations. |
 | `MissingExtension` | One or both extensions are absent with no placement conflict. See [degraded operation](../../how-to/products/search.md#keep-browsing-during-a-failure). |

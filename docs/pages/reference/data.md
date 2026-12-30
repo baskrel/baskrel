@@ -320,6 +320,7 @@ Created by `baskrel-search-postgres`.
 | `documents` | `store`, `doc_id`, `revision`, `sku`, `title`, `body`, `visibility`, `availability`, `price_cents`, `currency`, `categories`, `tags`, `normalized_text`, `trigrams`, `dictionary`, `search_vector`, `updated_at_ms` |
 | `document_attributes` | `store`, `doc_id`, `attr_key`, `attr_value` |
 | `document_revisions` | `store`, `doc_id`, `revision`, `deleted`, `updated_at_ms` |
+| `search_limits` | `singleton`, `max_concurrent`, `statement_timeout_ms`, `revision` |
 
 ## baskrel_seo
 

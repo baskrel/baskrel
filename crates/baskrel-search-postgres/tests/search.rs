@@ -7,7 +7,7 @@ use baskrel_search::{
 };
 use baskrel_search_postgres::{
     Error, ExtensionConfig, UpsertOutcome, delete, install_extensions, migrate, probe_extensions,
-    search, upsert,
+    search, search_limits, set_search_limits, upsert,
 };
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 
@@ -79,6 +79,79 @@ async fn connect_isolated(db_name: &str) -> (String, PgConnection) {
     migrate(&mut db).await.unwrap();
     migrate(&mut db).await.unwrap();
     (url, db)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn only_an_admin_can_change_live_limits() {
+    let (url, mut owner) = connect_isolated("search_limits").await;
+    sqlx::raw_sql(
+        "CREATE ROLE limits_admin LOGIN;
+         CREATE ROLE limits_worker LOGIN;
+         GRANT USAGE ON SCHEMA baskrel_search TO limits_admin, limits_worker;
+         GRANT SELECT ON baskrel_search.search_limits TO limits_admin, limits_worker;
+         GRANT UPDATE ON baskrel_search.search_limits TO limits_admin;",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+
+    let admin_url = url.replace("postgresql://postgres@", "postgresql://limits_admin@");
+    let mut admin = PgConnection::connect(&admin_url).await.unwrap();
+    let mut tx = admin.begin().await.unwrap();
+    let initial = search_limits(&mut tx).await.unwrap();
+    assert_eq!(
+        (
+            initial.max_concurrent,
+            initial.statement_timeout_ms,
+            initial.revision
+        ),
+        (2, 250, 1)
+    );
+    let updated = set_search_limits(&mut tx, initial.revision, 8, 175)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let worker_url = url.replace("postgresql://postgres@", "postgresql://limits_worker@");
+    let mut worker = PgConnection::connect(&worker_url).await.unwrap();
+    let mut tx = worker.begin().await.unwrap();
+    let reloaded = search_limits(&mut tx).await.unwrap();
+    assert_eq!(reloaded, updated);
+    assert_eq!(
+        (
+            reloaded.max_concurrent,
+            reloaded.statement_timeout_ms,
+            reloaded.revision
+        ),
+        (8, 175, 2)
+    );
+    let denied = set_search_limits(&mut tx, initial.revision, 2, 250).await;
+    assert!(
+        matches!(denied, Err(Error::Database(sqlx::Error::Database(e))) if e.code().as_deref() == Some("42501"))
+    );
+    tx.rollback().await.unwrap();
+
+    let mut tx = admin.begin().await.unwrap();
+    let stale = set_search_limits(&mut tx, initial.revision, 2, 250).await;
+    assert!(matches!(stale, Err(Error::Conflict)));
+    for (cap, timeout) in [(0, 250), (2, 0), (u32::MAX, 250), (2, u32::MAX)] {
+        let invalid = set_search_limits(&mut tx, updated.revision, cap, timeout).await;
+        assert!(matches!(invalid, Err(Error::Invalid(_))));
+    }
+    assert_eq!(search_limits(&mut tx).await.unwrap(), updated);
+    tx.rollback().await.unwrap();
+
+    sqlx::query("DELETE FROM baskrel_search.search_limits")
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    let mut tx = worker.begin().await.unwrap();
+    assert!(matches!(
+        search_limits(&mut tx).await,
+        Err(Error::InvalidState)
+    ));
+    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
