@@ -91,6 +91,21 @@ fn card_debug_redacts_digest() {
             "digest chunk {hex_chunk} leaked in {rendered}"
         );
     }
+    let issuance = IssuanceItem {
+        card: c,
+        cents: 500,
+        expires_at: None,
+        recipient_claim_ref: Some("claim-secret-ref-987".to_owned()),
+    };
+    let issuance_debug = format!("{issuance:?}");
+    assert!(
+        issuance_debug.contains("<redacted>"),
+        "expected <redacted> in {issuance_debug}"
+    );
+    assert!(
+        !issuance_debug.contains("claim-secret-ref-987"),
+        "claim ref leaked in {issuance_debug}"
+    );
 }
 
 #[tokio::test]
@@ -380,6 +395,17 @@ async fn issue_batch_supports_multi_unit_and_exact_retry_only() {
         vec![item(card(store, 0x55), 500, None, Some(" padded "))],
         vec![item(card(store, 0x55), 500, None, Some("bad\nref"))],
         vec![item(card(store, 0x55), 500, None, Some(long_ref.as_str()))],
+        vec![item(
+            card(store, 0x55),
+            500,
+            None,
+            Some("https://shop.example.test/claim"),
+        )],
+        vec![item(card(store, 0x55), 500, None, Some("claim://ref"))],
+        vec![item(card(store, 0x55), 500, None, Some("ref?token=abc"))],
+        vec![item(card(store, 0x55), 500, None, Some("ref#frag"))],
+        vec![item(card(store, 0x55), 500, None, Some("ref with space"))],
+        vec![item(card(store, 0x55), 500, None, Some("ref/slash"))],
     ];
     for bad in invalids {
         assert!(
@@ -566,4 +592,52 @@ async fn multi_card_replay_and_redeemed_all_isolate_cards_on_same_order() {
     );
     tx.commit().await.unwrap();
     assert_eq!(balance(&mut db, exp).await.unwrap().available, 250);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn legacy_mutations_reject_repeatable_read_isolation() {
+    let mut db = connect().await;
+    migrate(&mut db).await.unwrap();
+    let store = 103;
+    let c = card(store, 0x44);
+
+    let mut tx = db.begin().await.unwrap();
+    issue(&mut tx, c, "rr/seed", 500).await.unwrap();
+    reserve(&mut tx, c, 90, 200).await.unwrap();
+    capture(&mut tx, c, 90, 200).await.unwrap();
+    reserve(&mut tx, c, 91, 100).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut rr_tx = db.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *rr_tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        issue_batch(
+            &mut rr_tx,
+            "rr/new",
+            &[item(card(store, 0x45), 100, None, None)]
+        )
+        .await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        reserve(&mut rr_tx, c, 92, 50).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        capture(&mut rr_tx, c, 91, 100).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        release(&mut rr_tx, c, 91, 100).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        refund(&mut rr_tx, c, 90, 500, 50).await,
+        Err(Error::Invalid)
+    ));
+    rr_tx.rollback().await.unwrap();
 }

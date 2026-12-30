@@ -20,6 +20,7 @@ pub struct GiftCardDeliveryRequest {
     pub claim_link: ClaimTokenLink,
     pub amount_minor: i64,
     pub currency: [u8; 3],
+    pub currency_scale: u8,
     pub expires_at: Option<i64>,
     pub message_note: Option<String>,
 }
@@ -35,6 +36,7 @@ impl fmt::Debug for GiftCardDeliveryRequest {
             .field("claim_link", &self.claim_link)
             .field("amount_minor", &self.amount_minor)
             .field("currency", &self.currency)
+            .field("currency_scale", &self.currency_scale)
             .field("expires_at", &self.expires_at)
             .field("has_message_note", &self.message_note.is_some())
             .finish()
@@ -49,11 +51,25 @@ fn map_mail_error(err: baskrel_mail_postgres::Error) -> Error {
     }
 }
 
-fn build_text_body(req: &GiftCardDeliveryRequest, currency: &str) -> String {
-    let major = req.amount_minor / 100;
-    let minor = req.amount_minor % 100;
-    let mut body =
-        format!("You have received a gift card.\n\nAmount: {major}.{minor:02} {currency}\n");
+fn format_amount(amount_minor: i64, currency_scale: u8, currency: &str) -> Result<String, Error> {
+    if currency_scale > 4 {
+        return Err(Error::Invalid);
+    }
+    if currency_scale == 0 {
+        return Ok(format!("{amount_minor} {currency}"));
+    }
+    let divisor = 10_i64
+        .checked_pow(u32::from(currency_scale))
+        .ok_or(Error::Invalid)?;
+    let major = amount_minor / divisor;
+    let minor = amount_minor % divisor;
+    let width = usize::from(currency_scale);
+    Ok(format!("{major}.{minor:0width$} {currency}"))
+}
+
+fn build_text_body(req: &GiftCardDeliveryRequest, currency: &str) -> Result<String, Error> {
+    let formatted_amount = format_amount(req.amount_minor, req.currency_scale, currency)?;
+    let mut body = format!("You have received a gift card.\n\nAmount: {formatted_amount}\n");
     if let Some(expires_at) = req.expires_at {
         body.push_str(&format!("Expires at (UTC epoch seconds): {expires_at}\n"));
     }
@@ -68,7 +84,7 @@ fn build_text_body(req: &GiftCardDeliveryRequest, currency: &str) -> String {
         "\nClaim your gift card: {}\n",
         req.claim_link.as_str()
     ));
-    body
+    Ok(body)
 }
 
 /// Enqueue a transactional, `RedactedAudit` gift-card claim-link email inside `tx`.
@@ -83,12 +99,14 @@ pub async fn enqueue_gift_card_delivery(
     req: &GiftCardDeliveryRequest,
 ) -> Result<EnqueueReceipt, Error> {
     if req.amount_minor <= 0
+        || req.currency_scale > 4
         || !req.currency.iter().all(u8::is_ascii_uppercase)
         || req.expires_at.is_some_and(|ts| ts <= 0)
     {
         return Err(Error::Invalid);
     }
     let currency = std::str::from_utf8(&req.currency).map_err(|_| Error::Invalid)?;
+    let text_body = build_text_body(req, currency)?;
     let message = OutboundMessage {
         idempotency_key: req.idempotency_key.clone(),
         event_key: req.event_key.clone(),
@@ -99,7 +117,7 @@ pub async fn enqueue_gift_card_delivery(
         reply_to: None,
         consent_subject: None,
         subject: req.subject.clone(),
-        text_body: build_text_body(req, currency),
+        text_body,
         html_body: None,
         unsubscribe_url: None,
         attachments: Vec::new(),

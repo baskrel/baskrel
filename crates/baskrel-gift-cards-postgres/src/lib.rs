@@ -57,12 +57,26 @@ pub struct Balance {
     pub state: Option<State>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuanceItem {
     pub card: Card,
     pub cents: i64,
     pub expires_at: Option<i64>,
     pub recipient_claim_ref: Option<String>,
+}
+
+impl fmt::Debug for IssuanceItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuanceItem")
+            .field("card", &self.card)
+            .field("cents", &self.cents)
+            .field("expires_at", &self.expires_at)
+            .field(
+                "recipient_claim_ref",
+                &self.recipient_claim_ref.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,10 +121,22 @@ fn valid_paid_reference(paid_reference: &str) -> bool {
         && !paid_reference.chars().any(char::is_control)
 }
 
+pub(crate) async fn require_read_committed(tx: &mut Tx<'_>) -> Result<(), Error> {
+    let read_committed: bool =
+        sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !read_committed {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 fn valid_claim_ref(claim_ref: &str) -> bool {
     (1..=128).contains(&claim_ref.len())
-        && claim_ref.trim() == claim_ref
-        && !claim_ref.chars().any(char::is_control)
+        && claim_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
 }
 
 async fn lock_order(tx: &mut Tx<'_>, store: i64, order: i64) -> Result<(), Error> {
@@ -221,6 +247,7 @@ pub async fn issue_batch(
     items: &[IssuanceItem],
 ) -> Result<Vec<Balance>, Error> {
     let (store, count) = validate_batch(paid_reference, items)?;
+    require_read_committed(tx).await?;
     lock_paid_reference(tx, store, paid_reference).await?;
     let existing = sqlx::query_as::<_, IssuedRow>(
         "SELECT id, digest, currency, issued, issuance_index, issued_count,
@@ -528,6 +555,7 @@ pub async fn refund(
     if order <= 0 || refund_id == 0 || cents <= 0 {
         return Err(Error::Invalid);
     }
+    require_read_committed(tx).await?;
     let (id, issued, revision, expires_at, now_sec) = lock_card(tx, card).await?;
     let mut ledger = replay(tx, card, id, issued, expires_at).await?;
     // A spend for another card or another store is absent from this ledger.
@@ -598,6 +626,7 @@ async fn apply(
     if order <= 0 || cents <= 0 {
         return Err(Error::Invalid);
     }
+    require_read_committed(tx).await?;
     // Canonical lock order: order advisory lock before card row lock.
     lock_order(tx, card.store, order).await?;
     let (id, issued, revision, expires_at, now_sec) = lock_card(tx, card).await?;

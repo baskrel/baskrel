@@ -79,15 +79,7 @@ fn map_coupon_error(err: baskrel_coupons::Error) -> AllocationError {
 }
 
 async fn require_read_committed(tx: &mut Tx<'_>) -> Result<(), AllocationError> {
-    let read_committed: bool =
-        sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(map_sqlx)?;
-    if !read_committed {
-        return Err(AllocationError::Invalid);
-    }
-    Ok(())
+    crate::require_read_committed(tx).await.map_err(map_error)
 }
 
 async fn lock_card_checked(
@@ -585,6 +577,25 @@ impl GiftCardAllocator<Transaction<'_, Postgres>> for PgGiftCardAllocator {
     ) -> Result<Option<GiftCardAllocationReceipt>, AllocationError> {
         let store = to_positive_i64(store)?;
         let order_id = to_positive_i64(order_id)?;
+        // Acquire FOR SHARE on participating card rows in canonical ascending digest order
+        // (without taking the order advisory lock) before reading reservations, completions,
+        // and card ledgers so concurrent mutations cannot skew state vs balances.
+        let card_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT a.id
+               FROM baskrel_gift_cards.reservations r
+               JOIN baskrel_gift_cards.cards a ON a.store = r.store AND a.id = r.card_id
+              WHERE r.store = $1 AND r.order_id = $2
+              ORDER BY a.digest ASC
+              FOR SHARE OF a",
+        )
+        .bind(store)
+        .bind(order_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        if card_ids.is_empty() {
+            return Ok(None);
+        }
         let rows: Vec<LoadAllocationRow> = sqlx::query_as(
             "SELECT r.card_id, a.digest, a.currency, r.amount, c.captured, a.issued, a.expires_at
                FROM baskrel_gift_cards.reservations r

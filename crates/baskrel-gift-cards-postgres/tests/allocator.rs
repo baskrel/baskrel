@@ -1368,3 +1368,125 @@ async fn mismatched_replays_partial_states_and_isolation_are_rejected() {
     );
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn load_allocations_holds_consistent_snapshot_across_concurrent_release() {
+    let mut setup = connect().await;
+    migrate(&mut setup).await.unwrap();
+    let alloc = PgGiftCardAllocator;
+    let store = 4007u64;
+    let c_lo = make_card(store as i64, *b"CAD", 0x81);
+    let c_hi = make_card(store as i64, *b"CAD", 0x82);
+
+    let mut tx = setup.begin().await.unwrap();
+    issue_batch(
+        &mut tx,
+        "alloc/paid-4007",
+        &[issue_item(c_lo, 1000, None), issue_item(c_hi, 1000, None)],
+    )
+    .await
+    .unwrap();
+    alloc
+        .reserve_allocations(
+            &mut tx,
+            &reserve_req(
+                store,
+                70,
+                *b"CAD",
+                "res-70",
+                vec![alloc_item(0x81, 300), alloc_item(0x82, 400)],
+                100_000,
+            ),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Case 1: load_allocations acquires FOR SHARE so a concurrent release blocks until reader finishes.
+    let mut reader = connect().await;
+    let mut reader_tx = reader.begin().await.unwrap();
+    let first = alloc
+        .load_allocations(&mut reader_tx, store, 70)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.allocations.iter().all(|a| a.state == State::Held));
+    assert_eq!(first.allocations[0].available_minor, 700);
+    assert_eq!(first.allocations[1].available_minor, 600);
+
+    let releaser = tokio::spawn(async move {
+        let mut writer = connect().await;
+        let mut writer_tx = writer.begin().await.unwrap();
+        let out = PgGiftCardAllocator
+            .release_allocations(
+                &mut writer_tx,
+                &transition_req(
+                    store,
+                    70,
+                    *b"CAD",
+                    "rel-70",
+                    vec![alloc_item(0x81, 300), alloc_item(0x82, 400)],
+                    101_000,
+                ),
+            )
+            .await
+            .unwrap();
+        writer_tx.commit().await.unwrap();
+        out
+    });
+
+    // Wait until the releaser is blocked waiting for reader's FOR SHARE lock (not silently completing).
+    let mut blocked = false;
+    for _ in 0..40 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND wait_event_type = 'Lock'
+                    AND state = 'active'
+             )",
+        )
+        .fetch_one(&mut setup)
+        .await
+        .unwrap();
+        if waiting {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        blocked,
+        "expected release_allocations to block on load_allocations FOR SHARE"
+    );
+
+    // Second read in same READ COMMITTED tx still sees consistent Held snapshot.
+    let second = alloc
+        .load_allocations(&mut reader_tx, store, 70)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, first);
+    reader_tx.commit().await.unwrap();
+
+    let released = releaser.await.unwrap();
+    assert!(
+        released
+            .allocations
+            .iter()
+            .all(|a| a.state == State::Released)
+    );
+
+    // After release commits, load_allocations sees uniform Released + restored available balance.
+    let mut verify_tx = setup.begin().await.unwrap();
+    let after = alloc
+        .load_allocations(&mut verify_tx, store, 70)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.allocations.iter().all(|a| a.state == State::Released));
+    assert_eq!(after.allocations[0].available_minor, 1000);
+    assert_eq!(after.allocations[1].available_minor, 1000);
+    verify_tx.commit().await.unwrap();
+}

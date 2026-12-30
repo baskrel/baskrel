@@ -46,6 +46,7 @@ fn sample_request(idempotency_key: &str, subject: &str) -> GiftCardDeliveryReque
         claim_link: ClaimTokenLink::new(CLAIM_URL).unwrap(),
         amount_minor: 5000,
         currency: *b"CAD",
+        currency_scale: 2,
         expires_at: Some(1_800_000_000),
         message_note: Some("Happy birthday!".to_owned()),
     }
@@ -88,7 +89,32 @@ async fn gift_card_mail_delivery_enqueues_replays_rejects_and_scrubs_audit() {
 
     let store = 5001u64;
 
-    // URL in subject rejected (both https and http) plus invalid amount/currency/expires_at.
+    // Scale-aware formatting for JPY (0) and KWD (3) in a separate rolled-back tx so the
+    // delivery worker test below observes only gc-deliver-1.
+    let mut scale_tx = db.begin().await.unwrap();
+    for (key, currency, scale, expected) in [
+        ("gc-scale-jpy", *b"JPY", 0, "5000 JPY"),
+        ("gc-scale-kwd", *b"KWD", 3, "5.000 KWD"),
+    ] {
+        let mut req_cur = sample_request(key, "Your gift card");
+        req_cur.currency = currency;
+        req_cur.currency_scale = scale;
+        let rec = enqueue_gift_card_delivery(&mut scale_tx, store, NOW_MS, &req_cur)
+            .await
+            .unwrap();
+        let item = load_outbox_item(&mut scale_tx, store, rec.outbox_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            item.text_body.as_deref().unwrap().contains(expected),
+            "expected {expected:?} in {:?}",
+            item.text_body
+        );
+    }
+    scale_tx.rollback().await.unwrap();
+
+    // URL in subject rejected (both https and http) plus invalid amount/currency/expires_at/scale.
     let mut tx = db.begin().await.unwrap();
     let mut bad_https = sample_request("gc-bad-https", &format!("Claim {CLAIM_URL}"));
     assert!(matches!(
@@ -119,6 +145,13 @@ async fn gift_card_mail_delivery_enqueues_replays_rejects_and_scrubs_audit() {
     bad_expiry.expires_at = Some(0);
     assert!(matches!(
         enqueue_gift_card_delivery(&mut tx, store, NOW_MS, &bad_expiry).await,
+        Err(Error::Invalid)
+    ));
+
+    let mut bad_scale = sample_request("gc-bad-scale", "Your gift card");
+    bad_scale.currency_scale = 5;
+    assert!(matches!(
+        enqueue_gift_card_delivery(&mut tx, store, NOW_MS, &bad_scale).await,
         Err(Error::Invalid)
     ));
 
