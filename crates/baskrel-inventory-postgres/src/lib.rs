@@ -416,6 +416,32 @@ pub async fn transition_receipt(
     })
 }
 
+/// Locked snapshot of a reservation's lifecycle state, original demand, and remaining hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservationSnapshot {
+    pub state: State,
+    pub demand: Vec<Quantity<Key>>,
+    pub remaining: Vec<Quantity<Key>>,
+}
+
+/// Inspect a reservation's lifecycle state, original demand, and remaining hold
+/// under `READ COMMITTED` locking without attempting a transition.
+pub async fn reservation_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+) -> Result<Option<ReservationSnapshot>, Error> {
+    Ok(lock_request(tx, key)
+        .await?
+        .map(|claim| ReservationSnapshot {
+            state: claim.lease.state,
+            demand: claim.demand.lines().to_vec(),
+            remaining: claim
+                .remaining
+                .map(|d| d.lines().to_vec())
+                .unwrap_or_default(),
+        }))
+}
+
 /// Inspect a reservation's current lifecycle state under `READ COMMITTED`
 /// locking without attempting a transition (so replay checks can accept
 /// post-capture terminal states such as [`State::Restocked`]).
