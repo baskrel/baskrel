@@ -19,7 +19,7 @@ pub use cleanup::{
 };
 pub use rules::{
     StoredRule, count_active_usage, deactivate_rule_checked, load_rule_by_code, load_rule_by_id,
-    upsert_rule, upsert_rule_checked,
+    upsert_rule, upsert_rule_checked, upsert_rule_unexhausted,
 };
 pub use tier_store::{
     StoredTierSchedule, list_tier_schedules_for_companies, select_buyer_tier_discount,

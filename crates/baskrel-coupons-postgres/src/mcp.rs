@@ -16,21 +16,32 @@ use std::collections::BTreeSet;
 /// `server_now_sec` or past/current `expires_at` on an active rule with
 /// `expires_at`, contradictory inclusion/exclusion eligibility on an active rule,
 /// tier schedules with any tier above `9_000` bps or all-zero active tier schedules,
-/// activating or deactivating an existing rule or schedule, loosening
+/// activating or deactivating an existing rule or schedule, changing
+/// `usage_limit` on an active rule to `<= active_usage_count` (or creating an
+/// active rule with `usage_limit <= active_usage_count`), loosening
 /// usage/per-customer limits or expiry, and reassigning an active tier schedule
 /// to another company), directing callers to the corresponding `Confirm` tools
 /// (`ConfirmUpsertRule`, `DeactivateRule`, and `ConfirmUpsertTierSchedule`).
+/// Routine `UpsertRule` callers must execute the SQL write through
+/// `rules::upsert_rule_unexhausted` so the `baskrel_coupons.rules` row is
+/// locked `FOR UPDATE` and live `reserved`/`committed` usage is checked
+/// atomically even if `CouponSnapshot.active_usage_count` is stale.
 /// `ConfirmUpsertRule` (on updates) and `DeactivateRule` bind confirmation to the
 /// locked row's `instance_id`, which callers must enforce with
 /// `upsert_rule_checked` / `deactivate_rule_checked`.
 /// Hosts must populate [`CouponSnapshot`] from the locked database row (and
-/// server `clock_timestamp()` plus bounded expired unreferenced candidate
+/// `active_usage_count` from `rules::count_active_usage` on that locked row,
+/// plus server `clock_timestamp()` and bounded expired unreferenced candidate
 /// `(coupon_id, instance_id, revision)` triples for cleanup) inside the
 /// enclosing transaction before invoking `complete` or `complete_async`.
-/// For reviewed cleanup confirmation, run `lock_and_verify_cleanup_candidates` ->
-/// `access.confirm(...)` (reconstructing the exact command from the locked verified
-/// set and preserved `cutoff_sec`) -> `cleanup_expired_candidates` inside one single
-/// `READ COMMITTED` transaction.
+/// For reviewed cleanup confirmation, durable DB-backed hosts must consume
+/// approval via `baskrel-access-postgres` alongside
+/// `lock_and_verify_cleanup_candidates` and `cleanup_expired_candidates`
+/// (reconstructing the exact command from the locked verified set and preserved
+/// `cutoff_sec`) inside one single `READ COMMITTED` transaction so approval
+/// consumption, audit, and candidate deletion commit or roll back as one
+/// persisted unit. In-memory `Access` is test-only and does not roll back on
+/// SQL rollback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CouponPermission {
     Lookup,
@@ -135,10 +146,15 @@ impl Operation for CouponCommand {
     }
 }
 
+/// Snapshot of locked database state passed to coupon MCP tool preparation.
+///
+/// Hosts must populate `active_usage_count` from `rules::count_active_usage`
+/// on the locked rule row inside the enclosing transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CouponSnapshot {
     pub store: u64,
     pub rule: Option<StoredRule>,
+    pub active_usage_count: u64,
     pub tier_schedule: Option<StoredTierSchedule>,
     pub server_now_sec: i64,
     pub expired_unreferenced: Vec<CleanupCandidate>,
@@ -249,6 +265,7 @@ fn has_contradictory_eligibility(rule: &Rule<[u8; 3]>) -> bool {
 
 fn is_high_impact_rule_edit(
     existing: Option<&StoredRule>,
+    active_usage_count: u64,
     next: &Rule<[u8; 3]>,
     active: bool,
     server_now_sec: i64,
@@ -287,9 +304,20 @@ fn is_high_impact_rule_edit(
         return true;
     }
     let Some(prev) = existing else {
-        return false;
+        return active
+            && next
+                .usage_limit
+                .is_some_and(|lim| active_usage_count >= lim);
     };
     if prev.active != active {
+        return true;
+    }
+    if active
+        && prev.rule.usage_limit != next.usage_limit
+        && next
+            .usage_limit
+            .is_some_and(|lim| active_usage_count >= lim)
+    {
         return true;
     }
     is_loosened_opt(prev.rule.usage_limit, next.usage_limit)
@@ -366,6 +394,7 @@ fn prepare_upsert_rule(
     let parsed = parse_upsert_rule(snapshot, args)?;
     if is_high_impact_rule_edit(
         snapshot.rule.as_ref(),
+        snapshot.active_usage_count,
         &parsed.rule,
         parsed.active,
         snapshot.server_now_sec,
@@ -540,17 +569,24 @@ fn prepare_cleanup(snapshot: &CouponSnapshot, args: &Arguments) -> Result<Coupon
 /// unguarded `FixedCart` or `FixedProduct`, `StoreCredit`, `maximum <= 0` on
 /// an active rule, missing/non-positive `server_now_sec` or past/current
 /// `expires_at` on an active rule with `expires_at`, contradictory
-/// inclusion/exclusion eligibility on an active rule, deactivation,
-/// reactivation, limit loosening, or expiry extension) and high-impact tier
-/// edits (any tier above `9_000` bps, all-zero active schedule, deactivation,
-/// reactivation, or reassigning an active schedule's company) require
+/// inclusion/exclusion eligibility on an active rule, changing `usage_limit`
+/// on an active rule to `<= active_usage_count` (or creating an active rule
+/// with `usage_limit <= active_usage_count`), deactivation, reactivation,
+/// limit loosening, or expiry extension) and high-impact tier edits (any tier
+/// above `9_000` bps, all-zero active schedule, deactivation, reactivation, or
+/// reassigning an active schedule's company) require
 /// `coupons.upsert_rule_confirmed`, `coupons.deactivate_rule`, or
 /// `coupons.upsert_tier_schedule_confirmed` under `Protection::Confirm`.
+/// Callers executing `coupons.upsert_rule` must persist via
+/// `rules::upsert_rule_unexhausted` so exhaustion is re-checked under
+/// `baskrel_coupons.rules FOR UPDATE`.
 /// `coupons.cleanup_expired` binds confirmation to server time and the bounded
 /// sorted candidate `(coupon_id, instance_id, revision)` list from
-/// [`CouponSnapshot`]; hosts must run `lock_and_verify_cleanup_candidates` ->
-/// `access.confirm(...)` -> `cleanup_expired_candidates` in one single
-/// `READ COMMITTED` transaction.
+/// [`CouponSnapshot`]; durable DB-backed hosts must consume approval via
+/// `baskrel-access-postgres` alongside `lock_and_verify_cleanup_candidates`
+/// and `cleanup_expired_candidates` in one single `READ COMMITTED` transaction
+/// so approval consumption, audit, and deletion commit or roll back together
+/// (in-memory `Access` is test-only and does not roll back on SQL rollback).
 pub fn tools() -> Vec<Tool<CouponCommand, CouponSnapshot>> {
     vec![
         Tool {

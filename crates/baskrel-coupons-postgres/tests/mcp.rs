@@ -3,14 +3,15 @@
 use baskrel_access::{
     Access, Actor, Challenge, Change, Outcome, Profile, Request, Session, Verifier,
 };
+use baskrel_coupons::usage::{CouponUsageRequest, CouponUsageStore, CouponUsageTransition};
 use baskrel_coupons_postgres::mcp::{
     CouponAction, CouponCommand, CouponPermission, CouponSnapshot, tools,
 };
 use baskrel_coupons_postgres::{
-    CleanupCandidate, Error as StoreError, cleanup_expired_candidates, deactivate_rule_checked,
-    load_expired_cleanup_snapshot, load_rule_by_code, load_rule_by_id,
+    CleanupCandidate, Error as StoreError, PgCouponUsageStore, cleanup_expired_candidates,
+    deactivate_rule_checked, load_expired_cleanup_snapshot, load_rule_by_code, load_rule_by_id,
     lock_and_verify_cleanup_candidates, migrate, upsert_rule, upsert_rule_checked,
-    upsert_tier_schedule,
+    upsert_rule_unexhausted, upsert_tier_schedule,
 };
 use baskrel_mcp::{Error as McpError, Field, Registry, Staff};
 use baskrel_postgres::transaction;
@@ -192,6 +193,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     let empty_snapshot = CouponSnapshot {
         store,
         rule: None,
+        active_usage_count: 0,
         tier_schedule: None,
         server_now_sec: 50,
         expired_unreferenced: Vec::new(),
@@ -244,6 +246,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     let lookup_snapshot = CouponSnapshot {
         store,
         rule: Some(stored_rule.clone()),
+        active_usage_count: 0,
         tier_schedule: None,
         server_now_sec: 50,
         expired_unreferenced: Vec::new(),
@@ -344,6 +347,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     let tier_snapshot = CouponSnapshot {
         store,
         rule: None,
+        active_usage_count: 0,
         tier_schedule: stored_tier,
         server_now_sec: 0,
         expired_unreferenced: Vec::new(),
@@ -1107,6 +1111,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     let bad_cleanup_snapshot = CouponSnapshot {
         store,
         rule: None,
+        active_usage_count: 0,
         tier_schedule: None,
         server_now_sec,
         expired_unreferenced: vec![
@@ -1132,6 +1137,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     let cleanup_snapshot = CouponSnapshot {
         store,
         rule: None,
+        active_usage_count: 0,
         tier_schedule: None,
         server_now_sec,
         expired_unreferenced: cleanup_snap.candidates,
@@ -1227,6 +1233,7 @@ fn c2_routine_upsert_rejects_zero_max_missing_clock_and_over_90_percent() {
     let valid_snap = CouponSnapshot {
         store,
         rule: None,
+        active_usage_count: 0,
         tier_schedule: None,
         server_now_sec: 50,
         expired_unreferenced: Vec::new(),
@@ -1333,6 +1340,7 @@ fn c2_routine_tier_rejects_over_90_percent() {
     let snap = CouponSnapshot {
         store,
         rule: None,
+        active_usage_count: 0,
         tier_schedule: None,
         server_now_sec: 50,
         expired_unreferenced: Vec::new(),
@@ -1411,6 +1419,7 @@ fn c2_routine_rule_rejects_contradictory_eligibility() {
     let snap = CouponSnapshot {
         store,
         rule: None,
+        active_usage_count: 0,
         tier_schedule: None,
         server_now_sec: 50,
         expired_unreferenced: Vec::new(),
@@ -1552,6 +1561,7 @@ async fn l4_confirmed_rule_mutations_reject_recreated_instance() {
     let snap_inst1 = CouponSnapshot {
         store,
         rule: Some(inst1.clone()),
+        active_usage_count: 0,
         tier_schedule: None,
         server_now_sec: 50,
         expired_unreferenced: Vec::new(),
@@ -1760,4 +1770,371 @@ async fn l4_confirmed_rule_mutations_reject_recreated_instance() {
     .unwrap();
     assert!(!deactivated.active);
     assert_eq!(deactivated.revision, 3);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn routine_upsert_rejects_exhausting_usage_limit_edit() {
+    let mut db = connect().await;
+    let store = 741_304;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, _, _) = setup_access(store);
+    let usage = PgCouponUsageStore;
+
+    let mut rule =
+        baskrel_coupons::Rule::new(710, *b"CAD", baskrel_coupons::Benefit::Percent(1_000));
+    rule.usage_limit = Some(100);
+    rule.expires_at = Some(1_000);
+    let created = transaction(&mut db, async |tx| {
+        upsert_rule(tx, store, "LIMIT100", &rule, true, None, 1, 1_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(created.revision, 1);
+
+    // Commit one redemption against coupon 710.
+    transaction(&mut db, async |tx| {
+        usage
+            .reserve_usage(
+                tx,
+                &CouponUsageRequest {
+                    store,
+                    order_id: 910,
+                    coupon_id: 710,
+                    customer_id: None,
+                    expected_rule_revision: Some(1),
+                    request_key: "lim-res-1".into(),
+                    at_ms: 1_100,
+                },
+            )
+            .await
+            .map_err(StoreError::Usage)?;
+        usage
+            .commit_usage(
+                tx,
+                &CouponUsageTransition {
+                    store,
+                    order_id: 910,
+                    coupon_id: 710,
+                    request_key: "lim-com-1".into(),
+                    at_ms: 1_200,
+                },
+            )
+            .await
+            .map_err(StoreError::Usage)
+    })
+    .await
+    .unwrap();
+
+    let rule_json = |usage_limit: u64, exclude_sale_items: bool| {
+        json!({
+            "id": 710,
+            "currency": [67, 65, 68],
+            "benefit": { "Percent": 1_000 },
+            "minimum": null,
+            "maximum": null,
+            "cap": null,
+            "usage_limit": usage_limit,
+            "per_customer_limit": null,
+            "item_limit": null,
+            "expires_at": 1_000,
+            "individual_use": false,
+            "exclude_sale_items": exclude_sale_items,
+            "recipient_required": false,
+            "first_order_only": false,
+            "allowed_roles": [],
+            "excluded_roles": [],
+            "products": [],
+            "excluded_products": [],
+            "categories": [],
+            "excluded_categories": []
+        })
+        .to_string()
+    };
+
+    let fresh_snap = CouponSnapshot {
+        store,
+        rule: Some(created.clone()),
+        active_usage_count: 1,
+        tier_schedule: None,
+        server_now_sec: 50,
+        expired_unreferenced: Vec::new(),
+    };
+    let stale_snap = CouponSnapshot {
+        active_usage_count: 0,
+        ..fresh_snap.clone()
+    };
+    let exhaust_args = json!({
+        "code": "LIMIT100",
+        "rule_json": rule_json(1, false),
+        "active": true,
+        "expected_revision": "1"
+    })
+    .to_string();
+
+    // (1a) Routine rejects usage_limit = 1 when active_usage_count = 1.
+    let routine_err = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &exhaust_args,
+        )
+        .unwrap()
+        .complete(100, &fresh_snap, |_| {
+            panic!("exhausting Routine edit must be rejected")
+        });
+    assert!(matches!(routine_err, Err(McpError::InvalidArguments)));
+
+    // Also rejects creating an active rule when snapshot reports active_usage_count >= usage_limit.
+    let create_exhaust_err = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &json!({
+                "code": "NEWEXHAUST",
+                "rule_json": rule_json(1, false),
+                "active": true,
+                "expected_revision": ""
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(
+            100,
+            &CouponSnapshot {
+                store,
+                rule: None,
+                active_usage_count: 1,
+                tier_schedule: None,
+                server_now_sec: 50,
+                expired_unreferenced: Vec::new(),
+            },
+            |_| panic!("exhausted active create must be rejected"),
+        );
+    assert!(matches!(
+        create_exhaust_err,
+        Err(McpError::InvalidArguments)
+    ));
+
+    // (1b) Even with a stale snapshot (active_usage_count = 0), upsert_rule_unexhausted rejects with Conflict.
+    let stale_exec_err = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &exhaust_args,
+        )
+        .unwrap()
+        .complete_async(100, &stale_snap, async |permit| {
+            let (who, cmd) = permit.into_parts();
+            let CouponAction::UpsertRule {
+                code,
+                rule,
+                active,
+                expected_revision,
+            } = cmd.action
+            else {
+                panic!("unexpected action");
+            };
+            let res = transaction(&mut db, async |tx| {
+                upsert_rule_unexhausted(
+                    tx,
+                    cmd.store,
+                    &code,
+                    &rule,
+                    active,
+                    expected_revision,
+                    who.person,
+                    1_500,
+                )
+                .await
+            })
+            .await;
+            assert!(matches!(res, Err(StoreError::Conflict)));
+            Err(McpError::InvalidArguments)
+        })
+        .await;
+    assert!(matches!(stale_exec_err, Err(McpError::InvalidArguments)));
+
+    // (2) Tightening usage_limit from 100 to 2 with 1 committed redemption succeeds under Routine and upsert_rule_unexhausted.
+    let mut rev2_holder = None;
+    let tighten_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &json!({
+                "code": "LIMIT100",
+                "rule_json": rule_json(2, false),
+                "active": true,
+                "expected_revision": "1"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete_async(100, &fresh_snap, async |permit| {
+            let (who, cmd) = permit.into_parts();
+            let CouponAction::UpsertRule {
+                code,
+                rule,
+                active,
+                expected_revision,
+            } = cmd.action
+            else {
+                panic!("unexpected action");
+            };
+            let stored = transaction(&mut db, async |tx| {
+                upsert_rule_unexhausted(
+                    tx,
+                    cmd.store,
+                    &code,
+                    &rule,
+                    active,
+                    expected_revision,
+                    who.person,
+                    1_600,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            rev2_holder = Some(stored.clone());
+            Ok([("revision", Field::Integer(stored.revision as i64))].into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(tighten_reply.result()["structuredContent"]["revision"], 2);
+    let rev2 = rev2_holder.unwrap();
+
+    // (1c) Confirm path (coupons.upsert_rule_confirmed + upsert_rule_checked) allows usage_limit = 1.
+    let rev2_snap = CouponSnapshot {
+        store,
+        rule: Some(rev2.clone()),
+        active_usage_count: 1,
+        tier_schedule: None,
+        server_now_sec: 50,
+        expired_unreferenced: Vec::new(),
+    };
+    let confirm_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule_confirmed",
+            &json!({
+                "code": "LIMIT100",
+                "rule_json": rule_json(1, false),
+                "active": true,
+                "expected_revision": "2"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &rev2_snap, |_| panic!("must require confirmation"))
+        .unwrap();
+    let challenge = confirm_reply.challenge().expect("confirm challenge");
+    let mut exhausted_rule = rule.clone();
+    exhausted_rule.usage_limit = Some(1);
+    let Outcome::Permit(permit) = access
+        .confirm(
+            admin,
+            100,
+            challenge,
+            &challenge,
+            Request::Perform(CouponCommand {
+                store,
+                action: CouponAction::ConfirmUpsertRule {
+                    code: "LIMIT100".into(),
+                    rule: Box::new(exhausted_rule),
+                    active: true,
+                    expected_revision: Some(2),
+                    expected_instance_id: Some(rev2.instance_id),
+                },
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected confirm permit");
+    };
+    let (who, confirmed_cmd) = permit.into_parts();
+    let CouponAction::ConfirmUpsertRule {
+        code,
+        rule: c_rule,
+        active,
+        expected_revision,
+        expected_instance_id,
+    } = confirmed_cmd.action
+    else {
+        panic!("unexpected action");
+    };
+    let rev3 = transaction(&mut db, async |tx| {
+        upsert_rule_checked(
+            tx,
+            confirmed_cmd.store,
+            &code,
+            &c_rule,
+            active,
+            expected_revision,
+            expected_instance_id,
+            who.person,
+            1_700,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(rev3.revision, 3);
+    assert_eq!(rev3.rule.usage_limit, Some(1));
+
+    // (3) Editing an unrelated field without changing usage_limit remains allowed on an exhausted rule.
+    let rev3_snap = CouponSnapshot {
+        store,
+        rule: Some(rev3),
+        active_usage_count: 1,
+        tier_schedule: None,
+        server_now_sec: 50,
+        expired_unreferenced: Vec::new(),
+    };
+    let unrelated_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &json!({
+                "code": "LIMIT100",
+                "rule_json": rule_json(1, true),
+                "active": true,
+                "expected_revision": "3"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete_async(100, &rev3_snap, async |permit| {
+            let (who, cmd) = permit.into_parts();
+            let CouponAction::UpsertRule {
+                code,
+                rule,
+                active,
+                expected_revision,
+            } = cmd.action
+            else {
+                panic!("unexpected action");
+            };
+            let stored = transaction(&mut db, async |tx| {
+                upsert_rule_unexhausted(
+                    tx,
+                    cmd.store,
+                    &code,
+                    &rule,
+                    active,
+                    expected_revision,
+                    who.person,
+                    1_800,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            assert!(stored.rule.exclude_sale_items);
+            assert_eq!(stored.rule.usage_limit, Some(1));
+            Ok([("revision", Field::Integer(stored.revision as i64))].into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(unrelated_reply.result()["structuredContent"]["revision"], 4);
 }

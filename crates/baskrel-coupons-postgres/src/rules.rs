@@ -212,6 +212,7 @@ async fn upsert_rule_inner(
     active: bool,
     expected_revision: Option<u64>,
     expected_instance_id: Option<i64>,
+    check_unexhausted: bool,
     actor: u64,
     now_ms: i64,
 ) -> Result<StoredRule, Error> {
@@ -230,6 +231,41 @@ async fn upsert_rule_inner(
     let kind = benefit_kind(rule.benefit);
     let json = encode_rule_json(rule)?;
     let (expected_i64, next_rev_i64) = next_revision_i64(expected_revision)?;
+
+    if check_unexhausted
+        && active
+        && let Some(lim) = rule.usage_limit
+    {
+        let prev_usage_limit = match expected_i64 {
+            Some(expected) => {
+                // Lock rules before reading usage_reservations to match PgCouponUsageStore lock order.
+                let locked: Option<(i64, Option<i64>)> = sqlx::query_as(
+                    "SELECT revision, usage_limit
+                     FROM baskrel_coupons.rules
+                     WHERE store = $1 AND coupon_id = $2
+                     FOR UPDATE",
+                )
+                .bind(store_i64)
+                .bind(coupon_id_i64)
+                .fetch_optional(&mut **tx)
+                .await?;
+                let Some((revision, prev_limit_i64)) = locked else {
+                    return Err(Error::Missing);
+                };
+                if revision != expected {
+                    return Err(Error::Conflict);
+                }
+                prev_limit_i64.map(to_positive_u64).transpose()?
+            }
+            None => None,
+        };
+        if rule.usage_limit != prev_usage_limit {
+            let (total, _) = count_active_usage_inner(tx, store_i64, coupon_id_i64, None).await?;
+            if total >= lim {
+                return Err(Error::Conflict);
+            }
+        }
+    }
 
     let row = match expected_i64 {
         None => {
@@ -401,6 +437,42 @@ pub async fn upsert_rule(
         active,
         expected_revision,
         None,
+        false,
+        actor,
+        now_ms,
+    )
+    .await
+}
+
+/// Insert a new rule or update an existing rule while rejecting active-rule
+/// `usage_limit` changes that would immediately exhaust the rule against live
+/// `reserved`/`committed` usage.
+///
+/// When `expected_revision` is `Some`, locks `baskrel_coupons.rules` with
+/// `FOR UPDATE` before reading `baskrel_coupons.usage_reservations`, preserving
+/// canonical lock order with `PgCouponUsageStore`. Returns `Error::Missing` if
+/// the row does not exist and `Error::Conflict` on revision mismatch or when
+/// `active_usage_count >= usage_limit`.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_rule_unexhausted(
+    tx: &mut Tx<'_>,
+    store: u64,
+    code: &str,
+    rule: &Rule<[u8; 3]>,
+    active: bool,
+    expected_revision: Option<u64>,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredRule, Error> {
+    upsert_rule_inner(
+        tx,
+        store,
+        code,
+        rule,
+        active,
+        expected_revision,
+        None,
+        true,
         actor,
         now_ms,
     )
@@ -432,6 +504,7 @@ pub async fn upsert_rule_checked(
         active,
         expected_revision,
         expected_instance_id,
+        false,
         actor,
         now_ms,
     )
