@@ -62,12 +62,17 @@ pub enum PosCommandEffect {
         quantity_thousandths: i64,
         disposition: PosReturnDisposition,
         currency: [u8; 3],
+        post_close: bool,
+        variance_reason: Option<String>,
         /// Ordered refund allocations `(capture_payment_id, tender_code, applied_minor, physical_cash_minor)`.
         refunds: Vec<(u64, String, i64, i64)>,
     },
     AbortPaid {
         order_id: u64,
         session_id: u64,
+        currency: [u8; 3],
+        post_close: bool,
+        variance_reason: Option<String>,
         /// Ordered refund allocations `(capture_payment_id, tender_code, applied_minor, physical_cash_minor)`.
         refunds: Vec<(u64, String, i64, i64)>,
     },
@@ -77,6 +82,7 @@ pub enum PosCommandEffect {
         to_tender_code: String,
         amount_minor: i64,
         currency: [u8; 3],
+        post_close: bool,
     },
     PostCloseVariance {
         order_id: Option<u64>,

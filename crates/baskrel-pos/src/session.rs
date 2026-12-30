@@ -4,11 +4,12 @@ use crate::Error;
 use baskrel_values::ArithmeticError;
 use serde::{Deserialize, Serialize};
 
-/// Static identity and currency configuration for a physical POS register.
+/// Static identity, stock location, and currency configuration for a physical POS register.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterConfig {
     pub store: u64,
     pub register_id: u64,
+    pub location_id: i64,
     pub code: String,
     pub label: String,
     pub currency: [u8; 3],
@@ -18,6 +19,7 @@ impl RegisterConfig {
     fn validate(&self) -> Result<(), Error> {
         if self.store == 0
             || self.register_id == 0
+            || self.location_id <= 0
             || self.code.trim().is_empty()
             || self.label.trim().is_empty()
             || !self.currency.iter().all(u8::is_ascii_uppercase)
@@ -86,6 +88,10 @@ pub struct PostCloseVariance {
     pub store: u64,
     pub register_id: u64,
     pub session_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tender_code: Option<String>,
     pub delta_minor: i64,
     pub reason: String,
     pub recorded_by: u64,
@@ -93,7 +99,9 @@ pub struct PostCloseVariance {
 }
 
 impl PostCloseVariance {
-    /// Validate required identifiers, non-zero delta, timestamp, and reason.
+    /// Validate required identifiers, attribution, delta, timestamp, and reason.
+    /// A zero delta is permitted only when attributed to both an order and a tender code
+    /// (e.g. a post-close rounded-to-zero cash credit).
     pub fn validate(&self) -> Result<(), Error> {
         if self.id == 0
             || self.store == 0
@@ -101,9 +109,15 @@ impl PostCloseVariance {
             || self.session_id == 0
             || self.recorded_by == 0
             || self.at_ms < 0
-            || self.delta_minor == 0
             || self.reason.trim().is_empty()
+            || self.order_id == Some(0)
         {
+            return Err(Error::Invalid);
+        }
+        if let Some(code) = self.tender_code.as_deref() {
+            crate::tender::validate_tender_code(code).map_err(|_| Error::Invalid)?;
+        }
+        if self.delta_minor == 0 && (self.order_id.is_none() || self.tender_code.is_none()) {
             return Err(Error::Invalid);
         }
         Ok(())

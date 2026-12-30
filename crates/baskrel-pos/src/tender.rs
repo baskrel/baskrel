@@ -52,22 +52,16 @@ pub fn validate_tender_code(code: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn is_pan_separator(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '-' | '_' | '.' | '\u{2010}'
-                ..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}'
-        )
-}
-
 /// Validate an optional external provider reference for a tender kind.
 ///
 /// Prohibited on `Cash`, `GiftCard`, and `Promo` tenders. Requires
-/// `^[A-Za-z0-9:._-]{1,64}$`, rejects PAN-like runs of 13+ ASCII digits
-/// (consecutive or separated by whitespace, `-`, Unicode dashes, `_`, or `.`),
-/// and rejects unseparated alphanumeric tokens of 24+ characters while allowing
-/// delimited provider references such as `"order-2026:1234567-0_1"`.
+/// `^[A-Za-z0-9:._-]{1,64}$`, rejects any segment of 24+ characters split by
+/// `:`, `.`, `_`, or `-`, and rejects strings containing 13+ total ASCII digits
+/// across the entire value (ignoring `:`, `-`, `.`, `_` and any letters so
+/// colon-separated or interleaved PANs cannot reset detection).
+///
+/// `baskrel-pos-postgres` never persists raw `external_ref` text; only its
+/// SHA-256 digest is stored.
 pub fn validate_external_ref(kind: TenderKind, reference: Option<&str>) -> Result<(), Error> {
     let Some(raw) = reference else {
         return Ok(());
@@ -91,16 +85,8 @@ pub fn validate_external_ref(kind: TenderKind, reference: Option<&str>) -> Resul
     {
         return Err(Error::InvalidTender);
     }
-    let mut digit_run = 0usize;
-    for ch in raw.chars() {
-        if ch.is_ascii_digit() {
-            digit_run += 1;
-            if digit_run >= 13 {
-                return Err(Error::InvalidTender);
-            }
-        } else if !is_pan_separator(ch) {
-            digit_run = 0;
-        }
+    if raw.bytes().filter(u8::is_ascii_digit).count() >= 13 {
+        return Err(Error::InvalidTender);
     }
     Ok(())
 }

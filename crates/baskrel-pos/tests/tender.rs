@@ -590,8 +590,10 @@ fn external_ref_redacts_validates_and_tender_codes_share_sql_pattern() {
         too_long.as_str(),
         "4532123456789",
         "4532-1234-5678-9012",
+        "4111:1111:1111:1111",
         "4532\u{2013}1234\u{2013}5678\u{2013}9012",
         "4532_1234.5678-9",
+        "ref12345a67890b1234",
         bearer_24,
         bearer_hex,
     ] {
@@ -602,12 +604,12 @@ fn external_ref_redacts_validates_and_tender_codes_share_sql_pattern() {
         );
     }
 
-    // Allows legitimate Moneris order:txn strings and short terminal references.
+    // Allows short delimited terminal references with fewer than 13 total ASCII digits.
     for ok in [
         "TERM-1",
         "1234567-0_1",
         "123456789012",
-        "order-2026-0001:1234567-0_1",
+        "order-26:1234567-0_1",
     ] {
         assert_eq!(
             validate_external_ref(TenderKind::ExternalTerminal, Some(ok)),

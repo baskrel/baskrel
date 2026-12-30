@@ -8,6 +8,7 @@ fn test_config() -> RegisterConfig {
     RegisterConfig {
         store: 1,
         register_id: 10,
+        location_id: 1,
         code: "REG-1".to_owned(),
         label: "Front Counter".to_owned(),
         currency: *b"CAD",
@@ -206,12 +207,30 @@ fn session_tracks_optional_float_movements_and_signed_variance() {
     assert_eq!(no_float.status(), SessionStatus::Open);
     assert_eq!(no_float.revision(), nf_rev);
 
-    // PostCloseVariance validation.
+    // RegisterConfig rejects non-positive location_id.
+    assert_eq!(
+        RegisterSession::open(
+            6,
+            &RegisterConfig {
+                location_id: 0,
+                ..config.clone()
+            },
+            7,
+            1_000,
+            "2026-03-06".to_owned(),
+            None,
+        ),
+        Err(Error::Invalid)
+    );
+
+    // PostCloseVariance validation (including attributed vs unattributed zero-delta credits).
     let valid_variance = PostCloseVariance {
         id: 1,
         store: 1,
         register_id: 10,
         session_id: 2,
+        order_id: None,
+        tender_code: None,
         delta_minor: -1_000,
         reason: "Post-close cash refund".to_owned(),
         recorded_by: 7,
@@ -221,6 +240,34 @@ fn session_tracks_optional_float_movements_and_signed_variance() {
     assert_eq!(
         PostCloseVariance {
             reason: "   ".to_owned(),
+            ..valid_variance.clone()
+        }
+        .validate(),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        PostCloseVariance {
+            delta_minor: 0,
+            ..valid_variance.clone()
+        }
+        .validate(),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        PostCloseVariance {
+            delta_minor: 0,
+            order_id: Some(42),
+            tender_code: Some("cash".to_owned()),
+            ..valid_variance.clone()
+        }
+        .validate(),
+        Ok(())
+    );
+    assert_eq!(
+        PostCloseVariance {
+            delta_minor: 0,
+            order_id: Some(42),
+            tender_code: None,
             ..valid_variance
         }
         .validate(),

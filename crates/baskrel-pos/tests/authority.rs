@@ -280,6 +280,8 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             quantity_thousandths: 1_000,
             disposition: PosReturnDisposition::Restock,
             currency: *b"CAD",
+            post_close: false,
+            variance_reason: None,
             refunds: vec![(10, "cash".into(), 500, 500)],
         }),
     };
@@ -289,6 +291,8 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             quantity_thousandths: 1_000,
             disposition: PosReturnDisposition::Discard,
             currency: *b"CAD",
+            post_close: false,
+            variance_reason: None,
             refunds: vec![(10, "cash".into(), 500, 500)],
         }),
         ..ret_base.clone()
@@ -299,6 +303,8 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             quantity_thousandths: 2_000,
             disposition: PosReturnDisposition::Restock,
             currency: *b"CAD",
+            post_close: false,
+            variance_reason: None,
             refunds: vec![(10, "cash".into(), 500, 500)],
         }),
         ..ret_base.clone()
@@ -309,13 +315,83 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             quantity_thousandths: 1_000,
             disposition: PosReturnDisposition::Restock,
             currency: *b"CAD",
+            post_close: false,
+            variance_reason: None,
             refunds: vec![(11, "card".into(), 500, 0)],
+        }),
+        ..ret_base.clone()
+    };
+    let ret_diff_cutoff = PosCommand {
+        effect: Some(PosCommandEffect::Return {
+            line_id: 1,
+            quantity_thousandths: 1_000,
+            disposition: PosReturnDisposition::Restock,
+            currency: *b"CAD",
+            post_close: true,
+            variance_reason: Some("after close".into()),
+            refunds: vec![(10, "cash".into(), 500, 500)],
+        }),
+        ..ret_base.clone()
+    };
+    let ret_diff_reason = PosCommand {
+        effect: Some(PosCommandEffect::Return {
+            line_id: 1,
+            quantity_thousandths: 1_000,
+            disposition: PosReturnDisposition::Restock,
+            currency: *b"CAD",
+            post_close: true,
+            variance_reason: Some("different reason".into()),
+            refunds: vec![(10, "cash".into(), 500, 500)],
         }),
         ..ret_base.clone()
     };
     assert_ne!(ret_base, ret_diff_disp);
     assert_ne!(ret_base, ret_diff_qty);
     assert_ne!(ret_base, ret_diff_refund);
+    assert_ne!(ret_base, ret_diff_cutoff);
+    assert_ne!(ret_diff_cutoff, ret_diff_reason);
+
+    let abort_base = PosCommand {
+        permission: PosPermission::ProcessReturn,
+        store: 1,
+        register_id: 1,
+        session_id: 50,
+        expected_revision: 3,
+        order_id: Some(900),
+        amount_minor: Some(500),
+        effect: Some(PosCommandEffect::AbortPaid {
+            order_id: 900,
+            session_id: 50,
+            currency: *b"CAD",
+            post_close: false,
+            variance_reason: None,
+            refunds: vec![(10, "cash".into(), 500, 500)],
+        }),
+    };
+    let abort_diff_cur = PosCommand {
+        effect: Some(PosCommandEffect::AbortPaid {
+            order_id: 900,
+            session_id: 50,
+            currency: *b"USD",
+            post_close: false,
+            variance_reason: None,
+            refunds: vec![(10, "cash".into(), 500, 500)],
+        }),
+        ..abort_base.clone()
+    };
+    let abort_diff_cutoff = PosCommand {
+        effect: Some(PosCommandEffect::AbortPaid {
+            order_id: 900,
+            session_id: 50,
+            currency: *b"CAD",
+            post_close: true,
+            variance_reason: Some("closed".into()),
+            refunds: vec![(10, "cash".into(), 500, 500)],
+        }),
+        ..abort_base.clone()
+    };
+    assert_ne!(abort_base, abort_diff_cur);
+    assert_ne!(abort_base, abort_diff_cutoff);
 
     let reclass_base = PosCommand {
         permission: PosPermission::TenderReclassify,
@@ -331,6 +407,7 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             to_tender_code: "external_terminal".into(),
             amount_minor: 500,
             currency: *b"CAD",
+            post_close: false,
         }),
     };
     let reclass_diff_to = PosCommand {
@@ -340,10 +417,23 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             to_tender_code: "manual_other".into(),
             amount_minor: 500,
             currency: *b"CAD",
+            post_close: false,
+        }),
+        ..reclass_base.clone()
+    };
+    let reclass_diff_cutoff = PosCommand {
+        effect: Some(PosCommandEffect::Reclassify {
+            original_payment_id: 10,
+            from_tender_code: "cash".into(),
+            to_tender_code: "external_terminal".into(),
+            amount_minor: 500,
+            currency: *b"CAD",
+            post_close: true,
         }),
         ..reclass_base.clone()
     };
     assert_ne!(reclass_base, reclass_diff_to);
+    assert_ne!(reclass_base, reclass_diff_cutoff);
 
     let override_base = PosCommand {
         permission: PosPermission::ManualDiscountOverride,
