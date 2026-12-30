@@ -1,7 +1,7 @@
 //! Ordered choices for a product, independent of individual SKU price revisions.
 use crate::{
-    Error, Tx, next_revision_i64, require_positive_i64, require_read_committed, to_positive_i64,
-    to_positive_u64,
+    Error, Tx, next_revision_i64, products::lock_product, require_positive_i64,
+    require_read_committed, to_positive_i64, to_positive_u64,
 };
 pub use baskrel_catalog::choices::{Attribute, VariantChoice};
 use baskrel_catalog::choices::{ChoiceError, Prepared};
@@ -28,6 +28,7 @@ impl VariantChoices {
         Prepared::new(self.product_id, &self.attributes, &self.variants).map_err(
             |error| match error {
                 ChoiceError::Ambiguous { .. } | ChoiceError::DuplicateVariant(_) => Error::Conflict,
+                ChoiceError::TooComplex => Error::TooComplex,
                 _ => Error::Invalid,
             },
         )
@@ -65,11 +66,11 @@ impl VariantChoices {
     }
 }
 
-async fn check_references(
+async fn missing_references(
     tx: &mut Tx<'_>,
     store: i64,
     choices: &VariantChoices,
-) -> Result<(), Error> {
+) -> Result<Vec<ChoiceError>, Error> {
     let ids: Vec<_> = choices.variants.iter().map(|row| row.variant_id).collect();
     let (keys, slugs): (Vec<_>, Vec<_>) = choices
         .attributes
@@ -77,23 +78,33 @@ async fn check_references(
         .filter(|attr| attr.global)
         .flat_map(|attr| attr.values.iter().map(|v| (attr.key.as_str(), v.as_str())))
         .unzip();
-    let valid: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM baskrel_catalog.products WHERE store = $1 AND product_id = $2)
-            AND (SELECT count(*) FROM baskrel_catalog.variants
-                 WHERE store = $1 AND product_id = $2 AND variant_id = ANY($3)) = cardinality($3)
-            AND NOT EXISTS (
-                SELECT 1 FROM unnest($4::text[], $5::text[]) AS wanted(taxonomy, slug)
-                LEFT JOIN baskrel_catalog.taxonomy_terms t
-                  ON t.store = $1 AND t.taxonomy = wanted.taxonomy AND t.slug = wanted.slug
-                WHERE t.term_id IS NULL
-            )",
+    let rows = sqlx::query_as::<_, (Option<i64>, Option<String>, Option<String>)>(
+        "SELECT wanted.id, NULL::text, NULL::text FROM unnest($3::bigint[]) AS wanted(id)
+         LEFT JOIN baskrel_catalog.variants v
+            ON v.store = $1 AND v.product_id = $2 AND v.variant_id = wanted.id
+         WHERE v.variant_id IS NULL
+         UNION ALL
+         SELECT NULL, wanted.taxonomy, wanted.slug
+         FROM unnest($4::text[], $5::text[]) AS wanted(taxonomy, slug)
+         LEFT JOIN baskrel_catalog.taxonomy_terms t
+            ON t.store = $1 AND t.taxonomy = wanted.taxonomy AND t.slug = wanted.slug
+         WHERE t.term_id IS NULL
+         ORDER BY 1, 2, 3",
     )
-    .bind(store).bind(choices.product_id).bind(ids).bind(keys).bind(slugs)
-    .fetch_one(&mut **tx).await?;
-    if !valid {
-        return Err(Error::Missing);
-    }
-    Ok(())
+    .bind(store)
+    .bind(choices.product_id)
+    .bind(ids)
+    .bind(keys)
+    .bind(slugs)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter()
+        .map(|row| match row {
+            (Some(id), None, None) => Ok(ChoiceError::MissingVariant(id)),
+            (None, Some(key), Some(value)) => Ok(ChoiceError::MissingTerm { key, value }),
+            _ => Err(Error::Invalid),
+        })
+        .collect()
 }
 
 /// Replace the complete ordered definition using its own expected revision.
@@ -111,20 +122,23 @@ pub async fn upsert_variant_choices(
     require_positive_i64(now_ms)?;
     let (expected, next) = next_revision_i64(expected_revision)?;
     choices.prepare()?;
-    check_references(tx, store_id, choices).await?;
+    lock_product(tx, store_id, choices.product_id).await?;
+    if !missing_references(tx, store_id, choices).await?.is_empty() {
+        return Err(Error::Missing);
+    }
     let attributes = serde_json::to_string(&choices.attributes).map_err(|_| Error::Invalid)?;
     let variants = serde_json::to_string(&choices.variants).map_err(|_| Error::Invalid)?;
     let write = match expected {
         None => sqlx::query(
             "INSERT INTO baskrel_catalog.variant_choices
-             (store, product_id, attributes, variants, revision, updated_by, updated_at_ms)
-             VALUES ($1, $2, $3::text::jsonb, $4::text::jsonb, $5, $6, $7)
+             (store, product_id, attributes, variants, revision, verified_revision, updated_by, updated_at_ms)
+             VALUES ($1, $2, $3::text::jsonb, $4::text::jsonb, $5, $5, $6, $7)
              ON CONFLICT (store, product_id) DO NOTHING",
         ),
         Some(_) => sqlx::query(
             "UPDATE baskrel_catalog.variant_choices
              SET attributes = $3::text::jsonb, variants = $4::text::jsonb,
-                 revision = $5, updated_by = $6, updated_at_ms = $7
+                 revision = $5, verified_revision = $5, updated_by = $6, updated_at_ms = $7
              WHERE store = $1 AND product_id = $2 AND revision = $5 - 1",
         ),
     };
@@ -150,34 +164,147 @@ pub async fn upsert_variant_choices(
     })
 }
 
+#[derive(sqlx::FromRow)]
+struct ChoiceRow {
+    product_id: i64,
+    attributes: String,
+    variants: String,
+    revision: i64,
+    verified_revision: Option<i64>,
+    updated_by: i64,
+    updated_at_ms: i64,
+}
+
+impl ChoiceRow {
+    fn verified(&self) -> bool {
+        self.verified_revision == Some(self.revision)
+    }
+
+    fn decode(self, store: u64) -> Result<StoredVariantChoices, Error> {
+        Ok(StoredVariantChoices {
+            store,
+            choices: VariantChoices {
+                product_id: self.product_id,
+                attributes: serde_json::from_str(&self.attributes).map_err(|_| Error::Invalid)?,
+                variants: serde_json::from_str(&self.variants).map_err(|_| Error::Invalid)?,
+            },
+            revision: to_positive_u64(self.revision)?,
+            updated_by: to_positive_u64(self.updated_by)?,
+            updated_at_ms: self.updated_at_ms,
+        })
+    }
+}
+
+async fn choice_rows(
+    tx: &mut Tx<'_>,
+    store: u64,
+    products: &[i64],
+) -> Result<Vec<ChoiceRow>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT product_id, attributes::text, variants::text, revision, verified_revision, updated_by, updated_at_ms
+         FROM baskrel_catalog.variant_choices WHERE store = $1 AND product_id = ANY($2)",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(products)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
 pub async fn load_variant_choices(
     tx: &mut Tx<'_>,
     store: u64,
     product_id: i64,
 ) -> Result<Option<StoredVariantChoices>, Error> {
     require_positive_i64(product_id)?;
-    let row = sqlx::query_as::<_, (String, String, i64, i64, i64)>(
-        "SELECT attributes::text, variants::text, revision, updated_by, updated_at_ms
-         FROM baskrel_catalog.variant_choices WHERE store = $1 AND product_id = $2",
+    Ok(verified_choices(tx, store, &[product_id])
+        .await?
+        .pop()
+        .map(|(stored, _)| stored))
+}
+
+pub(crate) async fn verified_choices(
+    tx: &mut Tx<'_>,
+    store: u64,
+    products: &[i64],
+) -> Result<Vec<(StoredVariantChoices, Prepared)>, Error> {
+    choice_rows(tx, store, products)
+        .await?
+        .into_iter()
+        .map(|row| {
+            if !row.verified() {
+                return Err(Error::ReviewRequired);
+            }
+            let stored = row.decode(store)?;
+            let prepared = stored.choices.prepare()?;
+            Ok((stored, prepared))
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceReview {
+    pub stored: StoredVariantChoices,
+    pub issues: Vec<ChoiceError>,
+}
+
+/// Read the original definition for authorized upgrade review or repair.
+pub async fn inspect_choices(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product: i64,
+) -> Result<ChoiceReview, Error> {
+    require_positive_i64(product)?;
+    let row = choice_rows(tx, store, &[product])
+        .await?
+        .pop()
+        .ok_or(Error::Missing)?;
+    let verified = row.verified();
+    let stored = row.decode(store)?;
+    let choices = &stored.choices;
+    let issues = if verified {
+        Vec::new()
+    } else {
+        let mut issues = Prepared::review_legacy(product, &choices.attributes, &choices.variants);
+        if !issues
+            .iter()
+            .any(|issue| matches!(issue, ChoiceError::TooComplex | ChoiceError::Invalid))
+        {
+            issues.extend(missing_references(tx, to_positive_i64(store)?, choices).await?);
+        }
+        issues
+    };
+    Ok(ChoiceReview { stored, issues })
+}
+
+/// Recheck an inspected definition under the same parent lock as replacement.
+pub async fn verify_choices(
+    tx: &mut Tx<'_>,
+    store: u64,
+    product: i64,
+    expected: u64,
+) -> Result<(), Error> {
+    require_read_committed(tx).await?;
+    let store_id = to_positive_i64(store)?;
+    let revision = to_positive_i64(expected)?;
+    lock_product(tx, store_id, require_positive_i64(product)?).await?;
+    let review = inspect_choices(tx, store, product).await?;
+    if review.stored.revision != expected {
+        return Err(Error::Conflict);
+    }
+    if !review.issues.is_empty() {
+        return Err(Error::ReviewRequired);
+    }
+    let result = sqlx::query(
+        "UPDATE baskrel_catalog.variant_choices SET verified_revision = revision
+         WHERE store = $1 AND product_id = $2 AND revision = $3",
     )
-    .bind(to_positive_i64(store)?)
-    .bind(product_id)
-    .fetch_optional(&mut **tx)
+    .bind(store_id)
+    .bind(product)
+    .bind(revision)
+    .execute(&mut **tx)
     .await?;
-    let Some((attributes, variants, revision, actor, updated_at_ms)) = row else {
-        return Ok(None);
-    };
-    let choices = VariantChoices {
-        product_id,
-        attributes: serde_json::from_str(&attributes).map_err(|_| Error::Invalid)?,
-        variants: serde_json::from_str(&variants).map_err(|_| Error::Invalid)?,
-    };
-    choices.prepare()?;
-    Ok(Some(StoredVariantChoices {
-        store,
-        choices,
-        revision: to_positive_u64(revision)?,
-        updated_by: to_positive_u64(actor)?,
-        updated_at_ms,
-    }))
+    if result.rows_affected() == 0 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }

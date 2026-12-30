@@ -82,7 +82,7 @@ See [value types](../values.md), [a worked box conversion](../../how-to/products
 
 For repeated lookups without SQL, call `baskrel_catalog::choices::Prepared::new(product_id, &attributes, &variants)` once per revision. For overlapping rows of equal specificity, it returns `ChoiceError::Ambiguous { first, second, witness }`. The first two fields identify the variants. The witness is a complete selection that matches both.
 
-Preparation accepts at most 4,096 assignments per product. It allows 1,000,000 pair checks, 16,384 live groups and 4 MiB of compact JSON group data, including intermediate groups. Exact assignments use a keyed duplicate check. If `Prepared::new` returns `ChoiceError::TooComplex`, simplify the assignments or reduce wildcard exceptions. The PostgreSQL adapter returns `Invalid` for an over-limit definition on load, save, resolution or raw facet lookup. A failed replacement leaves the saved revision unchanged.
+Preparation accepts at most 4,096 assignments per product. It allows 1,000,000 pair checks, 16,384 live groups and 4 MiB of compact JSON group data, including intermediate groups. Exact assignments use a keyed duplicate check. If `Prepared::new` returns `ChoiceError::TooComplex`, simplify the assignments or reduce wildcard exceptions. The PostgreSQL adapter returns `TooComplex` for an over-limit definition on verified load, save, resolution or raw facet lookup. A failed replacement leaves the saved revision unchanged.
 
 `prepared.product_id()` identifies the product. Each `Group` in `prepared.groups(variant_id)` maps keys to sets of values. Every combination within one group belongs to this variant. Unknown variants and variants completely covered by stronger rows have no groups. A single unqualified offer with no attributes has one empty group.
 
@@ -93,6 +93,21 @@ Call `prepared.resolve(&selection, true)` for a new selection. It fills missing 
 `stored.choices.resolve(&selection)` accepts a `BTreeMap<String, String>`. It fills omitted keys from defaults. Unknown keys, unlisted values and missing selections without defaults give `Invalid`. A valid selection returns `Ok(Some(variant_id))` or `Ok(None)` if no row matches. Check publication, variant status and availability separately. If the winner is unavailable, keep that selection unavailable.
 
 `stored.choices.attributes_for(variant_id)` returns a `BTreeMap<String, BTreeSet<String>>` on success. It expands omitted keys to all their values, even those claimed by more specific rows. See [search filters](../../how-to/products/search.md#choose-what-one-result-means).
+
+### Review existing definitions
+
+Catalogue migration `0008_choice_review.sql` leaves existing definitions unchecked. Until a revision is verified or replaced, both `load_variant_choices` and `load_for_sale` return `ReviewRequired`. Keep those products out of sales and indexes. A pure `Prepared` value cannot establish database readiness.
+
+1. With authorized repair access, call `inspect_choices(tx, store, product_id)`. This read returns a `ChoiceReview` with the original `stored` record and its `issues`. No definition gives `Missing`. Already verified revisions have no upgrade issues.
+2. For unchecked rows, `Prepared::review_legacy` checks the definition and reports an example of a tie or an earlier, less specific match. Both `Ambiguous` and `EarlierOverlap` include two variant IDs and a complete selection. Review even overlaps hidden by a third row. Inspection also identifies missing variants and global terms. Simplify over-limit definitions before checking references.
+3. When the list is empty, call `verify_choices(tx, store, product_id, review.stored.revision)` in a read-committed transaction. It locks the product. A changed choice revision gives `Conflict`. For a still-unverified revision, it rechecks the definition and its references. If a referenced variant or taxonomy term is then missing, verification gives `ReviewRequired`. On either error, roll back and inspect again. Successful verification preserves the revision. Verifying an already verified revision succeeds without checking current references. A later term rename leaves the verified snapshot intact.
+4. For flagged rows, review the winning SKU, price, tax and stock. Fix any errors and submit the complete definition with `upsert_variant_choices` and the inspected revision. A successful save verifies the new revision.
+
+### Read offers for a sale
+
+Call `load_for_sale(tx, store, &variant_ids)` once for the whole basket in a read-committed transaction. It returns one `SaleProduct` per parent in ID order. Each contains the product, the distinct requested variants and `choices`. A missing variant fails the batch with `Missing`. If a variant changes parent while the sale waits for a lock, `load_for_sale` returns `Conflict`. Roll back and retry the entire sale read in a fresh transaction. A known product without a definition has `None`. For `Some((revision, prepared))`, recheck stored selections with defaults disabled and require the same winner. Check publication, variant status, channel, price and stock separately.
+
+Sales share product locks until the transaction ends. Product, variant, measurement and choice edits can wait. Edit several products in ascending ID order. Keep transactions short and release locks before waiting for a customer or payment provider. For these locks PostgreSQL requires `SELECT` on the product identity and `UPDATE` on at least one product column. Grant this only to trusted roles.
 
 ## Read filters
 

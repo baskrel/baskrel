@@ -28,17 +28,18 @@ pub use options_store::{
 };
 pub use products::{
     BarcodeTarget, CATEGORY_TAXONOMY, CatalogTarget, Measurements, ProductInput, ProductStatus,
-    StoredProduct, StoredTaxonomyTerm, StoredVariant, TaxonomyTermInput, TermDetails,
+    SaleProduct, StoredProduct, StoredTaxonomyTerm, StoredVariant, TaxonomyTermInput, TermDetails,
     UnitOverrideAuditRow, VariantInput, VariantStatus, assign_barcode, assign_product_term,
     check_and_audit_variant_quantity, delete_taxonomy_term, list_product_terms, list_products,
     list_products_page, list_taxonomy_terms, list_term_products, list_unit_override_audits,
-    list_variants_for_product, load_barcode, load_product, load_upsell_links, load_variant,
-    lookup_barcode, remove_barcode, remove_product_term, replace_upsells, select_visible_upsells,
-    set_measurements, set_term_details, upsert_product, upsert_taxonomy_term, upsert_variant,
+    list_variants_for_product, load_barcode, load_for_sale, load_product, load_upsell_links,
+    load_variant, lookup_barcode, remove_barcode, remove_product_term, replace_upsells,
+    select_visible_upsells, set_measurements, set_term_details, upsert_product,
+    upsert_taxonomy_term, upsert_variant,
 };
 pub use variant_choices::{
-    Attribute, StoredVariantChoices, VariantChoice, VariantChoices, load_variant_choices,
-    upsert_variant_choices,
+    Attribute, ChoiceReview, StoredVariantChoices, VariantChoice, VariantChoices, inspect_choices,
+    load_variant_choices, upsert_variant_choices, verify_choices,
 };
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
@@ -56,6 +57,8 @@ pub enum Error {
     Invalid,
     Conflict,
     Missing,
+    ReviewRequired,
+    TooComplex,
     Inactive,
     Isolation,
     Catalog(CatalogError),
@@ -71,6 +74,10 @@ impl fmt::Display for Error {
             Self::Invalid => f.write_str("invalid catalog persistence request"),
             Self::Conflict => f.write_str("catalog persistence conflict"),
             Self::Missing => f.write_str("catalog record not found"),
+            Self::ReviewRequired => f.write_str("review the saved variant choices before use"),
+            Self::TooComplex => {
+                f.write_str("simplify variant assignments or reduce wildcard exceptions")
+            }
             Self::Inactive => f.write_str("catalog record is inactive"),
             Self::Isolation => f.write_str("READ COMMITTED transaction required"),
             Self::Catalog(err) => write!(f, "catalog domain error: {err:?}"),

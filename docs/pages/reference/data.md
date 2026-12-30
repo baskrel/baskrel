@@ -67,14 +67,14 @@ Created by `baskrel-carts-postgres`.
 
 ## baskrel_catalog
 
-Created by `baskrel-catalog-postgres`.
+Created by `baskrel-catalog-postgres`. Migration 0008 adds nullable `verified_revision` to `variant_choices`. A null value means the definition needs [review](products/catalogue.md#review-existing-definitions) before sale or indexing.
 
 | Table | Columns |
 | --- | --- |
 | `products` | `store`, `product_id`, `slug`, `title`, `status`, `tax_class`, `revision`, `updated_by`, `updated_at_ms`, `description`, `short_description`, `purchase_note` |
 | `variants` | `store`, `variant_id`, `product_id`, `sku`, `currency`, `regular_price_minor`, `sale_price_minor`, `shipping_class`, `selling_unit`, `step_thousandths`, `pieces_per_unit`, `min_thousandths`, `max_thousandths`, `status`, `revision`, `updated_by`, `updated_at_ms`, `description` |
 | `barcodes` | `store`, `code`, `product_id`, `variant_id` |
-| `variant_choices` | `store`, `product_id`, `attributes`, `variants`, `revision`, `updated_by`, `updated_at_ms` |
+| `variant_choices` | `store`, `product_id`, `attributes`, `variants`, `revision`, `updated_by`, `updated_at_ms`, `verified_revision` |
 | `taxonomy_terms` | `store`, `term_id`, `taxonomy`, `slug`, `label`, `revision`, `updated_by`, `updated_at_ms`, `parent_id`, `position`, `description`, `thumbnail_id` |
 | `product_terms` | `store`, `product_id`, `term_id` |
 | `product_upsells` | `store`, `product_id`, `target_product_id`, `position` |

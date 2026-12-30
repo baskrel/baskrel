@@ -33,7 +33,18 @@ pub enum ChoiceError {
     TooComplex,
     DuplicateVariant(i64),
     MissingKeys(Vec<String>),
+    MissingVariant(i64),
+    MissingTerm {
+        key: String,
+        value: String,
+    },
     NoMatch,
+    /// A legacy first match can mask a later, more specific assignment.
+    EarlierOverlap {
+        first: i64,
+        second: i64,
+        witness: Values,
+    },
     Ambiguous {
         first: i64,
         second: i64,

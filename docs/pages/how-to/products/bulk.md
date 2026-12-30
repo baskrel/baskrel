@@ -21,7 +21,7 @@ Check the [price limits](../../reference/products/catalogue.md#variant-pricing-a
 
 ## Apply the reviewed changes
 
-For a **fixed selection**, order the rows by variant ID and use that order in every batch writer. A new variant added after review stays outside this promotion.
+For a **fixed selection**, sort every batch by ascending product ID, then by ascending variant ID within each product. `upsert_variant` locks the parent product first. This order matches the parent locks taken by [sale reads](../../reference/products/catalogue.md#read-offers-for-a-sale). A new variant added after review stays outside this promotion.
 
 For **all active variants of product 41**, have every writer take the same application lock for the product and its variants. Under that lock, reload the parent and the active variant IDs. If another editor added a SKU, hid one or withdrew the parent, stop and review the changed selection. Otherwise keep the lock through commit. A variant revision protects only its own row.
 
@@ -60,7 +60,7 @@ Review whether a 150-cent sale still makes sense at the new regular price. If ap
 | Symptom | Next step |
 | --- | --- |
 | `Conflict` with a matching revision | Compare the parent ID and SKU. A variant cannot change parents, and another variant can already own the submitted SKU. Rebuild from the correct record. |
-| `Missing` | Check the authenticated store and variant ID. Never turn a missing price update into an insert. |
+| `Missing` | Check the authenticated store, parent product ID and variant ID. Never turn a missing price update into an insert. |
 | `Catalog(InvalidPrice)` | Check both prices. A sale of 150 fails if a new regular price is 150 or less. Agree on a new price and review the whole batch again. |
 | Lost commit response | Reconcile the original batch against your store’s receipt and current records. The adapter has no batch replay key. Matching prices alone cannot identify the writer. If the outcome is unclear, stop for review. |
 

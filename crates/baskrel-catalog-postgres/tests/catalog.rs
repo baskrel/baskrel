@@ -1601,3 +1601,408 @@ async fn delete_only_unassigned_leaves_at_the_reviewed_revision() {
     .await
     .unwrap();
 }
+
+fn shirts() -> VariantChoices {
+    VariantChoices {
+        product_id: 41,
+        attributes: vec![
+            Attribute {
+                key: "size".into(),
+                values: vec!["S".into(), "M".into(), "XL".into()],
+                default: Some("S".into()),
+                global: false,
+            },
+            Attribute {
+                key: "colour".into(),
+                values: vec!["red".into(), "blue".into()],
+                default: None,
+                global: false,
+            },
+        ],
+        variants: vec![
+            VariantChoice {
+                variant_id: 4101,
+                values: BTreeMap::new(),
+            },
+            VariantChoice {
+                variant_id: 4102,
+                values: BTreeMap::from([
+                    ("size".into(), "XL".into()),
+                    ("colour".into(), "red".into()),
+                ]),
+            },
+        ],
+    }
+}
+
+async fn seed_shirts(db: &mut PgConnection, store: u64, legacy: Option<&VariantChoices>) {
+    let mut tx = db.begin().await.unwrap();
+    let shirt = product_input(41, "shirt", "Shirt", ProductStatus::Published);
+    upsert_product(&mut tx, store, &shirt, None, 9, 1000)
+        .await
+        .unwrap();
+    for (id, sku) in [(4101, "SHIRT"), (4102, "SHIRT-RED-XL")] {
+        let variant = variant_input(id, 41, sku, 1200, None, VariantStatus::Active);
+        upsert_variant(&mut tx, store, &variant, None, 9, 1000)
+            .await
+            .unwrap();
+    }
+    if let Some(choices) = legacy {
+        sqlx::query(
+            "INSERT INTO baskrel_catalog.variant_choices
+             (store, product_id, attributes, variants, revision, updated_by, updated_at_ms)
+             VALUES ($1, 41, $2::text::jsonb, $3::text::jsonb, 1, 9, 1000)",
+        )
+        .bind(store as i64)
+        .bind(serde_json::to_string(&choices.attributes).unwrap())
+        .bind(serde_json::to_string(&choices.variants).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn review_cannot_approve_a_later_revision() {
+    use baskrel_catalog_postgres::{inspect_choices, verify_choices};
+    let (mut db, mut editor) = (connect().await, connect().await);
+    let store = 10_180;
+    let mut safe = shirts();
+    safe.variants.reverse();
+    seed_shirts(&mut db, store, Some(&safe)).await;
+    let mut tx = db.begin().await.unwrap();
+    let public_load = load_variant_choices(&mut tx, store, 41).await;
+    assert!(matches!(public_load, Err(Error::ReviewRequired)));
+    assert!(matches!(
+        inspect_choices(&mut tx, 10_179, 41).await,
+        Err(Error::Missing)
+    ));
+    let review = inspect_choices(&mut tx, store, 41).await.unwrap();
+    assert!(review.issues.is_empty());
+    assert_eq!(review.stored.choices, safe);
+    let replacement = transaction(&mut editor, async |tx| {
+        upsert_variant_choices(tx, store, &shirts(), Some(1), 9, 2000).await
+    })
+    .await
+    .unwrap();
+    let stale_verify = verify_choices(&mut tx, store, 41, review.stored.revision).await;
+    assert!(matches!(stale_verify, Err(Error::Conflict)));
+    assert_eq!(
+        load_variant_choices(&mut tx, store, 41).await.unwrap(),
+        Some(replacement)
+    );
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn review_holds_earlier_wildcards_and_ties_until_replaced() {
+    use baskrel_catalog::choices::ChoiceError;
+    use baskrel_catalog_postgres::{inspect_choices, verify_choices};
+    let mut db = connect().await;
+    let broad = shirts();
+    let witness = broad.variants[1].values.clone();
+    let mut tied = broad.clone();
+    tied.variants[0]
+        .values
+        .insert("colour".into(), "red".into());
+    tied.variants[1].values.remove("colour");
+    for (store, choices, issue) in [
+        (
+            10_181,
+            broad,
+            ChoiceError::EarlierOverlap {
+                first: 4101,
+                second: 4102,
+                witness: witness.clone(),
+            },
+        ),
+        (
+            10_182,
+            tied,
+            ChoiceError::Ambiguous {
+                first: 4101,
+                second: 4102,
+                witness,
+            },
+        ),
+    ] {
+        seed_shirts(&mut db, store, Some(&choices)).await;
+        let mut tx = db.begin().await.unwrap();
+        let report = inspect_choices(&mut tx, store, 41).await.unwrap();
+        assert_eq!(report.issues, [issue]);
+        assert_eq!(report.stored.choices, choices);
+        assert!(matches!(
+            verify_choices(&mut tx, store, 41, 1).await,
+            Err(Error::ReviewRequired)
+        ));
+        assert!(matches!(
+            load_variant_choices(&mut tx, store, 41).await,
+            Err(Error::ReviewRequired)
+        ));
+        let saved = upsert_variant_choices(&mut tx, store, &shirts(), Some(1), 9, 2000)
+            .await
+            .unwrap();
+        assert!(
+            inspect_choices(&mut tx, store, 41)
+                .await
+                .unwrap()
+                .issues
+                .is_empty()
+        );
+        assert_eq!(
+            load_variant_choices(&mut tx, store, 41).await.unwrap(),
+            Some(saved)
+        );
+        tx.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn review_identifies_missing_references_and_rechecks_before_marking_safe() {
+    use baskrel_catalog::choices::ChoiceError;
+    use baskrel_catalog_postgres::{inspect_choices, verify_choices};
+    let mut db = connect().await;
+    let store = 10_183;
+    let mut choices = shirts();
+    choices.attributes[1].global = true;
+    choices.variants.reverse();
+    choices.variants[0].variant_id = 4201;
+    seed_shirts(&mut db, store, Some(&choices)).await;
+    let term = |term_id, slug: &str| TaxonomyTermInput {
+        term_id,
+        taxonomy: "colour".into(),
+        slug: slug.into(),
+        label: slug.into(),
+    };
+    let mut tx = db.begin().await.unwrap();
+    upsert_taxonomy_term(&mut tx, store, &term(1, "red"), None, 9, 1000)
+        .await
+        .unwrap();
+    let report = inspect_choices(&mut tx, store, 41).await.unwrap();
+    assert_eq!(
+        report.issues,
+        [
+            ChoiceError::MissingVariant(4201),
+            ChoiceError::MissingTerm {
+                key: "colour".into(),
+                value: "blue".into()
+            },
+        ]
+    );
+    assert!(matches!(
+        verify_choices(&mut tx, store, 41, 1).await,
+        Err(Error::ReviewRequired)
+    ));
+    tx.rollback().await.unwrap();
+
+    let store = 10_184;
+    choices.variants[0].variant_id = 4102;
+    seed_shirts(&mut db, store, Some(&choices)).await;
+    let mut tx = db.begin().await.unwrap();
+    upsert_taxonomy_term(&mut tx, store, &term(1, "red"), None, 9, 1000)
+        .await
+        .unwrap();
+    upsert_taxonomy_term(&mut tx, store, &term(2, "blue"), None, 9, 1000)
+        .await
+        .unwrap();
+    let clean = inspect_choices(&mut tx, store, 41).await.unwrap();
+    assert!(clean.issues.is_empty());
+    upsert_taxonomy_term(&mut tx, store, &term(2, "navy"), Some(1), 9, 2000)
+        .await
+        .unwrap();
+    assert!(matches!(
+        verify_choices(&mut tx, store, 41, 1).await,
+        Err(Error::ReviewRequired)
+    ));
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn review_and_save_report_complexity_without_advancing_revision() {
+    use baskrel_catalog::choices::ChoiceError;
+    use baskrel_catalog_postgres::inspect_choices;
+    let mut db = connect().await;
+    let store = 10_185;
+    let mut choices = shirts();
+    choices.variants = vec![choices.variants[0].clone(); 4097];
+    seed_shirts(&mut db, store, Some(&choices)).await;
+    let mut tx = db.begin().await.unwrap();
+    let report = inspect_choices(&mut tx, store, 41).await.unwrap();
+    assert_eq!(report.issues, [ChoiceError::TooComplex]);
+    assert!(matches!(
+        upsert_variant_choices(&mut tx, store, &choices, Some(1), 9, 2000).await,
+        Err(Error::TooComplex)
+    ));
+    assert_eq!(inspect_choices(&mut tx, store, 41).await.unwrap(), report);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn sale_requires_verified_choices_and_all_requested_variants() {
+    use baskrel_catalog_postgres::{load_for_sale, verify_choices};
+    let mut db = connect().await;
+    let store = 10_186;
+    let mut safe = shirts();
+    safe.variants.reverse();
+    seed_shirts(&mut db, store, Some(&safe)).await;
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        load_for_sale(&mut tx, store, &[4101]).await,
+        Err(Error::ReviewRequired)
+    ));
+    verify_choices(&mut tx, store, 41, 1).await.unwrap();
+    let safe_sale = load_for_sale(&mut tx, store, &[4101]).await.unwrap();
+    assert_eq!(safe_sale.len(), 1);
+    assert_eq!(safe_sale[0].variants.len(), 1);
+    let (revision, prepared) = safe_sale[0].choices.as_ref().unwrap();
+    assert_eq!(*revision, 1);
+    assert_eq!(
+        prepared.resolve(&safe.variants[0].values, false).unwrap().0,
+        4102
+    );
+    assert!(matches!(
+        load_for_sale(&mut tx, store, &[4101, 4201]).await,
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        load_for_sale(&mut tx, 10_187, &[4101]).await,
+        Err(Error::Missing)
+    ));
+
+    let plain = product_input(42, "belt", "Belt", ProductStatus::Published);
+    let belt = variant_input(4201, 42, "BELT", 500, None, VariantStatus::Active);
+    upsert_product(&mut tx, store, &plain, None, 9, 1000)
+        .await
+        .unwrap();
+    upsert_variant(&mut tx, store, &belt, None, 9, 1000)
+        .await
+        .unwrap();
+    let batch = load_for_sale(&mut tx, store, &[4201, 4102, 4101, 4101])
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].product.product_id, 41);
+    assert_eq!(
+        batch[0]
+            .variants
+            .iter()
+            .map(|v| v.variant_id)
+            .collect::<Vec<_>>(),
+        [4101, 4102]
+    );
+    assert_eq!(batch[1].product.product_id, 42);
+    assert_eq!(batch[1].variants[0].sku, "BELT");
+    assert!(batch[1].choices.is_none());
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn first_definition_races_sale() {
+    use baskrel_catalog_postgres::{CatalogTarget, Measurements, load_for_sale, set_measurements};
+    let (mut db, mut other) = (connect().await, connect().await);
+    let store = 10_188;
+    seed_shirts(&mut db, store, None).await;
+    let mut sale = db.begin().await.unwrap();
+    let plain = load_for_sale(&mut sale, store, &[4101]).await.unwrap();
+    assert!(plain[0].choices.is_none());
+    for edit in 0..3 {
+        let mut writer = other.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '50ms'")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_for_sale(&mut writer, store, &[4101]).await.unwrap(),
+            plain
+        );
+        let result = match edit {
+            0 => upsert_variant_choices(&mut writer, store, &shirts(), None, 9, 2000)
+                .await
+                .map(|_| ()),
+            1 => {
+                let hidden = variant_input(4101, 41, "SHIRT", 1200, None, VariantStatus::Hidden);
+                upsert_variant(&mut writer, store, &hidden, Some(1), 9, 2000)
+                    .await
+                    .map(|_| ())
+            }
+            _ => set_measurements(
+                &mut writer,
+                store,
+                CatalogTarget::Variant(4101),
+                Measurements::default(),
+                1,
+                9,
+                2000,
+            )
+            .await
+            .map(|_| ()),
+        };
+        let Err(Error::Storage(sqlx::Error::Database(error))) = result else {
+            panic!("edit {edit} did not wait for the sale: {result:?}");
+        };
+        assert_eq!(error.code().as_deref(), Some("55P03"));
+        writer.rollback().await.unwrap();
+    }
+    sale.commit().await.unwrap();
+    transaction(&mut other, async |tx| {
+        upsert_variant_choices(tx, store, &shirts(), None, 9, 2000).await
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn sale_rechecks_membership_after_waiting_for_a_writer() {
+    use baskrel_catalog_postgres::load_for_sale;
+    let (mut db, mut other) = (connect().await, connect().await);
+    let store = 10_189;
+    seed_shirts(&mut db, store, None).await;
+    let mut writer = db.begin().await.unwrap();
+    let product = product_input(42, "belt", "Belt", ProductStatus::Published);
+    upsert_product(&mut writer, store, &product, None, 9, 1000)
+        .await
+        .unwrap();
+    let belt = variant_input(4201, 42, "BELT", 500, None, VariantStatus::Active);
+    upsert_variant(&mut writer, store, &belt, None, 9, 1000)
+        .await
+        .unwrap();
+    writer.commit().await.unwrap();
+
+    let mut writer = db.begin().await.unwrap();
+    let mut sale = other.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *sale)
+        .await
+        .unwrap();
+    upsert_variant_choices(&mut writer, store, &shirts(), None, 9, 2000)
+        .await
+        .unwrap();
+    // Simulate a legacy writer. Both parents are in the batch, so checking the set alone fails.
+    sqlx::query("UPDATE baskrel_catalog.variants SET product_id = 42 WHERE store = $1 AND variant_id = 4101")
+        .bind(store as i64).execute(&mut *writer).await.unwrap();
+    let (result, ()) = tokio::join!(load_for_sale(&mut sale, store, &[4101, 4201]), async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+            .bind(pid)
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sale did not wait on its parent"
+            );
+        }
+        writer.commit().await.unwrap();
+    });
+    assert!(matches!(result, Err(Error::Conflict)));
+    sale.rollback().await.unwrap();
+}

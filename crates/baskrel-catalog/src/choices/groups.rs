@@ -2,7 +2,68 @@ use super::{Attribute, ChoiceError, Group, Prepared, Values, VariantChoice, vali
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+fn overlap(attrs: &[Attribute], prior: &VariantChoice, row: &VariantChoice) -> Option<Values> {
+    if row
+        .values
+        .iter()
+        .any(|(key, value)| prior.values.get(key).is_some_and(|other| other != value))
+    {
+        return None;
+    }
+    let witness = attrs
+        .iter()
+        .map(|attr| {
+            let value = prior
+                .values
+                .get(&attr.key)
+                .or_else(|| row.values.get(&attr.key))
+                .unwrap_or(&attr.values[0]);
+            (attr.key.clone(), value.clone())
+        })
+        .collect();
+    Some(witness)
+}
+
 impl Prepared {
+    /// Check a first-match definition. Report one example per kind of overlap.
+    pub fn review_legacy(
+        product: i64,
+        attrs: &[Attribute],
+        rows: &[VariantChoice],
+    ) -> Vec<ChoiceError> {
+        let mut issues = Vec::new();
+        match Self::new(product, attrs, rows) {
+            Ok(_) => (),
+            Err(err @ ChoiceError::Ambiguous { .. }) => issues.push(err),
+            Err(err) => return vec![err],
+        }
+        // A stronger third row may hide an overlap from the effective groups.
+        let mut budget = LIMITS;
+        for (i, prior) in rows.iter().enumerate() {
+            if prior.values.len() == attrs.len() {
+                continue;
+            }
+            for row in &rows[i + 1..] {
+                if row.values.len() <= prior.values.len() {
+                    continue;
+                }
+                if let Err(err) = budget.check_pair() {
+                    issues.push(err);
+                    return issues;
+                }
+                if let Some(witness) = overlap(attrs, prior, row) {
+                    issues.push(ChoiceError::EarlierOverlap {
+                        first: prior.variant_id,
+                        second: row.variant_id,
+                        witness,
+                    });
+                    return issues;
+                }
+            }
+        }
+        issues
+    }
+
     pub fn product_id(&self) -> i64 {
         self.product
     }
@@ -118,24 +179,9 @@ impl Budget {
     ) -> Result<(), ChoiceError> {
         for prior in peers {
             self.check_pair()?;
-            if row
-                .values
-                .iter()
-                .any(|(key, value)| prior.values.get(key).is_some_and(|other| other != value))
-            {
+            let Some(witness) = overlap(attrs, prior, row) else {
                 continue;
-            }
-            let witness = attrs
-                .iter()
-                .map(|attr| {
-                    let value = prior
-                        .values
-                        .get(&attr.key)
-                        .or_else(|| row.values.get(&attr.key))
-                        .unwrap_or(&attr.values[0]);
-                    (attr.key.clone(), value.clone())
-                })
-                .collect();
+            };
             return Err(ChoiceError::Ambiguous {
                 first: prior.variant_id,
                 second: row.variant_id,
