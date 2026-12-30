@@ -307,6 +307,8 @@ name = "baskrel-gift-cards-postgres"
 version = "0.44.0"
 dependencies = [
  "baskrel-coupons",
+ "baskrel-mail",
+ "baskrel-mail-postgres",
  "baskrel-values",
  "sqlx",
  "tokio",

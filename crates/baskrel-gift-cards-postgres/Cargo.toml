@@ -8,8 +8,14 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+mail = ["dep:baskrel-mail", "dep:baskrel-mail-postgres"]
+
 [dependencies]
 baskrel-coupons = { path = "../baskrel-coupons" }
+baskrel-mail = { path = "../baskrel-mail", optional = true }
+baskrel-mail-postgres = { path = "../baskrel-mail-postgres", optional = true }
 baskrel-values = { path = "../baskrel-values" }
 sqlx.workspace = true
 

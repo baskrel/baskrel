@@ -10,6 +10,14 @@ use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeSet;
 use std::fmt;
 
+pub mod allocator;
+pub use allocator::PgGiftCardAllocator;
+
+#[cfg(feature = "mail")]
+pub mod mail_delivery;
+#[cfg(feature = "mail")]
+pub use mail_delivery::{GiftCardDeliveryRequest, enqueue_gift_card_delivery};
+
 const ORDER_LOCK_SEED: i64 = 742;
 const ISSUE_LOCK_SEED: i64 = 743;
 
