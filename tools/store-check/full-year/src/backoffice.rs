@@ -2110,13 +2110,13 @@ pub async fn replay(
                 let alloc = allocate_seq(&mut tx, store_i64, name, &req_key)
                     .await
                     .map_err(text)?;
-                tx.commit().await.map_err(text)?;
-                if alloc.formatted != expected_fmt {
+                if created || !alloc.replayed || alloc.formatted != expected_fmt {
                     return Err(format!(
-                        "sequence {name} replay changed number: {} vs {expected_fmt}",
-                        alloc.formatted
+                        "sequence {name} replay mismatch: created={created} replayed={} formatted={} expected={expected_fmt}",
+                        alloc.replayed, alloc.formatted
                     ));
                 }
+                tx.commit().await.map_err(text)?;
                 Ok(json!({ "created": created, "replayed": alloc.replayed, "formatted": alloc.formatted }))
             })
             .await?
@@ -2311,13 +2311,13 @@ pub async fn replay(
                     .await
                     .map_err(text)?
                     .ok_or_else(|| "invoice trigger missing on replay".to_owned())?;
-            tx.commit().await.map_err(text)?;
-            if inv_retry.status != OutboxStatus::Sent {
+            if !inv_retry.replayed || inv_retry.status != OutboxStatus::Sent {
                 return Err(format!(
-                    "expected invoice outbox Sent on replay, got {:?}",
-                    inv_retry.status
+                    "expected replayed invoice outbox Sent, got replayed={} status={:?}",
+                    inv_retry.replayed, inv_retry.status
                 ));
             }
+            tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": inv_retry.replayed }))
         })
         .await?
