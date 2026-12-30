@@ -1438,10 +1438,13 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     .map_err(text)?;
     let blocked_order_gross = blocked_order.totals().gross;
     let mut tx = db.begin().await.map_err(text)?;
-    accept_order(&mut tx, ORDER_BLOCKED_BUYER_READ, &blocked_order)
+    let accepted = accept_order(&mut tx, ORDER_BLOCKED_BUYER_READ, &blocked_order)
         .await
         .map_err(text)?;
-    apply_order::<Cad, i64>(
+    if !accepted {
+        return Err("fresh blocked-buyer order acceptance unexpectedly replayed".to_owned());
+    }
+    let blocked_pay = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_BLOCKED_BUYER_READ,
         Cad,
@@ -1461,6 +1464,9 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     )
     .await
     .map_err(text)?;
+    if blocked_pay.replayed {
+        return Err("fresh blocked-buyer payment unexpectedly replayed".to_owned());
+    }
     tx.commit().await.map_err(text)?;
 
     // Tx C: perform permitted delegated `orders.read` with bearer token & company purchase check.
@@ -4075,7 +4081,7 @@ async fn run_returns_and_credit_order(
             rec.replayed, complete.replayed
         ));
     }
-    apply_order::<Cad, i64>(
+    let credit = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         Cad,
@@ -4095,6 +4101,9 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
+    if credit.replayed {
+        return Err("fresh returns CreditCharge unexpectedly replayed".to_owned());
+    }
 
     let spark_k = StockKey {
         location: loc,
@@ -4112,7 +4121,7 @@ async fn run_returns_and_credit_order(
         .await
         .map_err(text)?;
 
-    return_line::<Cad, i64>(
+    let ret_discard = return_line::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         Cad,
@@ -4138,7 +4147,7 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
-    return_line::<Cad, i64>(
+    let ret_quarantine = return_line::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         Cad,
@@ -4164,7 +4173,7 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
-    return_line::<Cad, i64>(
+    let ret_restock = return_line::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         Cad,
@@ -4190,6 +4199,12 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
+    if ret_discard.replayed || ret_quarantine.replayed || ret_restock.replayed {
+        return Err(format!(
+            "fresh return_line receipt mismatch: discard={} quarantine={} restock={}",
+            ret_discard.replayed, ret_quarantine.replayed, ret_restock.replayed
+        ));
+    }
     let ret_after = stock_availability(&mut tx, WEB_CHANNEL, &[spark_k, honey_k, oats_k])
         .await
         .map_err(text)?;
@@ -4220,7 +4235,7 @@ async fn run_returns_and_credit_order(
         amount: refund_amt,
     };
     let refund_req_ms = now_ms + 10_000;
-    apply_order::<Cad, i64>(
+    let refund_req = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         Cad,
@@ -4239,6 +4254,11 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
+    if refund_req.replayed {
+        return Err(
+            "fresh RequestRefund unexpectedly replayed; refusing Decision 004 dispatch".to_owned(),
+        );
+    }
     tx.commit().await.map_err(text)?;
 
     effects.set_now_ms(now_ms + 11_000);
@@ -4268,7 +4288,7 @@ async fn run_returns_and_credit_order(
         ));
     }
     let mut tx = db.begin().await.map_err(text)?;
-    reconcile_refund::<Cad, i64>(
+    let refund_rec = reconcile_refund::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         1_030_078,
@@ -4281,6 +4301,9 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
+    if refund_rec.replayed {
+        return Err("fresh reconcile_refund unexpectedly replayed".to_owned());
+    }
     tx.commit().await.map_err(text)?;
     Ok(())
 }
@@ -4614,6 +4637,10 @@ async fn run_storefront_ops(
     let wb_policy = winback_policy();
     let ann_policy = anniversary_policy();
 
+    // Separate each marketing workflow into its own transaction so consent,
+    // mail outbox, and coupon locks are never held across independent workflows
+    // (preserving coupon-before-outbox order), and assert fresh trigger outcomes
+    // before each commit.
     let mut tx = db.begin().await.map_err(text)?;
     let wb_receipt = run_winback_with_mail(
         &mut tx,
@@ -4647,13 +4674,24 @@ async fn run_storefront_ops(
     )
     .await
     .map_err(text)?;
-    if let TriggerOutcome::Enqueued { record, .. } = wb_receipt.outcome
-        && let Some(id) = record.mail_outbox_id
-    {
+    let TriggerOutcome::Enqueued {
+        record: wb_record,
+        replayed: false,
+    } = wb_receipt.outcome
+    else {
+        return Err(format!(
+            "fresh winback trigger outcome mismatch: {:?}",
+            wb_receipt.outcome
+        ));
+    };
+    if let Some(id) = wb_record.mail_outbox_id {
         outbox_ids.push(id);
     }
+    tx.commit().await.map_err(text)?;
 
-    // Enqueue winback for buyer4, then unsubscribe BEFORE worker dispatches!
+    // Enqueue winback for buyer4, then unsubscribe in a separate transaction
+    // strictly BEFORE the worker dispatches!
+    let mut tx = db.begin().await.map_err(text)?;
     let unsub_receipt = run_winback_with_mail(
         &mut tx,
         store,
@@ -4686,12 +4724,23 @@ async fn run_storefront_ops(
     )
     .await
     .map_err(text)?;
-    if let TriggerOutcome::Enqueued { record, .. } = unsub_receipt.outcome
-        && let Some(id) = record.mail_outbox_id
-    {
+    let TriggerOutcome::Enqueued {
+        record: unsub_record,
+        replayed: false,
+    } = unsub_receipt.outcome
+    else {
+        return Err(format!(
+            "fresh unsubscribed-winback trigger outcome mismatch: {:?}",
+            unsub_receipt.outcome
+        ));
+    };
+    if let Some(id) = unsub_record.mail_outbox_id {
         outbox_ids.push(id);
     }
-    record_unsubscribe(
+    tx.commit().await.map_err(text)?;
+
+    let mut tx = db.begin().await.map_err(text)?;
+    let unsub_consent = record_unsubscribe(
         &mut tx,
         store,
         &consent_subject_for(buyer4.buyer_id),
@@ -4700,8 +4749,16 @@ async fn run_storefront_ops(
     )
     .await
     .map_err(text)?;
+    if unsub_consent.status != baskrel_marketing::ConsentStatus::Unsubscribed {
+        return Err(format!(
+            "expected Unsubscribed consent after unsubscribe, got {:?}",
+            unsub_consent.status
+        ));
+    }
+    tx.commit().await.map_err(text)?;
 
-    run_anniversary_with_coupon(
+    let mut tx = db.begin().await.map_err(text)?;
+    let ann_receipt = run_anniversary_with_coupon(
         &mut tx,
         store,
         &ann_policy,
@@ -4721,6 +4778,18 @@ async fn run_storefront_ops(
     )
     .await
     .map_err(text)?;
+    if !matches!(
+        ann_receipt.outcome,
+        TriggerOutcome::Enqueued {
+            replayed: false,
+            ..
+        }
+    ) {
+        return Err(format!(
+            "fresh anniversary trigger outcome mismatch: {:?}",
+            ann_receipt.outcome
+        ));
+    }
     tx.commit().await.map_err(text)?;
 
     // Flush mail outbox strictly OUTSIDE DB transactions (pass 1 triggers form lost-ack;
@@ -7119,6 +7188,9 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            if !bundle_ret.replayed {
+                return Err("bundle return replay unexpectedly executed fresh".to_owned());
+            }
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": bundle_ret.replayed }))
         })
@@ -7667,6 +7739,12 @@ pub async fn replay(
                 return Err(format!(
                     "expected anniversary Enqueued replay receipt, got {:?}",
                     ann.outcome
+                ));
+            }
+            if !ann_cleanup.deleted_coupon_ids.is_empty() {
+                return Err(format!(
+                    "expected 0 expired anniversary coupons deleted on replay, got {}",
+                    ann_cleanup.deleted_coupon_ids.len()
                 ));
             }
             tx.commit().await.map_err(text)?;
