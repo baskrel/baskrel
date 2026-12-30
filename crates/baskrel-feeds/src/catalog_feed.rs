@@ -11,6 +11,7 @@ use crate::{Error, hex_encode, sha256_hex, validate_currency_code, validate_iden
 
 pub const MAX_FEED_ITEMS: usize = 50_000;
 pub const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_URL_LEN: usize = 2048;
 const MAX_TITLE_LEN: usize = 256;
 const MAX_DESCRIPTION_LEN: usize = 4096;
 const MAX_CURRENCY_SCALE: u8 = 4;
@@ -251,10 +252,22 @@ fn validate_feed_text(raw: &str, max_len: usize, require_non_empty: bool) -> Res
 
 fn validate_https_url(raw: &str) -> Result<(), Error> {
     if raw.is_empty()
-        || raw
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\u{FFFE}' | '\u{FFFF}'))
+        || raw.len() > MAX_URL_LEN
+        || raw.chars().any(|c| {
+            c == '\\' || c.is_control() || c.is_whitespace() || matches!(c, '\u{FFFE}' | '\u{FFFF}')
+        })
     {
+        return Err(Error::InvalidUrl);
+    }
+    let Some((scheme, rest)) = raw.split_at_checked(8) else {
+        return Err(Error::InvalidUrl);
+    };
+    if !scheme.eq_ignore_ascii_case("https://") || rest.is_empty() || rest.starts_with('/') {
+        return Err(Error::InvalidUrl);
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
         return Err(Error::InvalidUrl);
     }
     let parsed = Url::parse(raw).map_err(|_| Error::InvalidUrl)?;
@@ -265,13 +278,6 @@ fn validate_https_url(raw: &str) -> Result<(), Error> {
         || parsed.fragment().is_some()
     {
         return Err(Error::InvalidUrl);
-    }
-    // Also reject empty `@` userinfo (e.g. `https://@example.com/item`), which `url` parses with empty username/password.
-    if let Some(rest) = raw.get(8..) {
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        if rest[..authority_end].contains('@') {
-            return Err(Error::InvalidUrl);
-        }
     }
     Ok(())
 }
@@ -285,22 +291,20 @@ fn is_csv_formula_trigger(c: char) -> bool {
     matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r')
 }
 
-fn escape_csv_cell(raw: &str) -> String {
+fn write_csv_cell_bounded(out: &mut BoundedString, raw: &str) -> Result<(), Error> {
     let needs_formula_prefix = raw.starts_with(is_csv_formula_trigger)
         || raw.trim_start().starts_with(is_csv_formula_trigger);
-    let mut out = String::with_capacity(raw.len() + 4);
-    out.push('"');
+    out.push('"')?;
     if needs_formula_prefix {
-        out.push('\'');
+        out.push('\'')?;
     }
     for ch in raw.chars() {
         if ch == '"' {
-            out.push('"');
+            out.push('"')?;
         }
-        out.push(ch);
+        out.push(ch)?;
     }
-    out.push('"');
-    out
+    out.push('"')
 }
 
 struct BoundedString {
@@ -376,12 +380,12 @@ fn render_csv(ordered: &BTreeMap<&str, (&FeedItem, String)>) -> Result<String, E
     out.push_str("id,title,description,url,image_url,price,currency,availability\r\n")?;
     let mut seen_csv_ids = BTreeSet::new();
     for (item, price) in ordered.values() {
-        let escaped_id = escape_csv_cell(&item.id);
-        if !seen_csv_ids.insert(escaped_id.clone()) {
+        let id_start = out.buf.len();
+        write_csv_cell_bounded(&mut out, &item.id)?;
+        if !seen_csv_ids.insert(out.buf[id_start..].to_owned()) {
             return Err(Error::DuplicateItem);
         }
         let image_url = item.image_url.as_deref().unwrap_or("");
-        out.push_str(&escaped_id)?;
         for cell in [
             item.title.as_str(),
             item.description.as_str(),
@@ -392,36 +396,35 @@ fn render_csv(ordered: &BTreeMap<&str, (&FeedItem, String)>) -> Result<String, E
             item.availability.as_str(),
         ] {
             out.push(',')?;
-            out.push_str(&escape_csv_cell(cell))?;
+            write_csv_cell_bounded(&mut out, cell)?;
         }
         out.push_str("\r\n")?;
     }
     Ok(out.into_string())
 }
 
-fn escape_xml(raw: &str) -> Result<String, Error> {
-    let mut out = String::with_capacity(raw.len());
+fn write_xml_escaped_bounded(out: &mut BoundedString, raw: &str) -> Result<(), Error> {
     for ch in raw.chars() {
         if is_illegal_xml_char(ch) {
             return Err(Error::InvalidFormat);
         }
         match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
+            '&' => out.push_str("&amp;")?,
+            '<' => out.push_str("&lt;")?,
+            '>' => out.push_str("&gt;")?,
+            '"' => out.push_str("&quot;")?,
+            '\'' => out.push_str("&apos;")?,
+            other => out.push(other)?,
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-fn push_xml_tag(out: &mut BoundedString, tag: &str, value: &str) -> Result<(), Error> {
+fn push_xml_tag_bounded(out: &mut BoundedString, tag: &str, value: &str) -> Result<(), Error> {
     out.push_str("    <")?;
     out.push_str(tag)?;
     out.push('>')?;
-    out.push_str(value)?;
+    write_xml_escaped_bounded(out, value)?;
     out.push_str("</")?;
     out.push_str(tag)?;
     out.push_str(">\n")
@@ -432,15 +435,15 @@ fn render_xml(ordered: &BTreeMap<&str, (&FeedItem, String)>) -> Result<String, E
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed format=\"xml\">\n")?;
     for (item, price) in ordered.values() {
         out.push_str("  <item>\n")?;
-        push_xml_tag(&mut out, "id", &escape_xml(&item.id)?)?;
-        push_xml_tag(&mut out, "title", &escape_xml(&item.title)?)?;
-        push_xml_tag(&mut out, "description", &escape_xml(&item.description)?)?;
-        push_xml_tag(&mut out, "link", &escape_xml(&item.url)?)?;
+        push_xml_tag_bounded(&mut out, "id", &item.id)?;
+        push_xml_tag_bounded(&mut out, "title", &item.title)?;
+        push_xml_tag_bounded(&mut out, "description", &item.description)?;
+        push_xml_tag_bounded(&mut out, "link", &item.url)?;
         if let Some(image_url) = &item.image_url {
-            push_xml_tag(&mut out, "image_link", &escape_xml(image_url)?)?;
+            push_xml_tag_bounded(&mut out, "image_link", image_url)?;
         }
-        push_xml_tag(&mut out, "price", &escape_xml(price)?)?;
-        push_xml_tag(&mut out, "availability", item.availability.as_str())?;
+        push_xml_tag_bounded(&mut out, "price", price)?;
+        push_xml_tag_bounded(&mut out, "availability", item.availability.as_str())?;
         out.push_str("  </item>\n")?;
     }
     out.push_str("</feed>\n")?;

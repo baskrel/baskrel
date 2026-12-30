@@ -264,7 +264,7 @@ pub async fn resolve_redirect(
 /// Resolve `path` against enabled redirects, incrementing `hit_count` and advancing
 /// `last_hit_ms` monotonically only when the persisted rule still matches the resolved revision.
 ///
-/// Retries up to 4 times if a concurrent mutation changes or deletes the matched rule.
+/// Retries up to 4 total attempts (3 retries) if a concurrent mutation changes or deletes the matched rule.
 pub async fn resolve_and_record_hit(
     tx: &mut Tx<'_>,
     store: u64,
@@ -295,7 +295,8 @@ pub async fn resolve_and_record_hit(
                AND kind = $4
                AND pattern = $5
                AND status = $6
-               AND target IS NOT DISTINCT FROM $7",
+               AND target IS NOT DISTINCT FROM $7
+               AND priority = $9",
         )
         .bind(store_i)
         .bind(rule_id_i)
@@ -305,6 +306,7 @@ pub async fn resolve_and_record_hit(
         .bind(status_i)
         .bind(matched.rule.target.as_deref())
         .bind(now_ms)
+        .bind(matched.rule.priority)
         .execute(&mut **tx)
         .await?;
 

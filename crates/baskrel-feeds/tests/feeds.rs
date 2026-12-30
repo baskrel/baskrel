@@ -311,11 +311,17 @@ fn analytics_consent_debug_redacts_email_addresses() {
 
 #[test]
 fn feeds_reject_empty_userinfo_noncharacters_csv_id_collisions_and_oversized_payloads() {
-    // Empty `@` userinfo rejected in authority (both lowercase and uppercase scheme).
+    // Empty `@` userinfo, malformed authorities, backslashes, and oversized URLs rejected.
+    let too_long_url = format!("https://shop.example/{}", "a".repeat(2_048));
     for bad_url in [
         "https://@example.com/item",
         "HTTPS://@example.com/item",
+        "https:@example.com/item",
+        "https:/@example.com/item",
+        r"https:\@example.com/item",
+        "https:///@example.com/item",
         "https://user@example.com/item",
+        too_long_url.as_str(),
     ] {
         let mut item = sample_item("u-at", "Item", "desc");
         item.url = bad_url.to_string();

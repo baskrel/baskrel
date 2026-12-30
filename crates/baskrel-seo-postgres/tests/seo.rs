@@ -519,3 +519,93 @@ async fn resolve_and_record_hit_retries_on_concurrent_rule_change() {
     assert_eq!(loaded[0].hit_count, 1);
     assert_eq!(loaded[0].last_hit_ms, Some(3_000));
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn resolve_and_record_hit_retries_when_winner_priority_changes_at_same_revision() {
+    let (db_url, mut db1) = connect_isolated("seo_hit_priority_race").await;
+    let mut db2 = PgConnection::connect(&db_url).await.unwrap();
+    let mut observer = PgConnection::connect(&db_url).await.unwrap();
+
+    let broad = rule(
+        10,
+        r"^/promo/(.*)$",
+        RedirectKind::Regex,
+        RedirectStatus::Found,
+        Some("/broad/$1"),
+        1,
+        true,
+    );
+    let vip = rule(
+        20,
+        r"^/promo/vip/(.*)$",
+        RedirectKind::Regex,
+        RedirectStatus::MovedPermanently,
+        Some("/vip/$1"),
+        10,
+        true,
+    );
+    transaction::<_, Error>(&mut db1, async |tx| {
+        upsert_redirect(tx, 1, &broad, 0, 1_000).await?;
+        upsert_redirect(tx, 1, &vip, 0, 1_000).await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Simulate a delete+recreate at revision 1 that only changes priority (1 -> 50)
+    // while holding the row lock so tx2 sees broad (priority 1) as the initial winner.
+    let mut tx1 = db1.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx1)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE baskrel_seo.redirects SET priority = 50 WHERE store = 1 AND id = 10")
+        .execute(&mut *tx1)
+        .await
+        .unwrap();
+
+    let handle2 = tokio::spawn(async move {
+        transaction::<_, Error>(&mut db2, async |tx2| {
+            resolve_and_record_hit(tx2, 1, "/promo/vip/item", 3_000).await
+        })
+        .await
+    });
+    let mut saw_lock_wait = false;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_stat_activity
+                WHERE datname = current_database()
+                  AND wait_event_type = 'Lock'
+                  AND state = 'active'
+            )",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        if waiting {
+            saw_lock_wait = true;
+            break;
+        }
+    }
+    assert!(saw_lock_wait, "expected hit UPDATE to block on row lock");
+    tx1.commit().await.unwrap();
+
+    let resolved = handle2.await.unwrap().unwrap().unwrap();
+    assert_eq!(resolved.rule_id, 20);
+    assert_eq!(resolved.location.as_deref(), Some("/vip/item"));
+
+    let loaded = transaction::<_, Error>(&mut db1, async |tx| load_redirects(tx, 1, true).await)
+        .await
+        .unwrap();
+    let broad_after = loaded.iter().find(|r| r.rule.id == 10).unwrap();
+    let vip_after = loaded.iter().find(|r| r.rule.id == 20).unwrap();
+    assert_eq!(broad_after.revision, 1);
+    assert_eq!(broad_after.rule.priority, 50);
+    assert_eq!(broad_after.hit_count, 0);
+    assert_eq!(vip_after.hit_count, 1);
+    assert_eq!(vip_after.last_hit_ms, Some(3_000));
+}
