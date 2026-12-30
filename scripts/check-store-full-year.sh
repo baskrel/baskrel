@@ -3,7 +3,7 @@
 # See tools/store-check/README.md.
 set -euo pipefail
 
-usage="usage: scripts/check-store-full-year.sh [--repo DIR] [--scenario FILE] [--expected FILE] OLD_REVISION NEW_REVISION"
+usage="usage: scripts/check-store-full-year.sh [--repo DIR] [--scenario FILE] OLD_REVISION NEW_REVISION"
 
 # Drop caller functions and environment unconditionally before running any subprocess.
 while read -r _ _ name; do unset -f "$name"; done < <(declare -F)
@@ -33,11 +33,13 @@ fail() {
 
 repo=$root
 scenario="$root/tools/store-check/full-year/scenarios/boreal-pantry-2024.json"
-expected=""
 revisions=()
 while [[ $# != 0 ]]; do
     case $1 in
-        --repo | --scenario | --expected)
+        --expected)
+            fail "Track 2 does not support --expected; Track 2 requires zero differences because Track 1 comparator is immutable."
+            ;;
+        --repo | --scenario)
             [[ $# -ge 2 ]] || fail "$usage"
             case $1 in
                 --repo)
@@ -47,10 +49,6 @@ while [[ $# != 0 ]]; do
                 --scenario)
                     [[ -f $2 ]] || fail "no scenario file $2"
                     scenario=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
-                    ;;
-                --expected)
-                    [[ -f $2 ]] || fail "no expectations file $2"
-                    expected=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
                     ;;
             esac
             shift 2
@@ -87,15 +85,6 @@ for revision in "${revisions[@]}"; do
         fail "unknown revision $revision"
     shas+=("$sha")
 done
-
-if [[ -n $expected ]]; then
-    git -C "$repo" merge-base --is-ancestor "${shas[0]}" "${shas[1]}" ||
-        fail "--expected needs OLD_REVISION to be an ancestor of NEW_REVISION"
-    git clone --quiet --shared --no-checkout "$repo" "$work/rules" >&2
-    git -C "$work/rules" checkout --quiet --detach "${shas[1]}" >&2
-    (cd "$work/rules" && python3 -I -B "$root/scripts/check-release.py" --base "${shas[0]}") >&2 ||
-        fail "the upgrade notes of ${shas[1]} break the release rules"
-fi
 
 for side in 0 1; do
     sha=${shas[$side]}
@@ -137,13 +126,39 @@ probe() { # side mode
 probe 0 old
 probe 1 new
 
-arguments=(
-    --old "$work/old.json"
-    --new "$work/new.json"
-    --old-revision "${shas[0]}" --old-version "${versions[0]}"
-    --new-revision "${shas[1]}" --new-version "${versions[1]}"
-    --new-tree "$work/1"
-)
-[[ -z $expected ]] || arguments+=(--expected "$expected")
+compare_status=0
+"$cache_root/compare/debug/baskrel-store-compare" \
+    --old "$work/old.json" \
+    --new "$work/new.json" \
+    --old-revision "${shas[0]}" --old-version "${versions[0]}" \
+    --new-revision "${shas[1]}" --new-version "${versions[1]}" \
+    --new-tree "$work/1" >"$work/compare.json" || compare_status=$?
+
+if [[ $compare_status != 0 && $compare_status != 1 ]]; then
+    reported=1
+    cat "$work/compare.json"
+    exit "$compare_status"
+fi
+
+semantic_status=0
+/usr/bin/env -i PATH="$PATH" HOME="$work" LC_ALL=C \
+    "${probes[1]}" verify-report "$work/old.json" "$work/new.json" >"$work/semantic.json" || semantic_status=$?
+if [[ $semantic_status != 0 && $semantic_status != 1 ]]; then
+    fail "the full-year semantic report verifier failed"
+fi
+
 reported=1
-"$cache_root/compare/debug/baskrel-store-compare" "${arguments[@]}"
+if [[ $semantic_status == 0 ]]; then
+    cat "$work/compare.json"
+    exit "$compare_status"
+fi
+
+python3 -I - "$work/compare.json" "$work/semantic.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+semantic = json.load(open(sys.argv[2]))
+report["ok"] = False
+report["semantic_violations"] = semantic.get("violations", [])
+print(json.dumps(report))
+PY
+exit 1

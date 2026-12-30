@@ -138,4 +138,48 @@ run 1 "$candidate" HEAD
 differs new-data/boreal-pantry/pos/shift2/shortfall_web_on_hand
 differs new-data/boreal-pantry/invariants
 
+echo "semantic proofs: shared invariant failure, shared replay refusal, and restored-data external effects"
+probe_bin="$root/target/store-check-full-year/$candidate/debug/baskrel-store-full-year-probe"
+[[ -x "$probe_bin" ]] || { echo "FAILED: missing candidate probe binary $probe_bin" >&2; exit 1; }
+python3 -I - "$probe_bin" "$scratch" <<'PY'
+import json, os, subprocess, sys
+probe, scratch = sys.argv[1], sys.argv[2]
+
+def base():
+    data = {}
+    for prefix in [
+        "new-data/boreal-pantry/",
+        "new-data/replayed/boreal-pantry/",
+        "existing-data/boreal-pantry/",
+        "existing-data/replayed/boreal-pantry/",
+    ]:
+        data[f"{prefix}invariants"] = {"all_passed": True, "violations": [], "summary": {}}
+    for base_p in ["new-data/boreal-pantry/", "existing-data/boreal-pantry/"]:
+        data[f"{base_p}effects/replay_clean"] = True
+        data[f"{base_p}replay_results/order_accept"] = {"inserted": False}
+    return data
+
+def check_case(name, obj, needle):
+    p = os.path.join(scratch, f"{name}.json")
+    with open(p, "w") as f:
+        json.dump(obj, f)
+    res = subprocess.run([probe, "verify-report", p, p], capture_output=True, text=True)
+    assert res.returncode == 1, f"{name}: expected exit 1, got {res.returncode}: {res.stdout} {res.stderr}"
+    assert needle in res.stderr, f"{name}: missing {needle!r} in stderr: {res.stderr}"
+    print(f"semantic proof ({name}): exit 1 ({needle})")
+
+inv = base()
+inv["new-data/boreal-pantry/invariants"] = {"all_passed": False, "violations": ["bad"]}
+check_case("shared-invariant-failure", inv, "invariants failed")
+
+ref = base()
+ref["existing-data/boreal-pantry/replay_results/order_accept"] = {"refused": "boom"}
+check_case("shared-replay-refusal", ref, "unexpected replay refusal")
+
+eff = base()
+eff["existing-data/boreal-pantry/effects/replay_clean"] = False
+eff["existing-data/boreal-pantry/effects/unexpected_new_effects"] = True
+check_case("restored-external-effects", eff, "unexpected_new_effects")
+PY
+
 echo "All full-year defects were caught."

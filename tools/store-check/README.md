@@ -5,7 +5,7 @@ Before moving to a new Core revision, run synthetic stores on both the old and n
 This directory provides two independent tracks:
 
 - **Track 1 (`scripts/check-store.sh`)** — fast `0.43.0`-compatible baseline covering prices, tax, stock, orders, corrections, and sales across compact JSON cases.
-- **Track 2 (`scripts/check-store-full-year.sh`)** — full-year synthetic Boreal Pantry Goods (`borealpantry.example`) capstone replay across all 54 workspace crates, leap-day and `America/Toronto` DST boundaries, web checkout, back-office manual orders/documents/digests, POS multi-shift/Z-close reconciliation, fault-injected external effects, and seven cross-cutting invariants.
+- **Track 2 (`scripts/check-store-full-year.sh`)** — full-year synthetic Boreal Pantry Goods (`borealpantry.example`) capstone replay declaring **54 Core crate dependencies** (out of **62 workspace crates**; `baskrel-emails` and `baskrel-previews` have no direct harness calls, and several adapters are covered via migrations or indirect dependencies). Covers leap-day and `America/Toronto` DST boundaries, web checkout, back-office deferred-transfer orders/documents/12-month digests, POS multi-shift/Z-close reconciliation, fault-injected external effects, and seven cross-cutting invariants.
 
 ## Track 1: Baseline store check
 
@@ -83,23 +83,28 @@ The flag alone excuses nothing: each entry matches one observation with exactly 
 ## Track 2: Full-year replay capstone
 
 ```sh
-scripts/check-store-full-year.sh [--repo DIR] [--scenario FILE] [--expected FILE] OLD_REVISION NEW_REVISION
+scripts/check-store-full-year.sh [--repo DIR] [--scenario FILE] OLD_REVISION NEW_REVISION
 ```
 
-Track 2 lives in `tools/store-check/full-year/` (`baskrel-store-full-year` and binary `baskrel-store-full-year-probe`). It stays independent of Track 1's crate graph while reusing `baskrel-store-compare` for comparison and exit codes (`0` pass, `1` unexpected difference or replay effect, `2` setup, build, or environment error). The default scenario is `tools/store-check/full-year/scenarios/boreal-pantry-2024.json` (100% synthetic data under `.example`).
+Track 2 lives in `tools/store-check/full-year/` (`baskrel-store-full-year` and binary `baskrel-store-full-year-probe`). It stays independent of Track 1's crate graph, reuses `baskrel-store-compare` for diffing, and then runs `baskrel-store-full-year-probe verify-report OLD_JSON NEW_JSON` so shared invariant failures, unexpected replay refusals, false replay flags, or external-effect regressions always exit `1` (`0` pass, `1` unexpected difference, replay effect, or semantic failure, `2` setup, build, or environment error). Track 2 rejects `--expected FILE` upfront with exit `2` because Track 1's immutable comparator only recognizes Track 1 observation shapes; Track 2 currently requires zero differences. The default scenario is `tools/store-check/full-year/scenarios/boreal-pantry-2024.json` (100% synthetic data under `.example`).
 
 ### What Track 2 exercises and checks
 
-- **Workflows:** `web` (checkout, tax, shipping zones, options, Pick-N bundles, B2B/customer-account guards, gift-card claim links, Moneris preauth/lost-ack recovery, backorders, returns/credits, forms, marketing triggers, search, SEO, CMS schedules, IPv6 rate limiting, analytics, catalog feeds), `backoffice` (manual orders with custom lines, sequential document numbers, invoices/packing slips, mail outbox dispatch, DST-aware digests), and `pos` (multi-shift leap-day and `America/Toronto` DST sessions, split tenders, counter shortfall, tender reclassification, gift receipts, bundle/line returns, Z-close reconciliation).
-- **Replay diffing:** `seed` runs `web -> backoffice -> pos` on an empty database, observes everything under `new-data/boreal-pantry/…`, replays all three workflows plus an explicit captured-reservation replay while snapshotting every `baskrel_*` table and external effect ledger around each step, and re-observes under `new-data/replayed/boreal-pantry/…`. `read` restores `old`'s dump, migrates, and repeats observation and replay with fresh `Effects` under `existing-data/boreal-pantry/…` and `existing-data/replayed/boreal-pantry/…`, requiring zero new gateway charges, mail deliveries, or analytics events.
+- **Workflows:** `web` (checkout, tax, shipping zones, options, Pick-N bundles, B2B/customer-account guards, Decision 011 OAuth exchange and revocation, gift-card claim links, Moneris preauth/lost-ack recovery, competing FIFO backorders, returns/credits, forms, marketing triggers with June abandoned-cart conversion and November unsubscribe suppression, search, SEO exact/pattern redirects, CMS schedules, IPv6 rate limiting, analytics, catalog feeds), `backoffice` (deferred bank-transfer manual orders with custom lines, sequential document numbers, invoices/packing slips, mail outbox dispatch, and interval-filtered digests across all 12 calendar months plus leap-day/DST days), and `pos` (multi-shift leap-day and `America/Toronto` DST sessions, split tenders, cross-transaction partial recovery, counter shortfall, tender reclassification, durable access receipt replay with revoked-operator denial, DB-backed gift receipts, bundle/line returns, Z-close reconciliation against independent daily DB totals).
+- **Replay diffing:** `seed` runs `web -> backoffice -> pos` on an empty database, observes everything under `new-data/boreal-pantry/…`, replays each independently committed command through `StepRecorder` (redacting table diffs to counts, SHA-256 digests, and changed row counts without emitting raw row values) plus an explicit captured-reservation replay, and re-observes under `new-data/replayed/boreal-pantry/…`. `read` restores `old`'s dump, migrates, and repeats observation and replay with fresh `Effects` under `existing-data/boreal-pantry/…` and `existing-data/replayed/boreal-pantry/…`; unexpected new external effects on restored data are recorded and exit `1` (not `2`).
 - **Invariants (`invariants::evaluate_all` / `verify_all`):**
   1. Every `baskrel_inventory.balances` row satisfies `on_hand >= 0` and `on_hand >= reserved` (held claims + quarantined + uncaptured fulfilled obligations).
-  2. Every quote, quote line, and revision conserves integer net/tax/gross, and every order satisfies `net_captured <= gross`.
-  3. Zero plaintext gift-card claim secrets appear in `baskrel_mail.delivery_audit` or `baskrel_mail.outbox`, and terminal `redacted_audit` rows are scrubbed.
+  2. Every quote, quote line, and revision conserves integer net/tax/gross, cumulative net captured never exceeds gross at the time of each capture revision (while post-capture returns/credits cleanly transition orders into `OrderBalance::Refund`), and order balances match `gross - net_captured`.
+  3. Zero plaintext gift-card claim secrets appear in `baskrel_mail.delivery_audit`, `baskrel_mail.outbox` (including identity, address, consent, and body columns), or `baskrel_mail.attachments.filename`, and terminal `redacted_audit` rows are scrubbed.
   4. `baskrel_sequences.counters` and `allocations` stay monotonic, contiguous, and non-reused.
   5. Zero duplicate `register_close` Z-close evidence rows exist in `baskrel_evidence.records`, with intact checksums and documents.
   6. Zero negative gift-card balances, broken tax-exempt/post-tax constraints, or coupon usage/per-customer over-limits exist.
-  7. External `Effects` ledgers match exactly across replay (zero duplicate charges, mail deliveries, or analytics events).
+  7. Full external `EffectsCheckpoint` ledgers (including `http_calls`, `inquiries`, `transport_attempts`, unique charges/deliveries, keys, and analytics events) match exactly across replay.
+
+### Core-owned adapter boundaries (no `crates/` changes in Track 2)
+
+- **Wall-clock fields in Core adapters:** All caller-supplied lease expiries in `web`, `backoffice`, and `pos` use deterministic scenario-derived horizons. Core adapters themselves still populate reservation creation timestamps, backorder obligation timestamps, shortfall timestamps, and OAuth issuance timestamps via PostgreSQL `clock_timestamp()` and generate random OAuth authorization-code digests, so literal cross-cluster byte-for-byte DB equality excludes those Core-owned operational fields.
+- **Gift-card claim mail lifecycle:** Core's `baskrel-gift-cards-postgres::mail_delivery` stores claim-link URLs in pending `baskrel_mail.outbox` rows and scrubs them on terminal delivery under `Sensitivity::RedactedAudit`. Track 2 verifies terminal redaction across outbox, delivery audit, and attachment fields; dispatch-time opaque claim-token resolution or envelope encryption would require a Core adapter change.
 
 Track 2 caches builds separately under `target/store-check-full-year/`.
 
@@ -110,7 +115,7 @@ Track 2 caches builds separately under `target/store-check-full-year/`.
 - No probe takes a socket, address, data directory or connection string, and each refuses inherited `PG*` variables. Track 1 creates `/tmp/baskrel-check.*`; Track 2 creates `/tmp/baskrel-fy.*` (both mode `0700`, TCP off, removed on exit). A dump given to `probe new` is only read; hand it only a dump you trust.
 - If a probe is killed, a directory or server may remain in `/tmp`; it holds only synthetic data.
 - This covers the store checks only. Core's ignored PostgreSQL tests connect to whatever `BASKREL_TEST_DATABASE_URL` names; run them through `scripts/check-postgres.sh`.
-- Track 1 covers `0.43.0`-compatible revisions; Track 2 requires revisions containing all 54 workspace crates used by `tools/store-check/full-year`.
+- Track 1 covers `0.43.0`-compatible revisions; Track 2 requires revisions containing the 54 declared Core workspace crate dependencies used by `tools/store-check/full-year`.
 - One probe must build against each compared revision. A breaking change to an interface it uses stops the check with exit `2`.
 - Track 1 error text is compared as observed, so a renamed refusal shows as a difference.
 - Delete `target/store-check/` or `target/store-check-full-year/` to reclaim space.

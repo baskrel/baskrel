@@ -48,12 +48,15 @@ fn check_store_full_year_script_scrubs_ambient_env_and_rejects_bad_args() {
 
     // Stub git/initdb so we inspect the exact environment seen by subprocesses
     // without touching PostgreSQL or compiling both revisions.
+    let marker = dir.join("executed.txt");
     write_exec(
         &stubs.join("git"),
         &format!(
             "#!/usr/bin/env bash\n\
+             echo executed >> '{}'\n\
              env | grep -E '^(PG|DATABASE_URL=|BASKREL_TEST_DATABASE_URL=|GIT_|CARGO_TARGET_DIR=)' >> '{}' || true\n\
              exit 1\n",
+            marker.display(),
             log.display()
         ),
     );
@@ -74,8 +77,27 @@ fn check_store_full_year_script_scrubs_ambient_env_and_rejects_bad_args() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stdout: Value = serde_json::from_slice(&output.stdout).expect("valid error JSON");
     assert_eq!(stdout["ok"], false);
-    let leaked = fs::read_to_string(&log).unwrap_or_default();
-    assert!(leaked.is_empty(), "ambient env leaked to subprocess: {leaked}");
+    let executed = fs::read_to_string(&marker).expect("read stub execution marker");
+    assert!(executed.contains("executed"), "git stub never executed");
+    if log.exists() {
+        let leaked = fs::read_to_string(&log).expect("read leaked env log");
+        assert!(
+            leaked.is_empty(),
+            "ambient env leaked to subprocess: {leaked}"
+        );
+    }
+
+    let expected_out = Command::new(&script)
+        .env("PATH", &path)
+        .args(["--expected", "/nonexistent/expected.json", "HEAD", "HEAD"])
+        .output()
+        .expect("run --expected");
+    assert_eq!(expected_out.status.code(), Some(2), "{expected_out:?}");
+    let expected_stderr = String::from_utf8_lossy(&expected_out.stderr);
+    assert!(
+        expected_stderr.contains("--expected"),
+        "expected upfront rejection message for --expected, got: {expected_stderr}"
+    );
 
     for bad_args in [
         vec!["--unknown", "HEAD", "HEAD"],
@@ -129,7 +151,10 @@ fn full_year_probe_refuses_pg_env_vars() {
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("PG*"), "stderr should cite PG*: {stderr}");
-        assert!(!dump.exists(), "probe must not create dump when {var} is set");
+        assert!(
+            !dump.exists(),
+            "probe must not create dump when {var} is set"
+        );
     }
 
     let bad_mode = Command::new(probe)
@@ -232,14 +257,12 @@ fn full_year_end_to_end_replay_is_deterministic_and_idempotent() {
     assert!(obj.contains_key("new-data/boreal-pantry/invariants"));
     assert!(obj.contains_key("existing-data/boreal-pantry/invariants"));
     assert_eq!(
-        obj["new-data/boreal-pantry/invariants"]["all_passed"],
-        true,
+        obj["new-data/boreal-pantry/invariants"]["all_passed"], true,
         "{}",
         obj["new-data/boreal-pantry/invariants"]
     );
     assert_eq!(
-        obj["existing-data/boreal-pantry/invariants"]["all_passed"],
-        true,
+        obj["existing-data/boreal-pantry/invariants"]["all_passed"], true,
         "{}",
         obj["existing-data/boreal-pantry/invariants"]
     );
@@ -248,6 +271,22 @@ fn full_year_end_to_end_replay_is_deterministic_and_idempotent() {
     assert!(obj.contains_key("new-data/boreal-pantry/marketing/unsubscribed/trigger_status"));
     assert!(obj.contains_key("new-data/boreal-pantry/backoffice/order/status"));
     assert!(obj.contains_key("new-data/boreal-pantry/pos/shift2/shortfall_web_on_hand"));
+
+    // Run Track 2 semantic verification directly on the probe outputs too.
+    let verify_status = Command::new(probe)
+        .args([
+            "verify-report",
+            old_json.to_str().expect("old json"),
+            new_json.to_str().expect("new json"),
+        ])
+        .output()
+        .expect("run verify-report");
+    assert!(
+        verify_status.status.success(),
+        "verify-report failed ({:?})\nstderr: {}",
+        verify_status.status.code(),
+        String::from_utf8_lossy(&verify_status.stderr)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
