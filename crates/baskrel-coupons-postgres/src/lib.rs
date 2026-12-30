@@ -15,7 +15,7 @@ pub mod usage_store;
 
 pub use cleanup::{
     CleanupCandidate, CleanupReport, ExpiredCleanupSnapshot, cleanup_expired_candidates,
-    cleanup_expired_single_use, load_expired_cleanup_snapshot,
+    cleanup_expired_single_use, load_expired_cleanup_snapshot, lock_and_verify_cleanup_candidates,
 };
 pub use rules::{StoredRule, count_active_usage, load_rule_by_code, load_rule_by_id, upsert_rule};
 pub use tier_store::{

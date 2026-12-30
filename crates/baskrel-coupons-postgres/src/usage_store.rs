@@ -1,9 +1,11 @@
 use crate::is_unique_violation;
-use crate::rules::{count_active_usage_inner, load_rule_by_id};
+use crate::rules::{RuleRow, count_active_usage_inner, load_rule_by_id};
+use crate::tier_store::TierScheduleRow;
 use baskrel_coupons::usage::{
-    CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition, RuleSnapshot,
-    UsageError, UsageState,
+    CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition,
+    DiscountCandidateSnapshot, RuleSnapshot, UsageError, UsageState,
 };
+use serde::Deserialize;
 use sqlx::{PgConnection, Postgres, Transaction};
 
 const ORDER_LOCK_SEED: i64 = 741;
@@ -73,6 +75,13 @@ async fn lock_order(db: &mut PgConnection, store: i64, order_id: i64) -> Result<
         return Err(UsageError::Invalid);
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscountCandidatesDto {
+    manual_rule: Option<RuleRow>,
+    tier_schedules: Vec<TierScheduleRow>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -420,5 +429,114 @@ impl CouponUsageStore<Transaction<'_, Postgres>> for PgCouponUsageStore {
             revision: stored.revision,
             active: stored.active,
         }))
+    }
+
+    async fn load_discount_candidates(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        store: u64,
+        manual_coupon_id: Option<u64>,
+        company_id: Option<u64>,
+        currency: [u8; 3],
+    ) -> Result<DiscountCandidateSnapshot, UsageError> {
+        let store_i64 = to_usage_i64(store)?;
+        let coupon_i64 = to_opt_usage_i64(manual_coupon_id)?;
+        let company_i64 = to_opt_usage_i64(company_id)?;
+        if !currency.iter().all(u8::is_ascii_uppercase) {
+            return Err(UsageError::Invalid);
+        }
+        if coupon_i64.is_none() && company_i64.is_none() {
+            return Ok(DiscountCandidateSnapshot {
+                manual_rule: None,
+                tier_schedules: Vec::new(),
+            });
+        }
+        let raw: String = sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                 'manual_rule',
+                 CASE WHEN $2::bigint IS NULL THEN NULL ELSE (
+                     SELECT jsonb_build_object(
+                         'store', r.store,
+                         'coupon_id', r.coupon_id,
+                         'instance_id', r.instance_id,
+                         'code', r.code,
+                         'currency', jsonb_build_array(
+                             get_byte(r.currency, 0),
+                             get_byte(r.currency, 1),
+                             get_byte(r.currency, 2)
+                         ),
+                         'benefit_kind', r.benefit_kind,
+                         'usage_limit', r.usage_limit,
+                         'per_customer_limit', r.per_customer_limit,
+                         'expires_at', r.expires_at,
+                         'single_use', r.single_use,
+                         'active', r.active,
+                         'revision', r.revision,
+                         'rule_json', r.rule_json::text,
+                         'updated_by', r.updated_by,
+                         'updated_at_ms', r.updated_at_ms
+                     )
+                     FROM baskrel_coupons.rules r
+                     WHERE r.store = $1 AND r.coupon_id = $2
+                 ) END,
+                 'tier_schedules',
+                 CASE WHEN $3::bigint IS NULL THEN '[]'::jsonb ELSE COALESCE((
+                     SELECT jsonb_agg(
+                         jsonb_build_object(
+                             'store', t.store,
+                             'schedule_id', t.schedule_id,
+                             'company_id', t.company_id,
+                             'currency', jsonb_build_array(
+                                 get_byte(t.currency, 0),
+                                 get_byte(t.currency, 1),
+                                 get_byte(t.currency, 2)
+                             ),
+                             'priority', t.priority,
+                             'exclude_sale_items', t.exclude_sale_items,
+                             'tiers_json', t.tiers_json::text,
+                             'active', t.active,
+                             'revision', t.revision,
+                             'updated_by', t.updated_by,
+                             'updated_at_ms', t.updated_at_ms
+                         )
+                         ORDER BY t.schedule_id ASC
+                     )
+                     FROM baskrel_coupons.tier_schedules t
+                     WHERE t.store = $1 AND t.active AND t.company_id = $3 AND t.currency = $4
+                 ), '[]'::jsonb) END
+             )::text",
+        )
+        .bind(store_i64)
+        .bind(coupon_i64)
+        .bind(company_i64)
+        .bind(currency.as_slice())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(storage_err)?;
+        let dto: DiscountCandidatesDto =
+            serde_json::from_str(&raw).map_err(|_| UsageError::Invalid)?;
+        let manual_rule = match dto.manual_rule {
+            None => None,
+            Some(row) => {
+                let stored = row.into_stored().map_err(map_store_error)?;
+                if stored.rule.currency != currency {
+                    return Err(UsageError::Conflict);
+                }
+                Some(RuleSnapshot {
+                    rule: stored.rule,
+                    revision: stored.revision,
+                    active: stored.active,
+                })
+            }
+        };
+        let tier_schedules = dto
+            .tier_schedules
+            .into_iter()
+            .map(|row| Ok(row.into_stored().map_err(map_store_error)?.schedule))
+            .collect::<Result<Vec<_>, UsageError>>()?;
+        Ok(DiscountCandidateSnapshot {
+            manual_rule,
+            tier_schedules,
+        })
     }
 }

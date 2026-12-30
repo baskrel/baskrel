@@ -2,10 +2,11 @@ use crate::{Error, Tx, require_read_committed, to_positive_i64, to_positive_u64}
 use sqlx::Acquire;
 use std::collections::BTreeMap;
 
-/// Reviewed expired single-use cleanup candidate bound to its exact rule revision.
+/// Reviewed expired single-use cleanup candidate bound to its exact rule instance and revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CleanupCandidate {
     pub coupon_id: u64,
+    pub instance_id: i64,
     pub revision: u64,
 }
 
@@ -86,8 +87,8 @@ pub async fn load_expired_cleanup_snapshot(
         sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
             .fetch_one(&mut **tx)
             .await?;
-    let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT r.coupon_id, r.revision
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT r.coupon_id, r.instance_id, r.revision
          FROM baskrel_coupons.rules r
          WHERE r.store = $1
            AND r.single_use
@@ -107,31 +108,48 @@ pub async fn load_expired_cleanup_snapshot(
     .await?;
     let mut candidates = rows
         .into_iter()
-        .map(|(coupon_id, revision)| {
+        .map(|(coupon_id, instance_id, revision)| {
+            if instance_id <= 0 {
+                return Err(Error::Invalid);
+            }
             Ok(CleanupCandidate {
                 coupon_id: to_positive_u64(coupon_id)?,
+                instance_id,
                 revision: to_positive_u64(revision)?,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    candidates.sort_unstable_by_key(|c| c.coupon_id);
+    candidates.sort_unstable();
     Ok(ExpiredCleanupSnapshot {
         server_now_sec,
         candidates,
     })
 }
 
-pub async fn cleanup_expired_candidates(
-    tx: &mut Tx<'_>,
-    store: u64,
-    cutoff_sec: i64,
-    candidates: &[(u64, u64)],
-) -> Result<CleanupReport, Error> {
-    require_read_committed(tx).await?;
+fn validate_cleanup_candidates(
+    candidates: &[CleanupCandidate],
+) -> Result<BTreeMap<i64, (i64, i64)>, Error> {
+    let mut expected = BTreeMap::new();
+    for candidate in candidates {
+        let id_i64 = to_positive_i64(candidate.coupon_id)?;
+        let rev_i64 = to_positive_i64(candidate.revision)?;
+        if candidate.instance_id <= 0 {
+            return Err(Error::Invalid);
+        }
+        if expected
+            .insert(id_i64, (candidate.instance_id, rev_i64))
+            .is_some()
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(expected)
+}
+
+async fn check_cutoff_not_future(tx: &mut Tx<'_>, cutoff_sec: i64) -> Result<(), Error> {
     if cutoff_sec <= 0 {
         return Err(Error::Invalid);
     }
-    let store_i64 = to_positive_i64(store)?;
     let db_now_sec: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
             .fetch_one(&mut **tx)
@@ -139,55 +157,130 @@ pub async fn cleanup_expired_candidates(
     if cutoff_sec > db_now_sec {
         return Err(Error::Invalid);
     }
-    let mut expected_revs = BTreeMap::new();
-    for &(coupon_id, revision) in candidates {
-        let id_i64 = to_positive_i64(coupon_id)?;
-        let rev_i64 = to_positive_i64(revision)?;
-        if expected_revs.insert(id_i64, rev_i64).is_some() {
-            return Err(Error::Invalid);
-        }
-    }
+    Ok(())
+}
 
-    let deleted_ids = if expected_revs.is_empty() {
-        Vec::new()
-    } else {
-        let ids_i64: Vec<i64> = expected_revs.keys().copied().collect();
-        let mut sp = tx.begin().await?;
-        let locked: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT r.coupon_id, r.revision
-             FROM baskrel_coupons.rules r
-             WHERE r.store = $1
-               AND r.single_use
-               AND r.expires_at IS NOT NULL
-               AND r.expires_at <= $2
-               AND r.coupon_id = ANY($3)
-               AND NOT EXISTS (
-                   SELECT 1 FROM baskrel_coupons.usage_reservations u
-                   WHERE u.store = r.store AND u.coupon_id = r.coupon_id
-               )
-             ORDER BY r.coupon_id ASC
-             FOR UPDATE OF r SKIP LOCKED",
-        )
-        .bind(store_i64)
-        .bind(cutoff_sec)
-        .bind(&ids_i64)
-        .fetch_all(&mut *sp)
-        .await?;
-        for &(coupon_id, revision) in &locked {
-            if expected_revs.get(&coupon_id).copied() != Some(revision) {
+async fn lock_and_verify_with_cutoff(
+    tx: &mut Tx<'_>,
+    store_i64: i64,
+    cutoff_sec: i64,
+    expected: &BTreeMap<i64, (i64, i64)>,
+) -> Result<Vec<CleanupCandidate>, Error> {
+    if expected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids_i64: Vec<i64> = expected.keys().copied().collect();
+    // Statement 1: acquire blocking FOR UPDATE locks in canonical coupon_id order (no SKIP LOCKED).
+    let locked_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT r.coupon_id
+         FROM baskrel_coupons.rules r
+         WHERE r.store = $1
+           AND r.coupon_id = ANY($2)
+         ORDER BY r.coupon_id ASC
+         FOR UPDATE OF r",
+    )
+    .bind(store_i64)
+    .bind(&ids_i64)
+    .fetch_all(&mut **tx)
+    .await?;
+    if locked_ids.len() != expected.len() {
+        return Err(Error::Conflict);
+    }
+    // Statement 2: in a fresh READ COMMITTED snapshot taken strictly after all rule locks are held,
+    // verify exact (coupon_id, instance_id, revision) equality and current eligibility.
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT r.coupon_id, r.instance_id, r.revision
+         FROM baskrel_coupons.rules r
+         WHERE r.store = $1
+           AND r.single_use
+           AND r.expires_at IS NOT NULL
+           AND r.expires_at <= $2
+           AND r.coupon_id = ANY($3)
+           AND NOT EXISTS (
+               SELECT 1 FROM baskrel_coupons.usage_reservations u
+               WHERE u.store = r.store AND u.coupon_id = r.coupon_id
+           )
+         ORDER BY r.coupon_id ASC",
+    )
+    .bind(store_i64)
+    .bind(cutoff_sec)
+    .bind(&ids_i64)
+    .fetch_all(&mut **tx)
+    .await?;
+    if rows.len() != expected.len() {
+        return Err(Error::Conflict);
+    }
+    let mut verified = Vec::with_capacity(rows.len());
+    for (coupon_id, instance_id, revision) in rows {
+        if instance_id <= 0 || expected.get(&coupon_id).copied() != Some((instance_id, revision)) {
+            return Err(Error::Conflict);
+        }
+        verified.push(CleanupCandidate {
+            coupon_id: to_positive_u64(coupon_id)?,
+            instance_id,
+            revision: to_positive_u64(revision)?,
+        });
+    }
+    Ok(verified)
+}
+
+/// Lock reviewed cleanup candidates (`FOR UPDATE`, never `SKIP LOCKED`) and verify
+/// `cutoff_sec <= db_now_sec`, exact `(coupon_id, instance_id, revision)` equality,
+/// and current expired, single-use, unreferenced eligibility.
+pub async fn lock_and_verify_cleanup_candidates(
+    tx: &mut Tx<'_>,
+    store: u64,
+    cutoff_sec: i64,
+    expected: &[CleanupCandidate],
+) -> Result<Vec<CleanupCandidate>, Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    let expected_map = validate_cleanup_candidates(expected)?;
+    check_cutoff_not_future(tx, cutoff_sec).await?;
+    lock_and_verify_with_cutoff(tx, store_i64, cutoff_sec, &expected_map).await
+}
+
+pub async fn cleanup_expired_candidates(
+    tx: &mut Tx<'_>,
+    store: u64,
+    cutoff_sec: i64,
+    candidates: &[CleanupCandidate],
+) -> Result<CleanupReport, Error> {
+    require_read_committed(tx).await?;
+    let store_i64 = to_positive_i64(store)?;
+    let expected_map = validate_cleanup_candidates(candidates)?;
+    check_cutoff_not_future(tx, cutoff_sec).await?;
+
+    let deleted_ids =
+        if expected_map.is_empty() {
+            Vec::new()
+        } else {
+            let mut sp = tx.begin().await?;
+            let verified =
+                match lock_and_verify_with_cutoff(&mut sp, store_i64, cutoff_sec, &expected_map)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        sp.rollback().await?;
+                        return Err(err);
+                    }
+                };
+            let locked_ids: Vec<i64> = expected_map.keys().copied().collect();
+            let deleted = match delete_unreferenced_locked(&mut sp, store_i64, &locked_ids).await {
+                Ok(d) => d,
+                Err(err) => {
+                    sp.rollback().await?;
+                    return Err(err);
+                }
+            };
+            if deleted.len() != verified.len() {
                 sp.rollback().await?;
                 return Err(Error::Conflict);
             }
-        }
-        let deleted = if locked.is_empty() {
-            Vec::new()
-        } else {
-            let locked_ids: Vec<i64> = locked.into_iter().map(|(id, _)| id).collect();
-            delete_unreferenced_locked(&mut sp, store_i64, &locked_ids).await?
+            sp.commit().await?;
+            deleted
         };
-        sp.commit().await?;
-        deleted
-    };
 
     let retained_referenced =
         count_referenced_expired_single_use(tx, store_i64, cutoff_sec).await?;

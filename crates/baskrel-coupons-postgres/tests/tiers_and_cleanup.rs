@@ -7,9 +7,10 @@ use baskrel_coupons::usage::{
 };
 use baskrel_coupons::{Benefit, Line, Rule};
 use baskrel_coupons_postgres::{
-    CleanupReport, Error, PgCouponUsageStore, cleanup_expired_single_use,
-    list_tier_schedules_for_companies, load_rule_by_code, load_rule_by_id, migrate,
-    select_buyer_tier_discount, upsert_rule, upsert_tier_schedule,
+    CleanupCandidate, CleanupReport, Error, PgCouponUsageStore, cleanup_expired_candidates,
+    cleanup_expired_single_use, list_tier_schedules_for_companies, load_rule_by_code,
+    load_rule_by_id, lock_and_verify_cleanup_candidates, migrate, select_buyer_tier_discount,
+    upsert_rule, upsert_tier_schedule,
 };
 use baskrel_postgres::transaction;
 use baskrel_pricing::Tier;
@@ -740,4 +741,295 @@ async fn cleanup_does_not_starve_behind_older_referenced_expired_rule() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cleanup_candidates_reject_replaced_instance_id_and_roll_back_whole_batch() {
+    let mut db = connect().await;
+    let store = 741_106;
+    let usage = PgCouponUsageStore;
+
+    let single_expired = |id: u64| {
+        let mut rule = Rule::new(id, *b"CAD", Benefit::Percent(500));
+        rule.usage_limit = Some(1);
+        rule.expires_at = Some(100);
+        rule
+    };
+    let db_now_sec: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+
+    // 1. Delete (701, inst1, rev1) and recreate (701, inst2, rev1): stale instance_id conflicts.
+    let orig_701 = transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "RECR_701",
+            &single_expired(701),
+            true,
+            None,
+            1,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM baskrel_coupons.rules WHERE store = $1 AND coupon_id = 701")
+        .bind(store as i64)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let recreated_701 = transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "RECR_701",
+            &single_expired(701),
+            true,
+            None,
+            1,
+            1_100,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_ne!(orig_701.instance_id, recreated_701.instance_id);
+    assert_eq!(recreated_701.revision, 1);
+
+    let stale_cand = CleanupCandidate {
+        coupon_id: 701,
+        instance_id: orig_701.instance_id,
+        revision: 1,
+    };
+    let conflict = transaction(&mut db, async |tx| {
+        cleanup_expired_candidates(tx, store, db_now_sec, &[stale_cand]).await
+    })
+    .await;
+    assert!(matches!(conflict, Err(Error::Conflict)));
+    let survived = transaction(&mut db, async |tx| load_rule_by_id(tx, store, 701).await)
+        .await
+        .unwrap()
+        .expect("recreated rule with new instance_id must survive");
+    assert_eq!(survived.instance_id, recreated_701.instance_id);
+
+    // 2. Batch [A, B] where A is valid and B became referenced rolls back entire batch (A survives).
+    let rule_a = transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "BATCH_A",
+            &single_expired(702),
+            true,
+            None,
+            1,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let rule_b = transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "BATCH_B",
+            &single_expired(703),
+            true,
+            None,
+            1,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let cand_a = CleanupCandidate {
+        coupon_id: 702,
+        instance_id: rule_a.instance_id,
+        revision: 1,
+    };
+    let cand_b = CleanupCandidate {
+        coupon_id: 703,
+        instance_id: rule_b.instance_id,
+        revision: 1,
+    };
+    // Verify lock_and_verify succeeds while both are unreferenced.
+    let pre_verified = transaction(&mut db, async |tx| {
+        lock_and_verify_cleanup_candidates(tx, store, db_now_sec, &[cand_b, cand_a]).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(pre_verified, vec![cand_a, cand_b]);
+
+    // Reserve B (after expiry check uses at_ms before expiry) so B becomes FK-referenced.
+    transaction(&mut db, async |tx| {
+        usage
+            .reserve_usage(
+                tx,
+                &CouponUsageRequest {
+                    store,
+                    order_id: 703,
+                    coupon_id: 703,
+                    customer_id: Some(1),
+                    expected_rule_revision: Some(1),
+                    request_key: "ref-703".into(),
+                    at_ms: 50_000,
+                },
+            )
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+    let batch_err = transaction(&mut db, async |tx| {
+        cleanup_expired_candidates(tx, store, db_now_sec, &[cand_a, cand_b]).await
+    })
+    .await;
+    assert!(matches!(batch_err, Err(Error::Conflict)));
+    assert!(
+        transaction(&mut db, async |tx| load_rule_by_id(tx, store, 702).await)
+            .await
+            .unwrap()
+            .is_some(),
+        "valid sibling A must NOT be deleted when B fails verification"
+    );
+    let verify_err = transaction(&mut db, async |tx| {
+        lock_and_verify_cleanup_candidates(tx, store, db_now_sec, &[cand_a, cand_b]).await
+    })
+    .await;
+    assert!(matches!(verify_err, Err(Error::Conflict)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn load_discount_candidates_uses_single_mvcc_snapshot_and_checks_currency() {
+    let mut setup = connect().await;
+    let mut writer_db = connect().await;
+    let mut reader_db = connect().await;
+    let store = 741_107;
+    let port = PgCouponUsageStore;
+
+    let cad_rule = Rule::new(810, *b"CAD", Benefit::Percent(1_000));
+    let cad_schedule = TierDiscountRule {
+        id: 910,
+        revision: 1,
+        company_id: 50,
+        currency: *b"CAD",
+        priority: 10,
+        tiers: vec![Tier::new(0, 500)],
+        exclude_sale_items: false,
+    };
+    let usd_schedule = TierDiscountRule {
+        id: 911,
+        revision: 1,
+        company_id: 50,
+        currency: *b"USD",
+        priority: 99,
+        tiers: vec![Tier::new(0, 2_500)],
+        exclude_sale_items: false,
+    };
+    transaction(&mut setup, async |tx| {
+        upsert_rule(tx, store, "SNAP10", &cad_rule, true, None, 1, 1_000).await?;
+        upsert_tier_schedule(tx, store, &cad_schedule, true, None, 1, 1_000).await?;
+        upsert_tier_schedule(tx, store, &usd_schedule, true, None, 1, 1_000).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Uncommitted writer atomically deactivates manual rule and raises tier schedule.
+    let mut writer_tx = writer_db.begin().await.unwrap();
+    let mut next_rule = cad_rule.clone();
+    next_rule.benefit = Benefit::Percent(1_500);
+    upsert_rule(
+        &mut writer_tx,
+        store,
+        "SNAP10",
+        &next_rule,
+        false,
+        Some(1),
+        1,
+        2_000,
+    )
+    .await
+    .unwrap();
+    let mut next_schedule = cad_schedule.clone();
+    next_schedule.tiers = vec![Tier::new(0, 1_200)];
+    upsert_tier_schedule(
+        &mut writer_tx,
+        store,
+        &next_schedule,
+        true,
+        Some(1),
+        1,
+        2_000,
+    )
+    .await
+    .unwrap();
+
+    // Pre-commit reader sees exact pre-commit pair (active 10% rule + 5% CAD tier, excluding USD tier).
+    let before = transaction(&mut reader_db, async |tx| {
+        port.load_discount_candidates(tx, store, Some(810), Some(50), *b"CAD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+    let before_rule = before.manual_rule.expect("manual rule must be present");
+    assert!(before_rule.active);
+    assert_eq!(before_rule.revision, 1);
+    assert_eq!(before_rule.rule.benefit, Benefit::Percent(1_000));
+    assert_eq!(before.tier_schedules.len(), 1);
+    assert_eq!(before.tier_schedules[0].id, 910);
+    assert_eq!(before.tier_schedules[0].tiers[0].basis_points, 500);
+
+    writer_tx.commit().await.unwrap();
+
+    // Post-commit reader sees exact post-commit pair (inactive 15% rule + 12% CAD tier).
+    let after = transaction(&mut reader_db, async |tx| {
+        port.load_discount_candidates(tx, store, Some(810), Some(50), *b"CAD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+    let after_rule = after.manual_rule.expect("manual rule must be present");
+    assert!(!after_rule.active);
+    assert_eq!(after_rule.revision, 2);
+    assert_eq!(after_rule.rule.benefit, Benefit::Percent(1_500));
+    assert_eq!(after.tier_schedules.len(), 1);
+    assert_eq!(after.tier_schedules[0].revision, 2);
+    assert_eq!(after.tier_schedules[0].tiers[0].basis_points, 1_200);
+
+    // Currency mismatch on requested manual rule returns Conflict; lowercase currency returns Invalid.
+    let mismatch = transaction(&mut reader_db, async |tx| {
+        port.load_discount_candidates(tx, store, Some(810), Some(50), *b"USD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await;
+    assert!(matches!(mismatch, Err(Error::Usage(UsageError::Conflict))));
+    let bad_cur = transaction(&mut reader_db, async |tx| {
+        port.load_discount_candidates(tx, store, None, None, *b"cad")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await;
+    assert!(matches!(bad_cur, Err(Error::Usage(UsageError::Invalid))));
+
+    // Missing manual rule returns None while still loading active tier schedules.
+    let missing_rule = transaction(&mut reader_db, async |tx| {
+        port.load_discount_candidates(tx, store, Some(999), Some(50), *b"CAD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+    assert!(missing_rule.manual_rule.is_none());
+    assert_eq!(missing_rule.tier_schedules.len(), 1);
 }

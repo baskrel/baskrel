@@ -5,8 +5,8 @@ use baskrel_coupons::allocation::{
 };
 use baskrel_coupons::usage::{
     CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition,
-    DenyAllCouponUsage, DenyAllTierSchedules, RuleSnapshot, TierScheduleStore, UsageError,
-    UsageState,
+    DenyAllCouponUsage, DenyAllTierSchedules, DiscountCandidateSnapshot, RuleSnapshot,
+    TierScheduleStore, UsageError, UsageState,
 };
 use baskrel_coupons::{Benefit, Rule, State};
 use std::collections::BTreeMap;
@@ -93,11 +93,16 @@ struct AllocationRecord {
     entries: Vec<AllocationEntry>,
 }
 
+type TierScheduleKey = (u64, u64, [u8; 3]);
+type TierScheduleMap =
+    BTreeMap<TierScheduleKey, Vec<baskrel_coupons::tier::TierDiscountRule<[u8; 3]>>>;
+
 #[derive(Default)]
 struct FakeTx {
     usage: BTreeMap<(u64, u64), UsageRecord>,
     usage_requests: BTreeMap<(u64, String), (u64, u64)>,
     rules: BTreeMap<(u64, u64), RuleSnapshot<[u8; 3]>>,
+    tier_schedules: TierScheduleMap,
     cards: BTreeMap<(u64, [u8; 32]), FakeCard>,
     allocations: BTreeMap<(u64, u64), AllocationRecord>,
     allocation_requests: BTreeMap<(u64, String), (u64, Vec<GiftCardAllocationItem>)>,
@@ -243,6 +248,39 @@ impl CouponUsageStore<FakeTx> for InMemoryCouponUsage {
             return Err(UsageError::Conflict);
         }
         Ok(Some(snapshot.clone()))
+    }
+
+    async fn load_discount_candidates(
+        &self,
+        tx: &mut FakeTx,
+        store: u64,
+        manual_coupon_id: Option<u64>,
+        company_id: Option<u64>,
+        currency: [u8; 3],
+    ) -> Result<DiscountCandidateSnapshot, UsageError> {
+        if store == 0 || !currency.iter().all(u8::is_ascii_uppercase) {
+            return Err(UsageError::Invalid);
+        }
+        let manual_rule = match manual_coupon_id {
+            None => None,
+            Some(id) => self.load_rule(tx, store, id, currency).await?,
+        };
+        let tier_schedules = match company_id {
+            None => Vec::new(),
+            Some(cid) => {
+                if cid == 0 {
+                    return Err(UsageError::Invalid);
+                }
+                tx.tier_schedules
+                    .get(&(store, cid, currency))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+        };
+        Ok(DiscountCandidateSnapshot {
+            manual_rule,
+            tier_schedules,
+        })
     }
 }
 
@@ -609,6 +647,14 @@ fn coupon_usage_request_validation_and_deny_all_defaults() {
     assert_eq!(block_on(deny.load_usage(&mut tx, 1, 10)), Ok(None));
     assert_eq!(
         block_on(deny.load_rule(&mut tx, 1, 42, *b"CAD")),
+        Err(UsageError::Unavailable)
+    );
+    assert_eq!(
+        block_on(deny.load_discount_candidates(&mut tx, 1, Some(42), Some(50), *b"CAD")),
+        Err(UsageError::Unavailable)
+    );
+    assert_eq!(
+        block_on(deny.load_active_tier_schedules(&mut tx, 1, 50, *b"CAD")),
         Err(UsageError::Unavailable)
     );
 }
@@ -1124,7 +1170,7 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
     tx.rules.insert((1, 42), snapshot.clone());
     assert_eq!(
         block_on(coupons.load_rule(&mut tx, 1, 42, *b"CAD")),
-        Ok(Some(snapshot))
+        Ok(Some(snapshot.clone()))
     );
     assert_eq!(
         block_on(coupons.load_rule(&mut tx, 1, 99, *b"CAD")),
@@ -1145,5 +1191,20 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
     assert_eq!(
         block_on(DenyAllTierSchedules.load_active_tier_schedules(&mut tx, 1, 50, *b"CAD")),
         Err(UsageError::Unavailable)
+    );
+    assert_eq!(
+        block_on(coupons.load_discount_candidates(&mut tx, 1, Some(42), None, *b"CAD")),
+        Ok(DiscountCandidateSnapshot {
+            manual_rule: Some(snapshot),
+            tier_schedules: Vec::new(),
+        })
+    );
+    assert_eq!(
+        block_on(coupons.load_discount_candidates(&mut tx, 1, Some(42), None, *b"USD")),
+        Err(UsageError::Conflict)
+    );
+    assert_eq!(
+        block_on(coupons.load_discount_candidates(&mut tx, 1, None, Some(0), *b"CAD")),
+        Err(UsageError::Invalid)
     );
 }

@@ -3,6 +3,7 @@ CREATE SCHEMA baskrel_coupons;
 CREATE TABLE baskrel_coupons.rules (
     store bigint NOT NULL CHECK (store > 0),
     coupon_id bigint NOT NULL CHECK (coupon_id > 0),
+    instance_id bigint GENERATED ALWAYS AS IDENTITY NOT NULL UNIQUE,
     code text NOT NULL CHECK (
         code ~ '[^[:space:]]'
         AND octet_length(code) BETWEEN 1 AND 64

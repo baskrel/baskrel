@@ -8,8 +8,8 @@ use baskrel_coupons_postgres::mcp::{
 };
 use baskrel_coupons_postgres::{
     CleanupCandidate, Error as StoreError, cleanup_expired_candidates,
-    load_expired_cleanup_snapshot, load_rule_by_code, load_rule_by_id, migrate, upsert_rule,
-    upsert_tier_schedule,
+    load_expired_cleanup_snapshot, load_rule_by_code, load_rule_by_id,
+    lock_and_verify_cleanup_candidates, migrate, upsert_rule, upsert_tier_schedule,
 };
 use baskrel_mcp::{Error as McpError, Field, Registry, Staff};
 use baskrel_postgres::transaction;
@@ -187,12 +187,12 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     );
     assert!(matches!(viewer_upsert, Err(McpError::UnknownTool)));
 
-    // Admin prepares and executes rule upsert (insert at rev 1).
+    // Admin prepares and executes rule upsert (insert at rev 1) with trusted server_now_sec < expires_at.
     let empty_snapshot = CouponSnapshot {
         store,
         rule: None,
         tier_schedule: None,
-        server_now_sec: 0,
+        server_now_sec: 50,
         expired_unreferenced: Vec::new(),
     };
     let call = registry
@@ -244,7 +244,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         store,
         rule: Some(stored_rule.clone()),
         tier_schedule: None,
-        server_now_sec: 0,
+        server_now_sec: 50,
         expired_unreferenced: Vec::new(),
     };
     let lookup_reply = registry
@@ -982,49 +982,92 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     .await
     .unwrap();
     let server_now_sec = cleanup_snap.server_now_sec;
-    assert_eq!(
-        cleanup_snap.candidates,
-        vec![CleanupCandidate {
-            coupon_id: 701,
-            revision: 2,
-        }]
-    );
+    let saved_701 = transaction(&mut db, async |tx| load_rule_by_id(tx, store, 701).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved_799 = transaction(&mut db, async |tx| load_rule_by_id(tx, store, 799).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let cand_701 = CleanupCandidate {
+        coupon_id: 701,
+        instance_id: saved_701.instance_id,
+        revision: 2,
+    };
+    let cand_799 = CleanupCandidate {
+        coupon_id: 799,
+        instance_id: saved_799.instance_id,
+        revision: 1,
+    };
+    assert_eq!(cleanup_snap.candidates, vec![cand_701]);
 
     // Future cutoff is rejected by cleanup_expired_candidates as well.
     let bad_cutoff = transaction(&mut db, async |tx| {
-        cleanup_expired_candidates(tx, store, db_now_sec + 86_400, &[(799, 1)]).await
+        cleanup_expired_candidates(tx, store, db_now_sec + 86_400, &[cand_799]).await
     })
     .await;
     assert!(matches!(bad_cutoff, Err(StoreError::Invalid)));
 
-    // Even if tampered to list active rule 799, cleanup_expired_candidates skips non-expired rows.
-    let tampered_report = transaction(&mut db, async |tx| {
-        cleanup_expired_candidates(tx, store, server_now_sec, &[(799, 1)]).await
+    // Even if tampered to list active rule 799, cleanup_expired_candidates fails closed with Conflict.
+    let tampered_err = transaction(&mut db, async |tx| {
+        cleanup_expired_candidates(tx, store, server_now_sec, &[cand_799]).await
     })
-    .await
-    .unwrap();
-    assert!(tampered_report.deleted_ids.is_empty());
+    .await;
+    assert!(matches!(tampered_err, Err(StoreError::Conflict)));
 
-    // Duplicate or zero candidate pairs are rejected as Invalid.
+    // Duplicate or zero candidate triples are rejected as Invalid.
     let dup_err = transaction(&mut db, async |tx| {
-        cleanup_expired_candidates(tx, store, server_now_sec, &[(701, 2), (701, 2)]).await
+        cleanup_expired_candidates(tx, store, server_now_sec, &[cand_701, cand_701]).await
     })
     .await;
     assert!(matches!(dup_err, Err(StoreError::Invalid)));
+    let zero_inst_err = transaction(&mut db, async |tx| {
+        cleanup_expired_candidates(
+            tx,
+            store,
+            server_now_sec,
+            &[CleanupCandidate {
+                coupon_id: 701,
+                instance_id: 0,
+                revision: 2,
+            }],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(zero_inst_err, Err(StoreError::Invalid)));
 
-    // If a reviewed candidate's revision changed before execution, fail closed with Conflict
-    // and delete nothing (including sibling candidates in the same batch).
+    // If a reviewed candidate's revision or instance_id changed before execution, fail closed
+    // with Conflict and delete nothing (including sibling candidates in the same batch).
     let mut sibling_expired =
         baskrel_coupons::Rule::new(708, *b"CAD", baskrel_coupons::Benefit::Percent(500));
     sibling_expired.usage_limit = Some(1);
     sibling_expired.expires_at = Some(100);
-    transaction(&mut db, async |tx| {
+    let saved_708 = transaction(&mut db, async |tx| {
         upsert_rule(tx, store, "EXP708", &sibling_expired, true, None, 1, 2_200).await
     })
     .await
     .unwrap();
+    let cand_708 = CleanupCandidate {
+        coupon_id: 708,
+        instance_id: saved_708.instance_id,
+        revision: 1,
+    };
     let rev_conflict = transaction(&mut db, async |tx| {
-        cleanup_expired_candidates(tx, store, server_now_sec, &[(701, 1), (708, 1)]).await
+        cleanup_expired_candidates(
+            tx,
+            store,
+            server_now_sec,
+            &[
+                CleanupCandidate {
+                    revision: 1,
+                    ..cand_701
+                },
+                cand_708,
+            ],
+        )
+        .await
     })
     .await;
     assert!(matches!(rev_conflict, Err(StoreError::Conflict)));
@@ -1035,26 +1078,47 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
             .is_some(),
         "savepoint rollback must preserve sibling candidate when any revision mismatches"
     );
+
+    // Locked reconstruction via lock_and_verify_cleanup_candidates succeeds for exact triples
+    // and rejects stale revision, stale instance_id, or unexpired rows before confirmation.
+    let verified = transaction(&mut db, async |tx| {
+        lock_and_verify_cleanup_candidates(tx, store, server_now_sec, &[cand_708, cand_701]).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(verified, vec![cand_701, cand_708]);
+    let stale_inst = transaction(&mut db, async |tx| {
+        lock_and_verify_cleanup_candidates(
+            tx,
+            store,
+            server_now_sec,
+            &[CleanupCandidate {
+                instance_id: cand_708.instance_id + 100,
+                ..cand_708
+            }],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(stale_inst, Err(StoreError::Conflict)));
+
     sqlx::query("DELETE FROM baskrel_coupons.rules WHERE store = $1 AND coupon_id = 708")
         .bind(store as i64)
         .execute(&mut db)
         .await
         .unwrap();
 
-    // prepare_cleanup rejects duplicate coupon_id or zero revision in snapshot.
+    // prepare_cleanup rejects duplicate coupon_id or zero instance_id/revision in snapshot.
     let bad_cleanup_snapshot = CouponSnapshot {
         store,
         rule: None,
         tier_schedule: None,
         server_now_sec,
         expired_unreferenced: vec![
+            cand_701,
             CleanupCandidate {
-                coupon_id: 701,
-                revision: 2,
-            },
-            CleanupCandidate {
-                coupon_id: 701,
                 revision: 3,
+                ..cand_701
             },
         ],
     };
@@ -1093,7 +1157,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         store,
         action: CouponAction::CleanupExpired {
             cutoff_sec: server_now_sec,
-            candidates: vec![(701, 2)],
+            candidates: vec![cand_701],
         },
     });
     let Outcome::Permit(cleanup_permit) = access
@@ -1128,4 +1192,133 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn c2_routine_upsert_rejects_zero_max_missing_clock_and_over_90_percent() {
+    let store = 741_299;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, _, _) = setup_access(store);
+
+    let base_rule = json!({
+        "id": 901,
+        "currency": [67, 65, 68],
+        "benefit": { "Percent": 1000 },
+        "minimum": null,
+        "maximum": null,
+        "cap": null,
+        "usage_limit": 1,
+        "per_customer_limit": null,
+        "item_limit": null,
+        "expires_at": 100,
+        "individual_use": false,
+        "exclude_sale_items": false,
+        "recipient_required": false,
+        "first_order_only": false,
+        "allowed_roles": [],
+        "excluded_roles": [],
+        "products": [],
+        "excluded_products": [],
+        "categories": [],
+        "excluded_categories": []
+    });
+    let valid_snap = CouponSnapshot {
+        store,
+        rule: None,
+        tier_schedule: None,
+        server_now_sec: 50,
+        expired_unreferenced: Vec::new(),
+    };
+    let zero_clock_snap = CouponSnapshot {
+        server_now_sec: 0,
+        ..valid_snap.clone()
+    };
+    let neg_clock_snap = CouponSnapshot {
+        server_now_sec: -10,
+        ..valid_snap.clone()
+    };
+
+    let mut zero_max = base_rule.clone();
+    zero_max["maximum"] = json!(0);
+    let mut pct_9500 = base_rule.clone();
+    pct_9500["benefit"] = json!({ "Percent": 9_500 });
+    let mut pct_9000 = base_rule.clone();
+    pct_9000["benefit"] = json!({ "Percent": 9_000 });
+    let mut no_expiry = base_rule.clone();
+    no_expiry["expires_at"] = json!(null);
+
+    // Rejected under Routine.
+    for (snap, active, candidate) in [
+        (&valid_snap, true, &zero_max),
+        (&zero_clock_snap, true, &base_rule),
+        (&neg_clock_snap, true, &base_rule),
+        (&valid_snap, true, &pct_9500),
+    ] {
+        let res = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_rule",
+                &json!({
+                    "code": "c2check",
+                    "rule_json": candidate.to_string(),
+                    "active": active,
+                    "expected_revision": ""
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .complete(100, snap, |_| panic!("C2 guard must reject Routine upsert"));
+        assert!(
+            matches!(res, Err(McpError::InvalidArguments)),
+            "expected Routine rejection for active={active}, clock={}, rule={candidate}",
+            snap.server_now_sec
+        );
+    }
+
+    // Confirm path allows Percent(9_500) and active maximum: Some(0).
+    for candidate in [&pct_9500, &zero_max] {
+        let reply = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_rule_confirmed",
+                &json!({
+                    "code": "c2check",
+                    "rule_json": candidate.to_string(),
+                    "active": true,
+                    "expected_revision": ""
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .complete(100, &valid_snap, |_| {
+                panic!("ConfirmUpsertRule must return challenge")
+            })
+            .unwrap();
+        assert!(reply.challenge().is_some());
+    }
+
+    // Allowed under Routine: Percent(9_000) with trusted clock, inactive zero-max/expiry, and active rule with no expiry when clock is 0.
+    for (snap, active, candidate) in [
+        (&valid_snap, true, &pct_9000),
+        (&valid_snap, false, &zero_max),
+        (&zero_clock_snap, false, &base_rule),
+        (&zero_clock_snap, true, &no_expiry),
+    ] {
+        let reply = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_rule",
+                &json!({
+                    "code": "c2ok",
+                    "rule_json": candidate.to_string(),
+                    "active": active,
+                    "expected_revision": ""
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .complete(100, snap, |_| Ok([("ok", Field::Flag(true))].into()))
+            .unwrap();
+        assert_eq!(reply.result()["structuredContent"]["ok"], true);
+    }
 }

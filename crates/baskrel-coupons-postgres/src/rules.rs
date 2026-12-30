@@ -10,6 +10,7 @@ use sqlx::PgConnection;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredRule {
     pub store: u64,
+    pub instance_id: i64,
     pub code: String,
     pub rule: Rule<[u8; 3]>,
     pub active: bool,
@@ -149,10 +150,12 @@ fn encode_rule_json(rule: &Rule<[u8; 3]>) -> Result<String, Error> {
     serde_json::to_string(&RuleDto::from_rule(rule)).map_err(|_| Error::Invalid)
 }
 
-#[derive(sqlx::FromRow)]
-struct RuleRow {
+#[derive(sqlx::FromRow, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuleRow {
     store: i64,
     coupon_id: i64,
+    instance_id: i64,
     code: String,
     currency: Vec<u8>,
     benefit_kind: String,
@@ -168,7 +171,10 @@ struct RuleRow {
 }
 
 impl RuleRow {
-    fn into_stored(self) -> Result<StoredRule, Error> {
+    pub(crate) fn into_stored(self) -> Result<StoredRule, Error> {
+        if self.instance_id <= 0 {
+            return Err(Error::Invalid);
+        }
         let rule = decode_rule_json(&self.rule_json)?;
         let coupon_id = to_positive_u64(self.coupon_id)?;
         let currency = to_currency(&self.currency)?;
@@ -186,6 +192,7 @@ impl RuleRow {
         }
         Ok(StoredRule {
             store: to_positive_u64(self.store)?,
+            instance_id: self.instance_id,
             code: self.code,
             rule,
             active: self.active,
@@ -229,7 +236,7 @@ pub async fn upsert_rule(
              (store, coupon_id, code, currency, benefit_kind, usage_limit, per_customer_limit,
               expires_at, single_use, active, revision, rule_json, updated_by, updated_at_ms)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::jsonb, $13, $14)
-             RETURNING store, coupon_id, code, currency, benefit_kind, usage_limit,
+             RETURNING store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
                        per_customer_limit, expires_at, single_use, active, revision,
                        rule_json::text, updated_by, updated_at_ms",
         )
@@ -272,7 +279,7 @@ pub async fn upsert_rule(
                      updated_by = $14,
                      updated_at_ms = $15
                  WHERE store = $1 AND coupon_id = $2 AND revision = $3
-                 RETURNING store, coupon_id, code, currency, benefit_kind, usage_limit,
+                 RETURNING store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
                            per_customer_limit, expires_at, single_use, active, revision,
                            rule_json::text, updated_by, updated_at_ms",
             )
@@ -331,7 +338,7 @@ pub async fn load_rule_by_code(
     let store_i64 = to_positive_i64(store)?;
     let normalized = normalize_code(code)?;
     let row = sqlx::query_as::<_, RuleRow>(
-        "SELECT store, coupon_id, code, currency, benefit_kind, usage_limit,
+        "SELECT store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
                 per_customer_limit, expires_at, single_use, active, revision,
                 rule_json::text, updated_by, updated_at_ms
          FROM baskrel_coupons.rules
@@ -352,7 +359,7 @@ pub async fn load_rule_by_id(
     let store_i64 = to_positive_i64(store)?;
     let coupon_id_i64 = to_positive_i64(coupon_id)?;
     let row = sqlx::query_as::<_, RuleRow>(
-        "SELECT store, coupon_id, code, currency, benefit_kind, usage_limit,
+        "SELECT store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
                 per_customer_limit, expires_at, single_use, active, revision,
                 rule_json::text, updated_by, updated_at_ms
          FROM baskrel_coupons.rules

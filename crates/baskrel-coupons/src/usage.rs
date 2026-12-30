@@ -138,6 +138,13 @@ pub struct RuleSnapshot<C> {
     pub active: bool,
 }
 
+/// Atomic snapshot of the requested manual coupon rule and active tier schedules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscountCandidateSnapshot {
+    pub manual_rule: Option<RuleSnapshot<[u8; 3]>>,
+    pub tier_schedules: Vec<TierDiscountRule<[u8; 3]>>,
+}
+
 /// Caller-transaction port for durable coupon usage reservations.
 ///
 /// Callers MUST NOT call `reserve_usage` for parked or abandoned carts.
@@ -176,6 +183,15 @@ pub trait CouponUsageStore<Tx> {
         coupon_id: u64,
         currency: [u8; 3],
     ) -> impl Future<Output = Result<Option<RuleSnapshot<[u8; 3]>>, UsageError>> + Send;
+
+    fn load_discount_candidates(
+        &self,
+        tx: &mut Tx,
+        store: u64,
+        manual_coupon_id: Option<u64>,
+        company_id: Option<u64>,
+        currency: [u8; 3],
+    ) -> impl Future<Output = Result<DiscountCandidateSnapshot, UsageError>> + Send;
 }
 
 /// Fail-closed default store for deployments without a coupon-usage adapter.
@@ -223,6 +239,29 @@ impl<Tx: Send> CouponUsageStore<Tx> for DenyAllCouponUsage {
         _coupon_id: u64,
         _currency: [u8; 3],
     ) -> Result<Option<RuleSnapshot<[u8; 3]>>, UsageError> {
+        Err(UsageError::Unavailable)
+    }
+
+    async fn load_discount_candidates(
+        &self,
+        _tx: &mut Tx,
+        _store: u64,
+        _manual_coupon_id: Option<u64>,
+        _company_id: Option<u64>,
+        _currency: [u8; 3],
+    ) -> Result<DiscountCandidateSnapshot, UsageError> {
+        Err(UsageError::Unavailable)
+    }
+}
+
+impl<Tx: Send> TierScheduleStore<Tx> for DenyAllCouponUsage {
+    async fn load_active_tier_schedules(
+        &self,
+        _tx: &mut Tx,
+        _store: u64,
+        _company_id: u64,
+        _currency: [u8; 3],
+    ) -> Result<Vec<TierDiscountRule<[u8; 3]>>, UsageError> {
         Err(UsageError::Unavailable)
     }
 }

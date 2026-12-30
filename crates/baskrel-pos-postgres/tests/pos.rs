@@ -11,8 +11,8 @@ use baskrel_coupons::allocation::{
     GiftCardRefundRequest,
 };
 use baskrel_coupons::usage::{
-    CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition, RuleSnapshot,
-    TierScheduleStore, UsageError, UsageState,
+    CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition,
+    DiscountCandidateSnapshot, RuleSnapshot, TierScheduleStore, UsageError, UsageState,
 };
 use baskrel_coupons::{Benefit, Context, Rule};
 use baskrel_evidence_postgres as evidence;
@@ -479,6 +479,31 @@ impl<'t> CouponUsageStore<Transaction<'t, Postgres>> for FakeCouponUsage {
             return Err(UsageError::Conflict);
         }
         Ok(Some(snap))
+    }
+
+    async fn load_discount_candidates(
+        &self,
+        tx: &mut Transaction<'t, Postgres>,
+        store: u64,
+        manual_coupon_id: Option<u64>,
+        company_id: Option<u64>,
+        currency: [u8; 3],
+    ) -> Result<DiscountCandidateSnapshot, UsageError> {
+        let manual_rule = match manual_coupon_id {
+            None => None,
+            Some(id) => self.load_rule(tx, store, id, currency).await?,
+        };
+        let tier_schedules = match company_id {
+            None => Vec::new(),
+            Some(cid) => {
+                self.load_active_tier_schedules(tx, store, cid, currency)
+                    .await?
+            }
+        };
+        Ok(DiscountCandidateSnapshot {
+            manual_rule,
+            tier_schedules,
+        })
     }
 }
 

@@ -80,8 +80,9 @@ fn decode_tiers_json(raw: &str) -> Result<Vec<Tier>, Error> {
         .collect())
 }
 
-#[derive(sqlx::FromRow)]
-struct TierScheduleRow {
+#[derive(sqlx::FromRow, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TierScheduleRow {
     store: i64,
     schedule_id: i64,
     company_id: i64,
@@ -96,7 +97,7 @@ struct TierScheduleRow {
 }
 
 impl TierScheduleRow {
-    fn into_stored(self) -> Result<StoredTierSchedule, Error> {
+    pub(crate) fn into_stored(self) -> Result<StoredTierSchedule, Error> {
         let revision = to_positive_u64(self.revision)?;
         let schedule = TierDiscountRule {
             id: to_positive_u64(self.schedule_id)?,
