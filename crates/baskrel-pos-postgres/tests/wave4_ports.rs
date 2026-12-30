@@ -7398,7 +7398,8 @@ async fn c2_item_limit_qualifying_basis_guards_reject_grouped_and_split_lines() 
     .unwrap();
 
     // (label, rule_idx, items: (unit_price_minor, qty), expect_ok)
-    let cases: &[(&str, usize, &[(i64, u32)], bool)] = &[
+    type ItemLimitCase<'a> = (&'a str, usize, &'a [(i64, u32)], bool);
+    let cases: &[ItemLimitCase<'_>] = &[
         ("pct60-lim3-grouped", 0, &[(1, 1), (1, 1), (1, 2)], false),
         (
             "pct60-lim3-split",
