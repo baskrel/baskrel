@@ -272,11 +272,9 @@ impl InMemoryGiftCardAllocator {
             return Err(AllocationError::CurrencyMismatch);
         }
         if record.entries.len() != sorted.len()
-            || record
-                .entries
-                .iter()
-                .zip(&sorted)
-                .any(|(entry, item)| entry.digest != item.digest || entry.amount_minor != item.amount_minor)
+            || record.entries.iter().zip(&sorted).any(|(entry, item)| {
+                entry.digest != item.digest || entry.amount_minor != item.amount_minor
+            })
         {
             return Err(AllocationError::Conflict);
         }
@@ -284,7 +282,11 @@ impl InMemoryGiftCardAllocator {
             let entries = record.entries.clone();
             return Self::build_receipt(tx, transition.store, &entries, true);
         }
-        if record.entries.iter().any(|entry| entry.state != State::Held) {
+        if record
+            .entries
+            .iter()
+            .any(|entry| entry.state != State::Held)
+        {
             return Err(AllocationError::Conflict);
         }
         for entry in &mut record.entries {
@@ -323,7 +325,10 @@ impl GiftCardAllocator<FakeTx> for InMemoryGiftCardAllocator {
                 .clone();
             return Self::build_receipt(tx, request.store, &entries, true);
         }
-        if tx.allocations.contains_key(&(request.store, request.order_id)) {
+        if tx
+            .allocations
+            .contains_key(&(request.store, request.order_id))
+        {
             return Err(AllocationError::Conflict);
         }
         for item in &sorted {
@@ -739,9 +744,15 @@ fn gift_card_allocation_validates_sorts_dedups_and_redacts_debug() {
         format!("{item_receipt:?}"),
         format!("{refund_receipt:?}"),
     ] {
-        assert!(rendered.contains("<redacted>"), "missing marker: {rendered}");
+        assert!(
+            rendered.contains("<redacted>"),
+            "missing marker: {rendered}"
+        );
         assert!(!rendered.contains("abab"), "leaked hex run: {rendered}");
-        assert!(!rendered.contains("ABAB"), "leaked upper hex run: {rendered}");
+        assert!(
+            !rendered.contains("ABAB"),
+            "leaked upper hex run: {rendered}"
+        );
         assert!(!rendered.contains("0xab"), "leaked hex byte: {rendered}");
         assert!(!rendered.contains("171"), "leaked decimal byte: {rendered}");
     }
@@ -924,10 +935,7 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
             .iter()
             .map(|a| (a.card_id, a.state, a.balance_minor, a.available_minor))
             .collect::<Vec<_>>(),
-        vec![
-            (101, State::Held, 1000, 600),
-            (102, State::Held, 1500, 900),
-        ]
+        vec![(101, State::Held, 1000, 600), (102, State::Held, 1500, 900),]
     );
     let replayed = block_on(cards.reserve_allocations(&mut tx, &g_req)).unwrap();
     assert!(replayed.replayed);
@@ -960,7 +968,11 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
     assert!(!captured.replayed);
     assert_eq!(captured.allocations[0].balance_minor, 600);
     assert_eq!(captured.allocations[1].balance_minor, 900);
-    assert!(block_on(cards.capture_allocations(&mut tx, &g_tx)).unwrap().replayed);
+    assert!(
+        block_on(cards.capture_allocations(&mut tx, &g_tx))
+            .unwrap()
+            .replayed
+    );
     assert_eq!(
         block_on(cards.release_allocations(&mut tx, &g_tx)),
         Err(AllocationError::Conflict)
@@ -1070,6 +1082,10 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
         block_on(cards.capture_allocations(&mut tx, &g_tx_2)),
         Err(AllocationError::Conflict)
     );
-    assert!(block_on(cards.load_allocations(&mut tx, 1, 12)).unwrap().is_some());
+    assert!(
+        block_on(cards.load_allocations(&mut tx, 1, 12))
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(block_on(cards.load_allocations(&mut tx, 1, 999)), Ok(None));
 }

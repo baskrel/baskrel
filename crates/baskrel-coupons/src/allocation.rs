@@ -150,7 +150,9 @@ impl GiftCardRefundRequest {
             &self.request_key,
             self.at_ms,
         )?;
-        if self.item.digest == ZERO_DIGEST || self.item.refund_id == 0 || self.item.amount_minor <= 0
+        if self.item.digest == ZERO_DIGEST
+            || self.item.refund_id == 0
+            || self.item.amount_minor <= 0
         {
             return Err(AllocationError::Invalid);
         }
@@ -255,7 +257,10 @@ fn validate_and_sort_items(
     }
     let mut sorted = items.to_vec();
     sorted.sort_by_key(|item| item.digest);
-    if sorted.windows(2).any(|pair| pair[0].digest == pair[1].digest) {
+    if sorted
+        .windows(2)
+        .any(|pair| pair[0].digest == pair[1].digest)
+    {
         return Err(AllocationError::DuplicateCard);
     }
     sorted

@@ -203,10 +203,7 @@ impl<C: Copy + Eq> Rule<C> {
 }
 
 pub(crate) fn is_valid_request_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 128
-        && key.trim() == key
-        && !key.chars().any(char::is_control)
+    !key.is_empty() && key.len() <= 128 && key.trim() == key && !key.chars().any(char::is_control)
 }
 
 pub mod allocation;
