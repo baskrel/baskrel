@@ -80,8 +80,16 @@ mutate tax-rounding crates/baskrel-tax/src/lib.rs \
     'let threshold = SCALE / 2 + i128::from(self.mode == Mode::Inclusive);' \
     'let threshold = SCALE;'
 run 1 "$candidate" HEAD
-differs new-data/boreal-pantry/backoffice/order/tax_minor
-differs new-data/boreal-pantry/backoffice/order/gross_minor
+python3 -I - "$scratch/report.json" <<'PY' || { cat "$scratch/stderr" "$scratch/report.json" >&2; echo "FAILED: tax-rounding not caught" >&2; exit 1; }
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert report["ok"] is False, report
+violations = report.get("semantic_violations", [])
+assert any("bo/order_payment" in v for v in violations) and any(
+    "pos/shift1/tenders_exact_verified" in v for v in violations
+), report
+print("defect 1: caught via semantic verification:", [v for v in violations if "bo/order_payment" in v or "tenders_exact_verified" in v][:3])
+PY
 
 echo "defect 2: replayed inventory capture mutates stock twice"
 mutate replay-double-capture crates/baskrel-inventory-postgres/src/lib.rs \
