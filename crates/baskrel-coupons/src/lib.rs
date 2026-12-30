@@ -2,6 +2,7 @@
 //! credential and supplies authoritative evidence in a consistent snapshot.
 //! Reject ambiguous or unsupported source restrictions before constructing a rule.
 //! A successful check is a quote. Lock and recheck usage and balances at checkout.
+#![forbid(unsafe_code)]
 use baskrel_values::{ExactAmount, Money};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,4 +212,5 @@ mod card;
 pub use card::{Credit, GiftCard, State};
 mod quote;
 pub use quote::{Line, Quote};
+pub mod tier;
 pub mod usage;
