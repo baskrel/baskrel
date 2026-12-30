@@ -22,6 +22,8 @@ The export check validates the reviewed public collection. The internal command 
 rustup toolchain install stable --profile minimal --component clippy,rustfmt
 cargo +stable fmt --all -- --check
 cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+cargo +stable clippy --locked --lib -p baskrel-values -p baskrel-pricing -p baskrel-tax \
+  -p baskrel-cart -p baskrel-coupons -p baskrel-orders -- -D clippy::float_arithmetic -D clippy::float_cmp
 cargo +stable test --workspace --locked
 cargo +stable test --locked -p baskrel-catalog --example channel_availability
 cargo +stable test --locked -p baskrel-mcp --all-features
@@ -29,6 +31,8 @@ cargo +stable clippy --workspace --all-targets --all-features --locked -- -D war
 ```
 
 If the lockfile is out of date, check whether your manifest change was intentional. Resolve and inspect the resulting lockfile before repeating the locked commands. A passing default build alone leaves optional features unchecked.
+
+The monetary crates also reject floating-point arithmetic and comparisons flagged by Clippy. For tax or value changes, [run the partial credit check](https://github.com/baskrel/baskrel/blob/main/fuzz/README.md) with the same settings as CI. The weekly job and relevant pull requests use 10,000 libFuzzer runs with seed 42. Short inputs may skip the assertions, and an existing local corpus can change the cases. Replay a saved input to reproduce a specific failure.
 
 ## Exercise the database paths
 
@@ -45,7 +49,7 @@ With a Python 3.11+ interpreter available as `python3`, create a dedicated envir
 
 ```sh
 python3 -m venv target/docs-env
-target/docs-env/bin/python -m pip install -r docs/requirements.txt
+target/docs-env/bin/python -m pip install --require-hashes -r docs/requirements.txt
 PATH="$PWD/target/docs-env/bin:$PATH" scripts/build-docs.sh
 ```
 

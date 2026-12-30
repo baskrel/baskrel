@@ -49,3 +49,15 @@ python3 -I -B scripts/check-release.py --base origin/main
 ```
 
 A passing result confirms structural checks. Have a reviewer compare the actual Rust signatures, migration effects, report queries and recorded test outcomes with the note. Keep the note and source change in the same pull request. Release status, tagging and publication require separate authorization.
+
+## Sign an approved release
+
+After release approval, set `tag` to the approved `vX.Y.Z` and `reviewed_commit` to the full reviewed commit ID. Use your configured release signing key. Share its public fingerprint with store maintainers through a trusted channel.
+
+```sh
+git tag -s "$tag" "$reviewed_commit" -m "Release $tag"
+git verify-tag "$tag"
+git rev-parse --verify "$tag^{commit}"
+```
+
+Stop if verification fails or the resolved commit differs from the approved ID. Never replace a published tag. Pushing the tag requires release authorization.

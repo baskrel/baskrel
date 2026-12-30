@@ -4,7 +4,11 @@ These steps are for store owners, developers and their coding agents. Choose a p
 
 ## Which version do I install?
 
-Choose a release tag, then resolve it to one full commit. Run `git ls-remote https://github.com/baskrel/baskrel 'refs/tags/vX.Y.Z' 'refs/tags/vX.Y.Z^{}'` with your version. If a line ending in `^{}` appears, use its commit. Otherwise use the other line. No output means the tag does not exist.
+In a trusted Core clone, set `tag` to your chosen release and run `git fetch https://github.com/baskrel/baskrel.git "refs/tags/$tag:refs/tags/$tag"`. Stop if the fetch fails.
+
+For releases after `v0.44.0`, run `git verify-tag "$tag"` and compare the signer with the trusted maintainer key before pinning Cargo. Stop for a missing, invalid or unexpected signature. The historical `v0.44.0` tag is unsigned and resolves to `6d394cfef7931199990e864eaaa8e14f0d8ed193`.
+
+Resolve the tag to one full commit with `git rev-parse --verify "$tag^{commit}"`. Stop if resolution fails.
 
 Set `rev` to that commit on every Baskrel Core dependency. Update the lockfile and commit it with the manifest. Leave your own crates, forks, rules, templates and data alone. Propose changes to them separately.
 
