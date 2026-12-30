@@ -79,7 +79,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Order list and search | Core loads one order by its ID. [Tracked](https://github.com/baskrel/baskrel/issues/54) | Not included |
 | Payment link for an order | None. [Tracked](https://github.com/baskrel/baskrel/issues/52) | Not included |
 | Refund of any amount | Refunds follow a return, reduction or charge credit by design. | Not included |
-| Automatic cancellation of unpaid orders | None. [Tracked](https://github.com/baskrel/baskrel/issues/53) | Not included |
+| Automatic cancellation of unpaid orders | [Cancel unpaid orders after a timeout](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). Your store schedules the checks. | Core |
 | Order withdrawal requests | None. [Tracked](https://github.com/baskrel/baskrel/issues/56) | Not included |
 
 ## Customers, staff and marketing
