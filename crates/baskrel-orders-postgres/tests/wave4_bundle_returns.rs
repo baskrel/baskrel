@@ -7,7 +7,7 @@ use baskrel_orders::{Action, Order, Reason, Stamp};
 use baskrel_orders_postgres::{
     BundleReturnReceipt, Command, Currency, Error, StockComponent, accept, apply, is_bundle_line,
     load, load_bundle_lines, mark_bundle_lines, migrate, return_bundle_line, return_line,
-    save_stock_components,
+    save_stock_components, save_stock_components_classified,
 };
 use baskrel_postgres::transaction;
 use baskrel_tax::{Rate, RoundAt, Treatment};
@@ -91,7 +91,7 @@ async fn seed_completed_bundle_order(
     let order = bundle_order(bundle_qty);
     transaction(db, async |tx| {
         accept(tx, order_id, &order).await?;
-        save_stock_components(tx, order_id, 0, components).await?;
+        save_stock_components_classified(tx, order_id, 0, components, &[1]).await?;
         stock::load_opening(tx, stock_lines).await.unwrap();
         stock::reserve(tx, key, "web", i64::MAX, stock_lines)
             .await
@@ -590,7 +590,7 @@ async fn standalone_and_bundle_sharing_child_sku_leaves_standalone_captured() {
 
     transaction(&mut db, async |tx| {
         accept(tx, id, &order).await?;
-        save_stock_components(
+        save_stock_components_classified(
             tx,
             id,
             0,
@@ -608,6 +608,7 @@ async fn standalone_and_bundle_sharing_child_sku_leaves_standalone_captured() {
                     quantity_thousandths: 1_000,
                 },
             ],
+            &[2],
         )
         .await?;
         let holds = [
@@ -803,7 +804,7 @@ async fn partial_bundle_return_and_added_bundle_line_invariants() {
     let order_red = bundle_order(2_000);
     transaction(&mut db, async |tx| {
         accept(tx, id_red, &order_red).await?;
-        save_stock_components(
+        save_stock_components_classified(
             tx,
             id_red,
             0,
@@ -821,6 +822,7 @@ async fn partial_bundle_return_and_added_bundle_line_invariants() {
                     quantity_thousandths: 2_000,
                 },
             ],
+            &[1],
         )
         .await?;
         apply(
@@ -951,7 +953,7 @@ async fn partial_bundle_return_and_added_bundle_line_invariants() {
             },
         )
         .await?;
-        save_stock_components(
+        save_stock_components_classified(
             tx,
             id_add,
             add_receipt.revision,
@@ -969,6 +971,7 @@ async fn partial_bundle_return_and_added_bundle_line_invariants() {
                     quantity_thousandths: 2_000,
                 },
             ],
+            &[2],
         )
         .await?;
         apply(
@@ -1242,4 +1245,300 @@ async fn single_component_marked_bundle_blocks_non_bundle_returns_and_restocks_c
     assert_eq!(replay.stock_revisions, vec![(child, 1)]);
     let pos_after = stock::availability(&mut db, "web", &[child]).await.unwrap();
     assert_eq!(pos_after[&child].on_hand.thousandths, 4_000);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn load_bundle_lines_sorts_numerically_not_lexically() {
+    let mut db = connect().await;
+    let id = 95109;
+    let rates = hst();
+    let accepted = quote(
+        &[
+            Line {
+                id: 2,
+                kind: Kind::Product {
+                    unit_price: cad(500).per(1),
+                    quantity: qty(1_000),
+                    eligible: true,
+                },
+                treatment: Treatment::Taxable(&rates),
+            },
+            Line {
+                id: 10,
+                kind: Kind::Product {
+                    unit_price: cad(500).per(1),
+                    quantity: qty(1_000),
+                    eligible: true,
+                },
+                treatment: Treatment::Taxable(&rates),
+            },
+        ],
+        Promotion::Fixed(cad(1_000)),
+        RoundAt::Line,
+    )
+    .unwrap();
+    let order = Order::new(accepted, stamp(10)).unwrap();
+
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        save_stock_components(
+            tx,
+            id,
+            0,
+            &[
+                StockComponent {
+                    line_id: 10,
+                    location_id: id,
+                    variant_id: 2,
+                    quantity_thousandths: 1_000,
+                },
+                StockComponent {
+                    line_id: 2,
+                    location_id: id,
+                    variant_id: 1,
+                    quantity_thousandths: 1_000,
+                },
+            ],
+        )
+        .await?;
+        mark_bundle_lines(tx, id, 0, &[10, 2]).await?;
+        assert_eq!(load_bundle_lines(tx, id, 0).await?, vec![2, 10]);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unmarked_single_component_with_mismatched_qty_blocks_return_line_and_direct_apply() {
+    let mut db = connect().await;
+    let id = 95110;
+    let key = "w4-unmarked-c1";
+    let child = Key {
+        location: id,
+        variant: 88,
+    };
+    let order = bundle_order(2_000);
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        // Intentionally use plain save_stock_components without mark_bundle_lines.
+        save_stock_components(
+            tx,
+            id,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 88,
+                quantity_thousandths: 4_000,
+            }],
+        )
+        .await?;
+        let holds = [Quantity::from_thousandths(4_000, child)];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    for q in [1_000, 2_000] {
+        let err = transaction(&mut db, async |tx| {
+            return_line(
+                tx,
+                id,
+                Cad,
+                key,
+                0,
+                ReturnDisposition::Restock,
+                Command {
+                    id: 2,
+                    expected: 1,
+                    stamp: stamp(30),
+                    action: Action::Return {
+                        line_id: 1,
+                        quantity: qty(q),
+                    },
+                },
+                |_, _| child,
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(err, Err(Error::Invalid)),
+            "unmarked return_line({q}) must fail"
+        );
+    }
+
+    let direct_err = transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(direct_err, Err(Error::Invalid)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn bundle_declarations_are_immutable_and_reject_post_revision_classification() {
+    let mut db = connect().await;
+    let id_empty = 95111;
+    let order = bundle_order(1_000);
+    let comp = [StockComponent {
+        line_id: 1,
+        location_id: id_empty,
+        variant_id: 55,
+        quantity_thousandths: 1_000,
+    }];
+    transaction(&mut db, async |tx| {
+        accept(tx, id_empty, &order).await?;
+        save_stock_components(tx, id_empty, 0, &comp).await?;
+        // Empty declaration is persisted immutably.
+        mark_bundle_lines(tx, id_empty, 0, &[]).await?;
+        mark_bundle_lines(tx, id_empty, 0, &[]).await?;
+        assert!(matches!(
+            mark_bundle_lines(tx, id_empty, 0, &[1]).await,
+            Err(Error::Conflict)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // First-time mark_bundle_lines after a revision (e.g. partial return) must fail with Conflict.
+    let id_post = 95112;
+    let post_order = bundle_order(2_000);
+    let post_comp = [StockComponent {
+        line_id: 1,
+        location_id: id_post,
+        variant_id: 56,
+        quantity_thousandths: 2_000,
+    }];
+    transaction(&mut db, async |tx| {
+        accept(tx, id_post, &post_order).await?;
+        save_stock_components(tx, id_post, 0, &post_comp).await?;
+        apply(
+            tx,
+            id_post,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        apply(
+            tx,
+            id_post,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(25),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+        )
+        .await?;
+        assert!(matches!(
+            mark_bundle_lines(tx, id_post, 0, &[1]).await,
+            Err(Error::Conflict)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // save_stock_components_classified validates components, replays exact sets, and conflicts on drift.
+    let id_cls = 95113;
+    let cls_order = bundle_order(2_000);
+    let cls_comp = [StockComponent {
+        line_id: 1,
+        location_id: id_cls,
+        variant_id: 57,
+        quantity_thousandths: 4_000,
+    }];
+    transaction(&mut db, async |tx| {
+        accept(tx, id_cls, &cls_order).await?;
+        assert!(matches!(
+            save_stock_components_classified(tx, id_cls, 0, &[], &[1]).await,
+            Err(Error::Invalid)
+        ));
+        save_stock_components_classified(tx, id_cls, 0, &cls_comp, &[1]).await?;
+        save_stock_components_classified(tx, id_cls, 0, &cls_comp, &[1]).await?;
+        assert!(matches!(
+            save_stock_components_classified(tx, id_cls, 0, &cls_comp, &[]).await,
+            Err(Error::Conflict)
+        ));
+        let mut altered = cls_comp;
+        altered[0].quantity_thousandths = 2_000;
+        assert!(matches!(
+            save_stock_components_classified(tx, id_cls, 0, &altered, &[1]).await,
+            Err(Error::Conflict)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // save_stock_components_classified with empty bundle_line_ids persists immutable empty declaration.
+    let id_cls_empty = 95114;
+    let cls_empty_comp = [StockComponent {
+        line_id: 1,
+        location_id: id_cls_empty,
+        variant_id: 58,
+        quantity_thousandths: 2_000,
+    }];
+    transaction(&mut db, async |tx| {
+        accept(tx, id_cls_empty, &cls_order).await?;
+        save_stock_components_classified(tx, id_cls_empty, 0, &cls_empty_comp, &[]).await?;
+        assert!(matches!(
+            save_stock_components_classified(tx, id_cls_empty, 0, &cls_empty_comp, &[1]).await,
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            mark_bundle_lines(tx, id_cls_empty, 0, &[1]).await,
+            Err(Error::Conflict)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
 }

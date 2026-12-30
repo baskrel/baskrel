@@ -26,3 +26,12 @@ CREATE TABLE baskrel_orders.line_bundles (
     FOREIGN KEY (order_id, revision, line_id)
         REFERENCES baskrel_orders.quote_lines (order_id, revision, line_id)
 );
+
+-- Records an immutable bundle-classification declaration per quote revision,
+-- including empty declarations for standalone-only quotes.
+CREATE TABLE baskrel_orders.line_bundle_declarations (
+    order_id bigint NOT NULL,
+    revision bigint NOT NULL,
+    PRIMARY KEY (order_id, revision),
+    FOREIGN KEY (order_id, revision) REFERENCES baskrel_orders.quotes (order_id, revision)
+);

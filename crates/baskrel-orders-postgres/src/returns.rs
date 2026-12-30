@@ -3,12 +3,11 @@ use super::stock_links::check_prior_links;
 use super::{
     Command, Currency, Error, Receipt, StockComponent, Tx, is_bundle_line, load,
     load_stock_components,
-    revisions::{apply_locked, check_replay},
+    revisions::{apply_locked, check_replay, quote_revision_and_quantity},
 };
-use baskrel_cart::Kind;
 use baskrel_inventory::ReturnDisposition;
 use baskrel_inventory_postgres::{self as stock, Key, ReturnEdit};
-use baskrel_orders::{Action, Order};
+use baskrel_orders::Action;
 use baskrel_values::Quantity;
 use std::collections::{BTreeMap, HashSet};
 
@@ -32,28 +31,6 @@ fn disposition_name(disposition: ReturnDisposition) -> &'static str {
         ReturnDisposition::Discard => "discard",
         ReturnDisposition::Quarantine => "quarantine",
     }
-}
-
-fn quote_revision_and_quantity<C: Copy + Eq, U: Copy + Eq>(
-    order: &Order<C, U>,
-    line_id: u64,
-) -> Result<(i64, Quantity<U>), Error> {
-    let quantity_of = |kind: Kind<C, U>| match kind {
-        Kind::Product { quantity, .. } | Kind::Custom { quantity, .. } => Some(quantity),
-        Kind::Shipping(_) | Kind::Fee(_) => None,
-    };
-    if let Some(line) = order.original().lines.iter().find(|l| l.id == line_id) {
-        return Ok((0, quantity_of(line.kind).ok_or(Error::Invalid)?));
-    }
-    for (idx, revision) in order.history().iter().enumerate() {
-        if let Action::Add { quote, .. } = &revision.action
-            && let Some(line) = quote.lines.iter().find(|l| l.id == line_id)
-        {
-            let rev = i64::try_from(idx + 1).map_err(|_| Error::Invalid)?;
-            return Ok((rev, quantity_of(line.kind).ok_or(Error::Invalid)?));
-        }
-    }
-    Err(Error::Order(baskrel_orders::Error::Line))
 }
 
 /// Lock the order, verify the returned line is stock-bearing and maps to at
@@ -85,7 +62,7 @@ pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
         return Err(Error::Invalid);
     }
     let mapped = map(line_id, quantity.unit);
-    let quote_revision = quote_revision_and_quantity(&order, line_id)?.0;
+    let (quote_revision, original_quantity) = quote_revision_and_quantity(&order, line_id)?;
     if is_bundle_line(tx, id, quote_revision, line_id).await? {
         return Err(Error::Invalid);
     }
@@ -94,7 +71,11 @@ pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
         .into_iter()
         .filter(|component| component.line_id == line_id)
         .collect();
-    if components.len() > 1 {
+    if components.len() > 1
+        || components
+            .first()
+            .is_some_and(|c| c.quantity_thousandths != original_quantity.thousandths)
+    {
         return Err(Error::Invalid);
     }
     if let Some(component) = components.first()

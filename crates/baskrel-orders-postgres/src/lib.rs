@@ -14,6 +14,7 @@ mod metadata;
 pub use metadata::{
     LineMetadata, StockComponent, is_bundle_line, load_bundle_lines, load_line_metadata,
     load_stock_components, mark_bundle_lines, save_line_metadata, save_stock_components,
+    save_stock_components_classified,
 };
 mod notes;
 pub use notes::{append_note, list_notes};
