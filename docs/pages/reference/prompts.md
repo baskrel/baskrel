@@ -52,7 +52,7 @@ What do I need to reorder this week at location 4? Show the free quantity and th
 
 Staff tools from `baskrel-catalog-postgres` with the `mcp` feature. The permission is a `CatalogPermission` value. There is no tool that lists products, so give a product ID.
 
-Only products can be read back. No supplied tool shows a variant, gallery, bundle, option group or fee override. To change one, get its current revision and terms from your store’s own screens or a tool your developer adds. Saving a variant, bundle or option group replaces the whole record, so the assistant must have every field.
+Only products can be read back. No supplied tool shows a variant, gallery, bundle, option group or fee override. To change one, get its current revision and terms from your store’s own screens or a tool your developer adds. Saving a product, variant, bundle or option group replaces the whole record, so the assistant must have every field.
 
 ### `catalog.get_product`
 
@@ -67,7 +67,7 @@ Show me product 42, including its status and current revision.
 `UpsertProduct`, routine.
 
 ```text
-Change the title of product 42 to Canvas Field Tote, keeping its slug, status and tax class.
+Change the title of product 42 to Canvas Field Tote, keeping its slug, descriptions, purchase note, status and tax class.
 ```
 
 ### `catalog.archive_product`
@@ -154,6 +154,14 @@ A tier schedule belongs to one company and takes a percentage off once qualifyin
 
 ```text
 Look up coupon SPRING10 and tell me its terms, whether it is active and its revision.
+```
+
+### `coupons.list`
+
+`List`, routine.
+
+```text
+Which coupons expire this month? Check every page and show the code, discount, usage and expiry for each one.
 ```
 
 ### `coupons.upsert_rule`

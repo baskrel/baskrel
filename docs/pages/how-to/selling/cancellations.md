@@ -13,6 +13,19 @@ Load the order and resolve the reservation from the store’s own allocation rec
 | Payment captured, physical stock held | Cancel the hold, then review the refundable balance. |
 | Payment result unknown | Keep the attempt pending and [reconcile it](payment-recovery.md) even after cancellation. |
 
+## Cancel unpaid orders after a timeout
+
+“Which unpaid orders will be cancelled today?” A store that allows 30 minutes to pay can check at 10:30 for orders accepted at or before 10:00. An open order with a positive total and no payments is a candidate. The check skips orders with any confirmed payment history, including partial payments and fully refunded captures. It also skips unresolved attempts, pending authorizations or voids, and open authorizations. Reconcile unknown results before acting.
+
+The store schedules this sweep. Enable both `inventory` and `payments` on `baskrel-orders-postgres` and run the orders, inventory and payments migrations. Use the [transaction helper](../../reference/transactions.md) and route payment requests through the order adapter so they take the same order lock.
+
+1. Call `unpaid_candidates(tx, Cad, now_ms, 1_800_000, after_id, 100)` with trusted Unix milliseconds. Start at ID zero. Advance to the last returned ID on every page, including when you skip orders. Stop on an empty page and start the next sweep at zero. The page limit is 1–1,000 and the timeout must be positive.
+2. For each ID, start a separate transaction. Lock the order with `load`. Check the store’s approval for automatic cancellation and confirm this is an eligible online order. Exclude orders with deferred terms, unrecorded payments or multiple reservations. Resolve the full reservation and stock revision from trusted allocation records.
+3. Build a `Command` using a stable ID, the locked order revision, a trusted worker stamp and `Action::Cancel(Reason::Correction)`. Call `cancel_if_unpaid(tx, id, Cad, key, stock_revision, 1_800_000, command)`. It checks the deadline against the command stamp and reads payment state again under lock.
+4. For `Ok(Some(receipt))`, record the timeout reason and paired receipt in the same transaction. Follow the replay and rollback rules below. For `Ok(None)`, leave the order and stock alone. A payment may have arrived since discovery. On error, roll back, investigate that order and continue the page.
+
+The deadline runs from order acceptance. A pending payment does not extend the inventory lease. If stock expires first, a later cancellation preserves that expiry.
+
 ## Account for missing units first
 
 If a customer changes their mind, use `Reason::CustomerRequest`. If staff cannot locate stock, count the actual missing quantities. Under the order lock use `baskrel_inventory_postgres::adjust` with `Adjustment::Missing` and the affected physical keys. Preserve the returned stock revision for cancellation.

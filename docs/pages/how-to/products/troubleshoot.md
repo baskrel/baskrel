@@ -11,7 +11,7 @@ Show me product 41 with its status, slug, tax class and revision.
 ```
 
 ```text
-Prepare to publish product 41, keeping its title, slug and tax class, and show me the change before saving.
+Prepare to publish product 41, keeping its title, slug, descriptions, purchase note and tax class, and show me the change before saving.
 ```
 
 ```text

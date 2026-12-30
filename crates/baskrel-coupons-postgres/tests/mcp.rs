@@ -57,6 +57,7 @@ async fn connect() -> PgConnection {
 fn coupon_permission_is_exhaustive() {
     let classify = |perm: CouponPermission| match perm {
         CouponPermission::Lookup
+        | CouponPermission::List
         | CouponPermission::UpsertRule
         | CouponPermission::UpsertTierSchedule => "routine",
         CouponPermission::ConfirmUpsertRule
@@ -75,6 +76,7 @@ fn coupon_permission_is_exhaustive() {
 fn setup_access(store: u64) -> (Directory, Session, Session, Session) {
     let all_perms = [
         CouponPermission::Lookup,
+        CouponPermission::List,
         CouponPermission::UpsertRule,
         CouponPermission::ConfirmUpsertRule,
         CouponPermission::DeactivateRule,
@@ -120,6 +122,73 @@ fn setup_access(store: u64) -> (Directory, Session, Session, Session) {
     (access, admin, viewer, none)
 }
 
+#[test]
+fn list_requires_its_own_grant_and_a_valid_page_in_the_session_store() {
+    let store = 741_211;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, viewer, _) = setup_access(store);
+    let args = r#"{"after_coupon_id":"","limit":10}"#;
+    let mut snapshot = CouponSnapshot {
+        store,
+        ..Default::default()
+    };
+    assert!(matches!(
+        registry.begin(staff(&mut access, viewer), "coupons.list", args),
+        Err(McpError::UnknownTool)
+    ));
+    for invalid in [
+        r#"{"after_coupon_id":"","limit":0}"#,
+        r#"{"after_coupon_id":"","limit":501}"#,
+        r#"{"after_coupon_id":"9223372036854775808","limit":1}"#,
+    ] {
+        let result = registry.call(
+            staff(&mut access, admin),
+            "coupons.list",
+            invalid,
+            &snapshot,
+            |_| panic!("invalid page reached handler"),
+        );
+        assert!(matches!(result, Err(McpError::InvalidArguments)));
+    }
+    for (page, after_coupon_id) in [
+        (args, None),
+        (
+            r#"{"after_coupon_id":"9007199254740993","limit":10}"#,
+            Some(9_007_199_254_740_993),
+        ),
+    ] {
+        registry
+            .call(
+                staff(&mut access, admin),
+                "coupons.list",
+                page,
+                &snapshot,
+                |permit| {
+                    let (_, command) = permit.into_parts();
+                    assert_eq!(command.store, store);
+                    assert_eq!(
+                        command.action,
+                        CouponAction::List {
+                            after_coupon_id,
+                            limit: 10
+                        }
+                    );
+                    Ok(Default::default())
+                },
+            )
+            .unwrap();
+    }
+    snapshot.store += 1;
+    let result = registry.call(
+        staff(&mut access, admin),
+        "coupons.list",
+        args,
+        &snapshot,
+        |_| panic!("wrong store reached handler"),
+    );
+    assert!(matches!(result, Err(McpError::Denied(_))));
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn mcp_discovery_upsert_confirm_and_denial_flows() {
@@ -130,7 +199,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
 
     // Grant discovery matches assigned permissions only.
     let admin_tools = registry.list(staff(&mut access, admin)).unwrap();
-    assert_eq!(admin_tools["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(admin_tools["tools"].as_array().unwrap().len(), 8);
     let viewer_tools = registry.list(staff(&mut access, viewer)).unwrap();
     let viewer_names: Vec<&str> = viewer_tools["tools"]
         .as_array()

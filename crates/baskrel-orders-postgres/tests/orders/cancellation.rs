@@ -298,3 +298,150 @@ async fn a_late_payment_after_cancellation_is_refundable_without_reopening_the_h
             .unwrap();
     assert_eq!(refunded, 0);
 }
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
+    use baskrel_orders::payments::{Attempt, Kind, Payment};
+    use baskrel_orders_postgres::{cancel_if_unpaid, request_authorize, unpaid_candidates};
+
+    let id = i64::MAX - 3;
+    let key = "unpaid-timeout";
+    let mut db = held(id, key).await;
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let others = ["pending-capture", "partial-payment", "pending-authorize"];
+    for (offset, request) in (1..).zip(others) {
+        held(id + offset, request).await.close().await.unwrap();
+    }
+
+    let timeout = 60_000;
+    let due = 10 + timeout;
+    let sweep = |now| Command {
+        id: 90,
+        expected: 0,
+        stamp: stamp(now),
+        action: Action::<Cash, i64>::Cancel(Reason::Correction),
+    };
+    transaction(&mut db, async |tx| {
+        assert!(
+            unpaid_candidates(tx, Cash::A, due - 1, timeout, id - 1, 4)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due - 1))
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 4).await?,
+            [id, id + 1, id + 2, id + 3]
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // These arrive after discovery, before the cancellation worker locks each order.
+    let amount = Money::from_minor(100, Cash::A);
+    transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            id + 1,
+            Cash::A,
+            command(
+                1,
+                0,
+                Action::RequestCapture(Attempt {
+                    id: 200107,
+                    account: "timeout/shop".into(),
+                    amount,
+                }),
+            ),
+        )
+        .await?;
+        apply(
+            tx,
+            id + 2,
+            Cash::A,
+            command(
+                1,
+                0,
+                Action::Payment(Payment {
+                    id: 200108,
+                    kind: Kind::Capture,
+                    amount,
+                }),
+            ),
+        )
+        .await?;
+        request_authorize::<_, i64>(
+            tx,
+            id + 3,
+            Cash::A,
+            200109,
+            "timeout/shop",
+            amount,
+            "timeout-order",
+            11,
+            due + 1,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    for (offset, request) in (1..).zip(others) {
+        let result = transaction(&mut db, async |tx| {
+            cancel_if_unpaid(tx, id + offset, Cash::A, request, 0, timeout, sweep(due)).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(state(&mut db, request).await, "held");
+        assert_eq!(reload(&mut db, id + offset).await.status(), Status::Open);
+    }
+    transaction(&mut db, async |tx| {
+        use baskrel_payments::{ProviderReference, gateway::GatewayOutcome};
+        let approved = GatewayOutcome::Approved {
+            provider_ref: ProviderReference::new("timeout-order", "timeout-txn").unwrap(),
+            occurred_ms: 12,
+        };
+        baskrel_payments_postgres::resolve_authorize(tx, 200109, "AAA", Cash::A, &approved).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let result = transaction(&mut db, async |tx| {
+        assert_eq!(
+            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 1).await?,
+            [id]
+        );
+        assert!(
+            unpaid_candidates(tx, Cash::A, due, timeout, id, 3)
+                .await?
+                .is_empty()
+        );
+        cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due)).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.state, State::Released);
+    let replay = transaction(&mut db, async |tx| {
+        assert!(
+            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 4)
+                .await?
+                .is_empty()
+        );
+        cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due)).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(reload(&mut db, id).await.status(), Status::Cancelled);
+    assert_eq!(state(&mut db, key).await, "released");
+}

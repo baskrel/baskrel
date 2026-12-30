@@ -308,3 +308,75 @@ fn credit_has_its_own_spend_ceiling_and_cannot_be_quoted_as_a_discount() {
         Err(Error::InvalidEvidence)
     );
 }
+
+#[test]
+fn stacked_percentage_caps_reconcile_across_eligible_units_at_fractional_prices() {
+    let scale = ExactAmount::<u8>::SCALE;
+    let first = Rule::new(1, 1, Benefit::Percent(1500));
+    for case in 1..=512_u32 {
+        let mut seed = case;
+        let mut draw = |limit| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % limit
+        };
+        let rate = 1 + draw(10_000);
+        let cap = cash(i64::from(1 + draw(500)));
+        let limit = 1 + draw(16);
+        let mut second = Rule::new(2, 1, Benefit::Percent(rate as u16));
+        second.cap = Some(cap);
+        second.item_limit = Some(limit.into());
+        second.exclude_sale_items = true;
+        second.excluded_products = vec![12];
+
+        // Price each eligible unit separately after the first 15% discount.
+        let mut units = Vec::new();
+        let mut lines = Vec::new();
+        for i in 0..6 {
+            let price = i64::from(draw(301));
+            let count = 1 + draw(5);
+            let on_sale = draw(3) == 0;
+            lines.push(Line {
+                on_sale: Some(on_sale),
+                quantity_thousandths: 1000 * i64::from(count),
+                ..item(i + 1, price * i64::from(count))
+            });
+            if !on_sale && i != 1 && price > 0 {
+                let discount = i128::from(price) * scale * 85 * i128::from(rate) / 1_000_000;
+                units.extend((0..count).map(|_| (i, discount)));
+            }
+        }
+        let mut expected = [0_i128; 6];
+        for (i, discount) in units.into_iter().take(limit as usize) {
+            expected[i as usize] += discount;
+        }
+        let prior = first.quote(&buyer(), &lines).unwrap();
+        for (line, reduction) in lines.iter_mut().zip(prior.reductions) {
+            line.amount = line.amount.checked_sub(reduction).unwrap();
+        }
+        let context = Context {
+            applied: &[prior.applied],
+            ..buyer()
+        };
+        let result = second.quote(&context, &lines);
+        let uncapped: i128 = expected.iter().sum();
+        if uncapped == 0 {
+            assert_eq!(result, Err(Error::NoEligibleItems), "case={case}");
+            continue;
+        }
+        let quote = result.unwrap_or_else(|e| panic!("case={case}: {e:?}"));
+        let total = uncapped.min(i128::from(cap.minor) * scale);
+        assert_eq!(quote.total.scaled(), total, "case={case}");
+        assert_eq!(quote.reductions.len(), expected.len());
+        let mut sum = 0;
+        for (amount, basis) in quote.reductions.iter().zip(expected) {
+            let share = amount.scaled();
+            // Largest-remainder allocation rounds each proportional share by less than one tick.
+            assert!(
+                (share * uncapped - basis * total).abs() < uncapped,
+                "case={case}"
+            );
+            sum += share;
+        }
+        assert_eq!(sum, total, "case={case}");
+    }
+}

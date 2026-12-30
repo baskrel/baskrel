@@ -1,5 +1,5 @@
 use crate::cleanup::CleanupCandidate;
-use crate::rules::{StoredRule, decode_rule_json, normalize_code};
+use crate::rules::{StoredRule, decode_rule_json, normalize_code, validate_page};
 use crate::tier_store::{StoredTierSchedule, decode_tier_schedule_json};
 use baskrel_access::{Actor, Operation, Permission, Protection};
 use baskrel_coupons::tier::TierDiscountRule;
@@ -29,11 +29,14 @@ use std::collections::BTreeSet;
 /// `ConfirmUpsertRule` (on updates) and `DeactivateRule` bind confirmation to the
 /// locked row's `instance_id`, which callers must enforce with
 /// `upsert_rule_checked` / `deactivate_rule_checked`.
-/// Hosts must populate [`CouponSnapshot`] from the locked database row (and
-/// `active_usage_count` from `rules::count_active_usage` on that locked row,
-/// plus server `clock_timestamp()` and bounded expired unreferenced candidate
-/// `(coupon_id, instance_id, revision)` triples for cleanup) inside the
-/// enclosing transaction before invoking `complete` or `complete_async`.
+/// For `coupons.list`, populate only [`CouponSnapshot::store`] from the
+/// authenticated session. Dispatch the authorized action to [`crate::list_rules`].
+/// For existing rules, populate [`CouponSnapshot`] from the locked row, including
+/// `active_usage_count` from [`crate::count_active_usage`]. For routine rule writes
+/// supply `server_now_sec` from the database clock.
+/// For cleanup, supply the server cutoff and bounded expired unreferenced
+/// candidates from [`crate::load_expired_cleanup_snapshot`]. Prepare the snapshot
+/// inside the transaction before invoking `complete` or `complete_async`.
 /// For reviewed cleanup confirmation, durable DB-backed hosts must consume
 /// approval via `baskrel-access-postgres` alongside
 /// `lock_and_verify_cleanup_candidates` and `cleanup_expired_candidates`
@@ -52,12 +55,15 @@ pub enum CouponPermission {
     UpsertTierSchedule,
     ConfirmUpsertTierSchedule,
     CleanupExpired,
+    List,
 }
 
 impl Permission for CouponPermission {
     fn protection(self) -> Protection {
         match self {
-            Self::Lookup | Self::UpsertRule | Self::UpsertTierSchedule => Protection::Routine,
+            Self::Lookup | Self::List | Self::UpsertRule | Self::UpsertTierSchedule => {
+                Protection::Routine
+            }
             Self::ConfirmUpsertRule
             | Self::DeactivateRule
             | Self::ConfirmUpsertTierSchedule
@@ -72,6 +78,10 @@ pub enum CouponAction {
     Lookup {
         code: String,
         coupon_id: Option<u64>,
+    },
+    List {
+        after_coupon_id: Option<u64>,
+        limit: u32,
     },
     UpsertRule {
         code: String,
@@ -119,6 +129,7 @@ impl Operation for CouponCommand {
     fn permission(&self) -> Self::Permission {
         match &self.action {
             CouponAction::Lookup { .. } => CouponPermission::Lookup,
+            CouponAction::List { .. } => CouponPermission::List,
             CouponAction::UpsertRule { .. } => CouponPermission::UpsertRule,
             CouponAction::ConfirmUpsertRule { .. } => CouponPermission::ConfirmUpsertRule,
             CouponAction::DeactivateRule { .. } => CouponPermission::DeactivateRule,
@@ -138,7 +149,7 @@ impl Operation for CouponCommand {
             CouponAction::DeactivateRule { coupon_id, .. } => *coupon_id,
             CouponAction::UpsertTierSchedule { schedule, .. }
             | CouponAction::ConfirmUpsertTierSchedule { schedule, .. } => schedule.id,
-            CouponAction::CleanupExpired { .. } => self.store,
+            CouponAction::List { .. } | CouponAction::CleanupExpired { .. } => self.store,
         }
     }
 
@@ -149,7 +160,8 @@ impl Operation for CouponCommand {
 
 /// Snapshot of locked database state passed to coupon MCP tool preparation.
 ///
-/// Hosts must populate `active_usage_count` from `rules::count_active_usage`
+/// Listing needs only the authenticated store. [`crate::list_rules`] reads each count.
+/// For an existing rule, populate `active_usage_count` from [`crate::count_active_usage`]
 /// on the locked rule row inside the enclosing transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CouponSnapshot {
@@ -162,6 +174,7 @@ pub struct CouponSnapshot {
 }
 
 const LOOKUP_INPUTS: &[Input] = &[Input::Text("code", 64)];
+const LIST_INPUTS: &[Input] = &[Input::Text("after_coupon_id", 19), Input::Positive("limit")];
 const UPSERT_RULE_INPUTS: &[Input] = &[
     Input::Text("code", 64),
     Input::Text("rule_json", 16_384),
@@ -235,6 +248,20 @@ fn prepare_lookup(snapshot: &CouponSnapshot, args: &Arguments) -> Result<CouponC
     Ok(CouponCommand {
         store,
         action: CouponAction::Lookup { code, coupon_id },
+    })
+}
+
+fn prepare_list(snapshot: &CouponSnapshot, args: &Arguments) -> Result<CouponCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let after_coupon_id = parse_optional_positive_u64(args.text("after_coupon_id")?)?;
+    let limit = u32::try_from(args.positive("limit")?).map_err(|_| McpError::InvalidArguments)?;
+    validate_page(after_coupon_id, limit).map_err(|_| McpError::InvalidArguments)?;
+    Ok(CouponCommand {
+        store,
+        action: CouponAction::List {
+            after_coupon_id,
+            limit,
+        },
     })
 }
 
@@ -598,6 +625,13 @@ pub fn tools() -> Vec<Tool<CouponCommand, CouponSnapshot>> {
             permission: CouponPermission::Lookup,
             inputs: LOOKUP_INPUTS,
             prepare: prepare_lookup,
+        },
+        Tool {
+            name: "coupons.list",
+            description: "List 1 to 500 coupons in the authorized store by ascending ID, including inactive and expired codes, benefits, usage and expiry. Pass empty after_coupon_id for the first page or the last ID as text.",
+            permission: CouponPermission::List,
+            inputs: LIST_INPUTS,
+            prepare: prepare_list,
         },
         Tool {
             name: "coupons.upsert_rule",

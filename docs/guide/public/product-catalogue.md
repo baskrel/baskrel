@@ -2,11 +2,21 @@
 
 A useful product page answers three questions. What will I get? What will it cost? Can I buy it here?
 
+## What does the page for product 41 say?
+
+Ask a connected staff assistant for the saved short and long descriptions of product 41. A store can also save a description for each variant and a purchase note for the buyer. The store decides where each appears. Preview the page to see what shoppers see.
+
+A product edit replaces the whole record. Keep the current descriptions and purchase note when changing the title. Sending empty text clears a field.
+
 ## Show the exact format
 
 Choose a cover photo and arrange the rest of the gallery. Give a colour or size its own photo so the shopper can check a particular variation. Moving that image keeps its alternative text and variation assignment together.
 
 Offer alternatives on the product page and complementary items in the cart. A merchant can put a larger pack first among the alternatives and suggest a matching accessory at checkout. The store filters out unavailable suggestions and repeated product families.
+
+## Which product has this barcode?
+
+A store using the PostgreSQL catalogue can look up a barcode to find a product or a specific variant. Keep the leading zeros when scanning. If the code identifies a whole product, choose the right variant before adding it to a sale. For example, give each box size its own code so a scan identifies the size directly.
 
 ## Price by case, item or weight
 

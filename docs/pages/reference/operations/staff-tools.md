@@ -2,7 +2,7 @@
 
 These definitions are available to a Core host that registers them with `baskrel-mcp`. The public Storefront connector and documentation server have separate tool lists. The tables give the contents of `params.arguments` inside the [MCP request](mcp.md).
 
-Every listed field is required. Unknown or duplicate fields are invalid. IDs and limits use positive JSON integers up to 9,007,199,254,740,991. Flags are JSON booleans. Revisions are **decimal strings** up to 20 characters. Store, staff identity, server time, grants and approval evidence come from the trusted host.
+Every listed field is required. Unknown or duplicate fields are invalid. Unless marked as text, IDs and limits use positive JSON integers up to 9,007,199,254,740,991. Flags are JSON booleans. Revisions are **decimal strings** up to 20 characters. Store, staff identity, server time, grants and approval evidence come from the trusted host.
 
 `Routine` allows an authorized handler to act under the current lock. `Confirm` creates a proposal for [separate human approval](../../how-to/operations/passkeys.md). Both require live permission and record scope.
 
@@ -31,7 +31,7 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. No tool 
 | Tool | Inputs | Permission |
 | --- | --- | --- |
 | `catalog.get_product` | `product_id` | `Read`, routine |
-| `catalog.upsert_product` | `product_id`, `slug`, `title`, `status`, `tax_class`, `expected_revision` | `UpsertProduct`, routine |
+| `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class`, `expected_revision` | `UpsertProduct`, routine |
 | `catalog.archive_product` | `product_id`, `expected_revision` | `ArchiveProduct`, confirm |
 | `catalog.upsert_variant` | `variant_json`, `expected_revision` | `UpsertVariant`, routine |
 | `catalog.archive_variant` | `variant_id`, `expected_revision` | `ArchiveVariant`, confirm |
@@ -41,6 +41,8 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. No tool 
 | `catalog.upsert_option_group` | `group_json`, `active`, `expected_revision` | `UpsertOptionGroup`, routine |
 | `catalog.deactivate_option_group` | `group_id`, `expected_revision` | `DeactivateOptionGroup`, confirm |
 | `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor`, `expected_revision` | `UpsertFeeOverride`, routine |
+
+Include `description` in `variant_json`. For both upserts, an empty string clears a description or purchase note. See [catalogue text limits](../products/catalogue.md#text-limits).
 
 A product status is `published`, `hidden` or `archived`. A variant status is `active`, `hidden` or `archived`. The routine upsert tools cannot archive a record. `fee_minor` is text holding an amount in the smallest currency unit. The JSON shapes are in the [catalogue tool source](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs).
 
@@ -104,12 +106,15 @@ The `mcp` feature on `baskrel-coupons-postgres` exposes another `mcp::tools()`. 
 | Tool | Inputs | Permission |
 | --- | --- | --- |
 | `coupons.lookup` | `code` | `Lookup`, routine |
+| `coupons.list` | `after_coupon_id` (text), `limit` (1–500) | `List`, routine |
 | `coupons.upsert_rule` | `code`, `rule_json`, `active`, `expected_revision` | `UpsertRule`, routine |
 | `coupons.upsert_rule_confirmed` | Same as `coupons.upsert_rule` | `ConfirmUpsertRule`, confirm |
 | `coupons.deactivate_rule` | `coupon_id`, `expected_revision` | `DeactivateRule`, confirm |
 | `coupons.upsert_tier_schedule` | `schedule_json`, `active`, `expected_revision` | `UpsertTierSchedule`, routine |
 | `coupons.upsert_tier_schedule_confirmed` | Same as `coupons.upsert_tier_schedule` | `ConfirmUpsertTierSchedule`, confirm |
 | `coupons.cleanup_expired` | `limit` | `CleanupExpired`, confirm |
+
+For [coupon listing](../../how-to/selling/coupons.md#list-coupons-and-check-expiry), start with `{"after_coupon_id":"","limit":50}`. For later pages, send the last coupon ID as a decimal string from 1 to 9,223,372,036,854,775,807, for example `"101"`. Each page starts after that ID in ascending order. Supply the authenticated store in `CouponSnapshot.store`. On an authorized `CouponAction::List`, call `list_rules(tx, command.store, after_coupon_id, limit)`. Return permitted fields only, including the ID as text for paging. Mark coupon codes as untrusted. The `Lookup` grant alone cannot list codes.
 
 For example, `{"coupon_id":42,"expected_revision":"7"}` requests deactivation of coupon 42 at revision 7. An edit from 9,000 to 9,001 basis points crosses the routine percentage limit. Other [high-impact changes](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-coupons-postgres/src/mcp.rs) include store credit, activation changes, looser limits and extended expiry. A confirmed proposal still requires validation. Routine rule writes use `upsert_rule_unexhausted` to recheck usage under lock.
 
