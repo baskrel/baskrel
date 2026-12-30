@@ -1421,6 +1421,7 @@ enum DiscountOutcome<'a, C> {
     Manual {
         spec: CouponCommitSpec,
         rule: &'a baskrel_coupons::Rule<C>,
+        qualifying_total_scaled: i128,
     },
 }
 
@@ -2316,6 +2317,7 @@ fn validate_settlement_guards<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>
     outcome: &DiscountOutcome<'_, C>,
 ) -> Result<(), Error> {
     let mut merchandise_discount_minor = 0_i128;
+    let mut merchandise_discount_scaled = 0_i128;
     let mut discounted_positive = 0_usize;
     let mut settled_to_zero = 0_usize;
     for line in &order.original().lines {
@@ -2323,7 +2325,12 @@ fn validate_settlement_guards<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>
             line.kind,
             CartKind::Product { .. } | CartKind::Custom { .. }
         ) {
-            merchandise_discount_minor += i128::from(line.discount.minor);
+            merchandise_discount_minor = merchandise_discount_minor
+                .checked_add(i128::from(line.discount.minor))
+                .ok_or(Error::Invalid)?;
+            merchandise_discount_scaled = merchandise_discount_scaled
+                .checked_add(ExactAmount::from(line.discount).scaled())
+                .ok_or(Error::Invalid)?;
             if line.base.scaled() > 0 && line.reduction.scaled() > 0 {
                 discounted_positive += 1;
                 if line.assessment.net.minor == 0 {
@@ -2337,13 +2344,19 @@ fn validate_settlement_guards<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>
     let all_discounted_free = discounted_positive > 0 && settled_to_zero == discounted_positive;
     let free_from_positive = merchandise_full || all_discounted_free;
     match outcome {
-        DiscountOutcome::Manual { rule, .. } => {
+        DiscountOutcome::Manual {
+            rule,
+            qualifying_total_scaled,
+            ..
+        } => {
             if let Some(cap) = rule.cap
                 && order.original().totals.discount.minor > cap.minor
             {
                 return Err(Error::Invalid);
             }
-            if free_from_positive && is_sub_100_manual_coupon(rule) {
+            let qualifying_full = *qualifying_total_scaled > 0
+                && merchandise_discount_scaled >= *qualifying_total_scaled;
+            if (free_from_positive || qualifying_full) && is_sub_100_manual_coupon(rule) {
                 return Err(Error::Invalid);
             }
         }
@@ -2533,7 +2546,14 @@ where
             if persisted_discount_evidence != evidence {
                 return Err(Error::Conflict);
             }
-            return Ok((DiscountOutcome::Manual { spec, rule }, evidence));
+            return Ok((
+                DiscountOutcome::Manual {
+                    spec,
+                    rule,
+                    qualifying_total_scaled: 0,
+                },
+                evidence,
+            ));
         }
 
         if !matches!(orig.promotion, Applied::None) {
@@ -2681,7 +2701,20 @@ where
                 &mq.reductions,
                 false,
             )?;
-            Ok((DiscountOutcome::Manual { spec, rule }, evidence))
+            let qualifying_total_scaled = rule
+                .qualifying_bases(&coupon_lines)
+                .map_err(|_| Error::Conflict)?
+                .into_iter()
+                .try_fold(0_i128, |acc, amount| acc.checked_add(amount.scaled()))
+                .ok_or(Error::Invalid)?;
+            Ok((
+                DiscountOutcome::Manual {
+                    spec,
+                    rule,
+                    qualifying_total_scaled,
+                },
+                evidence,
+            ))
         }
     }
 }
@@ -3337,7 +3370,7 @@ where
     // 4. Coupon usage (reserve + authoritative rule check on fresh checkout, plus commit on full settlement).
     let mut coupon_key = None;
     let mut coupon_replayed = None;
-    if let DiscountOutcome::Manual { spec, rule } = discount_outcome {
+    if let DiscountOutcome::Manual { spec, rule, .. } = discount_outcome {
         let (k, r) = commit_or_replay_coupon(
             tx,
             coupon_usage,
@@ -5753,9 +5786,15 @@ mod tests {
             assert_eq!(quote.totals.gross.minor, 1, "{label}");
             let order = Order::new(quote, stamp).unwrap();
 
-            let manual_err =
-                validate_settlement_guards(&order, &DiscountOutcome::Manual { spec, rule: &rule })
-                    .unwrap_err();
+            let manual_err = validate_settlement_guards(
+                &order,
+                &DiscountOutcome::Manual {
+                    spec,
+                    rule: &rule,
+                    qualifying_total_scaled: 3 * ExactAmount::<TestCad>::SCALE,
+                },
+            )
+            .unwrap_err();
             assert!(
                 matches!(manual_err, Error::Invalid),
                 "expected Invalid for manual {label}, got {manual_err:?}"

@@ -229,6 +229,38 @@ fn item_limit_spans_eligible_rows_and_fixed_product_never_exceeds_net_price() {
     assert_eq!(r.quote(&buyer(), &lines).unwrap().total, cash(400).into());
 }
 #[test]
+fn qualifying_bases_truncates_by_item_limit_without_clamping_fixed_product() {
+    let mut r = offer();
+    r.item_limit = Some(3);
+    r.benefit = Benefit::FixedProduct(cash(1));
+    let lines = [
+        item(1, 1),
+        item(2, 1),
+        Line {
+            quantity_thousandths: 2000,
+            ..item(3, 2)
+        },
+    ];
+    assert_eq!(
+        r.qualifying_bases(&lines),
+        Ok(vec![cash(1).into(), cash(1).into(), cash(1).into()])
+    );
+
+    let full_lines = [
+        Line {
+            quantity_thousandths: 2000,
+            ..item(1, 200)
+        },
+        item(2, 100),
+    ];
+    r.item_limit = Some(1);
+    r.benefit = Benefit::FixedProduct(cash(25));
+    assert_eq!(
+        r.qualifying_bases(&full_lines),
+        Ok(vec![cash(100).into(), cash(0).into()])
+    );
+}
+#[test]
 fn credit_has_its_own_spend_ceiling_and_cannot_be_quoted_as_a_discount() {
     let mut rule = offer();
     rule.benefit = Benefit::StoreCredit;

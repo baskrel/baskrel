@@ -55,7 +55,11 @@ impl<C: Copy + Eq> Rule<C> {
 
     /// Limit whole units before calculating a discount. The caller determines
     /// priority by ordering the rows. An indivisible share must not be rounded.
-    fn bases(&self, lines: &[Line<'_, C>]) -> Result<Vec<ExactAmount<C>>, Error> {
+    fn line_bases(
+        &self,
+        lines: &[Line<'_, C>],
+        cap_fixed_product: bool,
+    ) -> Result<Vec<ExactAmount<C>>, Error> {
         let mut ids = HashSet::new();
         let mut limit = self.item_limit;
         let zero = ExactAmount::from(Money::from_minor(0, self.currency));
@@ -98,7 +102,7 @@ impl<C: Copy + Eq> Rule<C> {
                     base = ExactAmount::from_scaled(scaled / i128::from(qty), self.currency)
                         .map_err(|_| Error::Arithmetic)?;
                 }
-                if let Benefit::FixedProduct(rate) = self.benefit {
+                if cap_fixed_product && let Benefit::FixedProduct(rate) = self.benefit {
                     let amount = ExactAmount::from(rate)
                         .scaled()
                         .checked_mul(i128::from(units))
@@ -112,6 +116,16 @@ impl<C: Copy + Eq> Rule<C> {
                 Ok(base)
             })
             .collect()
+    }
+
+    fn bases(&self, lines: &[Line<'_, C>]) -> Result<Vec<ExactAmount<C>>, Error> {
+        self.line_bases(lines, true)
+    }
+
+    /// Return each line's pre-benefit coupon-qualifying basis after eligibility
+    /// filters and `item_limit` truncation (without clamping to `FixedProduct`).
+    pub fn qualifying_bases(&self, lines: &[Line<'_, C>]) -> Result<Vec<ExactAmount<C>>, Error> {
+        self.line_bases(lines, false)
     }
 
     pub fn quote(&self, ctx: &Context<'_, C>, lines: &[Line<'_, C>]) -> Result<Quote<C>, Error> {

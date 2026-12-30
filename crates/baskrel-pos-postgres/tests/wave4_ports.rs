@@ -7324,3 +7324,204 @@ async fn l5_replay_verifies_sale_discount_evidence_for_manual_winning_and_no_dis
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn c2_item_limit_qualifying_basis_guards_reject_grouped_and_split_lines() {
+    let mut db = connect_wave4().await;
+    let store = 4915;
+    let location = 495;
+    let reg = 1;
+    let sess = 915;
+    let actor = 7;
+    let now_ms = db_now_ms(&mut db).await;
+    let now_sec = now_ms.div_euclid(1_000);
+    let catalog = tender_catalog_gc_first();
+    let coupon_store = PgCouponUsageStore;
+    let gift_cards = PgGiftCardAllocator;
+    let stamp = Stamp {
+        actor,
+        at_ms: now_ms,
+    };
+
+    let variants: Vec<i64> = (495_001..=495_008).collect();
+    transaction(&mut db, async |tx| {
+        let loads: Vec<_> = variants
+            .iter()
+            .map(|&variant| Quantity::from_thousandths(20_000, StockKey { location, variant }))
+            .collect();
+        stock::load_opening(tx, &loads).await.unwrap();
+        Ok::<_, sqlx::Error>(())
+    })
+    .await
+    .unwrap();
+    setup_register_and_session(
+        &mut db,
+        store,
+        reg,
+        location,
+        sess,
+        actor,
+        now_ms,
+        "w4-c2-il-s1",
+    )
+    .await;
+
+    let mut pct60_lim3 = Rule::new(491_501, *b"CAD", Benefit::Percent(6_000));
+    pct60_lim3.item_limit = Some(3);
+    let mut fp_lim1 = Rule::new(
+        491_502,
+        *b"CAD",
+        Benefit::FixedProduct(Money::from_minor(100, *b"CAD")),
+    );
+    fp_lim1.minimum = Some(Money::from_minor(200, *b"CAD"));
+    fp_lim1.cap = Some(Money::from_minor(100, *b"CAD"));
+    fp_lim1.item_limit = Some(1);
+    let mut fc_lim1 = Rule::new(
+        491_503,
+        *b"CAD",
+        Benefit::FixedCart(Money::from_minor(100, *b"CAD")),
+    );
+    fc_lim1.minimum = Some(Money::from_minor(200, *b"CAD"));
+    fc_lim1.item_limit = Some(1);
+    let mut pct60_lim2 = Rule::new(491_504, *b"CAD", Benefit::Percent(6_000));
+    pct60_lim2.item_limit = Some(2);
+
+    let rules = transaction(&mut db, async |tx| {
+        let r1 = upsert_rule(tx, store, "ILPCT3", &pct60_lim3, true, None, actor, now_ms).await?;
+        let r2 = upsert_rule(tx, store, "ILFP1", &fp_lim1, true, None, actor, now_ms).await?;
+        let r3 = upsert_rule(tx, store, "ILFC1", &fc_lim1, true, None, actor, now_ms).await?;
+        let r4 = upsert_rule(tx, store, "ILPCT2", &pct60_lim2, true, None, actor, now_ms).await?;
+        Ok::<_, baskrel_coupons_postgres::Error>([r1, r2, r3, r4])
+    })
+    .await
+    .unwrap();
+
+    // (label, rule_idx, items: (unit_price_minor, qty), expect_ok)
+    let cases: &[(&str, usize, &[(i64, u32)], bool)] = &[
+        ("pct60-lim3-grouped", 0, &[(1, 1), (1, 1), (1, 2)], false),
+        (
+            "pct60-lim3-split",
+            0,
+            &[(1, 1), (1, 1), (1, 1), (1, 1)],
+            false,
+        ),
+        ("fp100-lim1-grouped", 1, &[(100, 2)], false),
+        ("fp100-lim1-split", 1, &[(100, 1), (100, 1)], false),
+        ("fc100-lim1-grouped", 2, &[(100, 2)], false),
+        ("fc100-lim1-split", 2, &[(100, 1), (100, 1)], false),
+        ("pct60-lim2-sanity", 3, &[(1, 1), (100, 1)], true),
+    ];
+
+    for (idx, (label, rule_idx, items, expect_ok)) in cases.iter().enumerate() {
+        let basket_id = 500 + idx as u64;
+        let order_id = 495_100 + idx as i64;
+        let payment_id = 495_200 + idx as u64;
+        let base_command_id = 1 + (idx as i64) * 10;
+        let req_key = format!("w4-c2-il-{label}");
+        let stored = &rules[*rule_idx];
+        let cad_rule = to_cad_rule(&stored.rule);
+
+        let mut basket = CounterBasket::new(basket_id, store, reg).unwrap();
+        let mut spend_minor = 0_i64;
+        let mut stock_lines = Vec::with_capacity(items.len());
+        for (li, &(unit_price, qty)) in items.iter().enumerate() {
+            let line_id = li as u64 + 1;
+            let variant = variants[li];
+            basket
+                .add_line(catalog_line(line_id, variant as u64, unit_price, qty))
+                .unwrap();
+            spend_minor += unit_price * i64::from(qty);
+            stock_lines.push(StockLine {
+                line_id,
+                stock: Quantity::from_thousandths(
+                    i64::from(qty) * 1_000,
+                    StockKey { location, variant },
+                ),
+            });
+        }
+        basket.set_coupon(stored.rule.id).unwrap();
+        transaction(&mut db, async |tx| save_basket(tx, &basket, None).await)
+            .await
+            .unwrap();
+
+        let ctx = Context {
+            now: now_sec,
+            roles: Some(&[]),
+            recipient_matches: None,
+            first_order: None,
+            spend: ExactAmount::from(Money::from_minor(spend_minor, Cad)),
+            used: Some(0),
+            used_by_customer: None,
+            applied: &[],
+        };
+        let quoted = quote_basket::<Cad, i64>(
+            &basket,
+            Cad,
+            RoundAt::Line,
+            |_| Ok(Treatment::Exempt),
+            Some((&cad_rule, &ctx)),
+        )
+        .unwrap();
+        let gross = quoted.cart_quote.totals.gross.minor;
+        let order = Order::new(quoted.cart_quote, stamp).unwrap();
+        let meta = metadata_from_quote(&quoted.line_metadata);
+        let entries = [TenderSplitEntry {
+            tender_code: "card".into(),
+            amount_minor: gross,
+            external_ref: Some(format!("TERM-IL-{idx}")),
+            gift_card_digest: None,
+            payment_id,
+        }];
+        let req = CommitSaleRequest {
+            store,
+            register_id: reg,
+            session_id: sess,
+            basket_id: Some(basket_id),
+            expected_basket_revision: Some(basket.revision()),
+            order_id,
+            order: &order,
+            line_metadata: &meta,
+            channel: "pos",
+            stock_lines: &stock_lines,
+            bundle_lines: &[],
+            stock_expires_ms: now_ms + 600_000,
+            shortfall_overrides: &[],
+            coupon: Some(CouponCommitSpec {
+                coupon_id: stored.rule.id,
+                customer_id: None,
+                expected_rule_revision: Some(stored.revision),
+            }),
+            coupon_rule: Some((&cad_rule, &ctx)),
+            tier_purchase: None,
+            entries: &entries,
+            catalog: &catalog,
+            rounding: CashRoundingPolicy::Exact,
+            base_command_id,
+            stamp,
+            request_key: &req_key,
+        };
+        let res = transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &req,
+                &coupon_store,
+                &gift_cards,
+                &PgBundleCatalog,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await;
+        if *expect_ok {
+            let receipt = res.unwrap_or_else(|e| panic!("expected Ok for {label}, got {e:?}"));
+            assert_eq!(receipt.state, SaleState::Completed, "{label}");
+        } else {
+            let err = res.expect_err(&format!("expected Err(Invalid) for {label}"));
+            assert!(
+                matches!(err, Error::Invalid),
+                "expected Err(Invalid) for {label}, got {err:?}"
+            );
+        }
+    }
+}
