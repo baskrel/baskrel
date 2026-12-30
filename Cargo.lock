@@ -441,6 +441,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-marketing"
+version = "0.44.0"
+dependencies = [
+ "baskrel-coupons",
+ "baskrel-values",
+ "serde",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "baskrel-mcp"
 version = "0.44.0"
 dependencies = [

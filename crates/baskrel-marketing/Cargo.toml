@@ -1,0 +1,15 @@
+[package]
+name = "baskrel-marketing"
+description = "SQLx-free marketing consent rules and lifecycle automation evaluators"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-coupons = { path = "../baskrel-coupons" }
+baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
