@@ -1,4 +1,4 @@
-use super::Page;
+use super::{Page, editorial::RobotsDirective};
 use std::fmt::Write;
 
 pub(super) fn escape(s: &str) -> String {
@@ -18,7 +18,12 @@ fn meta(out: &mut String, key: &str, value: &str) {
     writeln!(out, r#"<meta {attr}="{key}" content="{}">"#, escape(value)).unwrap();
 }
 
-pub(super) fn head(p: &Page, merchant: Option<&str>, data: &str) -> String {
+pub(super) fn head(
+    p: &Page,
+    merchant: Option<&str>,
+    robots: Option<RobotsDirective>,
+    data: &str,
+) -> String {
     let mut out = format!("<title>{}</title>\n", escape(&p.title));
     writeln!(
         out,
@@ -26,15 +31,12 @@ pub(super) fn head(p: &Page, merchant: Option<&str>, data: &str) -> String {
         escape(&p.canonical)
     )
     .unwrap();
-    meta(
-        &mut out,
-        "robots",
-        if p.indexable {
-            "index, follow"
-        } else {
-            "noindex, nofollow"
-        },
-    );
+    let robots_content = match robots {
+        Some(directive) => directive.as_meta_content(),
+        None if p.indexable => "index, follow".to_owned(),
+        None => "noindex, nofollow".to_owned(),
+    };
+    meta(&mut out, "robots", &robots_content);
     if !p.alternates.is_empty() {
         for (tag, url) in std::iter::once((&p.language, &p.canonical))
             .chain(p.alternates.iter().map(|(tag, url)| (tag, url)))

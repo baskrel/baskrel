@@ -1,0 +1,17 @@
+[package]
+name = "baskrel-seo-postgres"
+description = "Decoupled PostgreSQL adapter for redirects and editorial SEO overrides"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-seo = { path = "../baskrel-seo" }
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-postgres = { path = "../baskrel-postgres" }
+tokio.workspace = true

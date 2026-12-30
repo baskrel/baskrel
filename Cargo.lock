@@ -760,6 +760,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-seo-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-postgres",
+ "baskrel-seo",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-sequences-postgres"
 version = "0.44.0"
 dependencies = [

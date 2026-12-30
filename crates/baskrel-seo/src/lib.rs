@@ -1,9 +1,17 @@
 //! Public storefront metadata from one store-selected guest view.
 //! Use trusted configured origins. Never pass unpublished copy or private prices.
+#![forbid(unsafe_code)]
+
+pub mod editorial;
 mod graph;
 mod html;
+pub mod redirects;
+pub mod safe_regex;
 mod sitemap;
-pub use sitemap::sitemap;
+pub use sitemap::{
+    MAX_SITEMAP_BYTES, MAX_SITEMAP_URLS, SitemapEntry, SitemapIndex, SitemapShard, sitemap,
+    sitemap_index,
+};
 use std::collections::BTreeSet;
 use url::{Origin, Url};
 
@@ -16,6 +24,11 @@ pub enum Error {
     Text,
     Offer,
     SitemapLimit,
+    Regex,
+    Redirect,
+    RedirectLoop,
+    Robots,
+    SitemapIndex,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,7 +69,7 @@ pub struct Page {
     pub product: Option<Product>,
 }
 
-fn origin(raw: &str) -> Result<Origin, Error> {
+pub(crate) fn origin(raw: &str) -> Result<Origin, Error> {
     let url = Url::parse(raw).map_err(|_| Error::Url)?;
     if url.scheme() != "https"
         || !url.username().is_empty()
@@ -70,14 +83,14 @@ fn origin(raw: &str) -> Result<Origin, Error> {
     Ok(url.origin())
 }
 
-fn local(url: &str, site: &Origin) -> Result<(), Error> {
+pub(crate) fn local(url: &str, site: &Origin) -> Result<(), Error> {
     if &origin(url)? != site {
         return Err(Error::Origin);
     }
     Ok(())
 }
 
-fn valid_label(s: &str) -> bool {
+pub(crate) fn valid_label(s: &str) -> bool {
     !s.trim().is_empty() && !s.contains('\0')
 }
 
@@ -98,15 +111,28 @@ fn language(tag: &str) -> Result<(), Error> {
 impl Page {
     /// An escaped HTML fragment for insertion once in the document head.
     pub fn head(&self) -> Result<String, Error> {
-        self.render(None)
+        self.render(None, None)
     }
 
     /// Include the name of this origin's website and link it to the page.
     pub fn head_for(&self, merchant: &str) -> Result<String, Error> {
-        self.render(Some(merchant))
+        self.render(Some(merchant), None)
     }
 
-    fn render(&self, merchant: Option<&str>) -> Result<String, Error> {
+    /// Render the document head with an explicit robots directive override.
+    pub fn head_with_robots(
+        &self,
+        merchant: Option<&str>,
+        robots: editorial::RobotsDirective,
+    ) -> Result<String, Error> {
+        self.render(merchant, Some(robots))
+    }
+
+    fn render(
+        &self,
+        merchant: Option<&str>,
+        robots: Option<editorial::RobotsDirective>,
+    ) -> Result<String, Error> {
         let site = origin(&self.canonical)?;
         if !valid_label(&self.title)
             || self.description.contains('\0')
@@ -139,7 +165,7 @@ impl Page {
             }
         }
         let data = graph::structured(self, merchant, &site);
-        Ok(html::head(self, merchant, &data))
+        Ok(html::head(self, merchant, robots, &data))
     }
 
     fn check_languages(&self) -> Result<(), Error> {
