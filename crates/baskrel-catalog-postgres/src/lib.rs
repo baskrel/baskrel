@@ -15,6 +15,7 @@ pub mod gallery_store;
 pub mod mcp;
 pub mod options_store;
 pub mod products;
+pub mod variant_choices;
 
 pub use bundles::{
     PgBundleCatalog, StoredBundle, expand_bundle_from_db, load_bundle, upsert_bundle,
@@ -32,6 +33,10 @@ pub use products::{
     list_unit_override_audits, list_variants_for_product, load_product, load_upsell_links,
     load_variant, remove_product_term, replace_upsells, select_visible_upsells, upsert_product,
     upsert_taxonomy_term, upsert_variant,
+};
+pub use variant_choices::{
+    Attribute, StoredVariantChoices, VariantChoice, VariantChoices, load_variant_choices,
+    upsert_variant_choices,
 };
 
 pub type Tx<'a> = Transaction<'a, Postgres>;

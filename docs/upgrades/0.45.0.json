@@ -3,7 +3,7 @@
   "version": "0.45.0",
   "from": "0.44.0",
   "status": "unreleased",
-  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres. Adds an opt-in invoice itemized reconciliation check. Mail workers using PgConsentLedger suppress expired anniversary rewards on first delivery and retries, including after coupon cleanup. Trade invoices keep a required FinalUnitPrice column visible even without discounts. The catalogue stores short and long product descriptions, a purchase note and a description for each variant.",
+  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres. Adds an opt-in invoice itemized reconciliation check. Mail workers using PgConsentLedger suppress expired anniversary rewards on first delivery and retries, including after coupon cleanup. Trade invoices keep a required FinalUnitPrice column visible even without discounts. The catalogue stores short and long product descriptions, a purchase note and a description for each variant. Products can map ordered choices such as size and colour to existing variants.",
   "api": {
     "added": [
       "baskrel-seo: Error::Schema (#[non_exhaustive])",
@@ -76,7 +76,8 @@
       "baskrel-seo-postgres: mcp::render_preview (feature mcp)",
       "baskrel-seo-postgres: mcp::execute (feature mcp)",
       "baskrel-invoices: Snapshot::itemized_reconciles",
-      "baskrel-mail: ConsentChecker::marketing_coupon_expiry (defaults to no deadline)"
+      "baskrel-mail: ConsentChecker::marketing_coupon_expiry (defaults to no deadline)",
+      "baskrel-catalog-postgres: Attribute, VariantChoice, VariantChoices with resolve and attributes_for, StoredVariantChoices, upsert_variant_choices and load_variant_choices"
     ],
     "changed": [
       {
@@ -128,7 +129,7 @@
     },
     "stock": {
       "changed": false,
-      "review": "Production inventory and availability behaviour is unchanged. New tests cover FIFO restocking after fulfilments and cancellations. AvailabilityStatus maps caller-supplied status values to Schema.org URLs without changing stock logic. The invoice check does not change inventory."
+      "review": "Production inventory and availability behaviour is unchanged. New tests cover FIFO restocking after fulfilments and cancellations. AvailabilityStatus maps caller-supplied status values to Schema.org URLs without changing stock logic. The invoice check does not change inventory. Matching a selection returns a variant ID. The host still checks publication, active status and availability."
     },
     "orders": {
       "changed": false,
@@ -136,10 +137,10 @@
     },
     "reports": {
       "changed": true,
-      "review": "For otherwise eligible anniversary emails with expired or cleaned-up coupons, process_outbox with PgConsentLedger increments DeliveryReport.suppressed instead of DeliveryReport.sent. The delivery audit records Suppressed. Trade PDFs now show the recorded unit price in a required FinalUnitPrice column when no line supplies a final price. Optional columns keep their existing behavior. Report views are unchanged. Custom reports using SELECT * on baskrel_catalog.products or baskrel_catalog.variants gain text columns. Select only intended fields to avoid exposing purchase notes."
+      "review": "For otherwise eligible anniversary emails with expired or cleaned-up coupons, process_outbox with PgConsentLedger increments DeliveryReport.suppressed instead of DeliveryReport.sent. The delivery audit records Suppressed. Trade PDFs now show the recorded unit price in a required FinalUnitPrice column when no line supplies a final price. Optional columns keep their existing behavior. Report views are unchanged. Custom reports using SELECT * on baskrel_catalog.products or baskrel_catalog.variants gain text columns. Select only intended fields to avoid exposing purchase notes. The separate variant_choices table adds no columns to existing tables or views."
     }
   },
-  "config": "Adds serde (with derive) to baskrel-seo so SEO types, RobotsDirective, EditorialOverride, and SiteSeoSettings support JSON serialization. Adds serde (with derive) and serde_json to baskrel-seo-postgres, plus opt-in feature mcp (off by default, preserving --no-default-features) wiring workspace crates baskrel-access, baskrel-mcp, baskrel-previews, and optional sha2 0.11. Zero new external crates are added to Cargo.lock. PgConsentLedger needs read access to baskrel_marketing.triggers as well as consents.",
+  "config": "Adds serde (with derive) to baskrel-seo so SEO types, RobotsDirective, EditorialOverride, and SiteSeoSettings support JSON serialization. Adds serde (with derive) and serde_json to baskrel-seo-postgres, plus opt-in feature mcp (off by default, preserving --no-default-features) wiring workspace crates baskrel-access, baskrel-mcp, baskrel-previews, and optional sha2 0.11. Zero new external crates are added to Cargo.lock. PgConsentLedger needs read access to baskrel_marketing.triggers as well as consents. Grant access to baskrel_catalog.variant_choices only to roles that read or edit choices.",
   "migrations": [
     {
       "crate": "baskrel-seo-postgres",
@@ -150,18 +151,24 @@
       "crate": "baskrel-catalog-postgres",
       "file": "0003_product_descriptions.sql",
       "effect": "Adds description, short_description and purchase_note to products and description to variants. Existing rows get empty strings and keep their revisions. Apply after 0001_catalog.sql. No cross-crate ordering required."
+    },
+    {
+      "crate": "baskrel-catalog-postgres",
+      "file": "0004_variant_choices.sql",
+      "effect": "After 0003_product_descriptions.sql, add baskrel_catalog.variant_choices for store-scoped product definitions with independent revisions. Existing products have no definition. No cross-crate dependency."
     }
   ],
   "rollback": {
     "safe_after_migration": false,
-    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back. Older workers can send pending expired rewards. Already suppressed messages remain terminal. Older renderers can omit the required final unit price on full-price orders. Earlier catalogue adapters reject migration 0003. Restore the pre-migration database with the matching code and lockfile. Reconcile later writes before switching back."
+    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back. Older workers can send pending expired rewards. Already suppressed messages remain terminal. Older renderers can omit the required final unit price on full-price orders. Earlier catalogue adapters reject migration 0003. Restore the pre-migration database with the matching code and lockfile. Reconcile later writes before switching back. Adapters predating migration 0004 reject it too. Preserve any new choices before restoring the matching backup and revision."
   },
   "actions": [
     "Back up the database before applying migrations and rehearse the upgrade on a disposable copy.",
     "Update all baskrel dependencies to the same 0.45.0 commit, refresh Cargo.lock, and commit both.",
     "Update any exhaustive struct literals for baskrel_seo::editorial::RobotsDirective (use RobotsDirective::index_follow() or ..RobotsDirective::default()) and EditorialOverride (use ..EditorialOverride::for_path(path)), and add fallback arms for new baskrel_seo::Error variants (Schema, Social, Settings) if matched explicitly.",
     "If using baskrel-seo-postgres, run baskrel_seo_postgres::migrate() to apply additive migration 0002_seo_specialist_fields.sql after 0001_seo.sql (existing 0001 rows backfill robots_noimageindex = false when robots_index IS NOT NULL and default new specialist columns to NULL or empty arrays).",
-    "For baskrel-catalog-postgres, update struct literals and staff clients together, then run baskrel_catalog_postgres::migrate on a migration connection before using the new fields. Refresh tool discovery. Verify an unrelated edit preserves the text. Return only authorized fields and mark free text as untrusted.",
+    "For baskrel-catalog-postgres, update struct literals and staff clients together, then run baskrel_catalog_postgres::migrate through 0004 on a migration connection before using the new fields. Refresh tool discovery. Verify an unrelated edit preserves the text. Return only authorized fields and mark free text as untrusted.",
+    "Check a default, an explicit selection and fallback priority. Refresh saved global values after renaming taxonomy slugs and rebuild affected search documents.",
     "Optionally adopt Page::head_with_options, RobotsTxt, rich_sitemap_index, audit_routes, audit_redirects, render_serp_preview, and SiteSeoSettings where your storefront renders public metadata and sitemaps.",
     "If enabling optional feature mcp on baskrel-seo-postgres, register seo_tools() behind authorized staff profiles, grant SeoPermission::Read separately from Confirm-protected mutations (EditEditorial, ResetEditorial, ManageRedirects, EditSiteSettings), populate SeoSnapshot from locked store data (including live_paths and audited_routes), and treat all returned Field::Untrusted JSON payloads as untrusted text.",
     "Run scripts/check-store.sh against your previous revision and verify prices, tax, stock and orders remain unchanged. In a disposable queue, verify that expired anniversary rewards count as suppressed and that unrelated report totals stay the same.",

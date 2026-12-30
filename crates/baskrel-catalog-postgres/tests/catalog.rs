@@ -2,15 +2,18 @@ use baskrel_catalog::gallery::{Edit, Error as GalleryError, Photo};
 use baskrel_catalog::recommendations::{Links, upsells};
 use baskrel_catalog::units::StaffOverride;
 use baskrel_catalog_postgres::{
-    Error, ProductInput, ProductStatus, TaxonomyTermInput, VariantInput, VariantStatus,
-    apply_gallery_edit, assign_product_term, check_and_audit_variant_quantity, create_gallery,
-    list_product_terms, list_products, list_unit_override_audits, list_variants_for_product,
-    load_gallery, load_product, load_upsell_links, load_variant, migrate, remove_product_term,
+    Attribute, Error, ProductInput, ProductStatus, TaxonomyTermInput, VariantChoice,
+    VariantChoices, VariantInput, VariantStatus, apply_gallery_edit, assign_product_term,
+    check_and_audit_variant_quantity, create_gallery, list_product_terms, list_products,
+    list_unit_override_audits, list_variants_for_product, load_gallery, load_product,
+    load_upsell_links, load_variant, load_variant_choices, migrate, remove_product_term,
     replace_upsells, select_visible_upsells, upsert_product, upsert_taxonomy_term, upsert_variant,
+    upsert_variant_choices,
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Quantity;
 use sqlx::{Connection, PgConnection};
+use std::collections::{BTreeMap, BTreeSet};
 
 const CAD: [u8; 3] = *b"CAD";
 
@@ -929,4 +932,232 @@ async fn concurrent_reciprocal_upsells_do_not_deadlock() {
             .unwrap(),
         vec![1]
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn variant_choices_resolve_sizes_and_reject_duplicate_combinations() {
+    let mut db = connect().await;
+    let store = 10_120;
+    let mut choices = VariantChoices {
+        product_id: 41,
+        attributes: vec![Attribute {
+            key: "size".into(),
+            values: vec!["S".into(), "M".into()],
+            default: Some("S".into()),
+            global: false,
+        }],
+        variants: vec![
+            VariantChoice {
+                variant_id: 4101,
+                values: BTreeMap::from([("size".into(), "S".into())]),
+            },
+            VariantChoice {
+                variant_id: 4102,
+                values: BTreeMap::from([("size".into(), "M".into())]),
+            },
+        ],
+    };
+    transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(41, "tee", "Tee", ProductStatus::Published),
+            None,
+            9,
+            1000,
+        )
+        .await?;
+        for (id, sku) in [(4101, "TEE-S"), (4102, "TEE-M")] {
+            upsert_variant(
+                tx,
+                store,
+                &variant_input(id, 41, sku, 1200, None, VariantStatus::Active),
+                None,
+                9,
+                1000,
+            )
+            .await?;
+        }
+        upsert_variant_choices(tx, store, &choices, None, 9, 1000).await
+    })
+    .await
+    .unwrap();
+
+    choices.variants[1].values = choices.variants[0].values.clone();
+    let duplicate = transaction(&mut db, async |tx| {
+        upsert_variant_choices(tx, store, &choices, Some(1), 9, 2000).await
+    })
+    .await;
+    assert!(matches!(duplicate, Err(Error::Conflict)));
+    let stored = transaction(&mut db, async |tx| {
+        assert!(load_variant_choices(tx, store + 1, 41).await?.is_none());
+        load_variant_choices(tx, store, 41).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored.revision, 1);
+    let medium = BTreeMap::from([("size".into(), "M".into())]);
+    assert_eq!(stored.choices.resolve(&medium).unwrap(), Some(4102));
+    assert_eq!(
+        stored.choices.resolve(&BTreeMap::new()).unwrap(),
+        Some(4101)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn variant_choices_check_shared_terms_parent_and_edit_order() {
+    let mut db = connect().await;
+    let store = 10_130;
+    let red = BTreeMap::from([("colour".into(), "red".into())]);
+    let mut choices = VariantChoices {
+        product_id: 41,
+        attributes: vec![Attribute {
+            key: "colour".into(),
+            values: vec!["red".into(), "blue".into()],
+            default: None,
+            global: true,
+        }],
+        variants: vec![
+            VariantChoice {
+                variant_id: 1,
+                values: red.clone(),
+            },
+            VariantChoice {
+                variant_id: 2,
+                values: BTreeMap::new(),
+            },
+        ],
+    };
+    let term = |term_id, slug: &str| TaxonomyTermInput {
+        term_id,
+        taxonomy: "colour".into(),
+        slug: slug.into(),
+        label: slug.into(),
+    };
+    transaction(&mut db, async |tx| {
+        for id in [41, 42] {
+            upsert_product(
+                tx,
+                store,
+                &product_input(id, &format!("tee-{id}"), "Tee", ProductStatus::Published),
+                None,
+                9,
+                1000,
+            )
+            .await?;
+        }
+        for (id, product, sku) in [(1, 41, "RED"), (2, 41, "ANY"), (3, 42, "OTHER")] {
+            upsert_variant(
+                tx,
+                store,
+                &variant_input(id, product, sku, 1200, None, VariantStatus::Active),
+                None,
+                9,
+                1000,
+            )
+            .await?;
+        }
+        upsert_taxonomy_term(tx, store, &term(1, "red"), None, 9, 1000).await?;
+        upsert_taxonomy_term(tx, store + 1, &term(2, "blue"), None, 9, 1000).await
+    })
+    .await
+    .unwrap();
+    let save = async |db: &mut PgConnection, choices: &VariantChoices, revision| {
+        transaction(db, async |tx| {
+            upsert_variant_choices(tx, store, choices, revision, 9, 2000).await
+        })
+        .await
+    };
+    assert!(matches!(
+        save(&mut db, &choices, None).await,
+        Err(Error::Missing)
+    ));
+    transaction(&mut db, async |tx| {
+        upsert_taxonomy_term(tx, store, &term(2, "blue"), None, 9, 1000).await
+    })
+    .await
+    .unwrap();
+    choices.variants[1].variant_id = 3;
+    assert!(matches!(
+        save(&mut db, &choices, None).await,
+        Err(Error::Missing)
+    ));
+    choices.variants[1].variant_id = 2;
+    save(&mut db, &choices, None).await.unwrap();
+    assert_eq!(choices.resolve(&red).unwrap(), Some(1));
+    assert_eq!(
+        choices
+            .resolve(&BTreeMap::from([("colour".into(), "blue".into())]))
+            .unwrap(),
+        Some(2)
+    );
+    assert!(matches!(
+        choices.resolve(&BTreeMap::from([("colour".into(), "green".into())])),
+        Err(Error::Invalid)
+    ));
+    choices.variants.reverse();
+    save(&mut db, &choices, Some(1)).await.unwrap();
+    assert!(matches!(
+        save(&mut db, &choices, Some(1)).await,
+        Err(Error::Conflict)
+    ));
+    let stored = transaction(&mut db, async |tx| {
+        load_variant_choices(tx, store, 41).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored.revision, 2);
+    assert_eq!(stored.choices.resolve(&red).unwrap(), Some(2));
+}
+
+#[test]
+fn variant_choices_expand_only_wildcards_and_validate_each_dimension() {
+    let mut choices = VariantChoices {
+        product_id: 41,
+        attributes: vec![
+            Attribute {
+                key: "size".into(),
+                values: vec!["S".into(), "M".into()],
+                default: Some("S".into()),
+                global: false,
+            },
+            Attribute {
+                key: "colour".into(),
+                values: vec!["red".into(), "blue".into()],
+                default: None,
+                global: false,
+            },
+        ],
+        variants: vec![VariantChoice {
+            variant_id: 1,
+            values: BTreeMap::from([("size".into(), "S".into())]),
+        }],
+    };
+    let mut selection = BTreeMap::from([("colour".into(), "red".into())]);
+    assert_eq!(choices.resolve(&selection).unwrap(), Some(1));
+    assert!(matches!(
+        choices.resolve(&BTreeMap::new()),
+        Err(Error::Invalid)
+    ));
+    selection.insert("size".into(), "M".into());
+    assert_eq!(choices.resolve(&selection).unwrap(), None);
+    selection.insert("fabric".into(), "cotton".into());
+    assert!(matches!(choices.resolve(&selection), Err(Error::Invalid)));
+    assert_eq!(
+        choices.attributes_for(1).unwrap(),
+        BTreeMap::from([
+            ("size".into(), BTreeSet::from(["S".into()])),
+            (
+                "colour".into(),
+                BTreeSet::from(["red".into(), "blue".into()])
+            ),
+        ])
+    );
+    assert!(matches!(choices.attributes_for(2), Err(Error::Missing)));
+    choices.attributes[0].values.remove(0);
+    assert!(matches!(choices.attributes_for(1), Err(Error::Invalid)));
 }

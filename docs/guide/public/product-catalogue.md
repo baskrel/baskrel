@@ -8,6 +8,10 @@ Ask a connected staff assistant for the saved short and long descriptions of pro
 
 A product edit replaces the whole record. Keep the current descriptions and purchase note when changing the title. Sending empty text clears a field.
 
+## Which sizes do we sell for product 41?
+
+Check the saved choices in your shop. For example, a T-shirt might come in small and medium, with small selected by default. If medium comes in blue only, hide the red option when the shopper chooses medium. Check that each matching SKU is active, the product is published and the shop can sell it through this channel.
+
 ## Show the exact format
 
 Choose a cover photo and arrange the rest of the gallery. Give a colour or size its own photo so the shopper can check a particular variation. Moving that image keeps its alternative text and variation assignment together.
