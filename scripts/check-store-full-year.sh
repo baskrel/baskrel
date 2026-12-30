@@ -97,6 +97,7 @@ for side in 0 1; do
     version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$tree/Cargo.toml")
     [[ -n $version ]] || fail "no workspace version in $sha"
 
+    cp "$root/tools/store-check/build.rs" "$probe_dir/../"
     cp -R "$root/tools/store-check/full-year/Cargo.toml" \
         "$root/tools/store-check/full-year/src" \
         "$root/tools/store-check/full-year/scenarios" \

@@ -27,6 +27,7 @@ fn stamp(t: i64) -> Stamp {
 fn basket(price: i64) -> Order<Cash, i64> {
     let rates = [Rate {
         revision_id: 7,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];
@@ -262,6 +263,24 @@ async fn a_substitution_restores_its_own_price_and_replay_checks_stored_totals()
         .await
         .unwrap();
     assert_eq!(order.history()[0].action, add);
+    let mut retry = add.clone();
+    if let Action::Add { quote, .. } = &mut retry {
+        for line in &mut quote.lines {
+            line.assessment.components[0].rate.code = Some("FED".into());
+        }
+    }
+    assert!(
+        transaction(&mut a, async |tx| apply(
+            tx,
+            10003,
+            Cash::A,
+            command(1, 0, retry)
+        )
+        .await)
+        .await
+        .unwrap()
+        .replayed
+    );
     assert_eq!(order.remaining(10).unwrap().thousandths, 0);
     assert_eq!(order.remaining(20).unwrap().thousandths, 375);
     sqlx::query("UPDATE baskrel_orders.revisions SET net=net+1,gross=gross+1 WHERE order_id=10003")
@@ -720,6 +739,69 @@ async fn sell(
     lines: &LineChoices,
 ) -> Result<bool, Error> {
     transaction(db, async |tx| accept_selected(tx, id, order, lines).await).await
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn selected_replay_checks_tax_codes_and_sizes() {
+    use baskrel_orders_postgres::apply_selected;
+
+    let mut db = db().await;
+    let coded = |code: &str| {
+        let mut quote = basket(1000).original().clone();
+        for line in &mut quote.lines {
+            line.assessment.components[0].rate.code = Some(code.into());
+        }
+        Order::new(quote, stamp(10)).unwrap()
+    };
+    let original = coded("BASE");
+    let changed = coded("OTHER");
+    let lines = [(10, Some(shirt("S"))), (11, Some(shirt("M")))].into();
+    let swapped = [(10, Some(shirt("M"))), (11, Some(shirt("S")))].into();
+    let add = async |db: &mut PgConnection, order: &Order<Cash, i64>, choices: &LineChoices| {
+        let action = Action::Add {
+            quote: Box::new(order.original().clone()),
+            replace: None,
+            reason: Reason::CustomerRequest,
+        };
+        transaction(db, async |tx| {
+            apply_selected(tx, 39003, Cash::A, command(1, 0, action), choices).await
+        })
+        .await
+    };
+
+    assert!(sell(&mut db, 39002, &original, &lines).await.unwrap());
+    transaction(&mut db, async |tx| accept(tx, 39003, &shirts()).await)
+        .await
+        .unwrap();
+    assert!(!add(&mut db, &original, &lines).await.unwrap().replayed);
+    assert!(!sell(&mut db, 39002, &original, &lines).await.unwrap());
+    assert!(add(&mut db, &original, &lines).await.unwrap().replayed);
+    assert!(matches!(
+        sell(&mut db, 39002, &changed, &lines).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        add(&mut db, &changed, &lines).await,
+        Err(Error::Conflict)
+    ));
+
+    sqlx::query(
+        "UPDATE baskrel_orders.quote_components SET rate_code=NULL WHERE order_id IN (39002,39003)",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert!(!sell(&mut db, 39002, &changed, &lines).await.unwrap());
+    assert!(add(&mut db, &changed, &lines).await.unwrap().replayed);
+    assert!(matches!(
+        sell(&mut db, 39002, &changed, &swapped).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        add(&mut db, &changed, &swapped).await,
+        Err(Error::Conflict)
+    ));
 }
 
 #[tokio::test]
@@ -1396,4 +1478,86 @@ mod promises {
             assert!(matches!(result, Err(Error::Conflict)), "{result:?}");
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn renamed_schedule_preserves_the_codes_on_an_accepted_order() {
+    use baskrel_tax_postgres::{Jurisdiction, import_schedules_csv, resolve};
+
+    let mut db = db().await;
+    baskrel_tax_postgres::migrate(&mut db).await.unwrap();
+    let place = Jurisdiction {
+        country: "T39".into(),
+        region: None,
+        postal_prefix: None,
+    };
+    let mut tx = db.begin().await.unwrap();
+    import_schedules_csv(&mut tx, b"country,region,postal_prefix,tax_class,kind,effective_from_ms,effective_to_ms,code,ppm,compound,priority
+T39,,,standard,taxable,0,20,local,100000,true,0
+T39,,,standard,taxable,0,20,base,50000,false,1
+T39,,,standard,taxable,20,,renamed,100000,true,0
+T39,,,standard,taxable,20,,base,50000,false,1
+").await.unwrap();
+    let original = resolve(&mut tx, &place, "standard", 10).await.unwrap();
+    let line = Line {
+        id: 1,
+        kind: Kind::Product {
+            unit_price: Money::from_minor(1000, Cash::A).per(3i64),
+            quantity: Quantity::from_thousandths(1000, 3),
+            eligible: false,
+        },
+        treatment: original.as_treatment(),
+    };
+    let order = Order::new(
+        quote(&[line], Promotion::None, RoundAt::Line).unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+    accept(&mut tx, 39001, &order).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let current = resolve(&mut db, &place, "standard", 20).await.unwrap();
+    assert_eq!(current.rates[1].code.as_deref(), Some("RENAMED"));
+    let saved: Order<Cash, i64> = transaction(&mut db, async |tx| load(tx, 39001, Cash::A).await)
+        .await
+        .unwrap();
+    let assessment = &saved.original().lines[0].assessment;
+    let parts: Vec<_> = assessment
+        .components
+        .iter()
+        .map(|c| (c.rate.code.as_deref(), c.amount.minor))
+        .collect();
+    assert_eq!(parts, [(Some("BASE"), 50), (Some("LOCAL"), 105)]);
+    let credit = assessment.credit(0, 1, 1).unwrap();
+    assert_eq!(credit.components[1].rate, original.rates[1]);
+
+    let mut retry = order.original().clone();
+    retry.lines[0].assessment.components[1].rate.code = Some("OTHER".into());
+    let changed = Order::new(retry, stamp(10)).unwrap();
+    assert!(matches!(
+        transaction(&mut db, async |tx| accept(tx, 39001, &changed).await).await,
+        Err(Error::Conflict)
+    ));
+
+    // Before 0012 the same sale stored amounts and revision IDs only.
+    sqlx::query("UPDATE baskrel_orders.quote_components SET rate_code=NULL WHERE order_id=39001")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(
+        !transaction(&mut db, async |tx| accept(tx, 39001, &order).await)
+            .await
+            .unwrap()
+    );
+    let legacy: Order<Cash, i64> = transaction(&mut db, async |tx| load(tx, 39001, Cash::A).await)
+        .await
+        .unwrap();
+    assert!(
+        legacy.original().lines[0]
+            .assessment
+            .components
+            .iter()
+            .all(|part| part.rate.code.is_none())
+    );
 }

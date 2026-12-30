@@ -30,7 +30,7 @@ use baskrel_values::Money;
 
 fn main() {
     let cents = |minor| Money::from_minor(minor, "XTS");
-    let rates = [Rate { revision_id: 7, ppm: 200_000, compound: false }];
+    let rates = [Rate { revision_id: 7, code: None, ppm: 200_000, compound: false }];
     let price = |mode| Line {
         amount: cents(1_200),
         discount: cents(0),
@@ -56,7 +56,9 @@ Exclusive: net 1200, tax 240, gross 1440
 
 ## Treatment and rate order
 
-`Treatment::Taxable` takes a nonempty rate slice. Each `Rate` carries a positive `revision_id` unique within the line, `ppm` and `compound`. Ordinary rates use the discounted basis. Compound rates include ordinary taxes and earlier compound taxes in the supplied order. Intermediate tax amounts retain precision.
+`Treatment::Taxable` takes a nonempty rate slice. Each `Rate` carries a positive `revision_id` unique within the line, an optional `code`, `ppm` and `compound`. Use the same definition, including the code, wherever a revision appears in one calculation. Use 1 to 64 printable ASCII bytes with no surrounding spaces, or set `code: None` for an unnamed rate. A rate owns its code string, so borrow the rate or clone it to reuse it.
+
+Ordinary rates use the discounted basis. Compound rates include ordinary taxes and earlier compound taxes in the supplied order. Intermediate tax amounts retain precision.
 
 `ZeroRated`, `Exempt` and `CustomerExempt` preserve separate statuses even when tax is zero. The schedule adapter resolves the first two or a taxable schedule. The store supplies verified customer exemption evidence.
 
@@ -78,7 +80,7 @@ An `Invoice` contains line assessments plus net, tax and gross totals. Each `Ass
 | `Empty` | No lines. |
 | `Currency` | Lines, discounts or the allocated discount use different currencies. |
 | `Amount` | A negative amount or discount, a discount larger than its line, or shares that don’t add up to the allocated discount. |
-| `Rate` | A rate ID of zero or less, `ppm` outside 1 to 1,000,000, a repeated ID on one line, or one ID with two different definitions. |
+| `Rate` | A rate ID of zero or less, `ppm` outside 1 to 1,000,000, a repeated ID on one line, or one ID with two different definitions. A supplied code also fails if it is empty, longer than 64 bytes, contains bytes outside printable ASCII or has leading or trailing spaces. |
 | `MissingRate` | `Treatment::Taxable` with an empty slice. |
 | `Overflow` | A value is too large for the integer types. |
 | `CreditRange` | A credit interval is empty, reversed or past the total. |

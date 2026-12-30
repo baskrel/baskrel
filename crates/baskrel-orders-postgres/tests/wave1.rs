@@ -30,6 +30,7 @@ fn stamp(at_ms: i64) -> Stamp {
 fn hst() -> [Rate; 1] {
     [Rate {
         revision_id: 11,
+        code: None,
         ppm: 150_000,
         compound: false,
     }]

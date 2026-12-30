@@ -36,6 +36,7 @@ fn main() {
     let display = |amount: i64| format!("${}.{:02}", amount / 100, amount % 100);
     let rates = [Rate {
         revision_id: 7,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];

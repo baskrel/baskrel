@@ -11,6 +11,7 @@ use baskrel_values::{ExactAmount, Money};
 const CAD: [u8; 3] = *b"CAD";
 const GST: [Rate; 1] = [Rate {
     revision_id: 1,
+    code: None,
     ppm: 50_000,
     compound: false,
 }];

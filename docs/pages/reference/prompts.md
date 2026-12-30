@@ -412,6 +412,10 @@ Show me the shop-wide title template and robots settings.
 Prepare a shop-wide title template that ends with Riverbend Goods, for my review.
 ```
 
+```text
+Change the shop address to 40 Sample Avenue, Montréal QC H2X 1Y4, for my review. Keep every other setting.
+```
+
 ## Documents, emails and notices
 
 Staff tools from `baskrel-template-mcp`. One registry serves one document kind: invoice, receipt, email, page block, banner or popup. The permission is `Inspect(kind)` or `Publish(kind)`. Publishing needs both for the same kind.

@@ -25,6 +25,10 @@ Both orders features are optional and independent. Enabling a feature does not i
 
 Compiling a tool leaves registration, permissions and execution to the application. A feature flag never grants access to a staff member.
 
+## Shipping settings
+
+The `serde` feature on `values` adds serialization for `Money`. On `shipping`, `serde` enables that feature and adds serialization for zones, postal patterns and service rates. Adding `shipping-postgres` to [save shipping settings](../how-to/selling/shipping-zones.md#save-shipping-settings-in-postgresql) enables both automatically.
+
 ## Delivery and promotions
 
 | Package | Feature | Integration |

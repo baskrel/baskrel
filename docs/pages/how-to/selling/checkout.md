@@ -45,7 +45,7 @@ Build `Order::new(quote, stamp)` and assign a stable order ID. Pass the pristine
 | Result | Next step |
 | --- | --- |
 | `Ok(true)` | Save the original line records below, link the reservation to this order and reserve any [coupon use](coupons.md) and [gift allocation](gift-cards.md) in the transaction. Follow the [order-first locking rules](../../reference/transactions.md). |
-| `Ok(false)` | The same quote, choices and acceptance stamp already exist. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
+| `Ok(false)` | The quote, choices and acceptance stamp [match the saved order](../../reference/transactions.md#acceptance-and-revisions). A retry cannot fill in a missing tax code. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
 | `Err(Error::Conflict)` | The order ID already identifies different terms or a different stamp. Roll back and investigate the identity collision. |
 
 ### Preserve the original sale

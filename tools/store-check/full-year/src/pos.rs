@@ -401,6 +401,8 @@ fn on_hst_rates(scenario: &Scenario) -> Outcome<[TaxRate; 1]> {
         .ok_or_else(|| "missing ON HST rate in scenario".to_owned())?;
     Ok([TaxRate {
         revision_id: hst.revision_id,
+        #[cfg(baskrel_rate_code)]
+        code: None,
         ppm: hst.ppm,
         compound: hst.compound,
     }])

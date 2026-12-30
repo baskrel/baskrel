@@ -34,6 +34,8 @@ Retry acceptance with the original choices and labels, even if the catalogue cha
 
 For an authorized receipt or pick list, `line_history(tx, id, through)` returns configured purchases through that revision, ordered by creation revision and quote position. A plain order starts with no entries. If an edit adds a configured line at revision 1, history through revision 0 stays empty and history through revision 1 includes the new purchase.
 
+For both `accept` and `Action::Add`, a retry must supply every saved tax code unchanged. Changing or omitting one returns `Error::Conflict`. Where a component has no saved code, the adapter ignores an incoming code and leaves the snapshot unnamed. All other quote terms must match.
+
 `load(tx, id, currency)` locks the order, reads the original quote and replays revisions. The currency must match its stored code.
 
 `apply(tx, id, currency, command)` checks a [command](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/src/revisions.rs) against that order. The command contains `id`, `expected`, `stamp` and `action`.

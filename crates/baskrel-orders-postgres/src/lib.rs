@@ -133,7 +133,9 @@ pub async fn accept_selected<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     .await?;
     if result.rows_affected() == 0 {
         let previous = original(tx, id, currency).await?;
-        if previous.original() != order.original() || previous.accepted() != stamp {
+        if previous.accepted() != stamp
+            || !quote::matches_replay(previous.original(), order.original())
+        {
             return Err(Error::Conflict);
         }
         choices::check_replay(tx, id, 0, lines).await?;

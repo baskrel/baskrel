@@ -14,11 +14,13 @@ fn basket(discount: Promotion<'_, u8>, rounding: RoundAt) -> Quote<u8, i64> {
     let rates = [
         Rate {
             revision_id: 21,
+            code: None,
             ppm: 50_000,
             compound: false,
         },
         Rate {
             revision_id: 3,
+            code: None,
             ppm: 90_050,
             compound: true,
         },
@@ -128,6 +130,12 @@ async fn cannot_relabel_mixed_money_or_product_units() {
             quote::save(tx, 30002, 0, &mixed).await,
             Err(Error::Invalid)
         ));
+        let mut invalid_code = original.clone();
+        invalid_code.lines[0].assessment.components[0].rate.code = Some("FED\nLOCAL".into());
+        assert!(matches!(
+            quote::save(tx, 30002, 0, &invalid_code).await,
+            Err(Error::Invalid)
+        ));
         let mut wrong_unit = original.clone();
         if let Kind::Product { quantity, .. } = &mut wrong_unit.lines[0].kind {
             quantity.unit = 8;
@@ -174,11 +182,13 @@ async fn zero_value_lines_and_rate_revisions_must_also_be_complete() {
     let rates = [
         Rate {
             revision_id: 1,
+            code: None,
             ppm: 50000,
             compound: false,
         },
         Rate {
             revision_id: 2,
+            code: None,
             ppm: 80000,
             compound: false,
         },

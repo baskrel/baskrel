@@ -39,6 +39,8 @@ Enter the original settled `Item::amount` for each line. Use `regular_amount` on
 | Total after adjustment | 998 + 50 tax = 1,048 |
 | Received less change | 300 credit + 800 cash − 52 change = 1,048 |
 
+To itemize the 50 cents, use the [saved tax components](../selling/tax.md#show-each-tax-on-an-order). If the sale recorded FED at 30 cents and LOCAL at 20 cents, replace the single tax entry in `Snapshot::adjustments` with two `Amount` rows carrying those labels and amounts. The total stays 1,048 cents. Skip tax adjustments when the item amounts already include tax.
+
 A missing 52-cent change entry causes `Unbalanced`. Correct the mapping to the settled transaction. Changing a displayed total to silence the error would hide a discrepancy.
 
 For a discount comparison on the pair, enter 500 as the regular amount and enable `show_comparison`. Expect a struck-through $5.00 alongside $4.40. An equal regular amount produces no comparison. Entering the single-unit price of 220 as the regular amount gives `InvalidSnapshot` because it falls below the settled line amount.

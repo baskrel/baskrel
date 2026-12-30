@@ -26,5 +26,6 @@ baskrel-values = { path = "../baskrel-values" }
 baskrel-pricing = { path = "../baskrel-pricing" }
 
 [dev-dependencies]
+baskrel-tax-postgres = { path = "../baskrel-tax-postgres" }
 tokio.workspace = true
 baskrel-postgres = { path = "../baskrel-postgres" }

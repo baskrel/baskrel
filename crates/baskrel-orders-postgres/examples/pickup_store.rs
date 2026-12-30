@@ -27,6 +27,7 @@ fn box_order(boxes: u16) -> Order<Cad, i64> {
         },
         treatment: Treatment::Taxable(&[Rate {
             revision_id: 1,
+            code: None,
             ppm: 50_000,
             compound: false,
         }]),

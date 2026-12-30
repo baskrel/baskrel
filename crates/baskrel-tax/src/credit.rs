@@ -36,7 +36,7 @@ impl<C: Copy + Eq> Assessment<C> {
             let amount = share(part.amount)?;
             tax = add(tax, amount)?;
             components.push(Component {
-                rate: part.rate,
+                rate: part.rate.clone(),
                 amount: cash(amount),
             });
         }

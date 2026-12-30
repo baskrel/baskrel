@@ -32,7 +32,7 @@ struct Dollar;
 fn main() {
     let cents = |amount| Money::from_minor(amount, Dollar);
     let count = |n: i64| Quantity::from_thousandths(n * 1_000, "each");
-    let rates = [Rate { revision_id: 7, ppm: 50_000, compound: false }];
+    let rates = [Rate { revision_id: 7, code: None, ppm: 50_000, compound: false }];
     let lines = [
         Line {
             id: 1,

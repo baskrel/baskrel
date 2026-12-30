@@ -29,7 +29,7 @@ For two colours at different prices, carry both variant offers. A parent offer a
 
 ## Merchant, collections and FAQ
 
-A `MerchantEntity` uses `Organization`, `LocalBusiness` or `Store`. Its URL shares the page origin. Up to 20 `same_as` profiles can be supplied. Hours need a nonempty day list and valid opening and closing times with opening earlier than closing. A search target uses the same origin and the `{search_term_string}` placeholder.
+A `MerchantEntity` uses `Organization`, `LocalBusiness` or `Store`. Its URL shares the page origin. `document_block` returns the name and address as lines for [invoices and packing slips](../../how-to/operations/store-details.md). Up to 20 `same_as` profiles can be supplied. Hours need a nonempty day list and valid opening and closing times with opening earlier than closing. A search target uses the same origin and the `{search_term_string}` placeholder.
 
 A `Collection` describes a listing with up to 500 entries. Do not combine a collection with a product on one page. FAQ output accepts up to 50 question and answer pairs. Limits are 500 characters per question and 4,000 per answer. Keep published answers consistent with the visible page.
 

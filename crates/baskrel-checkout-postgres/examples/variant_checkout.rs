@@ -25,8 +25,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Tx<'a> = Transaction<'a, Postgres>;
 const STORE: u64 = 94141;
 const TTL: Duration = Duration::from_secs(900);
-const RATE: Rate = Rate {
+static RATE: Rate = Rate {
     revision_id: 7,
+    code: None,
     ppm: 50_000,
     compound: false,
 };
@@ -579,7 +580,7 @@ async fn commit_when_blocked(mut writer: Tx<'_>, pid: i32) -> Result<()> {
 async fn main() -> Result<()> {
     let pool = setup().await?;
     let mut db = pool.acquire().await?;
-    let (key, version, review) = prepare(&mut db, MEMBER, 94101, shirts()).await?;
+    let (key, version, review) = prepare(&mut db, MEMBER, 94100, shirts()).await?;
     let id = submit(&mut db, &key, version, &review).await?;
     println!("Order {id} accepted with S and M on one hold.");
     Ok(())
@@ -608,7 +609,7 @@ fn fixture_totals() -> cart::Totals<Cad> {
             quantity: Quantity::from_thousandths(1000, 1),
             eligible: false,
         },
-        treatment: Treatment::Taxable(&[RATE]),
+        treatment: Treatment::Taxable(std::slice::from_ref(&RATE)),
     };
     cart::quote(&[product(10), product(11)], Promotion::None, RoundAt::Line)
         .unwrap()
@@ -627,7 +628,7 @@ async fn two_sizes_one_hold_and_an_exact_retry() -> Result<()> {
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *db)
         .await?;
-    for (id, buyer) in [(94101, GUEST), (94102, MEMBER)] {
+    for (id, buyer) in [(94100, GUEST), (94102, MEMBER)] {
         let (key, version, review) = prepare(&mut db, buyer, id, shirts()).await?;
         if buyer.owner().is_some() {
             transaction(&mut db, async |tx| {
@@ -807,6 +808,9 @@ async fn two_sizes_one_hold_and_an_exact_retry() -> Result<()> {
 }
 
 #[cfg(test)]
+const NEEDS_FULFILMENT: &str = "requires individual fulfilment records";
+
+#[cfg(test)]
 async fn complete(tx: &mut Tx<'_>, id: i64) -> Result<()> {
     use baskrel_orders::{
         Action,
@@ -817,7 +821,7 @@ async fn complete(tx: &mut Tx<'_>, id: i64) -> Result<()> {
     // host must check each obligation and fulfilment before completion or return.
     let promises = orders::load_promises(tx, id).await.map_err(adapter)?;
     if promises.is_empty() || promises.iter().any(|line| line.later != 0) {
-        return Err("requires individual fulfilment records".into());
+        return Err(NEEDS_FULFILMENT.into());
     }
     let stamp = order.accepted();
     let payment = Action::Payment(Payment {
@@ -897,11 +901,8 @@ async fn check_mixed_delivery(db: &mut PgConnection) -> Result<()> {
         .map_err(adapter)?;
     let id = submit(db, &key, revised, &review).await?;
     assert_eq!(counts(db, id).await?, (1, 1, 2000));
-    assert!(
-        transaction(db, async |tx| complete(tx, id).await)
-            .await
-            .is_err()
-    );
+    let failure = transaction(db, async |tx| complete(tx, id).await).await;
+    assert_eq!(failure.unwrap_err().to_string(), NEEDS_FULFILMENT);
     review.immediate.insert(10, 1000);
     review.immediate.insert(11, 1000);
     assert!(submit(db, &key, revised, &review).await.is_err());

@@ -687,10 +687,22 @@ pub(super) async fn check_replay<C: Currency, U: Copy + Eq>(
     };
     let index = (revision - 1) as usize;
     let saved = order.history().get(index).ok_or(Error::Invalid)?;
-    if command.expected != index
-        || saved.stamp.actor != command.stamp.actor
-        || saved.action != command.action
-    {
+    let same_action = match (&saved.action, &command.action) {
+        (
+            Action::Add {
+                quote: old,
+                replace,
+                reason,
+            },
+            Action::Add {
+                quote: new,
+                replace: new_replace,
+                reason: new_reason,
+            },
+        ) => replace == new_replace && reason == new_reason && quote::matches_replay(old, new),
+        _ => saved.action == command.action,
+    };
+    if command.expected != index || saved.stamp.actor != command.stamp.actor || !same_action {
         return Err(Error::Conflict);
     }
     Ok(Some(revision))

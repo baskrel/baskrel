@@ -489,7 +489,7 @@ pub async fn resolve(
 
     // A future schedule can disappear between a preview's selection and rate lookup.
     let rows = sqlx::query(
-        "SELECT s.schedule_id, s.kind, r.revision_id, r.ppm, r.compound
+        "SELECT s.schedule_id, s.kind, r.revision_id, r.code, r.ppm, r.compound
          FROM (
          SELECT schedule_id, kind
          FROM baskrel_tax.schedules
@@ -529,6 +529,7 @@ pub async fn resolve(
         if let Some(revision_id) = row.try_get("revision_id")? {
             rates.push(Rate {
                 revision_id,
+                code: Some(row.try_get("code")?),
                 ppm: u32::try_from(row.try_get::<i32, _>("ppm")?).map_err(|_| Error::Invalid)?,
                 compound: row.try_get("compound")?,
             });

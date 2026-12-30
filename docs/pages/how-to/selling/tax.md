@@ -56,7 +56,7 @@ Use the listed `schedule_id` and your store’s trusted current time in millisec
 1. In staging, run the adapter migrations. Resolve a known address in R1 outside ABC, using `resolve(db, &destination, "standard", as_of_ms)`. Check the returned `schedule_id` before changing anything.
 2. Choose a UTC cutover instant `t` in milliseconds. In one transaction call `retire_schedule` on the open-ended regional schedule with end `t`. Create its successor with `define_schedule` using the same `Jurisdiction` and tax class, `effective_from_ms: t`, `effective_to_ms: None` and the approved rate. For this exercise use `140_000`.
 3. Roll back if either operation fails. Overlapping windows for the same scope and class conflict. A schedule already closed cannot be retired again. Inspect its dates before proposing another interval.
-4. Re-resolve the address and pass `ResolvedTax::as_treatment()` to the [tax calculation](../../reference/selling/tax-calculation.md). Preserve the schedule ID, component revision IDs and settled amounts with the accepted quote.
+4. Re-resolve the address and pass `ResolvedTax::as_treatment()` to the [tax calculation](../../reference/selling/tax-calculation.md). Keep the schedule ID in your own records. The accepted quote carries each rate revision, code and settled amount.
 
 Use `RoundAt::Subtotal` as the default for new quotes. Check a multi-line basket with fractional tax before switching an established store. Keep the original policy on accepted orders. See [how the extra cent is allocated](../../explanation/money.md).
 
@@ -110,7 +110,12 @@ use baskrel_values::Money;
 
 fn main() {
     let cents = |minor| Money::from_minor(minor, "XTS");
-    let regional = [Rate { revision_id: 41, ppm: 140_000, compound: false }];
+    let regional = [Rate {
+        revision_id: 41,
+        code: Some("REGIONAL".into()),
+        ppm: 140_000,
+        compound: false,
+    }];
     let line = |treatment| Line {
         amount: cents(10_000),
         discount: cents(0),
@@ -137,6 +142,16 @@ total 21400
 ```
 
 In a store, pass `resolved.as_treatment()` in place of the hand-written treatment.
+
+## Show each tax on an order
+
+**Which taxes were charged on order 820?** After checking access, load the order with `baskrel_orders_postgres::load`. For each line in `order.original().lines`, read `line.assessment.components`. Pair each `component.rate.code.as_deref()` with `component.amount.minor`. For example, two components on a $100.00 line might show FED $5.00 and PROV $9.98. The tax total is $14.98.
+
+If you grant access by column, allow the resolver to read `baskrel_tax.schedule_rates.code` and the order adapter to read and insert `baskrel_orders.quote_components.rate_code`.
+
+`resolve` returns rates in calculation order with trimmed, uppercase codes. A replacement schedule can rename PROV to LOCAL without changing order 820. The orders migration `0012_rate_code.sql` leaves older rows unlabeled. For `None`, show the saved rate revision ID or consult the issued document. Never infer a historical code from today's schedule.
+
+For a [report after edits](../operations/reports.md#report-on-products-and-tax-from-accepted-orders), include later additions and signed credits. Credit components retain the original rate codes. Group by rate revision ID within each currency. Different revisions can share a code.
 
 ## Verify the instant and exceptions
 

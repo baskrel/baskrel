@@ -33,6 +33,7 @@ async fn connect() -> PgConnection {
 fn custom_order_quote() -> baskrel_cart::Quote<Cad, i64> {
     let rates = [Rate {
         revision_id: 7,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];
@@ -159,6 +160,7 @@ async fn multi_component_stock_links_replay_and_conflict() {
     let mut db = connect().await;
     let rates = [Rate {
         revision_id: 7,
+        code: None,
         ppm: 50_000,
         compound: false,
     }];

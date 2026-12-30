@@ -44,7 +44,7 @@ The last column shows what a foreign key in your own table can point at. Name th
 | `baskrel_orders.revisions` | `order_id bigint`, `revision bigint`, `kind text`, `recorded_ms bigint`, `line_id numeric(20,0)`, `quantity bigint`, `net bigint`, `gross bigint` | `order_id, revision` |
 | `baskrel_orders.quotes` | `order_id bigint`, `revision bigint`, `line_count integer`, `gross bigint` | None |
 | `baskrel_orders.quote_lines` | `order_id bigint`, `revision bigint`, `line_index integer`, `line_id numeric(20,0)`, `thousandths bigint`, `net bigint`, `tax bigint`, `gross bigint` | `order_id, revision, line_id` |
-| `baskrel_orders.quote_components` | `order_id bigint`, `revision bigint`, `line_index integer`, `rate_id bigint`, `ppm integer`, `compound boolean`, `amount bigint` | None |
+| `baskrel_orders.quote_components` | `order_id bigint`, `revision bigint`, `line_index integer`, `rate_id bigint`, `ppm integer`, `compound boolean`, `amount bigint`, `rate_code text` (nullable) | None |
 | `baskrel_payments.events` | `payment_id numeric(20,0)`, `order_id bigint`, `revision bigint`, `currency text`, `amount_minor bigint`, `capture_id numeric(20,0)`, `refunded_minor bigint` | `payment_id`; `order_id, revision` |
 | `baskrel_payments.attempts` | `payment_id numeric(20,0)`, `order_id bigint`, `resolved_revision bigint`, `account text`, `currency text`, `amount_minor bigint`, `occurred_ms bigint`, `provider_reference text` | None |
 | `baskrel_gift_cards.cards` | `store bigint`, `id bigint`, `currency bytea`, `revision bigint` | None |

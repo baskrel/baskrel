@@ -6,9 +6,19 @@ A customer adds another item and qualifies for a lower unit price. That change c
 
 A quote can show merchandise, reductions, delivery, fees and tax. The store chooses the eligible products and the rules for its destination. A discount can reduce taxable merchandise. When a gift card pays part of the bill, the remaining balance due changes while the merchandise prices stay the same.
 
+## Which taxes were charged on order 820?
+
+Ask an authorized operator to open the accepted order and check each tax code and amount. For example, an order might show $5.00 for FED and $9.98 for PROV. A later rename leaves those codes in place. Older orders may have only rate IDs. Check the original invoice for missing labels and list later credits separately.
+
 ## Which tax rates start next month?
 
 A store using Core tax schedules can list schedules for each known tax class and check start times against next month’s boundaries in the store’s time zone. Ask the operator for the affected regions, postal prefixes and rate codes. The store can export the definitions as CSV. An import adds new schedules and rejects the whole file if any window overlaps another for the same place and class. Only future schedules can be deleted. Accepted orders keep their original tax amounts.
+
+## Which delivery rates apply to Quebec?
+
+Check the postal code as well as the province. For example, a store may offer a local courier for codes beginning with H2X and a provincial service elsewhere in Quebec. Only the most specific matching zone supplies rates. Check the basket after discounts, any bulky items excluded from free delivery and the buyer’s account restrictions. Ask the store to confirm the current offers at checkout.
+
+Stores can save zones, rates, pickup location IDs and free delivery exclusions together in PostgreSQL. If two operators edit the same revision, the second must reload and review the first change before saving again.
 
 ## Review coupons
 

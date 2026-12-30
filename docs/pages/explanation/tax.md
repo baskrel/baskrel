@@ -21,7 +21,7 @@ The starter Storefront does not use these schedules. Its CSV cannot set them up.
 2. `resolve` finds one active schedule for that country, region, postal code, class and time.
 3. The schedule becomes a treatment: taxable with its rates, zero-rated or exempt. For a verified exempt customer, use `Treatment::CustomerExempt` instead.
 4. The cart or `baskrel-tax` calculates each line and the totals.
-5. The accepted order keeps those amounts, rate IDs and the rounding policy. Later rate changes do not alter it.
+5. The accepted order keeps those amounts, rate IDs, any rate codes and the rounding policy. Later rate changes do not alter it.
 
 Shipping and fees are lines too. Each needs its own treatment. Core does not copy the class of the goods onto the delivery charge.
 

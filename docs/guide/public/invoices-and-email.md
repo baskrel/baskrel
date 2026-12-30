@@ -8,6 +8,12 @@ Choose the order of fields, change labels, include weight or SKU columns and adj
 
 For a trade invoice, add `Column::FinalUnitPrice` to the template and to `Policy::required_columns` to show the final unit price on every invoice. If the column is optional, it appears only when at least one line supplies `final_unit_minor`. Each line without an explicit final price shows its recorded unit price. Preview both a full-price order and one with a mix of discounted and full-price items.
 
+## Show the store address
+
+Where does the address on my invoice come from? Your application can use the store name and address saved in the site settings. `MerchantEntity::document_block()` turns them into the seller text. Staff change the address once and later documents use it. Issued invoices keep the address they were saved with. A packing slip can show a different ship-from address for one parcel.
+
+Which countries do we sell to? For delivery, the countries named in the store’s shipping zones. `ZoneTable::resolve` refuses any other country with `Unavailable`. Pickup and billing countries need a rule in the application.
+
 ## Fit a thermal receipt to the printer
 
 Preview the same sale on a 58 or 80 mm roll. Adjust the text size, change the return policy in the footer or hide the cashier’s name. Check how a weighed item, a discount and change appear together before staff use the new layout.
