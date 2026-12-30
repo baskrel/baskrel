@@ -1,0 +1,48 @@
+# Optional Cargo features
+
+The [Rust API directory](crates.md) is built with every feature enabled. In an application, Cargo combines features requested by dependencies for a given version. A symbol can be present in the manual and absent from your build. These are the feature flags declared by the Core packages. Names below omit the `baskrel-` prefix.
+
+## Orders and customer history
+
+| Package | Feature | What it connects |
+| --- | --- | --- |
+| `orders-postgres` | `inventory` | Stock-aware order edits, cancellation and returns through inventory adapters. |
+| `orders-postgres` | `payments` | Authorization, capture and reconciliation through the payment ledger. Keep this enabled for orders that carry payment history. |
+| `customer-accounts-postgres` | `customer` | Customer delegation integration for account changes. |
+
+Both orders features are optional and independent. Enabling a feature does not install database tables. Run the relevant adapters’ migrations on a dedicated connection before enabling the workflow.
+
+## Staff, passkeys and tools
+
+| Package | Feature | Scope |
+| --- | --- | --- |
+| `access` | `persistence` | State transfer between the access domain and a durable store. |
+| `passkeys` | `persistence` | Serialization of ceremony state for trusted persistence. Treat stored state as sensitive and single-use. |
+| `passkeys` | `local-development` | Local development origin support. Keep production on the canonical HTTPS origin. |
+| `mcp` | `uploads` | Optional upload handling and random identifier generation. |
+| `catalog-postgres`, `coupons-postgres`, `customer-accounts-postgres` | `mcp` | Staff tool adapters for that package. Each package needs its own opt-in. |
+| `seo-postgres` | `mcp` | SEO tools including inspection, preview, audits and confirmed changes. |
+
+Compiling a tool leaves registration, permissions and execution to the application. A feature flag never grants access to a staff member.
+
+## Delivery and promotions
+
+| Package | Feature | Integration |
+| --- | --- | --- |
+| `forms-postgres` | `mail` | Inquiry forwarding through the mail outbox. |
+| `gift-cards-postgres` | `mail` | Claim-link delivery. |
+| `marketing-postgres` | `mail` | Queue campaign messages. |
+| `marketing-postgres` | `coupons` | Issue campaign coupons with the coupon adapter. |
+| `reports-postgres` | `mail` | Queue scheduled digest delivery. |
+
+The adapters enqueue work. The store still needs a worker and a transport to deliver mail.
+
+## Inspect a build
+
+From the consuming workspace, use the actual package in the command below. Cargo lists the dependants and the features they enable. An absent package produces a package-selection error.
+
+```sh
+cargo +stable tree --locked -e features -i baskrel-orders-postgres
+```
+
+For an existing dependency, add `features = ["payments", "inventory"]` inside its manifest entry while keeping its source and full revision. Run `cargo +stable check`, inspect the lockfile change and repeat the tree command. Compare the [orders feature combinations](../how-to/postgres.md) in a disposable database before shipping.

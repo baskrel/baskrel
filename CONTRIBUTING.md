@@ -11,3 +11,55 @@ For a pull request, fork [baskrel/baskrel](https://github.com/baskrel/baskrel), 
 5. Use Conventional Commits and open a pull request describing the workflow, tests and remaining limitations. Link the issue and explain any changes to rounding, permissions or replay handling.
 
 Keep Cargo registry publishing disabled. Source contributions should exclude build artifacts and bundled third-party code.
+
+## Keep Storefront instructions current
+
+Use [Start here](docs/pages/how-to/storefront/start.md) for setup choices and the [CLI reference](docs/pages/reference/storefront.md) for defaults. Link to those pages from shorter guides. When a workflow changes, review the Storefront README and agent instructions, the landing page, the public MCP guide and the affected tutorials together.
+
+The [reviewed version](docs/pages/reference/storefront.md#reviewed-version) pins the source and agent guides for the published examples. For a sibling checkout, inspect the reviewed files directly without switching branches.
+
+```sh
+revision=14d0cdca3d2410244bca402a3636b121f2af8047
+git -C ../baskrel-storefront show "${revision}:AGENTS.md"
+git -C ../baskrel-storefront show "${revision}:cli/shop-AGENTS.md"
+git -C ../baskrel-storefront show "${revision}:cli/src/project.rs"
+git -C ../baskrel-storefront show "${revision}:src/web.rs"
+git -C ../baskrel-storefront show "${revision}:compose.yaml"
+git -C ../baskrel-storefront show "${revision}:mcp/assistant.mjs"
+```
+
+Update the pinned links together after verifying a new revision. With the Storefront CLI on your path, run `python3 -I -B scripts/check-storefront-docs.py`. The check uses CLI examples from the README, Getting Started, and the pickup and import tutorials to create temporary shops, verify checkout and confirm a dry run leaves the shop empty. It opens no HTTP port. For coordinated changes, build the sibling Storefront CLI and put its `cli/target/debug` directory first on your path. Merge the Storefront change first so the documented Git install works.
+
+The Storefront tutorials workflow checks changes to these guides and runs weekly against the current public CLI. It covers the creation and import steps. Review prose, container commands and browser steps separately.
+
+## Review documentation on local commits
+
+The optional [Git hook](scripts/reference-transaction) runs a read-only Codex subagent for each newly reachable commit on a local branch or detached HEAD. It needs Python 3, a signed-in Codex CLI with subagent support and the skill at `~/.codex/skills/documentation-writer/SKILL.md`. The review sends repository context to Codex. Use it only in a checkout approved for that service.
+
+From the Core root, check `git config --get core.hooksPath` first. If you use custom hooks or already have a reference transaction hook, integrate the script with that setup. For a standard clone with no existing hook, run
+
+```sh
+python3 -I -B scripts/test_doc_hook.py
+hook="$(git rev-parse --git-path hooks/reference-transaction)"
+test ! -e "$hook" && install -m 755 scripts/reference-transaction "$hook"
+```
+
+To cover a sibling Storefront clone, repeat the installation from Core using `git -C ../baskrel-storefront rev-parse --path-format=absolute --git-path hooks/reference-transaction` for the destination. Each installation is a local copy. Review changes to the script before replacing an installed copy.
+
+A missing reviewer, a timeout after five minutes per commit or a requested change blocks the reference update. Address the findings and retry the commit. Approvals appear in `git rev-parse --git-path documentation-reviews.jsonl`’s output path with the commit ID, skill digest, Codex session and verdict. The hook skips commits already reachable through other refs, including fetched branches. It runs locally and does not enforce server policy.
+
+## Preview the documentation
+
+Write public pages in [docs/pages](docs/pages/index.md) and register them in [zensical.toml](zensical.toml). Use a tutorial for a guided lesson, a how-to guide for a task, reference for exact contracts and explanation for design decisions. Keep private notes outside the published directory. The [MCP guide](tools/guide-mcp/README.md) has its own reviewed collection.
+
+You need Bash, Python 3.11+ and stable Rust installed through rustup. From the repository root, build the site and check its links in a separate Python environment.
+
+```sh
+python3 -m venv target/docs-env
+target/docs-env/bin/python -m pip install -r docs/requirements.txt
+source target/docs-env/bin/activate
+scripts/build-docs.sh
+python3 -m http.server 8000 --bind 127.0.0.1 --directory target/docs-pages
+```
+
+Open `http://127.0.0.1:8000/`. The full build includes all Core libraries with every feature enabled. Add each new crate to the [API directory](docs/pages/reference/crates.md). For live Markdown edits alone, use `zensical serve` and rerun the full build before checking Rustdoc links. Check the changed page in the navigation and search, then follow its steps with disposable data. The [Pages workflow](.github/workflows/pages.yml) builds documentation pull requests and deploys the generated site from `main`. The separate `site/` directory belongs to baskrel.com.

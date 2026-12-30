@@ -1,0 +1,100 @@
+# Sell a fixed-price assortment
+
+A customer orders two identical boxes. Each box contains three pieces, with up to two dark truffles and up to two orange truffles. Charge $9.00 per box and reserve the actual pieces at the packing location.
+
+Use a **custom Core integration** with Pick-N bundle rules when the customer chooses the contents. The **starter Storefront** import does not create a picker or bundle definitions. A [selling unit](variants.md) is simpler when every box always draws twelve pieces from one SKU.
+
+## Define the assortment
+
+1. Create a parent variant for the box and distinct child variants for each flavour. List each child only once, even if it is available at two locations. The parent cannot be its own child.
+2. Set `min_slots` and `max_slots` to 3. For a flexible assortment, choose a positive minimum and a maximum at least as large. Give each child a positive `max_per_bundle`. Together the limits must reach the minimum. Keep all three limits within the PostgreSQL adapter’s maximum of 2,147,483,647.
+3. Set each child’s location and positive quantity consumed per slot. Here one slot takes 1,000 thousandths of a piece at location 4. Set the parent’s fixed unit price and tax class. For PostgreSQL, keep the class trimmed, nonempty and within 64 bytes, without control characters.
+
+The following runnable example checks the order without a database. From a Core checkout with stable Rust, create a temporary application.
+
+```sh
+core="$PWD"
+demo="$(mktemp -d)"
+cargo +stable new --vcs none "$demo/assortment"
+cd "$demo/assortment"
+cargo +stable add --path "$core/crates/baskrel-catalog"
+cargo +stable add --path "$core/crates/baskrel-values"
+```
+
+Replace the new application’s `src/main.rs` with this file. The example uses the fictional three-byte code `TST` and 100 cents per dollar. In your store, match the bundle’s price currency to the offer.
+
+```rust
+use baskrel_catalog::bundle::{
+    AllowedChild, BundleDefinition, BundlePick, BundleSelection, expand_bundle,
+};
+use baskrel_values::Money;
+
+fn main() {
+    let child = |variant_id| AllowedChild {
+        variant_id, location_id: 4, unit_quantity_thousandths: 1000, max_per_bundle: 2,
+    };
+    let assortment = BundleDefinition {
+        parent_variant_id: 50,
+        min_slots: 3,
+        max_slots: 3,
+        fixed_price: Money::from_minor(900, *b"TST"),
+        tax_class: "standard".into(),
+        allowed_children: vec![child(51), child(52)],
+    };
+    let order = BundleSelection {
+        bundle_quantity_thousandths: 2000,
+        picks: vec![
+            BundlePick { variant_id: 51, slots: 2 },
+            BundlePick { variant_id: 52, slots: 1 },
+        ],
+    };
+    let expanded = expand_bundle(&assortment, &order).unwrap();
+    for part in expanded.components {
+        println!("Variant ID {} consumes {} thousandths", part.variant_id, part.quantity_thousandths);
+    }
+}
+```
+
+Run `cargo +stable run --locked`. Expect these quantities.
+
+```text
+Variant ID 51 consumes 4000 thousandths
+Variant ID 52 consumes 2000 thousandths
+```
+
+Return to the workspace with `cd "$core"`. The expansion retains the fixed unit price of 900 cents. Two boxes cost $18.00 before adjustments. Do not charge separately for the six pieces.
+
+## Connect the order and stock
+
+1. [Prepare the catalogue database](publish.md#prepare-the-write). Save the reviewed definition with `upsert_bundle` in an authorized read-committed transaction. Use `None` for the first write and `Some(revision)` from `load_bundle` for edits. Submit the complete recipe each time. Mark it active when the parent and children can be sold.
+2. Accept one pick per selected child ID with a positive slot count **per box**. If the second box has different contents, use a separate line and selection.
+3. Call `expand_bundle_from_db` against the current definition. This checks the recipe’s active flag and the selection. Check product visibility, variant eligibility and location separately. Compare the returned unit price, currency, tax class and components with the reviewed offer. Request fresh acceptance if terms changed. For new quotes, pass [`RoundAt::Subtotal`](../../explanation/money.md) explicitly.
+4. With `baskrel-orders-postgres`, save the quote and call `save_stock_components_classified` in the same order transaction. Map each component to the parent product line ID and include that ID in the bundle list, even for a single flavour. Supply all stock mappings and bundle line IDs for this revision together. A repeat with a changed set conflicts.
+5. [Reserve the components together](reservations.md), following the [order and stock lock sequence](../../reference/transactions.md#locks-and-composed-changes). Expansion only calculates demand. Multiply each slot count by the quantity per slot and the whole box count to check the result. Components arrive sorted by location and variant. Do not multiply the returned quantities again.
+
+For example, if only three dark pieces remain available, this order needs four. A successful expansion still prints 4,000 thousandths. If the hold fails, roll back the order transaction, reload availability and offer a different mix or fewer boxes. Revalidate the new selection before reserving. A lost reply calls for [recovery with the original reservation key](reservations.md#recover-a-lost-reply).
+
+## Pause sales or change the recipe
+
+Use `load_bundle` to inspect the active flag and revision. On a write conflict, reload and compare all child quantities, limits and locations before resubmitting. Use the saved order components for existing sales after a recipe change.
+
+The optional [staff tools](staff-tools.md) give `UpsertBundle` routine protection. The upsert tool rejects a zero price and changes to an existing active flag. Use `DeactivateBundle` with confirmation to pause an active bundle. Reactivation requires a separately authorized application write.
+
+After deactivation, expect `Inactive` from `expand_bundle_from_db` even when individual products remain available. A missing definition produces `Missing`. This function has no currency argument. Compare the result with the order currency before accepting the price.
+
+If using `PgBundleCatalog`, supply three uppercase ASCII letters. Its single-definition lookup returns `None` for missing, inactive or different-currency bundles. Its batch lookup returns only matching active definitions, sorted by parent variant ID. Compare the returned IDs with the requested IDs before quoting. Stop the affected sale if a definition is unavailable.
+
+## Handle an invalid order or return
+
+| Request | Resolution |
+| --- | --- |
+| Three dark pieces | `ChildLimitExceeded`. Ask for another flavour. |
+| Two total slots | `BundleSlotCount`. Fill the third slot. |
+| Two separate rows for the same child | Consolidate into one pick and revalidate limits. |
+| A flavour removed from the recipe | `DisallowedChild`. Reload the current recipe and let the shopper choose again. |
+| One and a half boxes | Use whole bundles. A fractional bundle fails quantity validation. |
+| One box back from this two-box line | The whole-bundle rule requires the full original line quantity to remain and be returned together. |
+
+Check the original, remaining and requested quantities with `validate_whole_bundle_return`. For this line, 2,000 / 2,000 / 1,000 gives `PartialBundleReturn`. All three must be 2,000 to pass. Use `return_bundle_line` with the orders adapter’s inventory feature for the recorded bundle. For counter sales, follow the [POS return procedure](../selling/pos-returns.md).
+
+Run the [bundle boundary cases](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog/tests/bundles.rs) with `cargo +stable test --locked -p baskrel-catalog --test bundles`.

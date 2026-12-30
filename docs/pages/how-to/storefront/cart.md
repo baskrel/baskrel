@@ -1,0 +1,27 @@
+# Resolve a cart or pickup problem
+
+In the default local shop, a browser has one cart and access to its latest receipt. Use a separate browser profile to simulate another customer. Two tabs in the same profile usually share a cart.
+
+## Adjust an order before checkout
+
+Open **Cart**. The minus control reduces the quantity, and reducing one to zero removes the line. **Remove** clears it directly. The plus control stops at the current online limit. Check the subtotal and the total before choosing **Checkout**.
+
+For example, two demo beanies and one plain T-shirt total $54.00. Removing one beanie reduces the total to $36.00. The walk-in unit remains unavailable online.
+
+## Restore checkout after a conflict
+
+| What you see | What happened | What to do |
+| --- | --- | --- |
+| The cart changed | Another tab changed the revision, the session ended or the server restarted. | Open `/cart` in the current session. Recheck the lines before making the edit again. |
+| Less stock available | Another shopper completed checkout while the first cart was open. | Return to the cart. Use **Update to** for the offered quantity or remove the line. |
+| No Checkout link | A line exceeds availability or the cart is empty. | Resolve every flagged line, then review the total. |
+| Order could not be saved | The storage operation failed. | Check the server log privately, restore storage health and verify whether an order exists before trying again. |
+| Receipt unavailable | The receipt belongs to another session or is no longer the most recent one. | Check the original browser and [storage mode](../storage.md). A saved order does not restore the browser session. |
+
+## Check a possible double submission
+
+A confirmation includes the cart revision and pickup window. An exact repeat of the most recent confirmation in the same session returns that receipt number. A different window with the old revision is stale. Starting a fresh cart and placing another order creates a different sale.
+
+Record the receipt number and compare the SKU’s live count before taking another action. The development shop has no order-history dashboard or refund button. For real adjustments the store must implement [order corrections](../selling/edits.md) and [refund handling](../selling/refunds.md).
+
+To reproduce a conflict safely, use the [two-browser lesson](../../tutorials/last-unit.md).

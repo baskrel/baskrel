@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+  {% if page %}
+    <nav class="trail" aria-label="Breadcrumb">
+      <a href="{{ nav.homepage.url | url }}" aria-label="Documentation home">{% include ".icons/lucide/house.svg" %}</a>
+      <span aria-hidden="true">›</span>
+      {% for ancestor in page.ancestors | reverse %}
+        {% if not loop.first %}<span aria-hidden="true">›</span>{% endif %}
+        <span>{{ ancestor.title }}</span>
+      {% else %}
+        <span>{{ page.title }}</span>
+      {% endfor %}
+    </nav>
+  {% endif %}
+  {{ super() }}
+{% endblock %}

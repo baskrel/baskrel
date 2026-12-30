@@ -1,0 +1,24 @@
+name: Storefront tutorials
+
+on:
+  pull_request:
+    paths: ['README.md', 'docs/getting-started.md', 'docs/pages/tutorials/**', 'scripts/check-storefront-docs.py', '.github/workflows/storefront-docs.yml']
+  schedule:
+    # Storefront can change without a commit in Core.
+    - cron: '27 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tutorials:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel
+      - run: python3 -I -B scripts/check-storefront-docs.py

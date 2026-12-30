@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Baskrel — Self-Hosted Rust Commerce. No /wp-admin. Passkeys Only.</title>
-  <meta name="description" content="Replace WooCommerce plugin chains, /wp-admin, and passwords with 40 MIT-licensed Rust commerce crates, pure MCP operations, WebAuthn passkeys, and AI-ready storefronts." />
+  <meta name="description" content="Replace WooCommerce plugin chains, /wp-admin, and passwords with MIT-licensed Rust commerce crates, pure MCP operations, WebAuthn passkeys, and AI-ready storefronts." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23125243'/%3E%3Cpath d='M10 15h16l-1.8 11H11.8L10 15zm4-4a4 4 0 0 1 8 0' fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M15 20.5l2.5 2 3.5-4' fill='none' stroke='%2334d399' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -22,7 +22,7 @@
           </svg>
         </span>
         <span>Baskrel</span>
-        <span class="brand-badge">MIT · 40 Crates</span>
+        <span class="brand-badge">MIT · Rust</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -30,7 +30,7 @@
         <a href="#passkeys">Passkeys Only</a>
         <a href="#translation">Woo → Baskrel</a>
         <a href="#customize">AI Customizing</a>
-        <a href="#crates">40 Crates</a>
+        <a href="#crates">Crates</a>
         <a href="#quickstart">Quickstart</a>
       </nav>
 
@@ -48,17 +48,17 @@
           <div class="eyebrow">Self-hosted Rust commerce for fed-up WooCommerce devs</div>
           <h1>Drop <code>/wp-admin</code>. Drop passwords.<br /><span class="accent">Ship stores that compile.</span></h1>
           <p class="hero-lead">
-            Trade WordPress plugin roulette, <code>/wp-login.php</code> brute force, and <code>woocommerce_product_get_price</code> hook chains for <strong>40 MIT-licensed Rust crates</strong>. Run your store over pure <strong>MCP</strong> with <strong>passkeys-only</strong> approvals, theme in plain HTML/CSS/SVG, and let AI agents customize the code—and safely shop the catalog.
+            Trade WordPress plugin roulette, <code>/wp-login.php</code> brute force, and <code>woocommerce_product_get_price</code> hook chains for <strong>MIT-licensed Rust crates</strong>. Run your store over pure <strong>MCP</strong> with <strong>passkeys-only</strong> approvals, theme in plain HTML/CSS/SVG, and let AI agents customize the code—and safely shop the catalog.
           </p>
 
           <div class="hero-install">
             <div class="hero-install-lines"><span class="prompt-sym">$</span>cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel
-<span class="prompt-sym">$</span>baskrel new my-store &amp;&amp; cd my-store &amp;&amp; baskrel dev</div>
-            <button class="copy-mini" data-copy="cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel&#10;baskrel new my-store && cd my-store && baskrel dev">Copy</button>
+<span class="prompt-sym">$</span>baskrel new my-store --demo &amp;&amp; cd my-store &amp;&amp; baskrel dev</div>
+            <button class="copy-mini" data-copy="cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel&#10;baskrel new my-store --demo && cd my-store && baskrel dev">Copy</button>
           </div>
 
           <div class="hero-ctas">
-            <a href="#quickstart" class="btn btn-emerald">Try with Woo's Sample CSV →</a>
+            <a href="#quickstart" class="btn btn-emerald">Try the local demo →</a>
             <button class="btn btn-ghost-dark" id="heroCopyPrompt">Copy AI Agent Prompt</button>
           </div>
 
@@ -66,7 +66,7 @@
             <span><i class="dot-green"></i> No <code>/wp-admin</code></span>
             <span><i class="dot-green"></i> Passkeys Only</span>
             <span><i class="dot-green"></i> MIT &amp; Self-Hosted</span>
-            <span><i class="dot-green"></i> 40 Rust Crates</span>
+            <span><i class="dot-green"></i> Modular Rust crates</span>
             <span><i class="dot-green"></i> MCP 2026-07-28</span>
           </div>
         </div>
@@ -386,17 +386,17 @@
     </div>
   </section>
 
-  <!-- Interactive 40-Crate Explorer -->
+  <!-- Interactive crate explorer -->
   <section class="band band-alt" id="crates">
     <div class="container">
       <div class="section-head">
-        <div class="eyebrow eyebrow-light">Baskrel Core · 40 MIT Crates</div>
+        <div class="eyebrow eyebrow-light">Baskrel Core · MIT-licensed crates</div>
         <h2>Composable commerce primitives—not a monolithic plugin bundle.</h2>
-        <p>Pick the crates your store needs in <code>Cargo.toml</code>. Here are 16 highlights from the 40 crates in <a href="https://github.com/baskrel/baskrel/tree/main/crates" target="_blank" rel="noreferrer" style="color:var(--brand-pine); text-decoration:underline;"><code>baskrel/baskrel</code></a>:</p>
+        <p>Pick the crates your store needs in <code>Cargo.toml</code>. Explore selected crates from <a href="https://github.com/baskrel/baskrel/tree/main/crates" target="_blank" rel="noreferrer" style="color:var(--brand-pine); text-decoration:underline;"><code>baskrel/baskrel</code></a>:</p>
       </div>
 
       <div class="filter-bar" role="tablist" aria-label="Filter crates">
-        <button class="filter-btn active" data-cat="all">Featured (16 of 40)</button>
+        <button class="filter-btn active" data-cat="all">Featured</button>
         <button class="filter-btn" data-cat="ai">AI &amp; MCP</button>
         <button class="filter-btn" data-cat="auth">Post-Password Auth</button>
         <button class="filter-btn" data-cat="pricing">Pricing &amp; Tax</button>
@@ -412,9 +412,9 @@
   <section class="band" id="quickstart">
     <div class="container">
       <div class="section-head">
-        <div class="eyebrow eyebrow-light">60-Second Local Evaluation</div>
-        <h2>Spin up WooCommerce's official sample CSV locally.</h2>
-        <p>No account, no cloud signup, and no payment keys required. Pick your workflow:</p>
+        <div class="eyebrow eyebrow-light">Try Baskrel locally</div>
+        <h2>Try a pickup order with the WooCommerce sample.</h2>
+        <p><a href="https://baskrel.github.io/baskrel/how-to/storefront/start/">Run the demo with Podman or Docker</a>, or use the Rust CLI below. The standalone demo resets on exit. Compose keeps orders in a local volume.</p>
       </div>
 
       <div class="qs-grid">
@@ -437,11 +437,11 @@
           <h3>Modular by design — no black boxes</h3>
           <p class="sub">The exact boundary between Baskrel Core, Baskrel Storefront, and your production store:</p>
           <ul class="honesty-list">
-            <li><span class="check-ic">✓</span><span><strong>Included in Baskrel Core (40 crates):</strong> Scaled-integer commerce &amp; PostgreSQL crates, PDF/thermal receipt renderers, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), and the stateless JSON subset of MCP 2026-07-28.</span></li>
-            <li><span class="check-ic">✓</span><span><strong>Included in Baskrel Storefront CLI:</strong> Live-reload HTML/CSS/SVG storefront (cart preserved), <code>--headless</code> API mode, and WooCommerce CSV dry-run importer.</span></li>
+            <li><span class="check-ic">✓</span><span><strong>Included in Baskrel Core:</strong> Scaled-integer commerce &amp; PostgreSQL crates, PDF/thermal receipt renderers, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), and the stateless JSON subset of MCP 2026-07-28.</span></li>
+            <li><span class="check-ic">✓</span><span><strong>Included in Baskrel Storefront CLI:</strong> Empty shops by default, an optional WooCommerce demo, editable themes, Podman and Docker Compose support, <code>--headless</code> API mode, and WooCommerce CSV dry-run importer.</span></li>
             <li><span class="plug-ic">→</span><span><strong>You wire up for production:</strong> Trusted browser pages (passkey sign-in, profile switch, preview viewer, approvals, OAuth consent), payment provider adapter, shipping rates, tax rules, TLS/hosting, and migration of custom plugins or historical orders.</span></li>
           </ul>
-          <a href="https://github.com/baskrel/baskrel/blob/main/docs/getting-started.md" target="_blank" rel="noreferrer" class="btn btn-outline" style="width:100%;">Read getting-started.md ↗</a>
+          <a href="https://github.com/baskrel/baskrel/blob/main/docs/getting-started.md" target="_blank" rel="noreferrer" class="btn btn-outline" style="width:100%;">Getting started ↗</a>
         </div>
       </div>
     </div>

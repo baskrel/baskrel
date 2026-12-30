@@ -4,9 +4,19 @@
 
 **Self-hosted Rust commerce. No `/wp-admin`. No passwords. Built for AI agents to customize, operate, and shop.**
 
-> [baskrel.com](https://baskrel.com) · [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) · [Getting Started](docs/getting-started.md) · MIT License
+> [baskrel.com](https://baskrel.com) · [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) · [Documentation](https://baskrel.github.io/baskrel/) · [Getting Started](docs/getting-started.md) · MIT License
 
-Baskrel replaces WordPress plugin chains, `/wp-login.php` password risk, and PHP hook roulette with **62 MIT-licensed Rust crates** and optional PostgreSQL adapters. Choose the crates you need at build time, theme in plain HTML/CSS/SVG, and let your AI coding agent write custom rules verified by `cargo test`.
+Baskrel replaces WordPress plugin chains, `/wp-login.php` password risk, and PHP hook roulette with [MIT-licensed Rust crates](docs/pages/reference/crates.md) and optional PostgreSQL adapters. Choose the crates you need at build time, theme in plain HTML/CSS/SVG, and let your AI coding agent write custom rules verified by `cargo test`.
+
+## Documentation
+
+[Browse the documentation](https://baskrel.github.io/baskrel/) · [Rust API by workflow](https://baskrel.github.io/baskrel/reference/crates/) · [Read the Markdown](docs/pages/index.md)
+
+- **Tutorials** · [Place a pickup order](https://baskrel.github.io/baskrel/tutorials/pickup/) · [Build a Rust app](https://baskrel.github.io/baskrel/tutorials/rust-app/) · [Quote a cart](https://baskrel.github.io/baskrel/tutorials/quote/)
+- **Storefront guides** · [Move from WooCommerce](https://baskrel.github.io/baskrel/how-to/storefront/migrate/) · [Back up a local shop](https://baskrel.github.io/baskrel/how-to/backup/) · [Prepare for deployment](https://baskrel.github.io/baskrel/how-to/deployment/)
+- **Core guides** · [Integrate the crates](https://baskrel.github.io/baskrel/how-to/integrate/) · [Reserve stock](https://baskrel.github.io/baskrel/how-to/products/reservations/) · [Prevent duplicate orders](https://baskrel.github.io/baskrel/how-to/selling/checkout/)
+- **Reference** · [Storefront commands](https://baskrel.github.io/baskrel/reference/storefront/) · [CSV fields](https://baskrel.github.io/baskrel/reference/storefront/csv/) · [Cargo features](https://baskrel.github.io/baskrel/reference/features/)
+- **Explanation** · [Stock across channels](https://baskrel.github.io/baskrel/explanation/stock/) · [Subtotal rounding](https://baskrel.github.io/baskrel/explanation/money/) · [Payment recovery](https://baskrel.github.io/baskrel/explanation/recovery/)
 
 ## Why WooCommerce developers switch
 
@@ -19,25 +29,24 @@ Baskrel replaces WordPress plugin chains, `/wp-login.php` password risk, and PHP
 | Split POS / ERP stock hooks & partial failures | One PostgreSQL transaction contract enforcing channel blocks and all-or-none rollback. | [baskrel-inventory-postgres](crates/baskrel-inventory-postgres) |
 | Rigid PHP theme hierarchy | Live-reload `templates/catalogue.html`, `assets/shop.css`, and SVG—or `--headless`. | [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) |
 
-## Try it in 60 seconds with WooCommerce's official sample CSV
+## Try a local store
 
-Give your coding agent the [setup instructions](https://github.com/baskrel/baskrel-storefront/blob/main/AGENTS.md) or run the commands below with Git and [stable Rust via rustup](https://rustup.rs/). No store credentials, cloud signup, or payment account are required.
+[Run the WooCommerce demo with Podman or Docker](docs/getting-started.md#try-the-woocommerce-demo-with-podman-or-docker) or [keep a shop with Compose](docs/getting-started.md#keep-a-local-shop-with-compose). Both build locally without a host Rust installation.
+
+### Use the native CLI
+
+With Git and [stable Rust](https://rustup.rs/), [create an empty shop](docs/pages/how-to/storefront/start.md#check-your-tools-for-native-development).
 
 ```sh
 cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel
 baskrel new my-store
 cd my-store
-baskrel doctor --json
 baskrel dev
 ```
 
-A fresh [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) imports **18 pickup items** from the official WooCommerce sample CSV, including seven variations. Expect three beanies on hand, two online and one held for walk-ins. [Verify live stock and try the read-only MCP tool](docs/getting-started.md#create-a-local-storefront-with-your-coding-agent).
+Add `--demo` to `baskrel new my-store` to [place a sample pickup order](docs/pages/tutorials/pickup.md), or [preview a WooCommerce CSV](docs/pages/tutorials/import.md) before importing your products. Existing projects keep their selected catalogue.
 
-To preview your own WooCommerce export without modifying anything, run:
-
-```sh
-baskrel import woocommerce PATH --dry-run --json
-```
+For an agent-led setup, follow the [local verification steps](docs/getting-started.md#create-a-local-storefront-with-your-coding-agent), including an optional read-only stock check.
 
 ## Four pillars
 
@@ -90,7 +99,7 @@ The [workspace manifest](Cargo.toml) and [lockfile](Cargo.lock) identify this so
 
 ## Honest scope
 
-- **Included in Baskrel Core:** 62 MIT-licensed domain and PostgreSQL crates, scaled-integer arithmetic, B2B company partitioning, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), PDF/thermal receipt renderers, and the stateless JSON subset of MCP 2026-07-28.
+- **Included in Baskrel Core:** MIT-licensed domain and PostgreSQL crates, scaled-integer arithmetic, B2B company partitioning, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), PDF/thermal receipt renderers, and the stateless JSON subset of MCP 2026-07-28.
 - **Supplied by your store application:** Trusted browser pages (passkey sign-in, profile switch, preview viewer, transaction approvals, customer OAuth consent), payment provider integration, shipping carrier rates, tax jurisdiction rules, TLS/hosting, and migration of custom plugins or order history.
 
 ## Verify changes

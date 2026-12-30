@@ -1,0 +1,71 @@
+# Accept a checkout once across multiple workers
+
+Use `baskrel-checkout-postgres` to share a private review between application workers. This applies to a custom Core checkout where a buyer might submit the same review twice. To try a single local pickup instead, [place a sample order](../../tutorials/pickup.md).
+
+## Save the terms the buyer reviewed
+
+1. After authenticating the buyer, [quote the cart](carts.md). Store the buyer scope, selections, price and tax revisions, delivery choice, gross amount and an absolute acceptance deadline in your own versioned payload. Keep payment credentials out of it.
+2. Call `Key::new` with a positive store ID, a trusted application scope such as `web.checkout` and a securely generated secret of 32–256 bytes. Use 1–64 ASCII letters, digits or characters from `-_.:` for the scope. Generate a fresh secret per session and keep both secret and payload out of logs.
+3. Pass the key, nonempty payload of at most 1,048,576 bytes and idle timeout to `create`. Timeouts range from one millisecond through 24 hours. To cap active sessions, route every creation for that store and scope through `create_bounded`. Use `READ COMMITTED` and a limit from 1 through 1,000,000.
+4. Save the returned version. `touch` extends idle time without changing the version. Enforce the absolute price and delivery deadlines separately.
+
+For example, a 15-minute session contains a courier offer expiring in four minutes. Activity in minute three can keep the session alive. In minute five the buyer must review another courier quote.
+
+## Finalize the order and session together
+
+Within `baskrel_postgres::transaction`, reauthorize the buyer and call `lock(tx, &key, expected_version)`. Check the saved review against current prices, availability and delivery terms. Require renewed acceptance for material changes.
+
+Build `Order::new(quote, stamp)` and assign a stable order ID. Pass the pristine order to `baskrel_orders_postgres::accept`. Branch on its result before creating any new claims.
+
+| Result | Next step |
+| --- | --- |
+| `Ok(true)` | Save the original line records below, link the reservation to this order and reserve any [coupon use](coupons.md) and [gift allocation](gift-cards.md) in the transaction. Follow the [order-first locking rules](../../reference/transactions.md). |
+| `Ok(false)` | The identical quote and acceptance stamp already exist. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
+| `Err(Error::Conflict)` | The order ID already identifies different terms or a different stamp. Roll back and investigate the identity collision. |
+
+### Preserve the original sale
+
+Use quote revision `0` at acceptance. Save the display facts with `save_line_metadata` if receipts need the original descriptions, SKUs and labels. Supply one nonblank description per included line and submit the complete set together. A later rename in the catalog should leave this receipt intact.
+
+Save the physical allocation with `save_stock_components_classified` before adding payment or other order revisions. For example, order 820 contains two loose mugs on line 11 and one gift set on line 12. The set includes one of the same mugs and two coasters. At location 3, reserve **three mugs and two coasters**. Preserve each line’s contribution separately.
+
+```rust
+use baskrel_orders_postgres::{StockComponent, save_stock_components_classified};
+
+let components = [
+    StockComponent {
+        line_id: 11, location_id: 3, variant_id: 71, quantity_thousandths: 2_000,
+    },
+    StockComponent {
+        line_id: 12, location_id: 3, variant_id: 71, quantity_thousandths: 1_000,
+    },
+    StockComponent {
+        line_id: 12, location_id: 3, variant_id: 96, quantity_thousandths: 2_000,
+    },
+];
+save_stock_components_classified(tx, 820, 0, &components, &[12]).await?;
+```
+
+Each row needs a product line from that quote, positive location, variant and quantity, and a unique combination of line, location and variant. Combine repeated units for the same key within a line. Include every bundle line ID once, even if a set uses only one stock key. Each declared bundle needs at least one component.
+
+For a sale of loose mugs alone, pass just the first component and `&[]` for the bundle IDs. The empty list records an **immutable declaration** that this quote has no bundles. Calling `save_stock_components` alone leaves the classification unknown. The classified writer accepts an exact retry in any row order. A changed declaration, earlier unclassified rows or a first attempt after a later order revision can cause a conflict.
+
+Read back `load_stock_components(tx, 820, 0)` and `load_bundle_lines(tx, 820, 0)`. Expect three rows and `[12]`. Check that the quantities by stock key match the reservation. Writing this mapping never reserves stock by itself. For later additions, use the [revision that introduced each new line](edits.md#save-the-new-line-at-its-own-revision).
+
+### Close the review
+
+After all waits, replace the review with your receipt payload using `replace` on the same transaction’s connection. Alternatively, use `remove` if the store has another durable receipt lookup. These operations recheck the expected version and expiry. Propagate failures to roll back **every** participating write. Dispatch external [payment requests](payments.md) only after their own durable request commits.
+
+## Recover a double submission
+
+Suppose two workers receive version 31. The first stores the receipt and commits. The second loses the version check. Roll it back and use `load` to read the new snapshot. Return the same receipt only after checking buyer ownership and matching the original submission.
+
+If `load` returns `None`, check the store’s durable order identity before starting another review. An expired session alone says nothing about an earlier commit. Run `purge` in batches of 1–1,000 rows. It skips locked sessions across all namespaces, so a later pass may find more expired rows.
+
+## Verify the race
+
+```sh
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-checkout-postgres --test session
+```
+
+The [session tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-checkout-postgres/tests/session.rs) exercise workers contending for one version, rollback and expiry while waiting. Run them with [disposable PostgreSQL](../postgres.md).

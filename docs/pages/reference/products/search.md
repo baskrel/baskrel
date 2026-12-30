@@ -1,0 +1,110 @@
+# Search documents, queries and results
+
+The [search domain](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search/src/lib.rs) defines the input limits. The [PostgreSQL adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/src/lib.rs) supplies indexing, search and deletion within a store. These contracts apply to custom Core integrations. The [starter catalogue](../../how-to/products/search.md#try-the-starter-catalogue) uses its own name, SKU and category filters.
+
+`migrate` creates the [search schema](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/migrations/0001_search.sql). The application controls authentication, store selection, visibility flags and database grants. `search`, `upsert`, `delete` and `probe_extensions` borrow the caller's PostgreSQL transaction. None publishes catalogue edits automatically.
+
+## Indexed fields
+
+| Field | Contract |
+| --- | --- |
+| `store`, `doc_id`, `revision` | Positive integers. The adapter requires each to fit signed 64-bit storage. |
+| `title`, optional `sku` | Nonblank with no control characters. Up to 512 and 128 bytes respectively. |
+| `body` | Up to 32,768 bytes. The only permitted controls are newline, carriage return and tab. |
+| `visibility` | `Public`, `Hidden`, `Archived`. |
+| `availability` | `InStock`, `OutOfStock`, `Backorder`. |
+| `price_cents`, `currency` | Both present or both absent. Integer price at least zero and three uppercase ASCII letters. |
+| `categories`, `tags` | Sets with up to 128 values each. |
+| `attributes` | Up to 64 keys, each with 1–128 distinct values. |
+| `updated_at_ms` | Update time used for sorting. Revision governs write ordering. |
+
+Facet values are nonblank, contain no control characters and occupy up to 128 bytes each. Attribute keys start with a lowercase ASCII letter or digit. The remaining characters can also include dots, underscores and hyphens. Maximum length is 64 bytes.
+
+`SearchDocument::validate` checks the input before storage. `combined_text` joins SKU, title, body, categories, tags and attribute **values** in that order, skipping empty fields. Attribute names, prices and availability are outside the text. The adapter stores a single full-text vector for the combined text with no separate title or SKU boost.
+
+## Storefront query defaults
+
+`SearchQuery::storefront_default(store)` selects public documents across all availability states. It uses the simple dictionary, relevance order, no text or facet restriction, 20 results, zero offset and no fuzzy threshold.
+
+| Option | Valid values and effects |
+| --- | --- |
+| Text | Up to 256 raw bytes and 16 normalized tokens. No NUL. Blank input permits browsing. Nonblank input yielding no tokens returns an empty result. |
+| Dictionary | `Simple`, `English`, `French`, `Spanish`, `German`, or a validated custom PostgreSQL configuration name. |
+| Fuzzy threshold | Optional finite number greater than 0 and at most 1. |
+| Pagination | `limit` 1–200 and `offset` 0–10,000. |
+| Price bounds | Inclusive nonnegative amounts with an explicit currency. Minimum cannot exceed maximum. |
+| Visibility | `include_hidden` and `include_archived` independently add those states. |
+
+The [facet filter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search/src/query.rs) accepts any selected value within a facet and requires every selected facet to match. For example, `size = small or large` combined with `flavor = caramel` excludes a large vanilla item.
+
+Category, tag and attribute comparisons use stored values directly, without the text normalizer. Query filters have the same key, value and set limits as the indexed fields. An empty category, tag or availability set imposes no restriction. Omit an unused attribute key because an empty value set for a supplied key fails validation. Currency alone excludes documents without that currency.
+
+`matches_facets` checks only facet conditions in memory. Validate the filter first. The helper rejects price bounds without currency and does no store, visibility or text matching.
+
+## Text matching and ranking
+
+`query_tokens` applies `normalize_text` before PostgreSQL parses the query. It folds accents, lowercases, maps letters such as `œ` to `oe` and `ß` to `ss`, and retains ASCII letters and digits as tokens. For example, `Éclairs & Café!` becomes `eclairs cafe`. Text entirely outside the supported characters can yield no tokens, including in extension mode.
+
+`Dictionary::pg_config` maps the five built-in choices to names the adapter resolves in `pg_catalog`. A custom name must be a single [validated identifier](#postgresql-extensions-and-errors). Custom names outside those five resolve through the database session’s `search_path`. Validation alone cannot establish that the configuration exists. The query dictionary applies to all candidates. The adapter does not select a dictionary per row or exclude rows indexed with another configuration.
+
+For a document containing just the title `Boxes`, a search for `box` misses with `Simple` and matches with `English`. This comparison uses the same dictionary for indexing and querying in each case, with fuzzy matching off. Language dictionaries can also drop common words. A query containing only a discarded word can return no matches.
+
+| Request | Match rule | Score |
+| --- | --- | --- |
+| Omitted or blank text | Store, visibility and filters only | Zero |
+| Nonblank text without tokens | No hits or buckets | No score |
+| Text, no fuzzy threshold | PostgreSQL full-text match against tokens joined with AND and parsed with the selected configuration | `ts_rank_cd` |
+| Text, fuzzy enabled | Full-text match **or** best similarity at least the threshold | `ts_rank_cd` plus best similarity, including on full-text matches |
+
+`trigrams` pads each normalized word with two leading spaces and one trailing space and retains the first 512 distinct three-character sequences in lexical order. The default similarity is the number of shared trigrams divided by the size of the union, or zero if either set is empty. With extensions enabled the adapter takes the higher of this value and `pg_trgm` similarity on the normalized strings. It compares the whole searchable text with the query. Scores can exceed one.
+
+The [short dessert fixture](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/tests/search.rs) matches `brullee` at 0.2 and misses at 0.3 without extensions. A threshold of 1 still permits ordinary full-text matches.
+
+## Results and ordering
+
+`SearchResult.hits` is the requested page. `total` and the category, tag, availability and attribute counts describe the full filtered matches from the same statement snapshot. Documents can contribute to multiple buckets. Each bucket lists values by decreasing count, then ascending value. An item tagged both `classic` and `sweet` can contribute to both counts even when filtering on `classic`. The counts include every active filter.
+
+Each `SearchHit` carries the document ID, optional SKU, title, visibility, availability, optional price and currency, score and update time. It omits the document revision and source inventory observation. Use [fresh inventory evidence](../../how-to/products/freshness.md) before promising stock.
+
+For the [1200-cent dessert in the test currency `TST`](../../how-to/products/search.md#offer-a-filtered-search), a ceiling of 1199 cents gives `total = 0`, empty hits and empty buckets. A ceiling of 1200 cents and `offset = 1` gives `total = 1`, empty hits and populated buckets. Availability bucket values are `in_stock`, `out_of_stock` and `backorder` for matching states.
+
+| Order | First key | Tie-breakers |
+| --- | --- | --- |
+| `Relevance` | Highest score | Newest update, then lowest document ID |
+| `TitleAsc` | Ascending title | Lowest document ID |
+| `UpdatedDesc` | Newest update | Lowest document ID |
+| `PriceAsc`, `PriceDesc` | Lowest or highest price, currency filter required | Lowest document ID |
+
+## PostgreSQL extensions and errors
+
+| Setting or call | Effect |
+| --- | --- |
+| `ExtensionConfig::default()` | No extension probe. The full-text vector uses Rust-normalized text, even if extensions are installed. |
+| `ExtensionConfig::with_schema(name)` | Validates the name. Both `upsert` and `search` then check for both extensions in that schema. The vector uses PostgreSQL `unaccent` on the combined text. The full-text query uses it on the normalized token expression. |
+| `probe_extensions(tx, None)` | Returns `ExtensionStatus` with independent optional `unaccent_schema` and `pg_trgm_schema` values. |
+| `probe_extensions(tx, Some(name))` | Requires both extensions in the named schema. |
+| `install_extensions(db, name)` | Checks placement, creates the schema and missing extensions if needed, then verifies placement. Separate from migrations. |
+
+Extension schemas and custom dictionary names use `validate_sql_ident`. Names contain 1–63 ASCII bytes, start with a lowercase letter or underscore, and then allow lowercase letters, underscores and digits. The [runtime role fixture](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/tests/search.rs) grants a non-superuser `USAGE` on `baskrel_search` and `search_ext` plus `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `documents`, `document_attributes` and `document_revisions` in `baskrel_search`. This role both reads and writes.
+
+| Adapter error | Meaning and response |
+| --- | --- |
+| `Invalid` | Wraps the domain error. For example, price sorting without a currency gives `Invalid(InvalidFacet)`. Correct the input before retrying. |
+| `ExtensionSchemaMismatch` | At least one extension is elsewhere. This check takes precedence over a missing extension. Inspect both locations. |
+| `MissingExtension` | One or both extensions are absent with no placement conflict. See [degraded operation](../../how-to/products/search.md#keep-browsing-during-a-failure). |
+| `Database` | A database operation failed. Roll back and check connectivity, grants and configuration names. |
+| `InvalidState` | A stored result failed a consistency check or the revision write loop exhausted its 16 attempts. Investigate before replaying. |
+
+## Revision outcomes
+
+The adapter serializes changes per `(store, doc_id)` through `document_revisions` under read committed isolation. The following outcomes assume the caller commits.
+
+| Operation | Result |
+| --- | --- |
+| Higher revision upsert | `Applied`. Replaces the document and its attributes. |
+| Equal revision upsert | `AlreadyCurrent`. Skips the write without comparing content, even if the revision marks a deletion. |
+| Older revision upsert | `Stale` with the current revision. |
+| Delete at an equal or older revision | `false`. The current revision stands. |
+| Delete at a higher revision | Retains a deletion marker. Returns `true` only if it removed a live document. |
+
+Deletion removes the document and cascades to its attributes. A delete can return `false` and still record the first revision for an absent document. Only a higher revision can restore the listing. See [Index products and add search filters](../../how-to/products/search.md) and [verify committed revisions during a rebuild](../../how-to/products/reindex.md#verify-what-actually-committed).

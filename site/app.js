@@ -649,15 +649,15 @@ const qsSnippets = {
     text: `# 1. Install the Baskrel CLI once
 cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel
 
-# 2. Scaffold a store preloaded with WooCommerce's official 25-row sample CSV (18 pickup items)
-baskrel new my-store
+# 2. Omit --demo for an empty shop or replace it with --import PATH for a CSV.
+baskrel new my-store --demo
 cd my-store
 baskrel doctor --json
 
 # 3. Start live-reload dev server at http://127.0.0.1:4317/
 baskrel dev
 
-# Or scaffold a read-only product & stock API:
+# From the parent directory, create an empty read-only API project:
 # baskrel new api --headless`
   },
   agent: {
@@ -666,7 +666,7 @@ baskrel dev
 Use a fresh directory with Git and stable Rust via rustup.
 
 cargo +stable install --locked --git https://github.com/baskrel/baskrel-storefront.git baskrel
-baskrel new my-store --json --non-interactive
+baskrel new my-store --demo --json --non-interactive
 cd my-store
 baskrel doctor --json --non-interactive
 baskrel dev --json --non-interactive
@@ -674,8 +674,8 @@ baskrel dev --json --non-interactive
 Verify /products.json and /stock?sku=woo-beanie, then show me how to customize templates/catalogue.html and assets/shop.css.`
   },
   csv: {
-    hint: "Preview what transfers cleanly from your existing WooCommerce export before writing anything.",
-    text: `# Inspect your WooCommerce product export without modifying your store
+    hint: "Run inside a Storefront project. Replace tests/legacy.csv with your own WooCommerce export to preview it.",
+    text: `# Preview the example export without changing your catalogue
 baskrel import woocommerce tests/legacy.csv --dry-run --json
 
 # Verify prerequisites, configuration, and checkout in machine-readable JSON

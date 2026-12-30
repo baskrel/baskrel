@@ -1,6 +1,6 @@
 # Update Baskrel
 
-These steps are for store owners, developers and their coding agents. No release tag has been published yet. Until one is, stay on your reviewed commit or choose another full commit after reviewing it.
+These steps are for store owners, developers and their coding agents. Choose a published release with a matching upgrade note marked released. Stay on your reviewed commit if the note is missing or marked candidate.
 
 ## Which version do I install?
 

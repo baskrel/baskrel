@@ -1,0 +1,125 @@
+# Report inputs, calculations and scheduled digests
+
+The `baskrel-reports` engine consumes one `Schema`, one `Definition`, field authorization and a collection of `Fact` rows. A report definition contains no database query or permission grant.
+
+## Schema and permissions
+
+`Schema::new` accepts a dataset name and 1–64 fields with unique keys. Dataset names, field keys and calculation keys start with a lowercase ASCII letter and contain up to 64 lowercase ASCII letters, digits or underscores. Labels are nonblank, contain no control characters and occupy at most 160 bytes.
+
+| Method | What the field allowlist controls |
+| --- | --- |
+| `discover(allow)` | Returns permitted source columns in schema order. |
+| `validate(definition, allow)` | Checks the definition, including filters, grouping and both source operands of every calculation. |
+| `run(definition, allow, facts)` | Repeats validation before reading facts and returns a `Table` with columns, rows and totals. |
+
+The predicate receives source keys. For example, an average of `amount` over `count` requires permission for both keys even if the only output column is `avg`. An unknown or denied source produces `Error::Invalid`. The application enforces store and row access before passing in facts. A user-editable region filter cannot enforce that boundary.
+
+## Definition fields
+
+Only `dataset` and `columns` are required. Collection fields default to empty and `sort` defaults to absent. Unknown fields in the definition, sort or calculation fail deserialization.
+
+| Key | Meaning |
+| --- | --- |
+| `dataset` | Exact name of the source schema. |
+| `columns` | 1–32 distinct output keys in display order. |
+| `group_by` | Up to eight distinct text fields. In a grouped report every displayed text field must be a group key and every group key must appear in the output. |
+| `labels` | Display overrides for output keys only. Final labels must be unique after trimming and lowercasing. |
+| `filters` | Up to 16 text fields, each with 1–100 exact values of at most 512 bytes each. |
+| `sort` | One displayed `key`. The optional `descending` flag defaults to `false`. |
+| `calculations` | Up to eight entries with `key`, `op`, `left` and `right`. Each key must be new and displayed. Both operands refer directly to source fields. |
+
+## Facts and evaluation order
+
+1. Each `Fact` has a unique ID of 1–160 bytes and exactly one cell per source field in schema order, including fields omitted from the output. Text cells accept up to 512 bytes. Integer and cent fields take `Cell::Number(i64)`. Empty cells cannot be inputs.
+2. Validation and duplicate detection precede filters. All input rows count toward the 100,000-fact limit. A repeated sale ID raises `Error::Duplicate` even when a filter would exclude the second row.
+3. Filter values within a field use **OR**. Fields combine with **AND**. For example, `{"region":["East","West"],"channel":["web"]}` admits web sales from either listed region. The value `east` does not match `East`.
+4. Without grouping, each accepted fact yields a row in input order. With grouping, numeric measures sum within each group and rows start in group-key order. A requested sort applies to projected rows. The output limit is 10,000 rows or groups. Exceeding either input or output limits returns `Error::Limit`.
+5. Totals span every matching fact. Text totals are empty. With no matches the table has no rows, additive totals are zero and ratios with zero denominators are empty.
+
+## Numeric scales
+
+`Kind::Integer` displays whole numbers. `Kind::Cents` renders `103` as `1.03`. `Kind::BasisPoints` is an output type that renders `1250` as `12.50%`. `Kind::Text` is a label or dimension. The application selects a single currency for a monetary dataset.
+
+| Operation | Inputs | Result |
+| --- | --- | --- |
+| `average` | Numeric left, integer right | Left divided by right, rounded to the left operand’s scale. |
+| `percent` | Both numeric, same kind | Ratio multiplied by 10,000 and rounded to basis points. |
+| `difference` | Both numeric, same kind | Left minus right, preserving the input kind. |
+
+Division by zero yields `Cell::Empty`. Ties round away from zero. Totals recompute calculated values from the underlying sums. A sum, difference or result outside the signed 64-bit range raises `Error::Overflow`.
+
+`render::csv` produces UTF-8 with a header, CRLF line endings and no totals row. It quotes headers and text, prefixes formula-like text with an apostrophe and preserves signed numbers. `render::html` escapes text and supports multiple labelled tables.
+
+## Register reconciliation
+
+`close::reconcile_day` compares session summaries with a daily completion summary. The application selects sessions and verifies coverage. The function checks that each interval has positive duration and that store, currency and local day match. It does not check that sessions fall within the daily interval.
+
+| Input | Rule |
+| --- | --- |
+| Identity | Store, register and session IDs are positive. Each session ID appears once across the day. |
+| Currency and day | Nonempty, at most 16 bytes each, without surrounding whitespace or control characters. |
+| Tender | Code of 1–32 lowercase ASCII letters, digits, underscores or hyphens. Each code appears at most once per summary. Net equals captures minus refunds. |
+| Drawer | Counted cash and variance are either both absent or both present. Variance equals counted minus expected cash. An absent pair contributes zero. |
+
+The result uses **Z-close minus daily** for gross, refunds and each tender net. Tender rows cover the union of codes, with zero for a missing side. Any nonzero delta, individual drawer variance, individual post-close variance or true `has_post_close_variance` gives `Discrepancy`, even if the totals cancel. Cash rounding is reported separately. A day can be `Balanced` with a nonzero cash rounding delta or an uncounted drawer.
+
+`ReconciliationDataset::report_schema()` creates `register_close_reconciliation`. The corresponding `dataset.to_report_facts()` emits one row per tender in code order. Its ID is `store:day:tender_code`, for example `1:2026-11-01:cash`.
+
+| Field in schema order | Kind | Example value before formatting |
+| --- | --- | ---: |
+| `tender_code` | Text | `cash` |
+| `z_close_net_minor` | Cents | 6503 |
+| `daily_report_net_minor` | Cents | 6503 |
+| `delta_minor` | Cents | 0 |
+
+Status, session count, gross, refunds, cash rounding and variances remain on the full dataset. The fact ID omits currency. The table represents one store day in one currency.
+
+## Publication and delivery
+
+`baskrel-reports-postgres` uses caller-owned transactions. `Scope` pairs a positive store ID with a stable key of 1–80 lowercase ASCII letters, digits, dots, dashes or underscores. Digest keys follow the same syntax.
+
+### Definition revisions
+
+| Function | Behaviour |
+| --- | --- |
+| `append` | Takes a validation callback and an expected revision. Zero creates revision 1. An edit requires the latest revision. A stale or future revision causes `Conflict`. |
+| `load` | Returns the requested revision or the latest for `None`. A missing revision returns `Ok(None)`. |
+| `list` | Latest revision metadata per report in key order, after an exclusive key cursor. |
+| `history` | Revision metadata for one report, newest first, before an exclusive revision cursor. |
+
+Both listing functions accept limits of 1–100. A revision records the definition, actor and time. Running it later can produce different results as facts and access change.
+
+### Schedules and periods
+
+`digests::upsert_schedule` creates revision 1 or increments the revision on every update. `load_schedule` reads one schedule. `list_schedules` returns schedules in digest-key order with an optional enabled-only filter.
+
+`DigestScheduleInput` includes cadence, zone, sender, 1–100 recipients, `include_csv` and `enabled`. Addresses are lowercased and limited to 254 bytes. Recipients are sorted and duplicates after normalization cause `Invalid`. A zone is a nonblank string of at most 128 bytes with no control characters or surrounding whitespace.
+
+`DigestPeriod` accepts a valid calendar key and a half-open interval `[start_ms, end_ms)` with increasing bounds. The host resolves the zone and supplies matching instants. The constructors check the date or ISO week independently of the supplied timestamps. `is_due(now_ms)` becomes true at `end_ms`.
+
+| Constructor | Example period key |
+| --- | --- |
+| `daily` | `daily:2026-11-01` |
+| `weekly` | `weekly:2026-W44` |
+| `monthly` | `monthly:2026-11` |
+
+### Run receipts and conflicts
+
+`render_digest` accepts one or more labelled tables. It returns a subject, plain text, HTML, an optional CSV per table and a content fingerprint. Rendering alone leaves the database untouched.
+
+Both run functions claim the same unique combination of store, digest key and period key. Both check the expected schedule revision under a lock. A replay must match the original cadence, zone, start, end, content hash and normalized recipients. A successful replay preserves the recording time and sets `replayed` to `true`.
+
+| Function | Input and side effects | Receipt |
+| --- | --- | --- |
+| `record_digest_run` | Accepts the caller’s 32-byte content hash. Records a standalone run without enqueuing messages. | Period key, hash, recipient count, recording time and replay flag. |
+| `enqueue_digest_emails` | Requires the `mail` feature. Verifies the rendered period, payload integrity and CSV setting. Enqueues one transactional message per recipient in the same transaction as the run. | Period key, hash, outbox IDs, recording time and replay flag. |
+
+The mail event key is `report.digest.<cadence>`. Each recipient’s mail key is stable across changes to address case and recipient order. A mail replay also checks the sender and requires each message to replay against the corresponding stored outbox ID.
+
+| Result | Cause |
+| --- | --- |
+| `Invalid` | Missing or disabled schedule, mismatched cadence or zone, premature run, invalid schedule revision zero, or a failed mail payload check. |
+| `Conflict` on either path | Stale positive schedule revision or a claimed period with different bounds, content, cadence, zone or recipients. |
+| `Conflict` on the mail path | Existing mail on a fresh claim, a changed sender on replay, or missing or mismatched outbox IDs. A standalone run has no outbox IDs and cannot become a mail run by replay. |
+
+[Build a report](../../how-to/operations/reports.md) · [Calculation implementation](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-reports/src/plan.rs) · [Register reconciliation](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-reports/src/close/reconcile.rs) · [Digest persistence](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-reports-postgres/src/digests.rs)

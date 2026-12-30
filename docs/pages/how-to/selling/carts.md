@@ -1,0 +1,57 @@
+# Save a cart and recalculate its total
+
+A shopper adds two mugs on a phone, signs in on a laptop and sees an earlier quantity. Use `baskrel-carts-postgres` for shared account selections and `baskrel-cart` for a fresh quote. The starter Storefront’s browser cart ends on restart. This guide requires integrating both crates in your application.
+
+## Keep personal and company carts separate
+
+Run `baskrel_carts_postgres::migrate(&pool)` during database setup. Derive an `Owner` from the authenticated login. Authorize the account, customer and any company membership in the transaction that reads or writes the cart.
+
+| Cart | Store | Account | Customer | Company | Membership |
+| --- | ---: | ---: | ---: | --- | --- |
+| Personal | 1 | 20 | 42 | `None` | `None` |
+| Company | 1 | 20 | 42 | `Some(7)` | `Some(93)` |
+
+Switching buyer context means loading the other owner’s cart. Supplying a company without its membership is invalid. Discard old quoted prices and private terms when the context changes.
+
+## Save quantities without losing another edit
+
+1. Call `load(tx, owner)`. A new cart has revision zero and no selections.
+2. Construct the **complete** desired map of positive variant IDs to positive thousandths. Two mugs of variant 81 and one bag of variant 90 give `BTreeMap::from([(81, 2_000), (90, 1_000)])`.
+3. Call `replace(tx, owner, cart.revision, &lines)`. Save the returned revision after commit. Removing variant 90 means omitting it from the next map. An empty map clears the cart and advances its revision.
+4. If both devices read revision 1, only the first replacement can advance it to 2. On `Conflict` roll back and reload. Ask the shopper to resolve discrepancies before sending another complete replacement.
+
+Roll back the transaction on any failed replacement. For `Invalid`, check that all owner IDs are positive, both company fields are present or both absent, and the expected revision is nonnegative. To remove a variant, omit its entry. A quantity of zero fails validation.
+
+After clearing a cart, reload it before adding items on another device. If the clear advanced revision 2 to 3, the empty map still belongs to revision 3. Attempting to create it again at revision zero causes a conflict.
+
+The adapter stores a single quantity per variant. If gift messages or custom options distinguish two lines of the same variant, preserve those selections separately under store control.
+
+## Rebuild the quote
+
+Resolve current catalogue prices, units, stock and [customer discounts](coupons.md). Assign distinct row IDs and a tax treatment to each `Line`. Use tax-exclusive prices. A `Kind::Product` bears stock. A `Kind::Custom` can be discountable or returnable but carries no stock. Use separate `Shipping` and `Fee` rows for charges.
+
+Use `RoundAt::Subtotal` as the default for new quotes. Choose the quoting function according to how the shipping charge was calculated.
+
+- For a fixed delivery charge in whole cents, call `quote(&lines, promotion, RoundAt::Subtotal)`.
+- For a [calculated shipping offer](shipping-rates.md#preserve-fractional-delivery-charges-through-tax), put the displayed charge on the shipping line and call `quote_with_shipping(&lines, promotion, RoundAt::Subtotal, shipping_line_id, offer.amount)`. Keep the original exact amount for tax even when two offers display the same price.
+
+After removing the bag, mark both $18.00 mugs eligible for a $2.00 fixed discount. Add $4.00 shipping and apply a single 5% exclusive tax to both rows.
+
+| Row | Before discount | Discount | Net | Tax | Gross |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two mugs | $36.00 | $2.00 | $34.00 | $1.70 | $35.70 |
+| Shipping | $4.00 | $0.00 | $4.00 | $0.20 | $4.20 |
+| Cart total | $40.00 | $2.00 | $38.00 | $1.90 | $39.90 |
+
+Verify that the shipping discount is zero and that the sum of the line assessments matches `totals.gross`. Present the new total for [checkout](checkout.md).
+
+## Check concurrent updates and pricing
+
+Run from Core with [PostgreSQL tools](../postgres.md).
+
+```sh
+cargo +stable test --locked -p baskrel-cart --test quote
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-carts-postgres --test carts
+```
+
+Compare the saved revision with the [selection adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-carts-postgres/src/lib.rs). A successful cart save neither reserves inventory nor guarantees a price.

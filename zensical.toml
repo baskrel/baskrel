@@ -1,0 +1,258 @@
+[project]
+site_name = "Baskrel Documentation"
+site_url = "https://baskrel.github.io/baskrel/"
+repo_url = "https://github.com/baskrel/baskrel"
+repo_name = "GitHub"
+docs_dir = "docs/pages"
+site_dir = "target/docs-pages"
+extra_css = ["styles.css"]
+
+nav = [
+  { "Home" = "index.md" },
+  { "Start here" = "how-to/storefront/start.md" },
+
+  { "Learn Baskrel" = [
+    { "Storefront tutorials" = [
+      { "First pickup order" = "tutorials/pickup.md" },
+      { "A two-product shop" = "tutorials/import.md" },
+      { "Two shoppers, one shelf" = "tutorials/last-unit.md" },
+    ] },
+    { "Core tutorials" = [
+      { "Stock across channels" = "tutorials/stock-decision.md" },
+      { "Your first Rust app" = "tutorials/rust-app.md" },
+      { "Your first invoice" = "tutorials/invoice.md" },
+    ] },
+    { "Explanation" = [
+      { "Where shop state lives" = "explanation/storefront.md" },
+      { "Product visibility" = "explanation/catalogue-boundaries.md" },
+      { "Stock by channel" = "explanation/stock.md" },
+      { "Money and rounding" = "explanation/money.md" },
+      { "Payment recovery" = "explanation/recovery.md" },
+      { "People with multiple roles" = "explanation/authority.md" },
+      { "Agent permissions" = "explanation/permissions.md" },
+    ] },
+  ] },
+
+  { "Storefront guides" = [
+    { "WooCommerce migration" = [
+      { "Plan a migration" = "how-to/storefront/migrate.md" },
+      { "Import a catalogue" = "how-to/import.md" },
+      { "Fix CSV errors" = "how-to/storefront/import-errors.md" },
+    ] },
+    { "Themes and customization" = [
+      { "Edit the shop theme" = "how-to/theme.md" },
+      { "Add a shop rule" = "how-to/storefront/custom.md" },
+      { "Run a read-only catalogue" = "how-to/storefront/headless.md" },
+      { "Connect a stock assistant" = "how-to/storefront/stock-agent.md" },
+    ] },
+    { "Troubleshooting" = [
+      { "Fix startup problems" = "how-to/startup.md" },
+      { "Find a missing product" = "how-to/storefront/find-product.md" },
+      { "Resolve a cart problem" = "how-to/storefront/cart.md" },
+      { "Check saved stock" = "how-to/storage.md" },
+    ] },
+    { "Backups and deployment" = [
+      { "Back up and restore" = "how-to/backup.md" },
+      { "Update the starter" = "how-to/storefront/update.md" },
+      { "Prepare for deployment" = "how-to/deployment.md" },
+    ] },
+  ] },
+
+  { "Catalogue and inventory" = [
+    { "Products and variants" = [
+      { "Publish a product" = "how-to/products/publish.md" },
+      { "Categories and collections" = "how-to/products/categories.md" },
+      { "Product brands" = "how-to/discovery/brands.md" },
+      { "Variants and selling units" = "how-to/products/variants.md" },
+      { "Change prices in bulk" = "how-to/products/bulk.md" },
+      { "Staff catalogue tools" = "how-to/products/staff-tools.md" },
+    ] },
+    { "Options and bundles" = [
+      { "Paid options and artwork" = "how-to/products/options.md" },
+      { "Fixed-price bundles" = "how-to/products/bundles.md" },
+      { "Upsells and cross-sells" = "how-to/products/recommendations.md" },
+    ] },
+    { "Photos and uploads" = [
+      { "Gallery and cover photos" = "how-to/products/gallery.md" },
+      { "Product and order files" = "how-to/products/uploads.md" },
+      { "Clean up unlinked uploads" = "how-to/products/media-cleanup.md" },
+    ] },
+    { "Stock and reservations" = [
+      { "Opening stock and counts" = "how-to/products/counts.md" },
+      { "Investigate unavailable stock" = "how-to/products/availability.md" },
+      { "Check stock freshness" = "how-to/products/freshness.md" },
+      { "Reserve or release stock" = "how-to/products/reservations.md" },
+      { "Fill backorders" = "how-to/products/backorders.md" },
+    ] },
+    { "Product search" = [
+      { "Search and filters" = "how-to/products/search.md" },
+      { "Rebuild the search index" = "how-to/products/reindex.md" },
+    ] },
+    { "SEO and sharing" = [
+      { "Publish product metadata" = "how-to/discovery/product-pages.md" },
+      { "Preview and edit titles" = "how-to/discovery/editorial.md" },
+      { "Redirect old URLs" = "how-to/discovery/redirects.md" },
+      { "Publish sitemaps" = "how-to/discovery/sitemaps.md" },
+      { "Audit search metadata" = "how-to/discovery/audit.md" },
+    ] },
+  ] },
+
+  { "Selling and orders" = [
+    { "Prices, discounts and tax" = [
+      { "Set quantity prices" = "how-to/selling/pricing.md" },
+      { "Limit coupon use" = "how-to/selling/coupons.md" },
+      { "Issue and redeem gift cards" = "how-to/selling/gift-cards.md" },
+      { "Change tax rates" = "how-to/selling/tax.md" },
+    ] },
+    { "Shipping and checkout" = [
+      { "Match a shipping zone" = "how-to/selling/shipping-zones.md" },
+      { "Delivery and pickup rates" = "how-to/selling/shipping-rates.md" },
+      { "Restrict methods by tier" = "how-to/selling/company-methods.md" },
+      { "Save and reprice a cart" = "how-to/selling/carts.md" },
+      { "Accept checkout once" = "how-to/selling/checkout.md" },
+    ] },
+    { "Payments and refunds" = [
+      { "Authorize and capture" = "how-to/selling/payments.md" },
+      { "Connect Moneris" = "how-to/selling/moneris.md" },
+      { "Resolve a timeout" = "how-to/selling/payment-recovery.md" },
+      { "Void an authorization" = "how-to/selling/voids.md" },
+      { "Issue a partial refund" = "how-to/selling/refunds.md" },
+    ] },
+    { "Fulfilment and returns" = [
+      { "Edit an order" = "how-to/selling/edits.md" },
+      { "Add an order note" = "how-to/selling/notes.md" },
+      { "Pick and hand over goods" = "how-to/selling/fulfilment.md" },
+      { "Cancel an order" = "how-to/selling/cancellations.md" },
+      { "Process returned stock" = "how-to/selling/returns.md" },
+    ] },
+    { "Point of sale" = [
+      { "Split a payment" = "how-to/selling/pos.md" },
+      { "Sell a verified extra unit" = "how-to/products/shortfalls.md" },
+      { "Return a counter sale" = "how-to/selling/pos-returns.md" },
+      { "Print a receipt" = "how-to/operations/receipts.md" },
+      { "Close a register" = "how-to/selling/register-close.md" },
+    ] },
+  ] },
+
+  { "Store operations" = [
+    { "Customers and companies" = [
+      { "Approve a customer" = "how-to/operations/accounts.md" },
+      { "Connect customer OAuth" = "how-to/operations/customer-oauth.md" },
+      { "Retire a profile field" = "how-to/operations/profile-retention.md" },
+      { "Separate company baskets" = "how-to/operations/companies.md" },
+      { "Manage membership" = "how-to/operations/company-approval.md" },
+      { "Delegate a basket" = "how-to/operations/buyer-agents.md" },
+    ] },
+    { "Staff and agents" = [
+      { "Assign staff permissions" = "how-to/operations/staff-access.md" },
+      { "Enrol a passkey" = "how-to/operations/passkeys.md" },
+      { "Configure staff OAuth" = "how-to/operations/staff-oauth.md" },
+      { "Connect staff tools" = "how-to/operations/staff-mcp.md" },
+      { "Stage a staff attachment" = "how-to/operations/agent-uploads.md" },
+      { "Limit traffic" = "how-to/operations/rate-limits.md" },
+    ] },
+    { "Content and previews" = [
+      { "Publish blocks and banners" = "how-to/operations/templates.md" },
+      { "Serve a private preview" = "how-to/operations/previews.md" },
+    ] },
+    { "Marketing and email" = [
+      { "Route an enquiry" = "how-to/operations/forms.md" },
+      { "Manage marketing preferences" = "how-to/operations/preferences.md" },
+      { "Schedule reminders" = "how-to/operations/marketing.md" },
+      { "Recover failed mail" = "how-to/operations/mail.md" },
+      { "Resolve a mail timeout" = "how-to/operations/mail-reconciliation.md" },
+    ] },
+    { "Feeds and analytics" = [
+      { "Export a product feed" = "how-to/operations/feeds.md" },
+      { "Reconcile a feed export" = "how-to/operations/export-recovery.md" },
+      { "Record analytics" = "how-to/operations/analytics.md" },
+    ] },
+    { "Invoices and reports" = [
+      { "Allocate document numbers" = "how-to/operations/numbering.md" },
+      { "Issue a PDF invoice" = "how-to/operations/invoices.md" },
+      { "Print a packing slip" = "how-to/operations/packing-slips.md" },
+      { "Reconcile daily totals" = "how-to/operations/reports.md" },
+      { "Archive corrections" = "how-to/operations/evidence.md" },
+    ] },
+  ] },
+
+  { "Core development" = [
+    { "Integrate Core" = "how-to/integrate.md" },
+    { "Your first quote" = "tutorials/quote.md" },
+    { "Connect guide search" = "how-to/guide.md" },
+    { "Upgrades and compatibility" = [
+      { "Upgrade Core" = "how-to/upgrade.md" },
+      { "Compare store revisions" = "how-to/development/store-check.md" },
+      { "Replay a year of commerce" = "how-to/development/full-year.md" },
+    ] },
+    { "Contributing and testing" = [
+      { "Contribute a change" = "how-to/development/contribute.md" },
+      { "Run workspace checks" = "how-to/development/checks.md" },
+      { "Test PostgreSQL" = "how-to/postgres.md" },
+      { "Write an upgrade note" = "how-to/development/upgrade-notes.md" },
+    ] },
+  ] },
+
+  { "Reference" = [
+    { "Crates and Rust API" = "reference/crates.md" },
+    { "Core libraries" = [
+      { "Cargo features" = "reference/features.md" },
+      { "Money and quantities" = "reference/values.md" },
+      { "Transactions and retries" = "reference/transactions.md" },
+      { "Runnable examples" = "reference/examples.md" },
+      { "Release compatibility" = "reference/development/compatibility.md" },
+      { "Store comparison reports" = "reference/development/store-cases.md" },
+    ] },
+    { "Storefront" = [
+      { "CLI and stock responses" = "reference/storefront.md" },
+      { "Files and settings" = "reference/storefront/project.md" },
+      { "CSV fields" = "reference/storefront/csv.md" },
+      { "Routes and forms" = "reference/storefront/routes.md" },
+      { "Template variables" = "reference/storefront/templates.md" },
+    ] },
+    { "Products and discovery" = [
+      { "Catalogue records" = "reference/products/catalogue.md" },
+      { "Inventory states" = "reference/products/inventory.md" },
+      { "Search contracts" = "reference/products/search.md" },
+      { "Structured data" = "reference/discovery/schema.md" },
+      { "SEO tools" = "reference/discovery/tools.md" },
+    ] },
+    { "Selling" = [
+      { "Discount selection" = "reference/selling/discounts.md" },
+      { "Tax and rounding" = "reference/selling/tax-calculation.md" },
+      { "Order revisions" = "reference/selling/order-actions.md" },
+      { "Payment states" = "reference/selling/payment-states.md" },
+      { "Register hardware" = "reference/selling/register-hardware.md" },
+    ] },
+    { "Operations" = [
+      { "Account states" = "reference/operations/account-states.md" },
+      { "Staff MCP protocol" = "reference/operations/mcp.md" },
+      { "Staff tool arguments" = "reference/operations/staff-tools.md" },
+      { "Events" = "reference/operations/events.md" },
+      { "Mail delivery" = "reference/operations/delivery.md" },
+      { "Reports and digests" = "reference/operations/reporting.md" },
+    ] },
+  ] },
+]
+
+[project.theme]
+variant = "classic"
+favicon = "favicon.svg"
+custom_dir = "docs/overrides"
+font = false
+features = ["navigation.sections", "navigation.footer", "content.code.copy", "toc.follow"]
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "white"
+toggle = { icon = "material/circle-half-full", name = "Use dark mode" }
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "black"
+toggle = { icon = "material/white-balance-sunny", name = "Use light mode" }
+
+[project.markdown_extensions]
+"pymdownx.superfences" = {}
+"pymdownx.highlight" = { pygments_lang_class = true }
+toc = { toc_depth = 3 }

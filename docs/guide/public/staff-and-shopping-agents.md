@@ -18,7 +18,7 @@ The store checks permissions again when a tool runs. A confirmation can be tied 
 
 ## Example requests to try with your agent
 
-The Baskrel Store guide groups examples by task in French and English. Pick one that matches your role, replace the sample details and check the proposed scope before approving a change.
+These examples require a store with the corresponding tools enabled. In the local Storefront demo, try “How many units of woo-beanie are available online?” with the read-only stock connector. Pick one that matches your role, replace the sample details and check the proposed scope before approving a change.
 
 - “Which products have no photo? Show me the list and leave the catalogue unchanged.”
 - “Preview an invoice with the order number above the address. Keep the current layout in use.”

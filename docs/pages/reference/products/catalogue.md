@@ -1,0 +1,117 @@
+# Catalogue fields and write results
+
+The [catalogue PostgreSQL adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/products.rs) scopes records to a store. Each product, variant and taxonomy term has a separate revision. A product save cannot establish the current price revision of its variants.
+
+## Product, variant and term identities
+
+| Input | Identity within the store | Other unique key | Public selection |
+| --- | --- | --- | --- |
+| `ProductInput` | `product_id` | `slug` | `ProductStatus::Published` |
+| `VariantInput` | `variant_id` | `sku` | `VariantStatus::Active` |
+| `TaxonomyTermInput` | `term_id` | Pair of `taxonomy` and `slug` | Store policy |
+
+Record IDs are positive `i64` values. Store and editor IDs are positive `u64` values that fit signed 64-bit storage. Write timestamps are positive `i64` milliseconds. The application authenticates the editor. The starter Storefront uses a separate [CSV reader](../../how-to/import.md) with its own SKU, category and price checks.
+
+## Text limits
+
+These fields require nonempty text without control characters or leading or trailing whitespace. Limits are UTF-8 **bytes**. A visible character can occupy multiple bytes.
+
+| Field | Maximum bytes |
+| --- | ---: |
+| Product `title`, term `label` | 256 |
+| Product or term `slug`, variant `sku` | 128 |
+| `tax_class`, `shipping_class`, `selling_unit`, `taxonomy` | 64 |
+
+The adapter’s text checks do not establish URL safety. Applications define canonical slugs, case handling and redirects.
+
+## Variant pricing and quantity
+
+| Field | Type and accepted range |
+| --- | --- |
+| `currency` | Three bytes. The store supplies a verified currency code and scale. |
+| `regular_price_minor` | Nonnegative signed 64-bit minor units per selling unit. |
+| `sale_price_minor` | Optional nonnegative minor units strictly below regular. Zero is a valid sale on a positive price. |
+| `pieces_per_unit` | Positive integer conversion factor. |
+| `step_thousandths` | Positive order increment in thousandths of the selling unit. |
+| `min_thousandths` | Positive multiple of the step. |
+| `max_thousandths` | Optional step multiple at least as large as the minimum. |
+
+These ranges apply to the direct Rust adapter. The [staff tool](#staff-mcp-tools) has stricter limits on free offers. With other fields valid, the two paths handle these prices in minor units as follows.
+
+| Regular | Sale | Direct `upsert_variant` | Staff `catalog.upsert_variant` |
+| ---: | ---: | --- | --- |
+| 0 | Absent | Effective price 0, `on_sale()` returns `Ok(false)` | `InvalidArguments` |
+| 1800 | 0 | Effective price 0, `on_sale()` returns `Ok(true)` | `InvalidArguments` |
+| 0 | 0 | `Catalog(InvalidPrice)` | `InvalidArguments` |
+
+See [value types](../values.md), [a worked box conversion](../../how-to/products/variants.md) and [bulk price changes](../../how-to/products/bulk.md).
+
+## Read filters
+
+`list_products` returns published rows in ascending product ID order. `list_variants_for_product` returns active variants in ascending variant ID order. Both accept `include_hidden` and `include_archived` independently. Each flag adds the corresponding status. Variant filtering is independent of parent status.
+
+`load_product` and `load_variant` return an optional record regardless of status. `list_product_terms` sorts by taxonomy and slug. An empty term list alone cannot establish whether the product exists.
+
+## Product links
+
+| Operation | Contract |
+| --- | --- |
+| `assign_product_term` | Links one product and term in the same store. Repeating the pair succeeds without creating a second assignment. |
+| `remove_product_term` | Returns `true` only when it removed a link. The term survives. |
+| `replace_upsells` | Replaces the whole ordered list for one source. Empty clears the list. Self-links and duplicate targets give `Invalid`. Missing products give `Missing`. |
+| `load_upsell_links` | Returns target product IDs by position, including hidden and archived products. |
+| `select_visible_upsells` | Retains published targets in position order up to the supplied limit. A zero limit gives an empty list. Source status, active variants and stock are outside this check. |
+
+These link writes require read-committed isolation. They take no expected revision and leave product revisions unchanged. The host handles edit permissions and records who made the changes. See [category maintenance](../../how-to/products/categories.md) and [recommendation eligibility](../../how-to/products/recommendations.md).
+
+## Revision and error behaviour
+
+The three upserts require a read-committed transaction. `expected_revision = None` inserts revision 1. `Some(n)` updates a matching row to revision `n + 1`. Both `n` and its successor must fit a positive signed 64-bit integer, even though the API accepts `u64`. Stored results expose the revision, editor and timestamp. The upserts accept complete records.
+
+| Outcome | Meaning for these writes |
+| --- | --- |
+| `Conflict` | Duplicate identity or unique key, stale revision, or a variant update with a different parent. |
+| `Missing` | A requested update has no row, or a required parent is absent. |
+| `Invalid` | An ID, text field, timestamp or revision failed adapter validation. |
+| `Catalog`, `Quantity` | Nested domain error, including invalid price or order limits. |
+| `Isolation` | The transaction has the wrong isolation level. |
+| `Storage` | An underlying database operation failed. |
+
+The error enum is non-exhaustive. Unrecognized failures must stop the write. After a lost commit response, compare persisted state with the intended change before submitting another edit. For step-by-step use see [Publish a product](../../how-to/products/publish.md).
+
+## Staff MCP tools
+
+The adapter’s optional `mcp` feature defines [eleven tools](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs). All tools require a matching permission in the authenticated store. **Confirm** actions require a separate approval. **Routine** permits direct execution by an authorized profile.
+
+Each write takes an additional `expected_revision` text argument. The empty string requests creation on upserts. Existing records require the current positive decimal revision as text. The [outer argument parser](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-mcp/src/input.rs) accepts integer IDs from 1 through 9,007,199,254,740,991. Each declared argument is required exactly once. Fields ending in `_json` carry JSON encoded as a string.
+
+| Text argument | Maximum characters |
+| --- | ---: |
+| `expected_revision`, `fee_minor` | 20 |
+| `edit_json` | 4,096 |
+| `variant_json` | 16,384 |
+| `bundle_json`, `group_json` | 32,768 |
+
+The decoded fields must also pass their own validation, including the UTF-8 byte limits above. In `variant_json`, supply `currency` as an array of three byte values. Use lowercase `active` or `hidden` for routine variant writes and `published` or `hidden` for routine product writes.
+
+| Tool | Arguments apart from revision | Protection |
+| --- | --- | --- |
+| `catalog.get_product` | `product_id` | Routine |
+| `catalog.upsert_product` | `product_id`, `slug`, `title`, `status`, `tax_class` | Routine |
+| `catalog.archive_product` | `product_id` | Confirm |
+| `catalog.upsert_variant` | `variant_json` | Routine |
+| `catalog.archive_variant` | `variant_id` | Confirm |
+| `catalog.edit_gallery` | `product_id`, `edit_json` | Routine |
+| `catalog.upsert_bundle` | `bundle_json`, `active` | Routine |
+| `catalog.deactivate_bundle` | `parent_variant_id` | Confirm |
+| `catalog.upsert_option_group` | `group_json`, `active` | Routine |
+| `catalog.deactivate_option_group` | `group_id` | Confirm |
+| `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor` | Routine |
+
+On both creation and update, `catalog.upsert_variant` rejects a submitted zero regular or sale price with `InvalidArguments`, even when editing only the SKU of a free offer. To end a sale on a positive regular price, set `sale_price_minor` to `null` inside `variant_json`. The [direct adapter](#variant-pricing-and-quantity) uses `None` for the same change.
+
+Routine bundle upserts also reject a zero fixed price. A fee override accepts a nonnegative decimal string, including `"0"`.
+
+Routine upserts cannot archive products or variants, edit archived records, deactivate active bundles or option groups, or reactivate inactive ones. An option group edit also rejects a change of scope, removal of an existing choice or making a required group optional.
+
+See [catalogue tool calls and denials](../../how-to/products/staff-tools.md) for worked requests.

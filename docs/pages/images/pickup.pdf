@@ -1,0 +1,345 @@
+%PDF-1.7
+%€€€€
+
+1 0 obj
+<<
+  /Type /Catalog
+  /Pages 2 0 R
+>>
+endobj
+
+3 0 obj
+<<
+  /Type /Font
+  /Subtype /Type1
+  /BaseFont /Helvetica
+  /Encoding /WinAnsiEncoding
+>>
+endobj
+
+4 0 obj
+<<
+  /Type /Font
+  /Subtype /Type1
+  /BaseFont /Helvetica-Bold
+  /Encoding /WinAnsiEncoding
+>>
+endobj
+
+10 0 obj
+<<
+  /Type /Page
+  /Parent 2 0 R
+  /MediaBox [0 0 612 792]
+  /Contents 11 0 R
+  /Resources <<
+    /Font <<
+      /F 3 0 R
+      /B 4 0 R
+    >>
+  >>
+>>
+endobj
+
+11 0 obj
+<<
+  /Length 2710
+>>
+stream
+0 0 0 rg
+BT
+/B 9 Tf
+355.80002 753 Td
+<4174656C69657220C9746F696C65> Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+355.80002 741 Td
+<5175E96265632C205143> Tj
+ET
+0 0 0 rg
+BT
+/B 16 Tf
+57 686 Td
+(CAFE INVOICE #INV-2026-023) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+57 658 Td
+<53747564696F20426F72E9616C> Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+57 646 Td
+<4D6F6E7472E9616C2C205143> Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+57 634 Td
+(studio@example.test) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+355.80002 658 Td
+<4E756DE9726F202F204E756D626572203A> Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+355.80002 646 Td
+(Date :) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+355.80002 634 Td
+(Commande / Order :) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+473.80002 658 Td
+(INV-2026-023) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+473.80002 646 Td
+(2026-04-21) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+473.80002 634 Td
+(ORD-0456) Tj
+ET
+0.09803922 0.42745098 0.45490196 rg
+57 572 498 30 re
+f
+1 1 1 rg
+BT
+/B 9 Tf
+61 591 Td
+(Description) Tj
+ET
+1 1 1 rg
+BT
+/B 9 Tf
+322 591 Td
+<5174E9202F20517479> Tj
+ET
+1 1 1 rg
+BT
+/B 9 Tf
+401 591 Td
+(Prix unit. / Unit) Tj
+ET
+1 1 1 rg
+BT
+/B 9 Tf
+401 579 Td
+(price) Tj
+ET
+1 1 1 rg
+BT
+/B 9 Tf
+507.296 591 Td
+(Montant /) Tj
+ET
+1 1 1 rg
+BT
+/B 9 Tf
+514.1 579 Td
+(Amount) Tj
+ET
+0.8 0.8 0.8 rg
+57 530 498 0.6 re
+f
+0 0 0 rg
+BT
+/F 9 Tf
+61 561 Td
+<436166E9206492E974E92097206DE96C616E6765206465207370E96369616C6974E9> Tj
+ET
+0 0 0 rg
+BT
+/F 7 Tf
+61 549 Td
+(Code / SKU : CAF-01) Tj
+ET
+0 0 0 rg
+BT
+/F 7 Tf
+61 537 Td
+(Poids / Weight : 250 g) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+322 561 Td
+(0,25 kg) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+401 561 Td
+($28.00) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+523.946 561 Td
+($7.00) Tj
+ET
+0.8 0.8 0.8 rg
+57 488 498 0.6 re
+f
+0 0 0 rg
+BT
+/F 9 Tf
+61 519 Td
+<5468E920E0206C92E97261626C65> Tj
+ET
+0 0 0 rg
+BT
+/F 7 Tf
+61 507 Td
+(Code / SKU : TH-03) Tj
+ET
+0 0 0 rg
+BT
+/F 7 Tf
+61 495 Td
+(Poids / Weight : 80 g) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+322 519 Td
+(2) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+401 519 Td
+($6.25) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+518.942 519 Td
+($12.50) Tj
+ET
+0 0 0 rg
+BT
+/B 9 Tf
+57 455 Td
+(Notes) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+57 443 Td
+(Exemple fictif / Fictional example) Tj
+ET
+0.8 0.8 0.8 rg
+355.80002 466 199.2 0.6 re
+f
+0.8 0.8 0.8 rg
+355.80002 448 199.2 0.6 re
+f
+0 0 0 rg
+BT
+/B 9 Tf
+359.80002 455 Td
+(Sous-total / Subtotal) Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+518.942 455 Td
+($19.50) Tj
+ET
+0.8 0.8 0.8 rg
+355.80002 448 199.2 0.6 re
+f
+0.8 0.8 0.8 rg
+355.80002 430 199.2 0.6 re
+f
+0 0 0 rg
+BT
+/B 9 Tf
+359.80002 437 Td
+<4372E9646974202F20437265646974> Tj
+ET
+0 0 0 rg
+BT
+/F 9 Tf
+520.949 437 Td
+(-$1.50) Tj
+ET
+0 0 0 rg
+355.80002 430 199.2 1.4 re
+f
+0 0 0 rg
+355.80002 412 199.2 1.4 re
+f
+0 0 0 rg
+BT
+/B 9 Tf
+359.80002 419 Td
+(Total) Tj
+ET
+0 0 0 rg
+BT
+/B 9 Tf
+518.942 419 Td
+($18.00) Tj
+ET
+0.8 0.8 0.8 rg
+57 67 498 0.6 re
+f
+0 0 0 rg
+BT
+/F 9 Tf
+213.858 52 Td
+(Bring this invoice to the pickup counter.) Tj
+ET
+endstream
+endobj
+
+2 0 obj
+<<
+  /Type /Pages
+  /Kids [10 0 R]
+  /Count 1
+>>
+endobj
+
+xref
+0 12
+0000000005 65535 f
+0000000016 00000 n
+0000003222 00000 n
+0000000070 00000 n
+0000000176 00000 n
+0000000006 00000 f
+0000000007 00000 f
+0000000008 00000 f
+0000000009 00000 f
+0000000000 00000 f
+0000000287 00000 n
+0000000456 00000 n
+trailer
+<<
+  /Size 12
+  /Root 1 0 R
+>>
+startxref
+3287
+%%EOF

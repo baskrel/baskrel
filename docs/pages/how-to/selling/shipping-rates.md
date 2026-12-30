@@ -1,0 +1,65 @@
+# Offer delivery, pickup and free shipping
+
+After [resolving a shipping zone](shipping-zones.md), use `baskrel_shipping::zones` to compute a customer’s choices. Core evaluates supplied rates. The store handles carrier agreements, pickup capacity, service labels and address collection.
+
+## Define the choices
+
+For zone 4, create a `ServiceRate` per option with unique service ID, `kind`, `formula`, positive tax class and revision, and a future `expires_at`. Use the same currency as the merchandise amount. Here are four alternative rates for a $60.00 basket.
+
+| ID | Service and formula | Inputs | Quoted fee |
+| --- | --- | --- | ---: |
+| 10 | Delivery, `Flat` | 750 cents | $7.50 |
+| 20 | Delivery, `PercentageClamped` | 1,000 basis points, 500–1,200 cents | $6.00 |
+| 30 | `LocalPickup` | Location 7, 0 cents | $0.00 |
+| 40 | Delivery, `FreeThreshold` | 5,000 cents | $0.00 if eligible |
+
+Pair `ServiceKind::Delivery` with `RateFormula::Flat`, `PercentageClamped` or `FreeThreshold`. For pickup, use `LocalPickup { location_id: 7 }` on the kind and supply the same positive location ID with the fee in the formula. A free pickup fee leaves `waived` false. A qualifying free-threshold offer sets it true.
+
+For service 20, multiply merchandise by `bps / 10_000` and clamp the result to the fee range. On $20.00 the calculated $2.00 rises to the $5.00 minimum. On $150.00 the $15.00 charge falls to $12.00. Keep amounts nonnegative and the minimum at or below the maximum. A currency mismatch or an invalid pickup location fails the entire zone quote with `Error::Invalid`.
+
+## Exclude oversized items
+
+Build `FreeShippingPolicy::new([9])` when class 9 means oversized. Supply a `CartItemClass` per line, including its parent’s class where relevant. Resolve missing catalogue data before deciding eligibility.
+
+Call `evaluate_free_shipping(&policy, &items)`. Use unique positive line IDs and positive class IDs. Use `None` for an unclassified item. Core checks both classes even when the variant has its own class.
+
+| Basket | Class decision | Services before account restrictions |
+| --- | --- | --- |
+| $49.99, no excluded items | `Eligible` | 10, 20, 30 |
+| $50.00, no excluded items | `Eligible` | 10, 20, 30, 40 |
+| $60.00, line 8 has class 2 and parent class 9 | `ExcludedByClass { line_id: 8, class_id: 9 }` | 10, 20, 30 |
+
+If several items fail, the decision identifies the lowest matching line ID. The item class wins over the parent class on the same line. Check again after removing the item. An empty basket yields `EmptyCart`. Stop checkout there.
+
+## Show and revalidate the selection
+
+1. Supply confirmed merchandise after applicable discounts, excluding freight. A $5.00 coupon on $54.99 brings spend below service 40’s threshold.
+2. Pass the class decision’s `is_eligible()` and any additional eligibility checks into `compute_offers(zone, merchandise, free_eligible, &rates, now)`. For combined routing use `resolve_and_quote`. Results are sorted by service ID. Duplicate service IDs in the selected zone fail validation even if a duplicate has expired.
+3. Apply [company restrictions](company-methods.md) with `ShippingEligibilityPolicy::filter_computed_offers`. If calculation or filtering returns `Unavailable`, stop and prompt the buyer to review their options. Never substitute a service from another zone.
+4. Save the full destination or its immutable identity and the selected `ComputedOffer`. Recompute on submission and compare the destination, service, location, revision, amount, tax class and deadline. At `now >= expires_at` the rate disappears. If the selection changed, show the new terms and ask the buyer to confirm again.
+
+For a store already using the simpler `baskrel_shipping::Rate` API, bind the chosen service to a `Request` with `review`. Pass that review’s `recheck` method the current request, rates and time. A changed request or changed selected offer yields `Changed`. A clock earlier than review time or a reached deadline yields `Expired`. This helper accepts fixed fees and zero-fee threshold rates. For zone formulas, repeat the calculation above.
+
+## Preserve fractional delivery charges through tax
+
+Keep `ComputedOffer.amount` as an `ExactAmount`. A delivery fee of 960 basis points on $1.00, with a zero minimum and a $2.00 maximum, is **9.6 cents**. The buyer sees 10 cents for delivery. Both goods and freight carry a single 5% tax in this example.
+
+1. Set `exact = offer.amount`. Use `exact.settle(Rounding::NearestTiesAwayFromZero)` to get the displayed `Money`. Handle any arithmetic error before proceeding.
+2. Add a [cart](carts.md) line with ID 2, `Kind::Shipping(displayed)` and the [tax treatment](tax.md) resolved from the service’s tax class. Keep the exact amount alongside it.
+3. Call `quote_with_shipping(&lines, Promotion::None, RoundAt::Subtotal, 2, exact)`. Use subtotal rounding by default. The ID identifies the **cart line**. Passing the service ID, a fee line or a mismatched amount or currency can produce `InvalidShipping`.
+
+| Calculation | Tax before rounding | Settled tax | Gross |
+| --- | ---: | ---: | ---: |
+| `quote_with_shipping` with the exact fee | 5 + 0.48 cents | 5 cents | $1.15 |
+| `quote` with only the displayed fee | 5 + 0.50 cents | 6 cents | $1.16 |
+
+Check that the shipping line’s `base` equals the original `exact` and that `totals.shipping` is 10 cents. The extra cent in the second calculation comes from rounding the fee before computing tax.
+
+## Verify thresholds and customer restrictions
+
+```sh
+cargo +stable test --locked -p baskrel-shipping --test zones --test eligibility --test rates
+cargo +stable test --locked -p baskrel-cart --test quote
+```
+
+Compare the [rate fixtures](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-shipping/tests/zones.rs) with a below-threshold basket, an excluded class and an expired service. Each should remove only the affected options.

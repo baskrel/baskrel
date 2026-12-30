@@ -1,0 +1,37 @@
+# Browser template variables
+
+The [Storefront renderer](https://github.com/baskrel/baskrel-storefront/blob/14d0cdca3d2410244bca402a3636b121f2af8047/src/pages.rs) uses MiniJinja HTML templates. This is the local pickup theme. The Core document and content tools have their own template contracts.
+
+## Shared context
+
+| Name | Meaning |
+| --- | --- |
+| `shop_name` | The configured display name. |
+| `revision` | Current cart revision. Keep the hidden field in every cart and checkout form. |
+| `cart.lines` | Lines ordered by SKU. Each exposes `sku`, `name`, `quantity`, `online`, `subtotal_cents`. |
+| `cart.units` | Sum of quantities across lines. |
+| `cart.available` | Every requested quantity fits current online availability. Check for a nonempty cart separately. |
+| `cart.total_cents` | Sum of line subtotals in cents. |
+
+## Views
+
+| File | Additional data |
+| --- | --- |
+| `base.html` | Common layout and blocks used by child templates. |
+| `catalogue.html` | Filtered `products`, sorted unique `categories`, `search.q` and `search.category`. |
+| `product.html` | One `item` plus the separate `description` from Short description. |
+| `cart.html` | Shared cart and revision. |
+| `checkout.html` | Shared cart and revision. The form submits one pickup window. |
+| `receipt.html` | `order.number`, `order.pickup`, `order.quote`. Use the saved quote because the live cart has already cleared. |
+| `summary.html` | Included with a local `quote` from either the current cart or receipt. |
+| `problem.html` | Application error response with a message placeholder. The error handler uses an embedded file. Restart for changes to this response. |
+
+Each catalogue product and detail item contains the [stock fields](../storefront.md#stock-object), `category` and `remaining`. The latter is the online count less the current cart quantity, floored at zero. Use `item.product` on a listing and `line.name` in a cart.
+
+## Filters and forms
+
+- The price filter in [`catalogue.html`](https://github.com/baskrel/baskrel-storefront/blob/14d0cdca3d2410244bca402a3636b121f2af8047/templates/catalogue.html) formats `item.unit_price_cents` as a price. For example, `1850` displays as `$18.50`. Reuse that expression to show the price without an extra currency label.
+- `{{ item.sku | art }}` returns an illustration filename. Prefix it with `/assets/` in an image source.
+- `{{ search.q | urlencode }}` preserves a query in URL parameters. Keep ordinary HTML escaping for customer-visible text.
+
+Keep the [form field names and methods](routes.md#form-submissions) intact. A visible disabled button helps a shopper, but the server makes the final stock decision. See [edit the theme](../../how-to/theme.md).
