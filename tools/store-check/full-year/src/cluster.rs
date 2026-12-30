@@ -50,8 +50,32 @@ fn validate_db_name(name: &str) -> Outcome<()> {
     }
 }
 
+fn reject_pg_env_vars<I, K, V>(vars: I) -> Outcome<()>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+{
+    let mut offending: Vec<String> = vars
+        .into_iter()
+        .filter_map(|(name, _)| {
+            let text = name.as_ref().to_string_lossy();
+            text.starts_with("PG").then(|| text.into_owned())
+        })
+        .collect();
+    if offending.is_empty() {
+        Ok(())
+    } else {
+        offending.sort();
+        Err(format!(
+            "refusing to start cluster with inherited PG* env vars: {}",
+            offending.join(", ")
+        ))
+    }
+}
+
 impl Cluster {
     pub async fn start() -> Outcome<Self> {
+        reject_pg_env_vars(std::env::vars_os())?;
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -59,7 +83,7 @@ impl Cluster {
             .as_nanos();
         // `/tmp` keeps the Unix socket path under platform length limits.
         let directory = PathBuf::from(format!(
-            "/tmp/baskrel-full-year.{}.{unique}.{}",
+            "/tmp/baskrel-fy.{}.{unique}.{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -296,10 +320,30 @@ pub async fn migrate_all(db: &mut PgConnection, pool: &PgPool) -> Outcome<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_inherited_pg_env_vars() {
+        reject_pg_env_vars([("PATH", "/bin"), ("HOME", "/tmp"), ("APP_PGHOST", "x")]).unwrap();
+        let err = reject_pg_env_vars([
+            ("PATH", "/bin"),
+            ("PGHOST", "127.0.0.1"),
+            ("PGDATABASE", "prod"),
+            ("APP_PGPORT", "5432"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("PGDATABASE, PGHOST"), "{err}");
+        assert!(!err.contains("APP_PGPORT"), "{err}");
+        assert!(!err.contains("PATH"), "{err}");
+    }
+
     #[tokio::test]
     #[ignore = "needs PostgreSQL server tools; run through scripts/check-postgres.sh"]
     async fn starts_cluster_migrates_all_schemas_and_round_trips_dump() {
         let cluster = Cluster::start().await.unwrap();
+        assert!(
+            cluster.directory.to_string_lossy().starts_with("/tmp/baskrel-fy."),
+            "{}",
+            cluster.directory.display()
+        );
         let mut db = cluster
             .database("CREATE DATABASE replay", "replay")
             .await
