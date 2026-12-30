@@ -6,7 +6,7 @@
 
 > [baskrel.com](https://baskrel.com) · [Baskrel Storefront](https://github.com/baskrel/baskrel-storefront) · [Getting Started](docs/getting-started.md) · MIT License
 
-Baskrel replaces WordPress plugin chains, `/wp-login.php` password risk, and PHP hook roulette with **48 MIT-licensed Rust crates** and optional PostgreSQL adapters. Choose the crates you need at build time, theme in plain HTML/CSS/SVG, and let your AI coding agent write custom rules verified by `cargo test`.
+Baskrel replaces WordPress plugin chains, `/wp-login.php` password risk, and PHP hook roulette with **51 MIT-licensed Rust crates** and optional PostgreSQL adapters. Choose the crates you need at build time, theme in plain HTML/CSS/SVG, and let your AI coding agent write custom rules verified by `cargo test`.
 
 ## Why WooCommerce developers switch
 
@@ -76,9 +76,9 @@ A shop keeps its last travel mug for walk-ins. With one mug left, the online off
 
 | Store workflow | Where to start | What the store supplies |
 | --- | --- | --- |
-| Product display | [Catalogue](crates/baskrel-catalog), [observation freshness](crates/baskrel-decision) | Imports, visibility and stock ownership |
+| Product display | [Catalogue](crates/baskrel-catalog), [catalogue PostgreSQL](crates/baskrel-catalog-postgres), [media store](crates/baskrel-media-store), [observation freshness](crates/baskrel-decision) | Imports, visibility, media storage and stock ownership |
 | Public page metadata | [Storefront SEO](crates/baskrel-seo) | Stable URLs, approved copy, guest prices and visibility |
-| Quotes | [Values](crates/baskrel-values), [pricing](crates/baskrel-pricing), [tax](crates/baskrel-tax), [cart](crates/baskrel-cart) | Eligible offers, taxes, shipping and promotions |
+| Quotes | [Values](crates/baskrel-values), [pricing](crates/baskrel-pricing), [coupons](crates/baskrel-coupons), [coupons PostgreSQL](crates/baskrel-coupons-postgres), [tax](crates/baskrel-tax), [cart](crates/baskrel-cart) | Eligible offers, taxes, shipping and promotions |
 | Order acceptance and corrections | [Inventory](crates/baskrel-inventory), [orders](crates/baskrel-orders), [PostgreSQL adapters](docs/decisions/0002-postgres.md) | Transaction boundaries, payment provider and reconciliation |
 | Point of sale | [Point of sale](crates/baskrel-pos), [POS PostgreSQL](crates/baskrel-pos-postgres) | Devices, staff shifts, tender catalogs, coupon/gift-card adapters, and Z-close archival/reconciliation |
 | Customer and staff access | [Company membership](crates/baskrel-companies), [passkeys](crates/baskrel-passkeys), [oauth](crates/baskrel-oauth), [MCP](crates/baskrel-mcp) | Identity verification, grants, tools and browser flows |
@@ -88,7 +88,7 @@ The [workspace manifest](Cargo.toml) and [lockfile](Cargo.lock) identify this so
 
 ## Honest scope
 
-- **Included in Baskrel Core:** 48 MIT-licensed domain and PostgreSQL crates, scaled-integer arithmetic, B2B company partitioning, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), PDF/thermal receipt renderers, and the stateless JSON subset of MCP 2026-07-28.
+- **Included in Baskrel Core:** 51 MIT-licensed domain and PostgreSQL crates, scaled-integer arithmetic, B2B company partitioning, WebAuthn staff passkeys, OAuth 2.0 + S256 PKCE (RFC 9700), PDF/thermal receipt renderers, and the stateless JSON subset of MCP 2026-07-28.
 - **Supplied by your store application:** Trusted browser pages (passkey sign-in, profile switch, preview viewer, transaction approvals, customer OAuth consent), payment provider integration, shipping carrier rates, tax jurisdiction rules, TLS/hosting, and migration of custom plugins or order history.
 
 ## Verify changes
