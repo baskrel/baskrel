@@ -215,7 +215,9 @@ impl<C: Copy + Eq> Authorization<C> {
     /// order revision, and order gross.
     ///
     /// Returns:
-    /// - [`Error::Invalid`] if `current_revision < 0` or `policy.max_over_capture_minor` is negative.
+    /// - [`Error::Invalid`] if `current_revision < 0`, or if `policy.max_over_capture_minor` is
+    ///   negative on an over-capture attempt that reaches `policy.max_capturable` (exact and
+    ///   under-captures bypass `max_capturable`).
     /// - [`Error::InvalidState`] if the authorization is not `Open` or is expired at `now_ms`.
     /// - [`Error::Currency`] on currency mismatch.
     /// - [`Error::Amount`] if `amount <= 0`, `order_gross < 0`, or `order_net_captured < 0`.

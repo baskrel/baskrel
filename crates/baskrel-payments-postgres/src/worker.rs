@@ -11,6 +11,7 @@ use baskrel_payments::gateway::{
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Money;
+use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use sqlx::{Connection, FromRow, PgConnection, Postgres, Transaction};
 
 use crate::Error;
@@ -115,7 +116,19 @@ fn effective_now_ms(start_now_ms: i64, elapsed: Duration) -> i64 {
 fn record_worker_error(report: &mut ReconcileReport, id: u64, err: &Error) -> DbErrorAction {
     report.errors += 1;
     match err {
-        Error::Database(sqlx::Error::Database(_)) => DbErrorAction::Continue,
+        Error::Database(sqlx::Error::Database(db_err)) => {
+            let is_fatal_pg = db_err
+                .try_downcast_ref::<PgDatabaseError>()
+                .is_some_and(|pg| matches!(pg.severity(), PgSeverity::Fatal | PgSeverity::Panic));
+            let is_conn_or_shutdown_code = db_err
+                .code()
+                .is_some_and(|code| code.starts_with("08") || code.starts_with("57P"));
+            if is_fatal_pg || is_conn_or_shutdown_code {
+                DbErrorAction::Break
+            } else {
+                DbErrorAction::Continue
+            }
+        }
         Error::Database(_) => DbErrorAction::Break,
         _ => {
             report.escalated.push(id);
@@ -312,7 +325,7 @@ async fn claim_attempt(
         }
 
         let mut item_now_ms = effective_now_ms(start_now_ms, batch_start.elapsed());
-        let inserted = sqlx::query(
+        sqlx::query(
             "INSERT INTO baskrel_payments.attempt_inquiries
              (payment_id, requested_ms, inquiry_attempts, last_inquired_ms)
              VALUES ($1::text::numeric, $2, 0, NULL)
@@ -321,9 +334,7 @@ async fn claim_attempt(
         .bind(&payment_id_str)
         .bind(item_now_ms)
         .execute(&mut **tx)
-        .await?
-        .rows_affected()
-            == 1;
+        .await?;
 
         let (requested_ms, inquiry_attempts): (i64, i32) = sqlx::query_as(
             "SELECT requested_ms, inquiry_attempts
@@ -334,9 +345,7 @@ async fn claim_attempt(
         .bind(&payment_id_str)
         .fetch_one(&mut **tx)
         .await?;
-        if !inserted {
-            item_now_ms = effective_now_ms(start_now_ms, batch_start.elapsed());
-        }
+        item_now_ms = effective_now_ms(start_now_ms, batch_start.elapsed());
 
         if !inquiry_allowed(requested_ms, inquiry_attempts, item_now_ms, policy) {
             return Ok(ClaimOutcome::Escalated);
@@ -421,10 +430,12 @@ async fn claim_authorization_op(
 ///
 /// Subsequent database errors during per-item claim or duplicate-reference
 /// checks preserve already-accumulated candidates and report counts (continuing
-/// past SQLSTATE errors such as `lock_timeout`, and stopping early on
-/// connection/IO/protocol errors). Because verified candidates are buffered in
-/// memory until the pass returns, callers should keep batch sizes bounded and
-/// avoid panicking inside `PaymentGateway::inquire_status`.
+/// past recoverable SQLSTATE errors such as `lock_timeout`, and stopping early
+/// on connection/IO/protocol errors or fatal/shutdown PostgreSQL responses).
+/// This function currently loads all unresolved attempts for `(account,
+/// currency)` with no batch limit or cursor parameter, and verified candidates
+/// remain buffered in memory until the pass returns; avoid panicking inside
+/// `PaymentGateway::inquire_status`.
 pub async fn poll_pending_attempts<C, G>(
     db: &mut PgConnection,
     gateway: &G,
@@ -569,6 +580,12 @@ where
                     continue;
                 };
                 let encoded = pref.encode();
+                let is_first_seen = seen_approved_refs.insert(encoded.clone());
+                if !is_first_seen {
+                    report.errors += 1;
+                    report.escalated.push(pending.payment_id);
+                    continue;
+                }
                 let duplicate_in_db: bool = match sqlx::query_scalar(
                     "SELECT EXISTS(
                          SELECT 1 FROM baskrel_payments.attempts
@@ -591,7 +608,7 @@ where
                         }
                     }
                 };
-                if duplicate_in_db || !seen_approved_refs.insert(encoded) {
+                if duplicate_in_db {
                     report.errors += 1;
                     report.escalated.push(pending.payment_id);
                     continue;
@@ -637,7 +654,10 @@ where
 /// `gateway.inquire_status` call outside any database transaction, and commits
 /// each verified final outcome immediately in its own
 /// [`baskrel_postgres::transaction`]. Subsequent database errors during status
-/// rechecks or per-item claims preserve accumulated report counts.
+/// rechecks, per-item claims, or outcome application preserve accumulated
+/// report counts (continuing past recoverable SQLSTATE errors and stopping
+/// early on connection/IO/protocol errors or fatal/shutdown PostgreSQL
+/// responses).
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_pending_authorization_ops<C, G, F>(
     db: &mut PgConnection,
@@ -798,12 +818,10 @@ where
                         GatewayOutcome::Declined { .. } => report.declined += 1,
                         GatewayOutcome::Uncertain => report.still_pending += 1,
                     },
-                    Err(err) => {
-                        report.errors += 1;
-                        if !matches!(err, Error::Database(_)) {
-                            report.escalated.push(op.operation_id);
-                        }
-                    }
+                    Err(err) => match record_worker_error(&mut report, op.operation_id, &err) {
+                        DbErrorAction::Continue => continue,
+                        DbErrorAction::Break => break,
+                    },
                 }
             }
             Ok(StatusResult::Final(GatewayOutcome::Uncertain))

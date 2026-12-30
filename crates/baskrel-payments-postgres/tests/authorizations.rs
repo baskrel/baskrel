@@ -3538,3 +3538,390 @@ async fn poll_pending_attempts_uses_elapsed_time_after_slow_inquiry() {
     .unwrap();
     assert_eq!(id2_attempts, 0);
 }
+
+struct LockDuringFirstDupLookupGateway {
+    db_url: String,
+    worker_pid: i32,
+    first_id: u64,
+    second_id: u64,
+    shared_order_id: String,
+    shared_txn_number: String,
+    watcher: Mutex<Option<tokio::task::JoinHandle<bool>>>,
+    calls: Mutex<Vec<u64>>,
+}
+
+impl PaymentGateway<u8> for LockDuringFirstDupLookupGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        self.calls.lock().unwrap().push(request.attempt_id);
+        if request.attempt_id == self.first_id {
+            let mut locker = PgConnection::connect(&self.db_url).await.unwrap();
+            sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+            sqlx::query("LOCK TABLE baskrel_payments.attempts IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut locker)
+                .await
+                .unwrap();
+
+            let db_url = self.db_url.clone();
+            let worker_pid = self.worker_pid;
+            let handle = tokio::spawn(async move {
+                let mut observer = PgConnection::connect(&db_url).await.unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut saw_dup_wait = false;
+                while std::time::Instant::now() < deadline {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM pg_locks
+                             WHERE pid = $1
+                               AND relation = 'baskrel_payments.attempts'::regclass
+                               AND mode = 'AccessShareLock'
+                               AND NOT granted
+                         )",
+                    )
+                    .bind(worker_pid)
+                    .fetch_one(&mut observer)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        saw_dup_wait = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                if saw_dup_wait {
+                    while std::time::Instant::now() < deadline {
+                        let waiting: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM pg_locks
+                                 WHERE pid = $1
+                                   AND relation = 'baskrel_payments.attempts'::regclass
+                                   AND mode = 'AccessShareLock'
+                                   AND NOT granted
+                             )",
+                        )
+                        .bind(worker_pid)
+                        .fetch_one(&mut observer)
+                        .await
+                        .unwrap();
+                        if !waiting {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+                sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+                locker.close().await.unwrap();
+                observer.close().await.unwrap();
+                saw_dup_wait
+            });
+            *self.watcher.lock().unwrap() = Some(handle);
+            return Ok(StatusResult::Final(GatewayOutcome::Approved {
+                provider_ref: pref(&self.shared_order_id, &self.shared_txn_number),
+                occurred_ms: 250,
+            }));
+        }
+        if request.attempt_id == self.second_id {
+            let handle = self.watcher.lock().unwrap().take();
+            if let Some(handle) = handle {
+                assert!(
+                    handle.await.unwrap(),
+                    "item A duplicate lookup must have waited on ACCESS EXCLUSIVE lock"
+                );
+            }
+            return Ok(StatusResult::Final(GatewayOutcome::Approved {
+                provider_ref: pref(&self.shared_order_id, &self.shared_txn_number),
+                occurred_ms: 255,
+            }));
+        }
+        Ok(StatusResult::PendingOrUnknown)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn poll_pending_attempts_preserves_seen_ref_after_duplicate_lookup_error() {
+    let base_url =
+        std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    // Run in a dedicated database so LOCK TABLE ... ACCESS EXCLUSIVE never blocks parallel tests.
+    const ISOLATED_DB: &str = "baskrel_dup_lookup_err_test";
+    let mut admin = PgConnection::connect(&base_url).await.unwrap();
+    sqlx::query("DROP DATABASE IF EXISTS baskrel_dup_lookup_err_test WITH (FORCE)")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("CREATE DATABASE baskrel_dup_lookup_err_test")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let url = {
+        let mut parts = base_url.splitn(2, '?');
+        let without_query = parts.next().unwrap();
+        let query = parts.next().map(|q| format!("?{q}")).unwrap_or_default();
+        let base = without_query.rsplit_once('/').unwrap().0;
+        format!("{base}/{ISOLATED_DB}{query}")
+    };
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    let account = "worker-dup-lookup-err/shop";
+    let policy = OverCapturePolicy::none();
+    let shared_order_id = "ord-shared-dup";
+    let shared_txn_number = "cap-shared-dup";
+
+    let auth_a = 58801u64;
+    let id_a = 58802u64;
+    let auth_b = 58803u64;
+    let id_b = 58804u64;
+
+    transaction(&mut db, async |tx| {
+        for (auth_id, auth_txn, pay_id, amt) in [
+            (auth_a, "auth-txn-a", id_a, 500),
+            (auth_b, "auth-txn-b", id_b, 600),
+        ] {
+            assert!(
+                start_authorize(
+                    tx,
+                    auth_id as i64,
+                    auth_id,
+                    account,
+                    "CAD",
+                    cad(amt),
+                    cad(amt),
+                    0,
+                    shared_order_id,
+                    100,
+                    10_000,
+                )
+                .await?
+            );
+            resolve_authorize(
+                tx,
+                auth_id,
+                "CAD",
+                1,
+                &GatewayOutcome::Approved {
+                    provider_ref: pref(shared_order_id, auth_txn),
+                    occurred_ms: 110,
+                },
+            )
+            .await?;
+            start_capture_from_authorization(
+                tx,
+                auth_id as i64,
+                2,
+                "CAD",
+                auth_id,
+                &Attempt {
+                    id: pay_id,
+                    account: account.into(),
+                    amount: cad(amt),
+                },
+                cad(amt),
+                0,
+                cad(0),
+                policy,
+                200,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let worker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("SET lock_timeout = '100ms'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    let gateway = LockDuringFirstDupLookupGateway {
+        db_url: url,
+        worker_pid,
+        first_id: id_a,
+        second_id: id_b,
+        shared_order_id: shared_order_id.to_string(),
+        shared_txn_number: shared_txn_number.to_string(),
+        watcher: Mutex::new(None),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let result = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await;
+
+    let handle = gateway.watcher.lock().unwrap().take();
+    if let Some(handle) = handle {
+        let _ = handle.await;
+    }
+    sqlx::query("RESET lock_timeout")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    db.close().await.unwrap();
+    sqlx::query("DROP DATABASE IF EXISTS baskrel_dup_lookup_err_test WITH (FORCE)")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.unwrap();
+
+    let (candidates, report) = result.expect("lock_timeout in duplicate check must return report");
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![id_a, id_b]);
+    assert!(
+        candidates.is_empty(),
+        "duplicate approval ref must not pass"
+    );
+    assert_eq!(report.approved, 0);
+    assert_eq!(report.errors, 2);
+    assert_eq!(report.escalated, vec![id_b]);
+}
+
+struct TerminateWorkerOnFirstAuthOpGateway {
+    db_url: String,
+    worker_pid: i32,
+    trigger_op: u64,
+    calls: Mutex<Vec<u64>>,
+}
+
+impl PaymentGateway<u8> for TerminateWorkerOnFirstAuthOpGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        self.calls.lock().unwrap().push(request.attempt_id);
+        if request.attempt_id == self.trigger_op {
+            let mut killer = PgConnection::connect(&self.db_url).await.unwrap();
+            let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+                .bind(self.worker_pid)
+                .fetch_one(&mut killer)
+                .await
+                .unwrap();
+            assert!(terminated, "expected worker backend to be terminated");
+            killer.close().await.unwrap();
+            return Ok(StatusResult::Final(GatewayOutcome::Approved {
+                provider_ref: pref(&request.provider_order_id, "txn-58901"),
+                occurred_ms: 250,
+            }));
+        }
+        Ok(StatusResult::PendingOrUnknown)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn reconcile_pending_authorization_ops_halts_on_terminated_backend_before_next_token() {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = database().await;
+    let account = "worker-fatal-terminate/shop";
+    let op1 = 58901u64;
+    let op2 = 58902u64;
+
+    transaction(&mut db, async |tx| {
+        for op_id in [op1, op2] {
+            start_authorize(
+                tx,
+                op_id as i64,
+                op_id,
+                account,
+                "CAD",
+                cad(500),
+                cad(500),
+                0,
+                &format!("ord-{op_id}"),
+                100,
+                10_000,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let worker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    let gateway = TerminateWorkerOnFirstAuthOpGateway {
+        db_url: url,
+        worker_pid,
+        trigger_op: op1,
+        calls: Mutex::new(Vec::new()),
+    };
+    let mut tokens = HashMap::from([
+        (op1, "tok-58901".to_string()),
+        (op2, "tok-58902".to_string()),
+    ]);
+
+    let report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+        |id| tokens.remove(&id),
+    )
+    .await
+    .expect("terminated backend during apply must return partial report");
+
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![op1]);
+    assert_eq!(report.approved, 0);
+    assert_eq!(report.errors, 1);
+    assert!(report.escalated.is_empty());
+    assert!(
+        tokens.contains_key(&op2),
+        "token_for_operation(op2) must never be called after fatal disconnect"
+    );
+}

@@ -2050,26 +2050,24 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
         .unwrap()
     };
 
-    let assert_no_auth_rows = |id: u64, url: String| async move {
-        let mut check_db = PgConnection::connect(&url).await.unwrap();
+    async fn assert_no_auth_rows(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: u64) {
         let has_identity: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM baskrel_payments.identities WHERE payment_id = $1::text::numeric)",
         )
         .bind(id.to_string())
-        .fetch_one(&mut check_db)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
         let has_op: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM baskrel_payments.authorization_operations WHERE operation_id = $1::text::numeric)",
         )
         .bind(id.to_string())
-        .fetch_one(&mut check_db)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
-        check_db.close().await.unwrap();
         assert!(!has_identity, "unexpected identity persisted for {id}");
         assert!(!has_op, "unexpected operation persisted for {id}");
-    };
+    }
 
     // Fresh request_authorize on a Cancelled order fails with Error::Order(State).
     let cancelled_order = 94310;
@@ -2093,7 +2091,7 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
     .await
     .unwrap();
     let cancelled_err = transaction(&mut db, async |tx| {
-        request_authorize::<Cad, i64>(
+        let res = request_authorize::<Cad, i64>(
             tx,
             cancelled_order,
             Cad,
@@ -2104,14 +2102,19 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
             100,
             10_000,
         )
-        .await
+        .await;
+        assert!(matches!(
+            res,
+            Err(Error::Order(baskrel_orders::Error::State))
+        ));
+        assert_no_auth_rows(tx, cancelled_op).await;
+        res
     })
     .await;
     assert!(matches!(
         cancelled_err,
         Err(Error::Order(baskrel_orders::Error::State))
     ));
-    assert_no_auth_rows(cancelled_op, url.clone()).await;
 
     // Cancellation-before-lock race: locker cancels and holds the order lock until
     // request_authorize starts waiting, then commits before request_authorize reads state.
@@ -2145,7 +2148,7 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
     });
     ready_rx.await.unwrap();
     let race_err = transaction(&mut db, async |tx| {
-        request_authorize::<Cad, i64>(
+        let res = request_authorize::<Cad, i64>(
             tx,
             race_order,
             Cad,
@@ -2156,7 +2159,13 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
             100,
             10_000,
         )
-        .await
+        .await;
+        assert!(matches!(
+            res,
+            Err(Error::Order(baskrel_orders::Error::State))
+        ));
+        assert_no_auth_rows(tx, race_op).await;
+        res
     })
     .await;
     locker.await.unwrap();
@@ -2164,7 +2173,6 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
         race_err,
         Err(Error::Order(baskrel_orders::Error::State))
     ));
-    assert_no_auth_rows(race_op, url.clone()).await;
 
     // Fresh request_authorize on a Completed order fails with Error::Order(State).
     let completed_order = 94312;
@@ -2204,7 +2212,7 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
     .await
     .unwrap();
     let completed_err = transaction(&mut db, async |tx| {
-        request_authorize::<Cad, i64>(
+        let res = request_authorize::<Cad, i64>(
             tx,
             completed_order,
             Cad,
@@ -2215,14 +2223,19 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
             100,
             10_000,
         )
-        .await
+        .await;
+        assert!(matches!(
+            res,
+            Err(Error::Order(baskrel_orders::Error::State))
+        ));
+        assert_no_auth_rows(tx, completed_op).await;
+        res
     })
     .await;
     assert!(matches!(
         completed_err,
         Err(Error::Order(baskrel_orders::Error::State))
     ));
-    assert_no_auth_rows(completed_op, url.clone()).await;
 
     // Replaying an already-existing operation_id after cancel preserves Error::Payment(Conflict).
     let existing_order = 94313;
