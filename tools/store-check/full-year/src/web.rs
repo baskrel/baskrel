@@ -38,9 +38,9 @@ use baskrel_coupons_postgres::{
     load_rule_by_id, upsert_rule, upsert_tier_schedule,
 };
 use baskrel_customer_accounts_postgres::{
-    ApprovalStatus, ProfileFieldDefInput, RegistrationInput, TierDefInput,
-    block_account_and_revoke_delegations, checkout_signup_and_guard, load_account,
-    set_approval_status, upsert_profile_field_def, upsert_tier_def,
+    AccountEventKind, ApprovalStatus, ProfileFieldDefInput, RegistrationInput, TierDefInput,
+    block_account_and_revoke_delegations, checkout_signup_and_guard, list_account_events,
+    load_account, set_approval_status, unblock_account, upsert_profile_field_def, upsert_tier_def,
 };
 use baskrel_customer_postgres::Authority as CustomerAuthority;
 use baskrel_feeds::analytics::{
@@ -653,18 +653,18 @@ pub async fn run(
     run_option_addon_order(db, scenario, effects)
         .await
         .map_err(|e| format!("run_option_addon_order: {e}"))?;
-
-    effects.set_now_ms(m.dec_yearend);
-    run_returns_and_credit_order(db, scenario, effects)
-        .await
-        .map_err(|e| format!("run_returns_and_credit_order: {e}"))?;
-    run_backorder_lifecycle(db, scenario, &state)
-        .await
-        .map_err(|e| format!("run_backorder_lifecycle: {e}"))?;
-
     let ops_outbox = run_storefront_ops(db, pool, scenario, &state, effects)
         .await
         .map_err(|e| format!("run_storefront_ops: {e}"))?;
+
+    effects.set_now_ms(m.dec_yearend - 86_400_000);
+    run_returns_and_credit_order(db, scenario, effects)
+        .await
+        .map_err(|e| format!("run_returns_and_credit_order: {e}"))?;
+    effects.set_now_ms(m.dec_yearend);
+    run_backorder_lifecycle(db, scenario, &state)
+        .await
+        .map_err(|e| format!("run_backorder_lifecycle: {e}"))?;
     state.mail_outbox_ids = gc_outbox.into_iter().chain(ops_outbox).collect();
 
     Ok(state)
@@ -1232,10 +1232,23 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     if revoked_memberships.is_empty() {
         return Err("expected blocked buyer company membership revocation".to_owned());
     }
+    let unblocked_acct = unblock_account(
+        &mut tx,
+        store,
+        ACCT_BLOCKED_BUYER,
+        blocked_acct.revision,
+        actor,
+        now_ms + 2_500,
+    )
+    .await
+    .map_err(text)?;
+    if unblocked_acct.blocked || unblocked_acct.revision <= blocked_acct.revision {
+        return Err("unblocked account must clear blocked flag and bump revision".to_owned());
+    }
     tx.commit().await.map_err(text)?;
 
     // Checkout-signup Pending approval gate: commits Pending account, rejects order acceptance
-    // before any order row, inventory reservation, or payment capture is created.
+    // before any order row, inventory reservation, or authorization row is created.
     let signup_input = RegistrationInput {
         account_id: ACCT_PENDING_SIGNUP,
         customer_id: pending_customer,
@@ -1243,9 +1256,66 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
         tier_key: "wholesale".to_owned(),
         profile: BTreeMap::from([("company".to_owned(), "Pending Cafe Inc.".to_owned())]),
     };
-    let rejected = checkout_signup_and_guard(db, store, &signup_input, actor, now_ms + 3_000, async |_tx, _acct| {
-        Ok::<(), baskrel_customer_accounts_postgres::Error>(())
-    })
+    let oats = find_sku(scenario, "BP-OATS-1KG")?;
+    let rejected = checkout_signup_and_guard(
+        db,
+        store,
+        &signup_input,
+        actor,
+        now_ms + 3_000,
+        async |tx, _acct| {
+            let err = || baskrel_customer_accounts_postgres::Error::Invalid;
+            let q = build_product_quote(
+                vec![unit_product_line(
+                    1,
+                    oats.unit_price_minor,
+                    oats.variant_id,
+                    1,
+                    Treatment::ZeroRated,
+                )],
+                Promotion::None,
+            )
+            .map_err(|_| err())?;
+            let order =
+                Order::new(q, Stamp { actor, at_ms: now_ms + 3_000 }).map_err(|_| err())?;
+            let gross = order.totals().gross;
+            accept_order(tx, ORDER_REJECTED_SIGNUP, &order)
+                .await
+                .map_err(|_| err())?;
+            let lease_exp = pg_now_ms(tx).await.map_err(|_| err())? + 3_600_000;
+            reserve_stock(
+                tx,
+                &format!("web-res-{ORDER_REJECTED_SIGNUP}"),
+                WEB_CHANNEL,
+                lease_exp,
+                &[Quantity::from_thousandths(
+                    units(1),
+                    StockKey {
+                        location: scenario.location_id,
+                        variant: oats.variant_id,
+                    },
+                )],
+            )
+            .await
+            .map_err(|_| err())?;
+            start_authorize(
+                tx,
+                ORDER_REJECTED_SIGNUP,
+                1_020_099,
+                MONERIS_ACCOUNT,
+                "CAD",
+                gross,
+                gross,
+                0,
+                &format!("bp-web-{ORDER_REJECTED_SIGNUP}"),
+                now_ms + 3_000,
+                now_ms + 7 * 86_400_000,
+            )
+            .await
+            .map_err(|_| err())?;
+            Ok::<(), baskrel_customer_accounts_postgres::Error>(())
+        },
+    )
     .await;
     match rejected {
         Err(baskrel_customer_accounts_postgres::Error::ApprovalRequired(ApprovalStatus::Pending)) => {}
@@ -1768,7 +1838,7 @@ async fn run_gift_card_issue_and_redeem(
             digest: *digest,
         })
         .collect();
-    let gc_expires_at = (pg_now_ms(&mut tx).await? / 1000) + 365 * 86_400;
+    let gc_expires_at = (scenario.milestones.next_year_open / 1000) + 10 * 365 * 86_400;
     let items: Vec<IssuanceItem> = cards
         .iter()
         .enumerate()
@@ -3566,7 +3636,14 @@ pub async fn observe(
         .iter()
         .filter(|mb| mb.revoked_at_ms.is_none())
         .count();
+    let events = list_account_events(&mut tx, store, state.blocked_buyer_id)
+        .await
+        .map_err(text)?;
+    let was_blocked = events.iter().any(|e| e.kind == AccountEventKind::Blocked);
+    let was_unblocked = events.iter().any(|e| e.kind == AccountEventKind::Unblocked);
     record(seen, "customer/blocked/blocked".into(), json!(blocked.blocked))?;
+    record(seen, "customer/blocked/was_blocked".into(), json!(was_blocked))?;
+    record(seen, "customer/blocked/was_unblocked".into(), json!(was_unblocked))?;
     record(seen, "customer/blocked/revision".into(), json!(blocked.revision))?;
     record(seen, "customer/blocked/active_oauth_grants".into(), json!(active_grants))?;
     record(
@@ -4196,6 +4273,8 @@ mod tests {
         let state = run(&mut db, &pool, &scenario, &effects).await.unwrap();
         assert_eq!(state_for(&scenario).order_ids, state.order_ids);
 
+        assert_eq!(effects.now_ms(), scenario.milestones.dec_yearend);
+
         let mut before = Seen::new();
         observe(&mut db, &pool, &scenario, &state, &effects, &mut before)
             .await
@@ -4240,11 +4319,14 @@ mod tests {
         assert_eq!(before["customer/pending_signup/reservation_exists"], false);
         assert_eq!(before["customer/pending_signup/payment_exists"], false);
 
-        // Blocked buyer revision bumped and Decision 011 OAuth + company revoked.
-        assert_eq!(before["customer/blocked/blocked"], true);
+        // Blocked buyer transitioned through block -> revoke -> unblock while Decision 011
+        // OAuth grants and company memberships remained revoked.
+        assert_eq!(before["customer/blocked/blocked"], false);
+        assert_eq!(before["customer/blocked/was_blocked"], true);
+        assert_eq!(before["customer/blocked/was_unblocked"], true);
         assert_eq!(before["customer/blocked/active_oauth_grants"], 0);
         assert_eq!(before["customer/blocked/active_company_memberships"], 0);
-        assert!(before["customer/blocked/revision"].as_u64().unwrap() >= 2);
+        assert!(before["customer/blocked/revision"].as_u64().unwrap() >= 3);
 
         // Unsubscribe-before-dispatch suppressed marketing mail.
         assert_eq!(before["marketing/unsubscribed/trigger_status"], "suppressed");
