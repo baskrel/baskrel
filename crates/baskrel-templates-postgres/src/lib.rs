@@ -6,7 +6,13 @@
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, Postgres, Transaction};
 
-type Tx<'a> = Transaction<'a, Postgres>;
+mod schedule;
+
+pub use schedule::{
+    ContentSchedule, ScheduledRevision, append_scheduled, load_active, load_page_block,
+};
+
+pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -14,14 +20,20 @@ pub enum Kind {
     Invoice,
     Email,
     Receipt,
+    PageBlock,
+    Banner,
+    Popup,
 }
 
 impl Kind {
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Invoice => "invoice",
             Self::Email => "email",
             Self::Receipt => "receipt",
+            Self::PageBlock => "page_block",
+            Self::Banner => "banner",
+            Self::Popup => "popup",
         }
     }
 }
@@ -61,7 +73,7 @@ pub async fn migrate(db: &mut PgConnection) -> Result<(), sqlx::migrate::Migrate
         .await
 }
 
-fn positive(value: u64) -> Result<i64, Error> {
+pub(crate) fn positive(value: u64) -> Result<i64, Error> {
     if value == 0 {
         return Err(Error::Invalid);
     }
@@ -105,17 +117,14 @@ pub async fn load<T: DeserializeOwned>(
     }))
 }
 
-/// Publish one new revision. Use expected_revision = 0 for creation.
-/// Supply the trusted editor's policy check. Commit this transaction with
-/// the host's authorization and audit evidence.
-pub async fn append<T: Serialize>(
+pub(crate) async fn insert_revision<T: Serialize>(
     tx: &mut Tx<'_>,
     scope: Scope<'_>,
     expected_revision: u64,
     actor: u64,
     template: &T,
     validate: impl FnOnce(&T) -> bool,
-) -> Result<u64, Error> {
+) -> Result<(i64, i64), Error> {
     let store = scope.store_id()?;
     let actor = positive(actor)?;
     let expected = i64::try_from(expected_revision).map_err(|_| Error::Invalid)?;
@@ -153,5 +162,21 @@ pub async fn append<T: Serialize>(
     if inserted.rows_affected() != 1 {
         return Err(Error::Conflict);
     }
+    Ok((store, next))
+}
+
+/// Publish one new revision. Use expected_revision = 0 for creation.
+/// Supply the trusted editor's policy check. Commit this transaction with
+/// the host's authorization and audit evidence.
+pub async fn append<T: Serialize>(
+    tx: &mut Tx<'_>,
+    scope: Scope<'_>,
+    expected_revision: u64,
+    actor: u64,
+    template: &T,
+    validate: impl FnOnce(&T) -> bool,
+) -> Result<u64, Error> {
+    let (_, next) =
+        insert_revision(tx, scope, expected_revision, actor, template, validate).await?;
     Ok(next as u64)
 }
