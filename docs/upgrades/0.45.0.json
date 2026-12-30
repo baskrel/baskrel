@@ -95,19 +95,19 @@
   "behavior": {
     "prices": {
       "changed": false,
-      "review": "Pricing crates were untouched. Structured data offer prices and shipping rates accept caller-supplied exact integer minor units (i64) with uppercase ISO currency codes. Invoice line amounts are compared as recorded by the new opt-in check; prices and rounding are unchanged."
+      "review": "Production pricing behaviour is unchanged. New tests cover stacked discounts, coupon shares and signed rounding. Structured data offer prices and shipping rates accept caller-supplied exact integer minor units (i64) with uppercase ISO currency codes. Invoice line amounts are compared as recorded by the new opt-in check; prices and rounding are unchanged. The baskrel-invoices documentation clarifies that 1800 cents represents $18.00."
     },
     "tax": {
       "changed": false,
-      "review": "Tax calculation and tax persistence crates were untouched. Invoice adjustments are checked as recorded; tax calculation is unchanged."
+      "review": "Production tax calculation and persistence are unchanged. New tests cover subtotal tax at half-cent boundaries. The invoice check uses recorded adjustments."
     },
     "stock": {
       "changed": false,
-      "review": "Inventory and availability crates were untouched. AvailabilityStatus maps caller-supplied status values to Schema.org URLs without changing stock logic. The invoice check does not change inventory."
+      "review": "Production inventory and availability behaviour is unchanged. New tests cover FIFO restocking after fulfilments and cancellations. AvailabilityStatus maps caller-supplied status values to Schema.org URLs without changing stock logic. The invoice check does not change inventory."
     },
     "orders": {
       "changed": false,
-      "review": "Cart, checkout, payment, and order crates were untouched. The invoice check does not change orders or automatically prevent rendering."
+      "review": "Production cart, checkout, payment and order behaviour is unchanged. New tests cover late captures after an order edit. The invoice check does not change orders or automatically prevent rendering."
     },
     "reports": {
       "changed": true,

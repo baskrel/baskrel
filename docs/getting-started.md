@@ -78,7 +78,7 @@ Return to the workspace with `cd "$core"`. Run `cargo +stable test --locked -p b
 
 ## Generate a document with synthetic data
 
-The [invoice example](../crates/baskrel-invoices/examples/invoice.rs) renders a PDF to standard output. Run this from the Core root. Open the resulting file locally and check the two items, the credit and the CAD 18.00 total.
+The [invoice example](../crates/baskrel-invoices/examples/invoice.rs) renders a PDF to standard output. Run this from the Core root. Open the resulting file locally and check the two items, the credit and the $18.00 total.
 
 ```sh
 invoice_dir="$(mktemp -d)"

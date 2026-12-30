@@ -201,6 +201,32 @@ fn percentage_cap_and_fixed_cart_allocation_preserve_exact_total() {
     assert_eq!(r.quote(&buyer(), &lines).unwrap().total, cash(1000).into());
 }
 #[test]
+fn fixed_cart_shares_reconcile_across_fractional_prices_and_caps() {
+    let scale = ExactAmount::<u8>::SCALE;
+    let mut rule = Rule::new(17, 1, Benefit::FixedCart(cash(7)));
+    rule.excluded_products = vec![12];
+    for cap in [1, 6, 7, 8] {
+        rule.cap = Some(cash(cap));
+        for left in [0, 1, scale - 1, scale, scale + 1, 7 * scale, 19 * scale] {
+            for right in 1..=16 {
+                let mut lines = [item(1, 0), item(2, 100), item(3, right)];
+                lines[0].amount = ExactAmount::from_scaled(left, 1).unwrap();
+                let quote = rule.quote(&buyer(), &lines).unwrap();
+                let eligible = left + lines[2].amount.scaled();
+                let total = eligible.min(i128::from(cap.min(7)) * scale);
+                // With two eligible lines the nearer integer wins, with ties going to the first.
+                let first = (total * left + eligible / 2) / eligible;
+                assert_eq!(quote.total.scaled(), total);
+                assert_eq!(
+                    quote.reductions,
+                    [first, 0, total - first].map(|n| ExactAmount::from_scaled(n, 1).unwrap()),
+                    "left={left}, right={right}, cap={cap}"
+                );
+            }
+        }
+    }
+}
+#[test]
 fn item_limit_spans_eligible_rows_and_fixed_product_never_exceeds_net_price() {
     let mut r = offer();
     r.benefit = Benefit::FixedProduct(cash(100));

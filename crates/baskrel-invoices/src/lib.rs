@@ -1,6 +1,8 @@
-//! Offline PDF invoices for signed CAD cents. The caller supplies already settled
-//! values, language, dates and required fields. Nothing here calculates taxes,
-//! loads resources, resolves tokens, or executes template expressions.
+//! Offline PDF invoices use signed CAD cents. The standard PDF displays a CAD
+//! badge. [`render_trade`] displays 1800 cents as $18.00.
+//! The caller supplies settled values, language, dates and required fields.
+//! Nothing here calculates taxes, loads resources, resolves tokens, or executes
+//! template expressions.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

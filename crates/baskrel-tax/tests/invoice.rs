@@ -232,6 +232,24 @@ fn subtotal_rounds_once_and_assigns_the_residual_deterministically() {
 }
 
 #[test]
+fn subtotal_tax_survives_every_split_around_half_cent_boundaries() {
+    for ppm in [4_999, 5_000, 5_001, 99_750, 994_999, 995_000, 995_001] {
+        let rates = [rate(1, ppm, false)];
+        let expected = cash((100 * i64::from(ppm) + 500_000) / 1_000_000);
+        for split in 0..=100 {
+            let lines = [product(split, &rates), product(100 - split, &rates)];
+            let bill = calculate(&lines, RoundAt::Subtotal).unwrap();
+            assert_eq!(bill.tax, expected, "{ppm} ppm, split at {split}");
+            if ppm <= 5_001 {
+                // The only possible cent goes to the larger line, first on ties.
+                let first = if split >= 50 { expected } else { cash(0) };
+                assert_eq!(bill.lines[0].tax, first, "{ppm} ppm, split at {split}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_negative_inclusive_net_is_never_silently_issued() {
     let rates: Vec<_> = (1..=4).map(|id| rate(id, 1_000_000, false)).collect();
     let line = Line {

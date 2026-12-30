@@ -28,7 +28,7 @@ pub(crate) fn encode(value: &str) -> Result<Vec<u8>, Error> {
 }
 
 // Conservative advance bounds for Helvetica and Helvetica Bold in ems.
-// Numerals use the base fonts' fixed widths for right-aligned CAD values.
+// Numerals use the base fonts' fixed widths for right-aligned amounts.
 pub(crate) fn width(text: &[u8], size: f32) -> f32 {
     text.iter()
         .map(|&c| match c {

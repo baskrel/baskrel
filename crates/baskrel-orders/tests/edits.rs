@@ -336,6 +336,52 @@ fn a_late_capture_uses_the_committed_request_and_preserves_the_shortage() {
 }
 
 #[test]
+fn late_captures_reconcile_on_both_sides_of_the_revised_total() {
+    let mut seed = 42_u32;
+    for shortage in 1..=375 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let paid = i64::from(seed % 2_500) + 1;
+        let revised = sale()
+            .preview(0, at(2), missing(shortage))
+            .unwrap()
+            .totals()
+            .gross;
+        for (delta, expected) in [
+            (-1, Balance::Due(cash(1))),
+            (0, Balance::Settled),
+            (1, Balance::Refund(cash(1))),
+        ] {
+            let mut order = sale();
+            order
+                .apply(0, at(2), payment(90, Tender::Capture, paid))
+                .unwrap();
+            let mut evidence = confirmed();
+            evidence.occurred_ms = 4;
+            evidence.attempt.amount = cash(revised.minor - paid + delta);
+            order
+                .apply(1, at(3), Action::RequestCapture(evidence.attempt.clone()))
+                .unwrap();
+            order.apply(2, at(4), missing(shortage)).unwrap();
+            let mut partial = evidence.clone();
+            partial.attempt.amount.minor -= 1;
+            assert_eq!(
+                order.apply(3, at(5), Action::ResolveCapture(partial)),
+                Err(Error::Payment(PaymentError::Conflict)),
+                "shortage={shortage}, paid={paid}, delta={delta}"
+            );
+            order
+                .apply(3, at(5), Action::ResolveCapture(evidence))
+                .unwrap();
+            assert_eq!(
+                order.balance(),
+                expected,
+                "shortage={shortage}, paid={paid}, delta={delta}"
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_or_unrelated_evidence_cannot_clear_a_pending_attempt() {
     let mut order = sale();
     for invalid in [

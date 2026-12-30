@@ -15,7 +15,7 @@ The store supplies a fresh payment ID and an opaque account key scoped to the pr
 3. Verify the evidence against the original request. Pass the original capture ID, account, payment ID, amount, currency, occurrence time and final outcome to `reconcile_refund`. Use a separate trusted recording stamp. A decline releases the pending claim and leaves the credit unchanged. A retry after a final decline requires new approval and a fresh payment ID.
 4. On verified success, record the confirmed refund and update the capture's cumulative refunded amount in the same transaction as the revision. Apply the original approved amount even after an edit. Show the resulting balance against the current order. A matching callback and status lookup return the same revision. Stop for investigation on conflicting evidence. No second refund, new charge, stock movement or notification follows automatically.
 
-For example, a CAD 238.00 capture on an order revised to CAD 226.50 leaves CAD 11.50 refundable. A CAD 5.00 refund confirmed twice leaves CAD 6.50 refundable. If the total increased to CAD 235.00 while the refund was pending, the customer would instead owe CAD 2.00.
+For example, a $238.00 capture on an order revised to $226.50 leaves $11.50 refundable. A $5.00 refund confirmed twice leaves $6.50 refundable. If the total increased to $235.00 while the refund was pending, the customer would instead owe $2.00.
 
 ## Upgrade and verification
 

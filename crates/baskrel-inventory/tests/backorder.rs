@@ -51,6 +51,48 @@ fn fifo_allocation_and_cancellation_after_partial_fulfillment() {
 }
 
 #[test]
+fn fifo_restock_covers_each_queue_prefix_after_fulfillments_and_cancellations() {
+    let mut seed = 42_u64;
+    let mut draw = |limit: i64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 32) as i64 % limit
+    };
+    for case in 0..1024 {
+        let queue: [_; 8] = std::array::from_fn(|_| {
+            let requested = 1 + draw(10_000);
+            let fulfilled = draw(requested + 1);
+            let cancelled = draw(requested - fulfilled + 1);
+            Obligation {
+                requested: q(requested),
+                fulfilled: q(fulfilled),
+                cancelled: q(cancelled),
+            }
+        });
+        let restock = 1 + draw(15_000);
+        let mut steps = allocate_restock_fifo(q(restock), &queue)
+            .unwrap()
+            .into_iter();
+        let mut demand = 0;
+        let mut allocated = 0;
+        for (index, order) in queue.iter().enumerate() {
+            demand += order.requested.thousandths
+                - order.fulfilled.thousandths
+                - order.cancelled.thousandths;
+            let covered = demand.min(restock);
+            if covered > allocated {
+                let step = AllocationStep {
+                    index,
+                    allocated: q(covered - allocated),
+                };
+                assert_eq!(steps.next(), Some(step), "case {case}");
+                allocated = covered;
+            }
+        }
+        assert_eq!(steps.next(), None, "case {case}");
+    }
+}
+
+#[test]
 fn counter_shortfall_protects_existing_reservations_and_computes_exact_found_delta() {
     // Web holds the entire on_hand=1000. Walk-in brings 1000 physical unit to counter.
     let bal = Balance {

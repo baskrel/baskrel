@@ -12,7 +12,7 @@ Use scaled integers for commercial values in Core and for new persisted monetary
 
 | Value | Representation in the current APIs |
 | --- | --- |
-| Settled money | Signed integer minor units with currency. CAD 3.99 is 399 cents. Each currency identity fixes its minor-unit scale. |
+| Settled money | Signed integer minor units with currency. $3.99 is 399 cents. Each currency identity fixes its minor-unit scale. |
 | Measured quantity | Integer thousandths of the named unit. 100 g is 100 thousandths of a kilogram. |
 | Pricing percentage | Integer basis points. 15% is 1,500. |
 | Tax rate | Integer parts per million. 9.975% is 99,750. |

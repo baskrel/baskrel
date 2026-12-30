@@ -22,6 +22,9 @@ Follow [Update Baskrel](docs/guide/public/update-baskrel.md). In short:
 
 ## Checks
 
+- Keep the full test suite, including disposable PostgreSQL tests, within three minutes. Bound generated cases and make failures reproducible.
+- Maintain at least 90% workspace line coverage using the [CI badge calculation](.github/workflows/ci.yml) (`cargo llvm-cov`, excluding `tools/`). Check the unrounded percentage.
+
 ```sh
 python3 -I -B scripts/test_check_release.py
 python3 -I -B scripts/check-release.py --base origin/main
