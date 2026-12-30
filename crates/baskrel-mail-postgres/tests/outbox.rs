@@ -1883,8 +1883,7 @@ async fn expired_final_attempt_corrupted_sensitivity_scrubs_before_max_attempts(
 #[ignore = "requires disposable PostgreSQL"]
 async fn marketing_lease_renewal_delayed_by_row_lock_past_new_expiry_abandons_without_send() {
     let (_guard, mut db_worker) = isolated_connection().await;
-    let mut db_lock = connection().await;
-    let mut db_obs = connection().await;
+    let db_url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
     let store = 317;
     let policy = RetryPolicy {
         max_attempts: 3,
@@ -1902,83 +1901,79 @@ async fn marketing_lease_renewal_delayed_by_row_lock_past_new_expiry_abandons_wi
     .outbox_id;
 
     let clock = Arc::new(AtomicI64::new(NOW_MS));
-    let consent_entered = Arc::new(Notify::new());
-    struct LockOnConsent {
-        consent_entered: Arc<Notify>,
-        lock_acquired: Arc<Notify>,
-    }
-    impl ConsentChecker for LockOnConsent {
-        async fn check_marketing_consent(
-            &self,
-            _store: u64,
-            _consent_subject: &str,
-            _recipient_email: &str,
-            _event_key: &str,
-        ) -> Result<ConsentDecision, ConsentError> {
-            self.consent_entered.notify_one();
-            self.lock_acquired.notified().await;
-            Ok(ConsentDecision::Allowed)
-        }
-    }
-
-    let lock_acquired = Arc::new(Notify::new());
-    let consent = LockOnConsent {
-        consent_entered: consent_entered.clone(),
-        lock_acquired: lock_acquired.clone(),
-    };
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let (pre_renew_tx, pre_renew_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (lock_tx, lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
     let transport = RecordingTransport::new([]);
     let clock_for_holder = clock.clone();
 
-    let lock_holder = async {
-        consent_entered.notified().await;
-        let mut tx = db_lock.begin().await.unwrap();
-        let locked_id: i64 =
-            sqlx::query_scalar("SELECT id FROM baskrel_mail.outbox WHERE id = $1 FOR UPDATE")
-                .bind(outbox_id)
-                .fetch_one(&mut *tx)
+    let holder_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut db_lock = PgConnection::connect(&db_url).await.unwrap();
+            let mut db_obs = PgConnection::connect(&db_url).await.unwrap();
+            pre_renew_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap();
+            let mut tx = db_lock.begin().await.unwrap();
+            let locked_id: i64 =
+                sqlx::query_scalar("SELECT id FROM baskrel_mail.outbox WHERE id = $1 FOR UPDATE")
+                    .bind(outbox_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            assert_eq!(locked_id, outbox_id);
+            lock_tx.send(()).unwrap();
+
+            let mut saw_lock_wait = false;
+            for _ in 0..1000 {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM pg_stat_activity
+                         WHERE pid <> pg_backend_pid()
+                           AND state = 'active'
+                           AND wait_event_type = 'Lock'
+                           AND query LIKE '%SET lease_expires_at_ms%'
+                     )",
+                )
+                .fetch_one(&mut db_obs)
                 .await
                 .unwrap();
-        assert_eq!(locked_id, outbox_id);
-        lock_acquired.notify_one();
-
-        let mut saw_lock_wait = false;
-        for _ in 0..1000 {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                     SELECT 1 FROM pg_stat_activity
-                     WHERE pid <> pg_backend_pid()
-                       AND state = 'active'
-                       AND wait_event_type = 'Lock'
-                       AND query LIKE '%SET lease_expires_at_ms%'
-                 )",
-            )
-            .fetch_one(&mut db_obs)
-            .await
-            .unwrap();
-            if waiting {
-                saw_lock_wait = true;
-                break;
+                if waiting {
+                    saw_lock_wait = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            // Advance clock past the renewal's new_expiry (NOW_MS + 5_000) before releasing the row lock.
+            clock_for_holder.store(NOW_MS + 5_000, Ordering::SeqCst);
+            tx.rollback().await.unwrap();
+            assert!(saw_lock_wait, "expected renew_lease to block on row lock");
+        });
+    });
+
+    let worker_clock = clock.clone();
+    let worker_calls = clock_calls.clone();
+    let now_fn = || {
+        let step = worker_calls.fetch_add(1, Ordering::SeqCst);
+        if step == 1 {
+            // Pause just before renew_lease until holder_thread holds FOR UPDATE.
+            pre_renew_tx.send(()).unwrap();
+            lock_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap();
         }
-        // Advance clock past the renewal's new_expiry (NOW_MS + 5_000) before releasing the row lock.
-        clock_for_holder.store(NOW_MS + 5_000, Ordering::SeqCst);
-        tx.rollback().await.unwrap();
-        assert!(saw_lock_wait, "expected renew_lease to block on row lock");
+        worker_clock.load(Ordering::SeqCst)
     };
 
-    let (report, ()) = tokio::join!(
-        process_outbox(
-            &mut db_worker,
-            || clock.load(Ordering::SeqCst),
-            1,
-            &policy,
-            &transport,
-            &consent,
-        ),
-        lock_holder,
-    );
-    let report = report.unwrap();
+    let report = process_outbox(&mut db_worker, now_fn, 1, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    holder_thread.join().unwrap();
     assert_eq!((report.claimed, report.lease_lost, report.sent), (1, 1, 0));
     assert!(transport.calls().is_empty());
 
@@ -2062,5 +2057,101 @@ async fn standard_provider_integrity_failed_error_code_allows_requeue_and_redeli
     assert_eq!(
         sent.provider_message_id.as_deref(),
         Some("prov-n1-requeued")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn marketing_consent_check_runs_after_lease_renewal_and_suppresses_send() {
+    use sqlx::PgPool;
+
+    struct LeaseInspectingDenyConsent {
+        pool: PgPool,
+        outbox_id: i64,
+        pre_renew_expiry_ms: i64,
+        observed_expiry_ms: AtomicI64,
+    }
+
+    impl ConsentChecker for LeaseInspectingDenyConsent {
+        async fn check_marketing_consent(
+            &self,
+            _store: u64,
+            _consent_subject: &str,
+            _recipient_email: &str,
+            _event_key: &str,
+        ) -> Result<ConsentDecision, ConsentError> {
+            let expiry: i64 = sqlx::query_scalar(
+                "SELECT lease_expires_at_ms FROM baskrel_mail.outbox WHERE id = $1",
+            )
+            .bind(self.outbox_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+            self.observed_expiry_ms.store(expiry, Ordering::SeqCst);
+            assert!(
+                expiry > self.pre_renew_expiry_ms,
+                "consent check ran before renew_lease: observed={expiry} pre={}",
+                self.pre_renew_expiry_ms
+            );
+            Ok(ConsentDecision::Denied {
+                reason: "unsubscribed_during_renew".to_owned(),
+            })
+        }
+    }
+
+    let (_guard, mut db) = isolated_connection().await;
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let pool = PgPool::connect(&url).await.unwrap();
+    let store = 319;
+    let policy = RetryPolicy {
+        lease_duration_ms: 10_000,
+        ..default_policy()
+    };
+    let mut msg = base_message("key-i6-post-renew", Sensitivity::Standard);
+    msg.category = MailCategory::Marketing;
+    msg.consent_subject = Some("cust:i6".to_owned());
+    msg.unsubscribe_url = Some("https://shop.example/unsub?t=i6".to_owned());
+
+    let outbox_id = transaction(&mut db, async |tx| enqueue(tx, store, NOW_MS, &msg).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    let clock_step = AtomicI64::new(0);
+    let now_fn = || match clock_step.fetch_add(1, Ordering::SeqCst) {
+        0 => NOW_MS,         // claim_now_ms -> lease expires at NOW_MS + 10_000
+        1 => NOW_MS + 2_000, // pre_renew_now -> renews to NOW_MS + 12_000
+        _ => NOW_MS + 2_500, // post_renew_now and commit_now_ms
+    };
+    let consent = LeaseInspectingDenyConsent {
+        pool: pool.clone(),
+        outbox_id,
+        pre_renew_expiry_ms: NOW_MS + 10_000,
+        observed_expiry_ms: AtomicI64::new(0),
+    };
+    let transport = RecordingTransport::new([]);
+
+    let report = process_outbox(&mut db, now_fn, 1, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!(report.claimed, 1);
+    assert_eq!(report.suppressed, 1);
+    assert_eq!(report.sent, 0);
+    assert!(transport.calls().is_empty());
+    assert_eq!(
+        consent.observed_expiry_ms.load(Ordering::SeqCst),
+        NOW_MS + 12_000
+    );
+
+    let row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.status, OutboxStatus::Suppressed);
+    assert_eq!(
+        row.last_error_code.as_deref(),
+        Some("unsubscribed_during_renew")
     );
 }

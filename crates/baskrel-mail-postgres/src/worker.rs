@@ -143,10 +143,15 @@ impl OutcomeDecision {
 ///
 /// Rejects callers with an active transaction on `db` (including raw SQL `BEGIN`),
 /// claims one row at a time in a short `READ COMMITTED` transaction using a fresh
-/// timestamp from `now_ms`, verifies integrity and marketing consent, renews the
-/// lease before dispatching marketing mail, invokes `transport.send` strictly
-/// outside any database transaction, then commits the fenced outcome and scrubs
-/// `RedactedAudit` and `IntegrityFailed` payloads atomically on terminal states.
+/// timestamp from `now_ms`, verifies message integrity, renews the lease for
+/// marketing mail, runs the final marketing consent check immediately before
+/// invoking `transport.send` strictly outside any database transaction, then
+/// commits the fenced outcome and scrubs `RedactedAudit` and `IntegrityFailed`
+/// payloads atomically on terminal states.
+///
+/// Note: because external transport delivery occurs strictly outside database
+/// transactions, a residual interval remains between the final consent check
+/// returning `Allowed` and the remote provider accepting the message.
 pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
     db: &mut PgConnection,
     mut now_ms: impl FnMut() -> i64,
@@ -172,7 +177,7 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
         };
         report.claimed += 1;
 
-        let decision = match prepare_dispatch(&claimed, policy, consent, &mut now_ms).await? {
+        let decision = match prepare_dispatch(&claimed, policy)? {
             PreDispatch::Decided(outcome) => outcome,
             PreDispatch::Ready(dispatch) => {
                 if claimed.category == MailCategory::Marketing {
@@ -194,6 +199,29 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
                     let post_renew_now = non_negative_timestamp(now_ms())?;
                     if post_renew_now >= new_expiry {
                         record_lease_lost(db, &claimed, post_renew_now).await?;
+                        report.lease_lost += 1;
+                        continue;
+                    }
+                    if let Some(outcome) = check_marketing_consent(
+                        &claimed,
+                        &dispatch.message,
+                        policy,
+                        consent,
+                        &mut now_ms,
+                    )
+                    .await?
+                    {
+                        let commit_now_ms = non_negative_timestamp(now_ms())?;
+                        if commit_outcome(db, &claimed, commit_now_ms, &outcome).await? {
+                            outcome.apply_to_report(&mut report);
+                        } else {
+                            report.lease_lost += 1;
+                        }
+                        continue;
+                    }
+                    let post_consent_now = non_negative_timestamp(now_ms())?;
+                    if post_consent_now >= new_expiry {
+                        record_lease_lost(db, &claimed, post_consent_now).await?;
                         report.lease_lost += 1;
                         continue;
                     }
@@ -435,12 +463,7 @@ fn verify_and_build_message(claimed: &ClaimedItem) -> Result<OutboundMessage, ()
     Ok(message)
 }
 
-async fn prepare_dispatch<C: ConsentChecker>(
-    claimed: &ClaimedItem,
-    policy: &RetryPolicy,
-    consent: &C,
-    now_ms: &mut impl FnMut() -> i64,
-) -> Result<PreDispatch, Error> {
+fn prepare_dispatch(claimed: &ClaimedItem, policy: &RetryPolicy) -> Result<PreDispatch, Error> {
     let Ok(message) = verify_and_build_message(claimed) else {
         return Ok(PreDispatch::Decided(OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::IntegrityFailed,
@@ -455,50 +478,10 @@ async fn prepare_dispatch<C: ConsentChecker>(
         }));
     }
 
-    if claimed.category == MailCategory::Marketing {
-        let Some(consent_subject) = message.consent_subject.as_deref() else {
-            return Ok(PreDispatch::Decided(OutcomeDecision::Suppressed {
-                error_code: "missing_consent_subject".to_owned(),
-            }));
-        };
-        match consent
-            .check_marketing_consent(
-                claimed.store,
-                consent_subject,
-                &message.to_email,
-                &message.event_key,
-            )
-            .await
-        {
-            Ok(ConsentDecision::Allowed) => {}
-            Ok(ConsentDecision::Denied { reason }) => {
-                return Ok(PreDispatch::Decided(OutcomeDecision::Suppressed {
-                    error_code: outcome_error_code(
-                        claimed.sensitivity,
-                        AuditOutcome::Suppressed,
-                        &reason,
-                        "consent_denied",
-                    ),
-                }));
-            }
-            Err(err) => {
-                let (raw_code, redacted_code) = match &err {
-                    ConsentError::Transient { code } => (code.as_str(), "consent_transient"),
-                    ConsentError::Unavailable { code } => (code.as_str(), "consent_unavailable"),
-                    _ => ("consent_error", "consent_error"),
-                };
-                let failure_now_ms = non_negative_timestamp(now_ms())?;
-                return Ok(PreDispatch::Decided(retry_or_dead_letter(
-                    claimed.sensitivity,
-                    policy,
-                    failure_now_ms,
-                    claimed.attempt,
-                    None,
-                    raw_code,
-                    redacted_code,
-                )));
-            }
-        }
+    if claimed.category == MailCategory::Marketing && message.consent_subject.is_none() {
+        return Ok(PreDispatch::Decided(OutcomeDecision::Suppressed {
+            error_code: "missing_consent_subject".to_owned(),
+        }));
     }
 
     Ok(PreDispatch::Ready(Box::new(DispatchMessage {
@@ -507,6 +490,56 @@ async fn prepare_dispatch<C: ConsentChecker>(
         attempt: claimed.attempt,
         message,
     })))
+}
+
+async fn check_marketing_consent<C: ConsentChecker>(
+    claimed: &ClaimedItem,
+    message: &OutboundMessage,
+    policy: &RetryPolicy,
+    consent: &C,
+    now_ms: &mut impl FnMut() -> i64,
+) -> Result<Option<OutcomeDecision>, Error> {
+    let Some(consent_subject) = message.consent_subject.as_deref() else {
+        return Ok(Some(OutcomeDecision::Suppressed {
+            error_code: "missing_consent_subject".to_owned(),
+        }));
+    };
+    match consent
+        .check_marketing_consent(
+            claimed.store,
+            consent_subject,
+            &message.to_email,
+            &message.event_key,
+        )
+        .await
+    {
+        Ok(ConsentDecision::Allowed) => Ok(None),
+        Ok(ConsentDecision::Denied { reason }) => Ok(Some(OutcomeDecision::Suppressed {
+            error_code: outcome_error_code(
+                claimed.sensitivity,
+                AuditOutcome::Suppressed,
+                &reason,
+                "consent_denied",
+            ),
+        })),
+        Err(err) => {
+            let (raw_code, redacted_code) = match &err {
+                ConsentError::Transient { code } => (code.as_str(), "consent_transient"),
+                ConsentError::Unavailable { code } => (code.as_str(), "consent_unavailable"),
+                _ => ("consent_error", "consent_error"),
+            };
+            let failure_now_ms = non_negative_timestamp(now_ms())?;
+            Ok(Some(retry_or_dead_letter(
+                claimed.sensitivity,
+                policy,
+                failure_now_ms,
+                claimed.attempt,
+                None,
+                raw_code,
+                redacted_code,
+            )))
+        }
+    }
 }
 
 async fn dispatch_with_transport<T: MailTransport>(
