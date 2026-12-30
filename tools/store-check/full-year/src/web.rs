@@ -18,7 +18,7 @@ use baskrel_catalog::units::OrderBounds;
 use baskrel_catalog_postgres::{
     AttachmentRecord, BoundOptionSelection, CATEGORY_TAXONOMY, ProductInput, ProductStatus,
     TaxonomyTermInput, VariantInput, VariantStatus, assign_product_term, expand_bundle_from_db,
-    load_option_group, load_order_line_attachments, load_product_fee_override,
+    load_option_group, load_order_line_attachments, load_product_fee_override, load_variant,
     resolve_and_bind_options, upsert_bundle, upsert_option_group, upsert_product,
     upsert_product_fee_override, upsert_taxonomy_term, upsert_variant,
 };
@@ -27,8 +27,8 @@ use baskrel_companies::{
     Choice as CompanyChoice, HumanVerifier, Period, Permission, Standing,
 };
 use baskrel_companies_postgres::{
-    BootstrapManagerInput, CompanyInput, bootstrap_initial_manager, list_memberships_for_buyer,
-    purchase as company_purchase, revoke_all_for_buyer, upsert_company,
+    BootstrapManagerInput, CompanyInput, bootstrap_initial_manager, checkout as company_checkout,
+    list_memberships_for_buyer, purchase as company_purchase, revoke_all_for_buyer, upsert_company,
 };
 use baskrel_coupons::allocation::{
     GiftCardAllocationItem, GiftCardAllocationRequest, GiftCardAllocationTransition,
@@ -203,6 +203,7 @@ const ORDER_RETURNS_CREDIT: i64 = 1_010_009;
 const ORDER_BACKORDER: i64 = 1_010_010;
 const ORDER_BACKORDER_2: i64 = 1_010_011;
 const ORDER_BACKORDER_DEPLETE: i64 = 1_010_012;
+const ORDER_BLOCKED_BUYER_READ: i64 = 1_010_013;
 const ORDER_REJECTED_SIGNUP: i64 = 1_010_099;
 
 const AUTH_OP_GUEST: u64 = 1_020_001;
@@ -640,6 +641,7 @@ pub fn state_for(scenario: &Scenario) -> WebState {
             ORDER_BACKORDER,
             ORDER_BACKORDER_2,
             ORDER_BACKORDER_DEPLETE,
+            ORDER_BLOCKED_BUYER_READ,
         ],
         rejected_signup_order_id: ORDER_REJECTED_SIGNUP,
         pending_signup_account_id: ACCT_PENDING_SIGNUP,
@@ -1396,7 +1398,55 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     let bearer_token = issued.token;
     tx.commit().await.map_err(text)?;
 
-    // Tx C: perform permitted delegated operation with bearer token & company purchase check.
+    // Seed a real order for the soon-to-be-blocked buyer so Decision 011 OAuth
+    // `orders.read` performs an actual authorized order read before block.
+    let oats_for_read = find_sku(scenario, "BP-OATS-1KG")?;
+    let blocked_order_q = build_product_quote(
+        vec![unit_product_line(
+            1,
+            oats_for_read.unit_price_minor,
+            oats_for_read.variant_id,
+            1,
+            Treatment::ZeroRated,
+        )],
+        Promotion::None,
+    )?;
+    let blocked_order = Order::new(
+        blocked_order_q,
+        Stamp {
+            actor: blocked_customer,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
+    let blocked_order_gross = blocked_order.totals().gross;
+    let mut tx = db.begin().await.map_err(text)?;
+    accept_order(&mut tx, ORDER_BLOCKED_BUYER_READ, &blocked_order)
+        .await
+        .map_err(text)?;
+    apply_order::<Cad, i64>(
+        &mut tx,
+        ORDER_BLOCKED_BUYER_READ,
+        Cad,
+        OrderCommand {
+            id: 1_030_090,
+            expected: 0,
+            stamp: Stamp {
+                actor: blocked_customer,
+                at_ms: now_ms + 100,
+            },
+            action: OrderAction::Payment(baskrel_orders::payments::Payment {
+                id: 1_021_090,
+                kind: baskrel_orders::payments::Kind::Capture,
+                amount: blocked_order_gross,
+            }),
+        },
+    )
+    .await
+    .map_err(text)?;
+    tx.commit().await.map_err(text)?;
+
+    // Tx C: perform permitted delegated `orders.read` with bearer token & company purchase check.
     let mut tx = db.begin().await.map_err(text)?;
     let tok_subject = authority
         .peek_token_subject(&mut tx, &bearer_token)
@@ -1418,6 +1468,17 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
         .ok_or("delegation lock failed before block")?;
     if delegation.subject() != subject {
         return Err("delegation subject mismatch before block".to_owned());
+    }
+    if !delegation.allows(OAUTH_SCOPE) {
+        return Err(format!("delegation missing required scope {OAUTH_SCOPE}"));
+    }
+    let delegated_order = load_order::<Cad, i64>(&mut tx, ORDER_BLOCKED_BUYER_READ, Cad)
+        .await
+        .map_err(text)?;
+    if delegated_order.totals().gross != blocked_order_gross
+        || delegated_order.accepted().actor != delegation.subject().customer as u64
+    {
+        return Err("delegated orders.read returned unexpected order".to_owned());
     }
     let before_purchase = company_purchase(
         &mut tx,
@@ -1995,7 +2056,7 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
         .await
         .map_err(text)?;
 
-    let approved_customer = scenario.buyers[5].buyer_id as u64;
+    // Load buyer identity strictly from persisted customer account state (never fixture literal).
     let approved_acct = load_account(&mut tx, store, ACCT_B2B_APPROVED)
         .await
         .map_err(text)?
@@ -2006,6 +2067,7 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
             approved_acct.approval_status
         ));
     }
+    let approved_customer = approved_acct.customer_id;
     let purchase = company_purchase(
         &mut tx,
         store,
@@ -2148,7 +2210,52 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     )
     .map_err(text)?;
 
-    // Lock order: coupon usage -> inventory -> order -> payment/complete.
+    // Revalidate reviewed company purchase under shared locks before order acceptance,
+    // then follow canonical lock order: order -> reservation -> stock -> coupon usage -> payment.
+    let revalidated = company_checkout(
+        &mut tx,
+        store,
+        CompanyBuyer {
+            store,
+            person: approved_customer,
+        },
+        CompanyChoice::Company(COMPANY_ID),
+        purchase,
+        now_ms,
+    )
+    .await
+    .map_err(text)?;
+    if revalidated.scope().choice != CompanyChoice::Company(COMPANY_ID) {
+        return Err("revalidated company checkout resolved wrong scope".to_owned());
+    }
+    let order_inserted = accept_order(&mut tx, ORDER_B2B_COUPON, &order)
+        .await
+        .map_err(text)?;
+    if !order_inserted {
+        return Err("expected fresh B2B order acceptance".to_owned());
+    }
+    let lease_exp = stock_expiry_ms(scenario);
+    let stock_res = reserve_stock(
+        &mut tx,
+        &format!("web-res-{ORDER_B2B_COUPON}"),
+        WEB_CHANNEL,
+        lease_exp,
+        &[Quantity::from_thousandths(
+            units(3),
+            StockKey {
+                location: loc,
+                variant: truffle.variant_id,
+            },
+        )],
+    )
+    .await
+    .map_err(text)?;
+    if stock_res.replayed || stock_res.value != StockState::Held {
+        return Err(format!(
+            "expected fresh Held stock reservation for B2B order, got {stock_res:?}"
+        ));
+    }
+    capture_stock_checked(&mut tx, &format!("web-res-{ORDER_B2B_COUPON}"), false).await?;
     let coupon_store = PgCouponUsageStore;
     let res_usage = coupon_store
         .reserve_usage(
@@ -2168,26 +2275,6 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     if res_usage.replayed {
         return Err("expected fresh WINTER10 usage reservation".to_owned());
     }
-    accept_order(&mut tx, ORDER_B2B_COUPON, &order)
-        .await
-        .map_err(text)?;
-    let lease_exp = stock_expiry_ms(scenario);
-    reserve_stock(
-        &mut tx,
-        &format!("web-res-{ORDER_B2B_COUPON}"),
-        WEB_CHANNEL,
-        lease_exp,
-        &[Quantity::from_thousandths(
-            units(3),
-            StockKey {
-                location: loc,
-                variant: truffle.variant_id,
-            },
-        )],
-    )
-    .await
-    .map_err(text)?;
-    capture_stock_checked(&mut tx, &format!("web-res-{ORDER_B2B_COUPON}"), false).await?;
     let commit_usage = coupon_store
         .commit_usage(
             &mut tx,
@@ -2204,7 +2291,7 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     if commit_usage.replayed {
         return Err("expected fresh WINTER10 usage commit".to_owned());
     }
-    apply_order::<Cad, i64>(
+    let pay_receipt = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_B2B_COUPON,
         Cad,
@@ -2224,7 +2311,7 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     )
     .await
     .map_err(text)?;
-    apply_order::<Cad, i64>(
+    let complete_receipt = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_B2B_COUPON,
         Cad,
@@ -2240,6 +2327,9 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     )
     .await
     .map_err(text)?;
+    if pay_receipt.replayed || complete_receipt.replayed {
+        return Err("expected fresh B2B payment and completion receipts".to_owned());
+    }
     tx.commit().await.map_err(text)?;
     Ok(())
 }
@@ -2418,73 +2508,15 @@ async fn run_gift_card_issue_and_redeem(
         },
     )
     .map_err(text)?;
-    accept_order(&mut tx, ORDER_MULTI_GC_REDEEM, &redeem_order)
+    // Canonical lock order: order -> reservation -> stock -> gift-card allocations -> payment -> complete.
+    let redeem_inserted = accept_order(&mut tx, ORDER_MULTI_GC_REDEEM, &redeem_order)
         .await
         .map_err(text)?;
-    let gross = redeem_order.totals().gross.minor;
-    let first_leg = 4500_i64.min(gross);
-    let second_leg = gross - first_leg;
-    let allocator = PgGiftCardAllocator;
-    let gc_items = vec![
-        GiftCardAllocationItem {
-            digest: cards[0].digest,
-            amount_minor: first_leg,
-        },
-        GiftCardAllocationItem {
-            digest: cards[1].digest,
-            amount_minor: second_leg,
-        },
-    ];
-    allocator
-        .reserve_allocations(
-            &mut tx,
-            &GiftCardAllocationRequest {
-                store,
-                order_id: ORDER_MULTI_GC_REDEEM as u64,
-                currency: cad_bytes(),
-                request_key: format!("web-gc-res-{ORDER_MULTI_GC_REDEEM}"),
-                items: gc_items.clone(),
-                at_ms: now_ms,
-            },
-        )
-        .await
-        .map_err(text)?;
-    allocator
-        .capture_allocations(
-            &mut tx,
-            &GiftCardAllocationTransition {
-                store,
-                order_id: ORDER_MULTI_GC_REDEEM as u64,
-                currency: cad_bytes(),
-                request_key: format!("web-gc-cap-{ORDER_MULTI_GC_REDEEM}"),
-                items: gc_items,
-                at_ms: now_ms + 1_000,
-            },
-        )
-        .await
-        .map_err(text)?;
-    apply_order::<Cad, i64>(
-        &mut tx,
-        ORDER_MULTI_GC_REDEEM,
-        Cad,
-        OrderCommand {
-            id: 1_030_022,
-            expected: 0,
-            stamp: Stamp {
-                actor,
-                at_ms: now_ms,
-            },
-            action: OrderAction::Payment(baskrel_orders::payments::Payment {
-                id: 1_021_004,
-                kind: baskrel_orders::payments::Kind::Capture,
-                amount: redeem_order.totals().gross,
-            }),
-        },
-    )
-    .await
-    .map_err(text)?;
+    if !redeem_inserted {
+        return Err("expected fresh multi gift-card redemption order".to_owned());
+    }
     let lease_exp = stock_expiry_ms(scenario);
-    reserve_stock(
+    let redeem_stock_res = reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_MULTI_GC_REDEEM}"),
         WEB_CHANNEL,
@@ -2508,8 +2540,75 @@ async fn run_gift_card_issue_and_redeem(
     )
     .await
     .map_err(text)?;
+    if redeem_stock_res.replayed || redeem_stock_res.value != StockState::Held {
+        return Err(format!(
+            "expected fresh Held stock reservation for gift-card redemption, got {redeem_stock_res:?}"
+        ));
+    }
     capture_stock_checked(&mut tx, &format!("web-res-{ORDER_MULTI_GC_REDEEM}"), false).await?;
-    apply_order::<Cad, i64>(
+    let gross = redeem_order.totals().gross.minor;
+    let first_leg = 4500_i64.min(gross);
+    let second_leg = gross - first_leg;
+    let allocator = PgGiftCardAllocator;
+    let gc_items = vec![
+        GiftCardAllocationItem {
+            digest: cards[0].digest,
+            amount_minor: first_leg,
+        },
+        GiftCardAllocationItem {
+            digest: cards[1].digest,
+            amount_minor: second_leg,
+        },
+    ];
+    let gc_res = allocator
+        .reserve_allocations(
+            &mut tx,
+            &GiftCardAllocationRequest {
+                store,
+                order_id: ORDER_MULTI_GC_REDEEM as u64,
+                currency: cad_bytes(),
+                request_key: format!("web-gc-res-{ORDER_MULTI_GC_REDEEM}"),
+                items: gc_items.clone(),
+                at_ms: now_ms,
+            },
+        )
+        .await
+        .map_err(text)?;
+    let gc_cap = allocator
+        .capture_allocations(
+            &mut tx,
+            &GiftCardAllocationTransition {
+                store,
+                order_id: ORDER_MULTI_GC_REDEEM as u64,
+                currency: cad_bytes(),
+                request_key: format!("web-gc-cap-{ORDER_MULTI_GC_REDEEM}"),
+                items: gc_items,
+                at_ms: now_ms + 1_000,
+            },
+        )
+        .await
+        .map_err(text)?;
+    let pay_receipt = apply_order::<Cad, i64>(
+        &mut tx,
+        ORDER_MULTI_GC_REDEEM,
+        Cad,
+        OrderCommand {
+            id: 1_030_022,
+            expected: 0,
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms,
+            },
+            action: OrderAction::Payment(baskrel_orders::payments::Payment {
+                id: 1_021_004,
+                kind: baskrel_orders::payments::Kind::Capture,
+                amount: redeem_order.totals().gross,
+            }),
+        },
+    )
+    .await
+    .map_err(text)?;
+    let complete_receipt = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_MULTI_GC_REDEEM,
         Cad,
@@ -2525,6 +2624,9 @@ async fn run_gift_card_issue_and_redeem(
     )
     .await
     .map_err(text)?;
+    if gc_res.replayed || gc_cap.replayed || pay_receipt.replayed || complete_receipt.replayed {
+        return Err("expected fresh gift-card redemption receipts".to_owned());
+    }
     tx.commit().await.map_err(text)?;
     Ok(outbox_ids)
 }
@@ -3407,11 +3509,24 @@ async fn run_option_addon_order(
         };
         configured_fee_sum += fee;
     }
+    let stored_caramel = load_variant(&mut tx, store, caramel.variant_id)
+        .await
+        .map_err(text)?
+        .ok_or("caramel variant missing")?;
+    let caramel_sale_price = stored_caramel
+        .sale_price_minor
+        .ok_or("caramel variant missing persisted sale price")?;
+    if caramel_sale_price >= stored_caramel.regular_price_minor {
+        return Err(format!(
+            "caramel sale price {caramel_sale_price} must be < regular {}",
+            stored_caramel.regular_price_minor
+        ));
+    }
     let placeholder_q = build_product_quote(
         vec![
             unit_product_line(
                 1,
-                caramel.unit_price_minor,
+                caramel_sale_price,
                 caramel.variant_id,
                 1,
                 tax.as_treatment(),
@@ -4652,8 +4767,38 @@ async fn run_storefront_ops(
     let guest_order = load_order::<Cad, i64>(&mut tx, ORDER_GUEST_EXACT, Cad)
         .await
         .map_err(text)?;
+    let guest_line_meta =
+        baskrel_orders_postgres::load_line_metadata(&mut tx, ORDER_GUEST_EXACT, 0)
+            .await
+            .map_err(text)?;
     tx.commit().await.map_err(text)?;
-    let truffle = find_sku(scenario, "BP-TRUFFLE-12")?;
+    let (item_sku, item_qty, item_unit_price) = match guest_order.original().lines.first() {
+        Some(line) => {
+            let sku = guest_line_meta
+                .iter()
+                .find(|m| m.line_id == line.id)
+                .and_then(|m| m.sku.clone())
+                .unwrap_or_else(|| format!("line-{}", line.id));
+            match line.kind {
+                CartKind::Product {
+                    unit_price,
+                    quantity,
+                    ..
+                }
+                | CartKind::Custom {
+                    unit_price,
+                    quantity,
+                    ..
+                } => (
+                    sku,
+                    (quantity.thousandths / 1000).max(0) as u32,
+                    unit_price.price.minor,
+                ),
+                CartKind::Shipping(m) | CartKind::Fee(m) => (sku, 1, m.minor),
+            }
+        }
+        None => return Err("guest order missing line 1 for analytics".to_owned()),
+    };
     let mut analytics = effects.analytics.clone();
     let granted_event = AnalyticsEvent {
         event_id: format!("web-evt-granted-{ORDER_GUEST_EXACT}"),
@@ -4663,9 +4808,9 @@ async fn run_storefront_ops(
         value_minor: Some(guest_order.totals().gross.minor),
         currency: Some("CAD".to_owned()),
         items: vec![AnalyticsItem {
-            item_id: truffle.sku.clone(),
-            quantity: 2,
-            unit_price_minor: truffle.unit_price_minor,
+            item_id: item_sku,
+            quantity: item_qty,
+            unit_price_minor: item_unit_price,
         }],
     };
     let denied_event = AnalyticsEvent {
@@ -4826,6 +4971,18 @@ pub async fn observe(
         "customer/blocked/exchanged_and_revoked_grants".into(),
         json!(exchanged_and_revoked_grants),
     )?;
+    let oauth_order_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM baskrel_orders.orders WHERE order_id = $1)",
+    )
+    .bind(ORDER_BLOCKED_BUYER_READ)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(text)?;
+    record(
+        seen,
+        "customer/blocked/oauth_order_exists".into(),
+        json!(oauth_order_exists),
+    )?;
     record(
         seen,
         "customer/blocked/active_company_memberships".into(),
@@ -4966,19 +5123,19 @@ pub async fn observe(
     let mut gc_redacted_sent = true;
     for idx in 1..=2 {
         let key = format!("web-gc-mail-{store}-{idx}");
-        let row: Option<(i64, String)> = sqlx::query_as(
-            "SELECT id, status FROM baskrel_mail.outbox WHERE store = $1 AND idempotency_key = $2",
+        let row: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT id, status, sensitivity FROM baskrel_mail.outbox WHERE store = $1 AND idempotency_key = $2",
         )
         .bind(store as i64)
         .bind(&key)
         .fetch_optional(&mut *tx)
         .await
         .map_err(text)?;
-        let Some((outbox_id, status)) = row else {
+        let Some((outbox_id, status, sensitivity)) = row else {
             gc_redacted_sent = false;
             continue;
         };
-        if status != "sent" {
+        if status != "sent" || sensitivity != "redacted_audit" {
             gc_redacted_sent = false;
         }
         let entries = list_delivery_audit(&mut tx, store, outbox_id)
@@ -4986,7 +5143,9 @@ pub async fn observe(
             .map_err(text)?;
         if entries.is_empty()
             || !entries.iter().any(|e| e.outcome.as_str() == "sent")
-            || !entries.iter().all(|e| e.subject_preview.is_none())
+            || !entries
+                .iter()
+                .all(|e| e.sensitivity == Sensitivity::RedactedAudit && e.subject_preview.is_none())
         {
             gc_redacted_sent = false;
         }
@@ -5061,6 +5220,12 @@ pub async fn observe(
         "orders/bundle/return_replayed_cleanly".into(),
         json!(bundle_comp_count == 2),
     )?;
+    let bundle_deltas_verified = bundle_restock_deltas == vec![(1001, 1000, 0), (1004, 1000, 0)];
+    record(
+        seen,
+        "orders/bundle/return_deltas_verified".into(),
+        json!(bundle_deltas_verified),
+    )?;
     record(
         seen,
         "orders/bundle/restock_deltas".into(),
@@ -5111,6 +5276,13 @@ pub async fn observe(
         "orders/returns_credit/dispositions".into(),
         json!(dispositions),
     )?;
+    let return_deltas_verified =
+        return_adjustments == vec![(1001, 1000, 0), (1003, 1000, 1000), (1007, 0, 0)];
+    record(
+        seen,
+        "orders/returns_credit/stock_deltas_verified".into(),
+        json!(return_deltas_verified),
+    )?;
     record(
         seen,
         "orders/returns_credit/stock_deltas".into(),
@@ -5125,6 +5297,19 @@ pub async fn observe(
         seen,
         "orders/returns_credit/net_captured_minor".into(),
         json!(returns_order.net_captured().minor),
+    )?;
+
+    let addon_order = load_order::<Cad, i64>(&mut tx, state.option_addon_order_id, Cad)
+        .await
+        .map_err(text)?;
+    let addon_unit_price = match addon_order.original().lines.first().map(|l| &l.kind) {
+        Some(CartKind::Product { unit_price, .. }) => Some(unit_price.price.minor),
+        _ => None,
+    };
+    record(
+        seen,
+        "orders/option_addon/unit_price_minor".into(),
+        json!(addon_unit_price),
     )?;
 
     let attachments = load_order_line_attachments(
@@ -5610,10 +5795,22 @@ pub async fn replay(
         results.push(("order.accept.guest".into(), val));
     }
 
-    // 2. B2B coupon reserve/commit + captured stock replay.
+    // 2. B2B order acceptance, captured stock, coupon reserve/commit, payment, and completion replay.
     if let Some(val) = recorder
         .run(db, "web/b2b_coupon_and_stock", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
+            let existing_b2b = load_order::<Cad, i64>(&mut tx, ORDER_B2B_COUPON, Cad)
+                .await
+                .map_err(text)?;
+            let b2b_inserted = accept_order(
+                &mut tx,
+                ORDER_B2B_COUPON,
+                &Order::new(existing_b2b.original().clone(), existing_b2b.accepted())
+                    .map_err(text)?,
+            )
+            .await
+            .map_err(text)?;
+            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_B2B_COUPON}"), true).await?;
             let stored = load_rule_by_id(&mut tx, store, COUPON_WINTER10_ID)
                 .await
                 .map_err(text)?
@@ -5647,9 +5844,55 @@ pub async fn replay(
                 )
                 .await
                 .map_err(text)?;
-            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_B2B_COUPON}"), true).await?;
+            let pay_r = apply_order::<Cad, i64>(
+                &mut tx,
+                ORDER_B2B_COUPON,
+                Cad,
+                OrderCommand {
+                    id: 1_030_010,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.feb_leap_day,
+                    },
+                    action: OrderAction::Payment(baskrel_orders::payments::Payment {
+                        id: 1_021_002,
+                        kind: baskrel_orders::payments::Kind::Capture,
+                        amount: existing_b2b.totals().gross,
+                    }),
+                },
+            )
+            .await
+            .map_err(text)?;
+            let comp_r = apply_order::<Cad, i64>(
+                &mut tx,
+                ORDER_B2B_COUPON,
+                Cad,
+                OrderCommand {
+                    id: 1_030_011,
+                    expected: 1,
+                    stamp: Stamp {
+                        actor: fulfillment_actor(scenario),
+                        at_ms: m.feb_leap_day + 60_000,
+                    },
+                    action: OrderAction::Complete,
+                },
+            )
+            .await
+            .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            Ok(json!({ "replayed": res_u.replayed && com_u.replayed }))
+            let agreed = !b2b_inserted
+                && res_u.replayed
+                && com_u.replayed
+                && pay_r.replayed
+                && comp_r.replayed;
+            if !agreed {
+                return Err(format!(
+                    "B2B replay receipt mismatch: inserted={b2b_inserted} res={} com={} pay={} comp={}",
+                    res_u.replayed, com_u.replayed, pay_r.replayed, comp_r.replayed
+                ));
+            }
+            Ok(json!({ "replayed": agreed }))
         })
         .await?
     {
@@ -5681,13 +5924,17 @@ pub async fn replay(
                     )),
                 })
                 .collect();
-            let _ = issue_batch(
+            let balances = issue_batch(
                 &mut tx,
                 &format!("web-paid-{ORDER_GIFT_CARD_ISSUE}"),
                 &items,
             )
             .await
             .map_err(text)?;
+            let balances_ok = balances.len() == 2
+                && balances
+                    .iter()
+                    .all(|b| b.balance >= 0 && b.balance <= 5000 && b.available == b.balance);
             let q_issue = build_product_quote(
                 vec![unit_product_line(
                     1,
@@ -5710,7 +5957,12 @@ pub async fn replay(
                 .await
                 .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            Ok(json!({ "inserted": inserted }))
+            Ok(json!({
+                "replayed": balances_ok && !inserted,
+                "order_inserted": inserted,
+                "balances_checked": balances_ok,
+                "issued_count": balances.len(),
+            }))
         })
         .await?
     {
@@ -5803,6 +6055,11 @@ pub async fn replay(
                 },
             )
             .map_err(text)?;
+            let redeem_inserted = accept_order(&mut tx, ORDER_MULTI_GC_REDEEM, &redeem_order)
+                .await
+                .map_err(text)?;
+            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_MULTI_GC_REDEEM}"), true)
+                .await?;
             let gross = redeem_order.totals().gross.minor;
             let first_leg = 4500_i64.min(gross);
             let second_leg = gross - first_leg;
@@ -5845,10 +6102,55 @@ pub async fn replay(
                 )
                 .await
                 .map_err(text)?;
-            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_MULTI_GC_REDEEM}"), true)
-                .await?;
+            let pay_r = apply_order::<Cad, i64>(
+                &mut tx,
+                ORDER_MULTI_GC_REDEEM,
+                Cad,
+                OrderCommand {
+                    id: 1_030_022,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.mar_dst_spring,
+                    },
+                    action: OrderAction::Payment(baskrel_orders::payments::Payment {
+                        id: 1_021_004,
+                        kind: baskrel_orders::payments::Kind::Capture,
+                        amount: redeem_order.totals().gross,
+                    }),
+                },
+            )
+            .await
+            .map_err(text)?;
+            let comp_r = apply_order::<Cad, i64>(
+                &mut tx,
+                ORDER_MULTI_GC_REDEEM,
+                Cad,
+                OrderCommand {
+                    id: 1_030_023,
+                    expected: 1,
+                    stamp: Stamp {
+                        actor: fulfillment_actor(scenario),
+                        at_ms: m.mar_dst_spring + 60_000,
+                    },
+                    action: OrderAction::Complete,
+                },
+            )
+            .await
+            .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            Ok(json!({ "replayed": r_res.replayed && r_cap.replayed }))
+            let agreed = !redeem_inserted
+                && r_res.replayed
+                && r_cap.replayed
+                && pay_r.replayed
+                && comp_r.replayed;
+            if !agreed {
+                return Err(format!(
+                    "gift-card redeem replay receipt mismatch: inserted={redeem_inserted} res={} cap={} pay={} comp={}",
+                    r_res.replayed, r_cap.replayed, pay_r.replayed, comp_r.replayed
+                ));
+            }
+            Ok(json!({ "replayed": agreed }))
         })
         .await?
     {
@@ -5859,6 +6161,64 @@ pub async fn replay(
     if let Some(val) = recorder
         .run(db, "web/over_capture_settled", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
+            let ord = load_order::<Cad, i64>(&mut tx, ORDER_OVER_CAPTURE, Cad)
+                .await
+                .map_err(text)?;
+            let new_gross = ord.totals().gross;
+            let auth_id_text: String = sqlx::query_scalar(
+                "SELECT authorization_id::text FROM baskrel_payments.authorizations WHERE order_id = $1",
+            )
+            .bind(ORDER_OVER_CAPTURE)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(text)?;
+            let auth_id = auth_id_text.parse::<u64>().map_err(text)?;
+            let over_policy = OverCapturePolicy {
+                max_over_capture_bps: 1500,
+                max_over_capture_minor: Some(500),
+            };
+            let req_cap = request_capture_from_authorization::<Cad, i64>(
+                &mut tx,
+                ORDER_OVER_CAPTURE,
+                Cad,
+                auth_id,
+                over_policy,
+                OrderCommand {
+                    id: 1_030_031,
+                    expected: 1,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.jun_midyear + 3_000,
+                    },
+                    action: OrderAction::RequestCapture(baskrel_orders::payments::Attempt {
+                        id: PAY_OVER_CAP_FIRST,
+                        account: MONERIS_ACCOUNT.to_owned(),
+                        amount: new_gross,
+                    }),
+                },
+            )
+            .await
+            .map_err(text)?;
+            let res = ord
+                .history()
+                .iter()
+                .find_map(|r| match &r.action {
+                    OrderAction::ResolveCapture(resolution) => Some(resolution.clone()),
+                    _ => None,
+                })
+                .ok_or("missing ResolveCapture on over-capture order")?;
+            let rec_cap = reconcile_order::<Cad, i64>(
+                &mut tx,
+                ORDER_OVER_CAPTURE,
+                1_030_032,
+                Stamp {
+                    actor,
+                    at_ms: m.jun_midyear + 5_000,
+                },
+                res,
+            )
+            .await
+            .map_err(text)?;
             capture_stock_checked(&mut tx, &format!("web-res-{ORDER_OVER_CAPTURE}"), true).await?;
             let complete = apply_order::<Cad, i64>(
                 &mut tx,
@@ -5877,7 +6237,8 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            Ok(json!({ "replayed": complete.replayed }))
+            let agreed = req_cap.replayed && rec_cap.replayed && complete.replayed;
+            Ok(json!({ "replayed": agreed }))
         })
         .await?
     {
@@ -6129,6 +6490,17 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            let corr = correct_stock(
+                &mut tx,
+                BACKORDER_COUNT_KEY,
+                StockCorrection {
+                    expected_on_hand: 0,
+                    on_hand: Quantity::from_thousandths(units(7), key),
+                    reason: "Partial supplier shipment of 7 units",
+                },
+            )
+            .await
+            .map_err(text)?;
             let restock = allocate_restock_to_obligations(
                 &mut tx,
                 BACKORDER_RESTOCK_KEY,
@@ -6136,8 +6508,19 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            let cap = capture_fulfilled_obligation(
+                &mut tx,
+                &bo1_key,
+                &format!("web-bo-cap-{ORDER_BACKORDER}"),
+                key,
+                Quantity::from_thousandths(units(5), key),
+            )
+            .await
+            .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            Ok(json!({ "replayed": bo1.replayed && bo2.replayed && restock.replayed }))
+            Ok(json!({
+                "replayed": bo1.replayed && bo2.replayed && corr.replayed && restock.replayed && cap.replayed
+            }))
         })
         .await?
     {
@@ -6182,10 +6565,13 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            let replayed = matches!(
-                r.outcome,
-                TriggerOutcome::Enqueued { replayed: true, .. } | TriggerOutcome::Skipped(_)
-            );
+            let replayed = matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            if !replayed {
+                return Err(format!(
+                    "expected marketing Enqueued replay receipt, got {:?}",
+                    r.outcome
+                ));
+            }
             Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
         })
         .await?
@@ -6227,10 +6613,13 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            let replayed = matches!(
-                r.outcome,
-                TriggerOutcome::Enqueued { replayed: true, .. } | TriggerOutcome::Skipped(_)
-            );
+            let replayed = matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            if !replayed {
+                return Err(format!(
+                    "expected marketing Enqueued replay receipt, got {:?}",
+                    r.outcome
+                ));
+            }
             Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
         })
         .await?
@@ -6272,10 +6661,13 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            let replayed = matches!(
-                r.outcome,
-                TriggerOutcome::Enqueued { replayed: true, .. } | TriggerOutcome::Skipped(_)
-            );
+            let replayed = matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            if !replayed {
+                return Err(format!(
+                    "expected marketing Enqueued replay receipt, got {:?}",
+                    r.outcome
+                ));
+            }
             Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
         })
         .await?
@@ -6316,13 +6708,17 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            let replayed = matches!(
-                ann.outcome,
-                TriggerOutcome::Enqueued { replayed: true, .. } | TriggerOutcome::Skipped(_)
-            );
+            let replayed = matches!(ann.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            if !replayed {
+                return Err(format!(
+                    "expected anniversary Enqueued replay receipt, got {:?}",
+                    ann.outcome
+                ));
+            }
             Ok(json!({
                 "replayed": replayed,
                 "deleted": ann_cleanup.deleted_coupon_ids.len(),
+                "outcome": format!("{:?}", ann.outcome),
             }))
         })
         .await?
@@ -6513,7 +6909,10 @@ mod tests {
         let retry_map: BTreeMap<_, _> = retries.into_iter().collect();
         assert_eq!(retry_map["order.accept.guest"]["inserted"], false);
         assert_eq!(retry_map["b2b.coupon_and_stock"]["replayed"], true);
-        assert_eq!(retry_map["gift_cards.issue"]["inserted"], false);
+        assert_eq!(retry_map["gift_cards.issue"]["replayed"], true);
+        assert_eq!(retry_map["gift_cards.issue"]["order_inserted"], false);
+        assert_eq!(retry_map["gift_cards.issue"]["balances_checked"], true);
+        assert_eq!(retry_map["gift_cards.issue"]["issued_count"], 2);
         assert_eq!(retry_map["gift_cards.mail_enqueue"]["replayed"], true);
         assert_eq!(retry_map["gift_cards.multi_redeem"]["replayed"], true);
         assert_eq!(retry_map["order.over_capture_settled"]["replayed"], true);
@@ -6544,6 +6943,7 @@ mod tests {
             1
         );
         assert_eq!(moneris_before.inquiries, 1);
+        assert_eq!(moneris_before.http_calls, 10);
         assert_eq!(mail_before.unique_deliveries, 5);
         assert_eq!(mail_before.transport_attempts, 6);
         assert!(
@@ -6585,6 +6985,7 @@ mod tests {
         assert_eq!(before["customer/blocked/was_unblocked"], true);
         assert_eq!(before["customer/blocked/active_oauth_grants"], 0);
         assert_eq!(before["customer/blocked/exchanged_and_revoked_grants"], 1);
+        assert_eq!(before["customer/blocked/oauth_order_exists"], true);
         assert_eq!(before["customer/blocked/active_company_memberships"], 0);
         assert!(before["customer/blocked/revision"].as_u64().unwrap() >= 3);
 
@@ -6662,12 +7063,30 @@ mod tests {
 
         // Shipping credit + Discard/Quarantine returns + atomic whole-bundle return.
         assert_eq!(before["orders/bundle/return_replayed_cleanly"], true);
+        assert_eq!(before["orders/bundle/return_deltas_verified"], true);
+        assert_eq!(
+            before["orders/bundle/restock_deltas"],
+            serde_json::json!([
+                { "variant_id": 1001, "restock_delta": 1000, "quarantined": 0 },
+                { "variant_id": 1004, "restock_delta": 1000, "quarantined": 0 },
+            ])
+        );
         assert_eq!(before["orders/bundle/component_return_count"], 2);
         assert_eq!(before["orders/returns_credit/shipping_credit_minor"], 500);
         assert_eq!(
             before["orders/returns_credit/dispositions"],
             serde_json::json!(["discard", "quarantine", "restock"])
         );
+        assert_eq!(before["orders/returns_credit/stock_deltas_verified"], true);
+        assert_eq!(
+            before["orders/returns_credit/stock_deltas"],
+            serde_json::json!([
+                { "variant_id": 1001, "restock_delta": 1000, "quarantined": 0 },
+                { "variant_id": 1003, "restock_delta": 1000, "quarantined": 1000 },
+                { "variant_id": 1007, "restock_delta": 0, "quarantined": 0 },
+            ])
+        );
+        assert_eq!(before["orders/option_addon/unit_price_minor"], 800);
 
         // Competing backorder obligations allocated strictly FIFO on partial restock of 7.
         assert_eq!(
