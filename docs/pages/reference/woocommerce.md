@@ -14,8 +14,8 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | --- | --- | --- |
 | Simple products | [CSV import](../how-to/import.md) or [saved products](../how-to/products/publish.md) | Starter, Core |
 | Variable products | [Variants](../how-to/products/variants.md). For the starter, list each variation as its own simple product. | Core |
-| Categories and tags | One [browsing category](storefront/csv.md) per item in the starter, or [several per product](../how-to/products/categories.md) | Starter, Core |
-| Brands | [Brand records](../how-to/discovery/brands.md) | Core |
+| Categories and tags | One [browsing category](storefront/csv.md) per item in the starter, or [ordered subcategories and multiple terms per product](../how-to/products/categories.md) | Starter, Core |
+| Brands | [Brand hierarchies, descriptions and thumbnails](../how-to/discovery/brands.md) | Core |
 | Product add-ons | [Paid options and artwork](../how-to/products/options.md) | Core |
 | Bundles | [Fixed-price bundles](../how-to/products/bundles.md) | Core |
 | Upsells and cross-sells | [Recommendations](../how-to/products/recommendations.md) | Core |

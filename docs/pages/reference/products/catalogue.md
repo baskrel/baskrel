@@ -18,7 +18,7 @@ Limits are UTF-8 **bytes**. A visible character can occupy multiple bytes. All f
 
 | Field | Maximum bytes |
 | --- | ---: |
-| Product `description` | 8,192 |
+| Product or term `description` | 8,192 |
 | Product `short_description` | 512 |
 | Product `purchase_note` | 2,048 |
 | Variant `description` | 4,096 |
@@ -26,7 +26,7 @@ Limits are UTF-8 **bytes**. A visible character can occupy multiple bytes. All f
 | Product or term `slug`, variant `sku`, barcode | 128 |
 | `tax_class`, `shipping_class`, `selling_unit`, `taxonomy` | 64 |
 
-Supply every description and purchase note as a `String` on each upsert. An empty string leaves the field blank on creation or clears it on update. Both load and list operations return the saved strings on `StoredProduct` and `StoredVariant`.
+Supply product and variant descriptions and product purchase notes as `String` values on each product or variant upsert. An empty string leaves the field blank on creation or clears it on update. Both load and list operations return the saved strings on `StoredProduct` and `StoredVariant`.
 
 The adapter’s text checks do not establish URL safety. Applications define canonical slugs, case handling and redirects.
 
@@ -88,7 +88,20 @@ See [value types](../values.md), [a worked box conversion](../../how-to/products
 
 `list_products` returns published rows in ascending product ID order. `list_variants_for_product` returns active variants in ascending variant ID order. Both accept `include_hidden` and `include_archived` independently. Each flag adds the corresponding status. Variant filtering is independent of parent status.
 
-`load_product` and `load_variant` return an optional record regardless of status. `list_product_terms` sorts by taxonomy and slug. An empty term list alone cannot establish whether the product exists.
+`load_product` and `load_variant` return an optional record regardless of status. `list_product_terms` returns only direct assignments, sorted by taxonomy and slug. An empty term list alone cannot establish whether the product exists.
+
+## Taxonomy terms
+
+`StoredTaxonomyTerm.details` holds `TermDetails`. New and migrated terms have no parent, position zero, an empty description and no thumbnail. Ordinary `upsert_taxonomy_term` writes preserve these details. A term with a parent or children cannot change taxonomy.
+
+| Operation | Contract |
+| --- | --- |
+| `list_taxonomy_terms(tx, store)` | All terms, including unused ones, sorted by taxonomy, parent ID (roots first), position and slug. |
+| `list_term_products(tx, store, term_id, include_descendants)` | Published products in ascending ID order, each once. Pass `true` to include all descendants. The host checks channel visibility and availability. |
+| `set_term_details(tx, store, term_id, &details, expected_revision, actor, now_ms)` | Replaces all four fields and returns the updated term with its next revision, editor and timestamp. |
+| `delete_taxonomy_term(tx, store, term_id, expected_revision)` | Deletes an unassigned term with no children or category option groups. A missing or in-use term or a stale revision gives `Conflict`. Retire the ID permanently. |
+
+Both writes require read-committed isolation and the current term revision as a positive `u64`. The host authorizes and audits changes. Deletion checks category option groups visible when the statement starts. The host must serialize category retirement with option group edits and verify each new scope. A `parent_id` must identify another term in this store and taxonomy. Cycles give `Invalid`. Use a nonnegative `i32` for `position` and follow the [text limits](#text-limits) for `description`. The host verifies that the store may use the specified image. Both `parent_id` and `thumbnail_id` are optional positive `i64` values.
 
 ## Product links
 
@@ -108,8 +121,8 @@ Product, variant and term upserts require a read-committed transaction. `expecte
 
 | Outcome | Meaning for these writes |
 | --- | --- |
-| `Conflict` | Duplicate identity or unique key, stale revision, or a variant update with a different parent. |
-| `Missing` | A requested update has no row, or a required parent is absent. |
+| `Conflict` | Duplicate identity or unique key, stale revision, or a variant update with a different parent. Even with a current revision and unique slug, `upsert_taxonomy_term` rejects a taxonomy change while a parent or children remain. Detach the term and move its children before retrying. See [term deletion](#taxonomy-terms) for other conflicts. |
+| `Missing` | A requested update has no row, or a required parent is absent in the store and taxonomy. |
 | `Invalid` | An ID, text field, timestamp or revision failed adapter validation. |
 | `Catalog`, `Quantity` | Nested domain error, including invalid price or order limits. |
 | `Isolation` | The transaction has the wrong isolation level. |
