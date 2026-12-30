@@ -272,7 +272,7 @@ Created by `baskrel-payments-postgres`.
 
 ## baskrel_pos
 
-Created by `baskrel-pos-postgres`.
+Created by `baskrel-pos-postgres`. Migration 0003 adds nullable JSONB columns. `basket_lines.selection` stores a configured line’s complete values, product and revision. `sales.basket_terms` keeps versioned line and discount inputs for configured basket retries, including customer roles when a coupon applies. Restrict access to these fields. Read receipt choices from `baskrel_orders.line_choices`.
 
 | Table | Columns |
 | --- | --- |
@@ -281,8 +281,8 @@ Created by `baskrel-pos-postgres`.
 | `operator_shifts` | `store_id`, `shift_id`, `register_id`, `session_id`, `operator_person`, `started_at_ms`, `ended_at_ms`, `request_key` |
 | `cash_movements` | `store_id`, `movement_id`, `session_id`, `kind`, `amount_minor`, `reason`, `actor`, `at_ms`, `request_key` |
 | `baskets` | `store_id`, `basket_id`, `register_id`, `status`, `revision`, `coupon_id`, `manual_override_json`, `customer_id`, `customer_roles` |
-| `basket_lines` | `store_id`, `basket_id`, `line_index`, `line_id`, `description`, `quantity_units`, `line_kind`, `product_id`, `variant_id`, `sku`, `label`, `unit_price_minor`, `tax_class`, `categories_json`, `on_sale`, `eligible`, `discountable`, `returnable`, `unit_id` |
-| `sales` | `store_id`, `order_id`, `register_id`, `opened_session_id`, `completed_session_id`, `basket_id`, `basket_revision`, `customer_id`, `currency`, `state`, `channel`, `stock_reservation_key`, `shortfall_keys_json`, `coupon_id`, `coupon_request_key`, `gift_card_request_key`, `order_gross_minor`, `cash_rounding_delta_minor`, `created_at_ms`, `settled_at_ms`, `request_key`, `complete_request_key`, `abort_request_key` |
+| `basket_lines` | `store_id`, `basket_id`, `line_index`, `line_id`, `description`, `quantity_units`, `line_kind`, `product_id`, `variant_id`, `sku`, `label`, `unit_price_minor`, `tax_class`, `categories_json`, `on_sale`, `eligible`, `discountable`, `returnable`, `unit_id`, `selection` |
+| `sales` | `store_id`, `order_id`, `register_id`, `opened_session_id`, `completed_session_id`, `basket_id`, `basket_revision`, `customer_id`, `currency`, `state`, `channel`, `stock_reservation_key`, `shortfall_keys_json`, `coupon_id`, `coupon_request_key`, `gift_card_request_key`, `order_gross_minor`, `cash_rounding_delta_minor`, `created_at_ms`, `settled_at_ms`, `request_key`, `complete_request_key`, `abort_request_key`, `basket_terms` |
 | `sale_legs` | `store_id`, `request_key`, `order_id`, `session_id`, `register_id`, `leg_kind`, `cash_rounding_increment_minor`, `rounding_delta_minor`, `cash_applied_minor`, `cash_collected_minor`, `change_minor`, `tenders_json`, `recorded_at_ms` |
 | `return_receipts` | `store_id`, `request_key`, `order_id`, `order_revision`, `final_order_revision`, `order_command_id`, `session_id`, `register_id`, `line_id`, `quantity_thousandths`, `disposition`, `refund_amount_minor`, `refund_allocations_json`, `variance_ids_json`, `variance_reason`, `post_close`, `at_ms` |
 | `abort_receipts` | `store_id`, `request_key`, `order_id`, `session_id`, `register_id`, `order_revision`, `final_order_revision`, `reason`, `refunds_json`, `variance_ids_json`, `variance_reason`, `post_close`, `at_ms` |

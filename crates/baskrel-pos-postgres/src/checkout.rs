@@ -38,7 +38,9 @@ use baskrel_orders_postgres::{self as orders, Command, Currency, LineMetadata, S
 use baskrel_pos::authority::{
     PosCommandEffect, PosPermission, PosReturnDisposition, verify_authorized_actor,
 };
-use baskrel_pos::basket::{BasketLineKind, CounterBasket, DiscountTarget};
+use baskrel_pos::basket::{
+    BasketLine, BasketLineKind, BasketStatus, CounterBasket, DiscountTarget, ManualDiscountOverride,
+};
 use baskrel_pos::session::PostCloseVariance;
 use baskrel_pos::tender::{
     CashRoundingPolicy, RefundAllocation, SettledCapture, SplitSettlementPlan,
@@ -444,6 +446,67 @@ struct PersistedReturnReceipt {
     post_close: bool,
 }
 
+// Keep the original discount inputs for replay. Purchase facts belong to orders.
+#[derive(Serialize, Deserialize)]
+enum BasketTerms {
+    V1 {
+        lines: Vec<BasketLine>,
+        coupon: Option<u64>,
+        roles: Option<Vec<String>>,
+        manual: Option<ManualDiscountOverride>,
+    },
+}
+
+impl BasketTerms {
+    fn encode(basket: &CounterBasket) -> Result<String, Error> {
+        serde_json::to_string(&Self::V1 {
+            lines: basket.lines().to_vec(),
+            coupon: basket.coupon_id(),
+            roles: basket
+                .coupon_id()
+                .and_then(|_| basket.customer_roles().map(|roles| roles.to_vec())),
+            manual: basket.manual_override().cloned(),
+        })
+        .map_err(|_| Error::Invalid)
+    }
+
+    fn restore<C, U>(
+        sale: &SaleRow,
+        req: &CommitSaleRequest<'_, C, U>,
+        choices: &orders::LineChoices,
+    ) -> Result<CounterBasket, Error> {
+        let Self::V1 {
+            lines,
+            coupon,
+            roles,
+            manual,
+        } = serde_json::from_str(sale.basket_terms.as_deref().ok_or(Error::Conflict)?)
+            .map_err(|_| Error::Invalid)?;
+        let mut basket = CounterBasket::rehydrate(
+            req.basket_id.ok_or(Error::Conflict)?,
+            req.store,
+            req.register_id,
+            BasketStatus::Active,
+            req.expected_basket_revision.ok_or(Error::Conflict)?,
+            lines,
+            coupon,
+            manual,
+            sale.customer_id
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| Error::Invalid)?,
+            roles,
+        )?;
+        basket.restore_selections(
+            choices
+                .iter()
+                .filter_map(|(&id, p)| p.as_ref().map(|purchase| (id, purchase.selection.clone())))
+                .collect(),
+        )?;
+        Ok(basket)
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct SaleDbRow {
     register_id: i64,
@@ -451,6 +514,7 @@ struct SaleDbRow {
     completed_session_id: Option<i64>,
     basket_id: Option<i64>,
     basket_revision: Option<i64>,
+    basket_terms: Option<String>,
     customer_id: Option<i64>,
     currency: String,
     state: String,
@@ -472,6 +536,7 @@ struct SaleRow {
     completed_session_id: Option<i64>,
     basket_id: Option<i64>,
     basket_revision: Option<i64>,
+    basket_terms: Option<String>,
     customer_id: Option<i64>,
     currency: String,
     state: SaleState,
@@ -494,7 +559,7 @@ async fn lock_sale_row<'t>(
 ) -> Result<Option<SaleRow>, Error> {
     let row: Option<SaleDbRow> = sqlx::query_as(
         "SELECT register_id, opened_session_id, completed_session_id,
-                basket_id, basket_revision, customer_id,
+                basket_id, basket_revision, basket_terms::text, customer_id,
                 currency, state, channel, stock_reservation_key,
                 shortfall_keys_json::text AS shortfall_keys_json, coupon_id,
                 gift_card_request_key, order_gross_minor, cash_rounding_delta_minor,
@@ -518,6 +583,7 @@ async fn lock_sale_row<'t>(
         completed_session_id: t.completed_session_id,
         basket_id: t.basket_id,
         basket_revision: t.basket_revision,
+        basket_terms: t.basket_terms,
         customer_id: t.customer_id,
         currency: t.currency,
         state: SaleState::parse(&t.state)?,
@@ -1723,6 +1789,7 @@ fn validate_stock_and_bundle_shape<C: Currency, U: Copy + Eq + From<i64> + Into<
     order: &Order<C, U>,
     stock_lines: &[StockLine],
     bundle_lines: &[BundleStockLine],
+    choices: &orders::LineChoices,
 ) -> Result<(Vec<StockComponent>, Vec<u64>), Error> {
     let mut expected: BTreeMap<u64, i64> = BTreeMap::new();
     for line in &order.original().lines {
@@ -1748,7 +1815,9 @@ fn validate_stock_and_bundle_shape<C: Currency, U: Copy + Eq + From<i64> + Into<
         let Some(&expected_qty) = expected.get(&s.line_id) else {
             return Err(Error::Invalid);
         };
-        if s.stock.thousandths != expected_qty {
+        if s.stock.thousandths != expected_qty
+            || matches!(choices.get(&s.line_id), Some(Some(p)) if p.variant != s.stock.unit.variant)
+        {
             return Err(Error::Invalid);
         }
         non_bundle_comps.push(StockComponent {
@@ -1764,6 +1833,7 @@ fn validate_stock_and_bundle_shape<C: Currency, U: Copy + Eq + From<i64> + Into<
             return Err(Error::Invalid);
         };
         if b.line_id == 0
+            || matches!(choices.get(&b.line_id), Some(Some(_)))
             || b.selection.bundle_quantity_thousandths <= 0
             || b.selection.bundle_quantity_thousandths % 1_000 != 0
             || b.selection.bundle_quantity_thousandths != expected_qty
@@ -2229,6 +2299,7 @@ fn verify_per_line_reductions_bytes<C: Currency, U: Copy + Eq + From<i64> + Into
 fn validate_basket_lines_match_order<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     basket: &CounterBasket,
     order: &Order<C, U>,
+    lines: &orders::LineChoices,
 ) -> Result<(), Error> {
     let orig = order.original();
     if basket.lines().len() != orig.lines.len() {
@@ -2236,6 +2307,19 @@ fn validate_basket_lines_match_order<C: Currency, U: Copy + Eq + From<i64> + Int
     }
     let order_lines: BTreeMap<u64, _> = orig.lines.iter().map(|l| (l.id, l)).collect();
     for bl in basket.lines() {
+        match (
+            basket.selection(bl.line_id),
+            lines.get(&bl.line_id),
+            &bl.kind,
+        ) {
+            (None, Some(None), _) => {}
+            (Some(saved), Some(Some(purchase)), BasketLineKind::Catalog { sku, .. })
+                if purchase.sku == *sku
+                    && purchase.selection.product == saved.product
+                    && purchase.selection.values == saved.values
+                    && purchase.selection.revision >= saved.revision => {}
+            _ => return Err(Error::Conflict),
+        }
         let Some(ol) = order_lines.get(&bl.line_id) else {
             return Err(Error::Conflict);
         };
@@ -3082,6 +3166,49 @@ where
     Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
     P: PosPermit,
 {
+    let lines = req
+        .order
+        .original()
+        .lines
+        .iter()
+        .filter(|line| line.kind.capabilities().quantity_bearing)
+        .map(|line| (line.id, None))
+        .collect();
+    commit_selected_sale(
+        tx,
+        req,
+        &lines,
+        coupon_usage,
+        gift_cards,
+        bundle_catalog,
+        manual_override_permit,
+    )
+    .await
+}
+
+/// Commit a counter sale using the host's reviewed classifications for all merchandise.
+/// In the same transaction, review new catalogue lines and check their prices, customer
+/// terms and eligibility. On retry supply the original classifications without reselecting.
+/// Custom lines, plain items and bundle parents use `None`. See [`commit_sale`] for permits.
+pub async fn commit_selected_sale<'t, C, U, Coupon, Cards, Bundles, P>(
+    tx: &mut Transaction<'t, Postgres>,
+    req: &CommitSaleRequest<'_, C, U>,
+    lines: &orders::LineChoices,
+    coupon_usage: &Coupon,
+    gift_cards: &Cards,
+    bundle_catalog: &Bundles,
+    manual_override_permit: Option<P>,
+) -> Result<SaleReceipt, Error>
+where
+    C: Currency,
+    U: Copy + Eq + From<i64> + Into<i64>,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>>
+        + TierScheduleStore<Transaction<'t, Postgres>>
+        + ?Sized,
+    Cards: GiftCardAllocator<Transaction<'t, Postgres>> + ?Sized,
+    Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
+    P: PosPermit,
+{
     require_read_committed(tx).await?;
     let actor = validate_common_stamp(req.base_command_id, req.stamp, req.request_key)?;
     let store_id = positive_i64(req.store)?;
@@ -3113,7 +3240,23 @@ where
         return Err(Error::Invalid);
     }
     let (non_bundle_comps, bundle_line_ids) =
-        validate_stock_and_bundle_shape(req.order, req.stock_lines, req.bundle_lines)?;
+        validate_stock_and_bundle_shape(req.order, req.stock_lines, req.bundle_lines, lines)?;
+    let configured = lines.values().any(Option::is_some);
+    if configured
+        && req
+            .order
+            .original()
+            .lines
+            .iter()
+            .any(|line| match line.kind {
+                CartKind::Product { quantity, .. } | CartKind::Custom { quantity, .. } => {
+                    quantity.thousandths <= 0 || quantity.thousandths % 1000 != 0
+                }
+                CartKind::Shipping(_) | CartKind::Fee(_) => true,
+            })
+    {
+        return Err(Error::Invalid);
+    }
     let canonical_bundles = canonical_bundle_selections(req.bundle_lines)?;
     let currency = req.order.original().totals.gross.currency;
     let currency_bytes = parse_currency_bytes(currency.code())?;
@@ -3130,7 +3273,7 @@ where
     let order_id_u64 = u64::try_from(req.order_id).map_err(|_| Error::Invalid)?;
 
     // 1. Lock/accept order header first.
-    let created = orders::accept(tx, req.order_id, req.order).await?;
+    let created = orders::accept_selected(tx, req.order_id, req.order, lines).await?;
     let order_replayed = !created;
 
     // Pre-check register location and basket catalog variants/locations strictly BEFORE
@@ -3143,7 +3286,7 @@ where
     {
         return Err(Error::Invalid);
     }
-    let preview_basket = if let Some(bid) = req.basket_id {
+    let preview_basket = if let Some(bid) = req.basket_id.filter(|_| created) {
         let preview = baskets::load_basket(tx, req.store, bid).await?;
         validate_basket_stock_variants(
             &preview,
@@ -3196,6 +3339,13 @@ where
         .await?;
         (stock_comps, expanded_bundles)
     } else {
+        if configured {
+            let mut metadata = req.line_metadata.to_vec();
+            metadata.sort_by_key(|m| m.line_id);
+            if orders::load_line_metadata(tx, req.order_id, 0).await? != metadata {
+                return Err(Error::Conflict);
+            }
+        }
         let persisted_comps = orders::load_stock_components(tx, req.order_id, 0).await?;
         let persisted_bundles = orders::load_bundle_lines(tx, req.order_id, 0).await?;
         if persisted_bundles != bundle_line_ids {
@@ -3247,17 +3397,20 @@ where
     let basket_locked = if let Some(bid) = req.basket_id {
         let basket_id = positive_i64(bid)?;
         let expected_rev = expected_basket_rev_i64.ok_or(Error::Invalid)?;
-        let (basket, db_rev) =
-            baskets::lock_for_checkout(tx, store_id, register_id, basket_id, order_replayed)
-                .await?;
-        let required_rev = if order_replayed {
-            expected_rev.checked_add(1).ok_or(Error::Invalid)?
+        let basket = if let Some(sale) = existing_sale.as_ref().filter(|_| configured) {
+            BasketTerms::restore(sale, req, lines)?
         } else {
-            expected_rev
+            let (basket, db_rev) =
+                baskets::lock_for_checkout(tx, store_id, register_id, basket_id, order_replayed)
+                    .await?;
+            let required_rev = expected_rev
+                .checked_add(i64::from(order_replayed))
+                .ok_or(Error::Invalid)?;
+            if db_rev != required_rev {
+                return Err(Error::Stale);
+            }
+            basket
         };
-        if db_rev != required_rev {
-            return Err(Error::Stale);
-        }
         validate_basket_stock_variants(
             &basket,
             req.stock_lines,
@@ -3270,7 +3423,7 @@ where
             currency_bytes,
             register_location_id,
         )?;
-        validate_basket_lines_match_order(&basket, req.order)?;
+        validate_basket_lines_match_order(&basket, req.order, lines)?;
         let (outcome, evidence) = resolve_discount_outcome(
             tx,
             coupon_usage,
@@ -3289,7 +3442,7 @@ where
         .await?;
         discount_outcome = outcome;
         expected_discount_evidence = evidence;
-        Some((basket_id, db_rev, basket))
+        Some((basket_id, expected_rev, basket))
     } else {
         None
     };
@@ -3524,13 +3677,13 @@ where
               currency, state, channel, stock_reservation_key, shortfall_keys_json,
               coupon_id, coupon_request_key, gift_card_request_key,
               order_gross_minor, cash_rounding_delta_minor, created_at_ms, settled_at_ms,
-              request_key, complete_request_key)
+              request_key, complete_request_key, basket_terms)
              VALUES ($1, $2, $3, $4, $5,
                      $6, $7, $8,
                      $9, $10, $11, $12, $13::text::jsonb,
                      $14, $15, $16,
                      $17, $18, $19, $20,
-                     $21, NULL)",
+                     $21, NULL, $22::text::jsonb)",
         )
         .bind(store_id)
         .bind(req.order_id)
@@ -3553,6 +3706,13 @@ where
         .bind(req.stamp.at_ms)
         .bind(settled_at_ms)
         .bind(req.request_key)
+        .bind(
+            basket_locked
+                .as_ref()
+                .filter(|_| configured)
+                .map(|(_, _, basket)| BasketTerms::encode(basket))
+                .transpose()?,
+        )
         .execute(&mut **tx)
         .await
         .map_err(|err| {

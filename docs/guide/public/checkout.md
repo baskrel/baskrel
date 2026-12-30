@@ -22,6 +22,10 @@ Stores can save a customer’s selections and check current prices when the cust
 
 A shop using Core’s cart review keeps the complete selection. If a shopper saved a small red shirt, a new default of medium leaves that shirt small. If small disappears or now points to another variant, ask the shopper to choose again. Review also checks the combined order limit when two sizes share a variant.
 
+## Can a parked basket keep two sizes of one shirt?
+
+Yes. A register using Core selections can park small and medium on separate lines even when they share one SKU. The cashier can check each size after resuming. The register rechecks both lines before sale. Use the size on the original receipt to choose the line to return.
+
 ## Handle an interruption
 
 A lost connection after payment can leave a shopper unsure whether to try again. A store using Baskrel’s payment records can look up the original attempt and reconcile it with its payment provider before asking for another payment.
