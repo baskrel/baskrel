@@ -5764,7 +5764,7 @@ mod tests {
             let tier_err = validate_settlement_guards(
                 &order,
                 &DiscountOutcome::Tier {
-                    tier: tier.clone(),
+                    tier,
                     applied_basis_points: Some(6_000),
                 },
             )
