@@ -79,8 +79,8 @@ use baskrel_marketing::winback::{BuyerActivity, Weekday, WinbackPolicy};
 use baskrel_marketing_postgres::{
     PgConsentLedger, TriggerOutcome, attribute_abandoned_cart_conversion,
     cleanup_expired_anniversary_coupons, load_trigger, reconcile_mail_trigger_status,
-    record_opt_in, record_unsubscribe, run_abandoned_cart_with_mail, run_anniversary_with_coupon,
-    run_winback_with_mail,
+    record_opt_in, record_unsubscribe, run_abandoned_cart_with_mail,
+    run_anniversary_with_coupon_and_mail, run_winback_with_mail,
 };
 use baskrel_media_store::{
     MediaDigest, MediaStore, MediaType, RetrievalScope, RetrievalToken, SigningKey, UploadPolicy,
@@ -534,6 +534,30 @@ fn anniversary_policy() -> AnniversaryPolicy {
     }
 }
 
+fn anniversary_mail_message(
+    domain: &str,
+    trigger_key: &str,
+    buyer_id: i64,
+    to: &str,
+    coupon_code: &str,
+) -> OutboundMessage {
+    OutboundMessage {
+        idempotency_key: format!("marketing:{trigger_key}"),
+        event_key: "marketing.anniversary".to_owned(),
+        category: MailCategory::Marketing,
+        sensitivity: Sensitivity::Standard,
+        from_email: format!("hello@{domain}"),
+        to_email: to.to_owned(),
+        reply_to: None,
+        consent_subject: Some(consent_subject_for(buyer_id)),
+        subject: "Happy anniversary from Boreal Pantry".to_owned(),
+        text_body: format!("Enjoy your anniversary reward code {coupon_code}."),
+        html_body: None,
+        unsubscribe_url: Some(format!("https://{domain}/unsubscribe/anniversary")),
+        attachments: Vec::new(),
+    }
+}
+
 fn form_forwarding(scenario: &Scenario) -> ForwardingConfig {
     ForwardingConfig {
         from_email: format!("storefront@{}", scenario.merchant_domain),
@@ -637,6 +661,7 @@ pub fn state_for(scenario: &Scenario) -> WebState {
         format!("marketing:{converted_cart_trigger_key}"),
         format!("marketing:{winback_trigger_key}"),
         format!("marketing:{unsubscribed_trigger_key}"),
+        format!("marketing:{anniversary_trigger_key}"),
     ];
     let backorder_variant_id = scenario
         .products
@@ -2840,7 +2865,7 @@ async fn run_over_capture_order(
         Promotion::None,
     )?;
     let add_ms = now_ms + 2_000;
-    apply_order::<Cad, i64>(
+    let add_receipt = apply_order::<Cad, i64>(
         &mut tx,
         ORDER_OVER_CAPTURE,
         Cad,
@@ -2860,6 +2885,11 @@ async fn run_over_capture_order(
     )
     .await
     .map_err(text)?;
+    if add_receipt.replayed {
+        return Err(
+            "over-capture fee revision already persisted; refusing capture request".to_owned(),
+        );
+    }
     let new_gross = load_order::<Cad, i64>(&mut tx, ORDER_OVER_CAPTURE, Cad)
         .await
         .map_err(text)?
@@ -3052,9 +3082,17 @@ async fn run_abandoned_cart_june(
     )
     .await
     .map_err(text)?;
-    if let TriggerOutcome::Enqueued { record, .. } = cart_receipt.outcome
-        && let Some(id) = record.mail_outbox_id
-    {
+    let TriggerOutcome::Enqueued {
+        record: cart_record,
+        replayed: false,
+    } = cart_receipt.outcome
+    else {
+        return Err(format!(
+            "fresh abandoned-cart trigger outcome mismatch: {:?}",
+            cart_receipt.outcome
+        ));
+    };
+    if let Some(id) = cart_record.mail_outbox_id {
         outbox_ids.push(id);
     }
     tx.commit().await.map_err(text)?;
@@ -4758,7 +4796,7 @@ async fn run_storefront_ops(
     tx.commit().await.map_err(text)?;
 
     let mut tx = db.begin().await.map_err(text)?;
-    let ann_receipt = run_anniversary_with_coupon(
+    let ann_receipt = run_anniversary_with_coupon_and_mail(
         &mut tx,
         store,
         &ann_policy,
@@ -4775,21 +4813,32 @@ async fn run_storefront_ops(
         "B0",
         actor,
         m.feb_leap_day - 86_400_000,
+        |to, code| {
+            anniversary_mail_message(
+                &scenario.merchant_domain,
+                &state.anniversary_trigger_key,
+                buyer0.buyer_id,
+                to,
+                code,
+            )
+        },
     )
     .await
     .map_err(text)?;
-    if !matches!(
-        ann_receipt.outcome,
-        TriggerOutcome::Enqueued {
-            replayed: false,
-            ..
-        }
-    ) {
+    let TriggerOutcome::Enqueued {
+        record: ann_record,
+        replayed: false,
+    } = ann_receipt.outcome
+    else {
         return Err(format!(
             "fresh anniversary trigger outcome mismatch: {:?}",
             ann_receipt.outcome
         ));
-    }
+    };
+    let Some(ann_outbox_id) = ann_record.mail_outbox_id else {
+        return Err("fresh anniversary trigger missing mail_outbox_id".to_owned());
+    };
+    outbox_ids.push(ann_outbox_id);
     tx.commit().await.map_err(text)?;
 
     // Flush mail outbox strictly OUTSIDE DB transactions (pass 1 triggers form lost-ack;
@@ -4825,10 +4874,23 @@ async fn run_storefront_ops(
     .map_err(text)?;
 
     let mut tx = db.begin().await.map_err(text)?;
-    for key in [&state.winback_trigger_key, &state.unsubscribed_trigger_key] {
-        reconcile_mail_trigger_status(&mut tx, store, key, m.nov_dst_fall + 10_000)
-            .await
-            .map_err(text)?;
+    for key in [
+        &state.winback_trigger_key,
+        &state.unsubscribed_trigger_key,
+        &state.anniversary_trigger_key,
+    ] {
+        let reconciled =
+            reconcile_mail_trigger_status(&mut tx, store, key, m.nov_dst_fall + 10_000)
+                .await
+                .map_err(text)?;
+        if key == &state.anniversary_trigger_key {
+            let status = reconciled.as_ref().map(|r| r.status.as_str());
+            if status != Some("dispatched") {
+                return Err(format!(
+                    "expected anniversary trigger dispatched before cleanup, got {status:?}"
+                ));
+            }
+        }
     }
     // Cleanup expired anniversary coupon at year-end.
     cleanup_expired_anniversary_coupons(&mut tx, store, m.dec_yearend / 1000, 10, m.dec_yearend)
@@ -7701,10 +7763,11 @@ pub async fn replay(
         results.push(("marketing.unsubscribed".into(), val));
     }
 
+    let ann_key = state.anniversary_trigger_key.clone();
     if let Some(val) = recorder
         .run(db, "web/marketing_anniversary_and_cleanup", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
-            let ann = run_anniversary_with_coupon(
+            let ann = run_anniversary_with_coupon_and_mail(
                 &mut tx,
                 store,
                 &anniversary_policy(),
@@ -7721,6 +7784,7 @@ pub async fn replay(
                 "B0",
                 actor,
                 m.feb_leap_day - 86_400_000,
+                |to, code| anniversary_mail_message(&domain, &ann_key, buyer0.buyer_id, to, code),
             )
             .await
             .map_err(text)?;
@@ -7733,11 +7797,16 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            let outcome_replayed =
-                matches!(ann.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            let outcome_replayed = matches!(
+                ann.outcome,
+                TriggerOutcome::Enqueued {
+                    ref record,
+                    replayed: true,
+                } if record.mail_outbox_id.is_some()
+            );
             if !outcome_replayed {
                 return Err(format!(
-                    "expected anniversary Enqueued replay receipt, got {:?}",
+                    "expected anniversary Enqueued replay receipt with mail_outbox_id, got {:?}",
                     ann.outcome
                 ));
             }
@@ -7994,8 +8063,8 @@ mod tests {
         );
         assert_eq!(moneris_before.inquiries, 1);
         assert_eq!(moneris_before.http_calls, 10);
-        assert_eq!(mail_before.unique_deliveries, 5);
-        assert_eq!(mail_before.transport_attempts, 6);
+        assert_eq!(mail_before.unique_deliveries, 6);
+        assert_eq!(mail_before.transport_attempts, 7);
         assert!(
             !replay_seen.keys().any(|k| k.ends_with("_state")),
             "web replay mutated DB or effects: {:?}",

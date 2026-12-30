@@ -1871,10 +1871,13 @@ pub async fn observe(
                 .collect::<Vec<_>>()
         ),
     )?;
+    let res_state_label = res_state
+        .map(|s| format!("{s:?}"))
+        .ok_or("backoffice stock reservation missing")?;
     record(
         seen,
         "backoffice/inventory/reservation_state".into(),
-        json!(format!("{res_state:?}")),
+        json!(res_state_label),
     )?;
     record(seen, "backoffice/inventory/on_hand".into(), json!(on_hand))?;
     record(
@@ -2478,6 +2481,9 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            if !audit_retry.replayed {
+                return Err("expected audit digest replay receipt, got fresh run".to_owned());
+            }
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": audit_retry.replayed }))
         })
