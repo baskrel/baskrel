@@ -1180,7 +1180,7 @@ async fn variant_choices_check_shared_terms_parent_and_edit_order() {
     .unwrap()
     .unwrap();
     assert_eq!(stored.revision, 2);
-    assert_eq!(stored.choices.resolve(&red).unwrap(), Some(2));
+    assert_eq!(stored.choices.resolve(&red).unwrap(), Some(1));
 }
 
 #[test]

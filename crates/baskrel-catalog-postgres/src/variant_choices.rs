@@ -1,26 +1,11 @@
 //! Ordered choices for a product, independent of individual SKU price revisions.
 use crate::{
     Error, Tx, next_revision_i64, require_positive_i64, require_read_committed, to_positive_i64,
-    to_positive_u64, validate_text,
+    to_positive_u64,
 };
-use serde::{Deserialize, Serialize};
+pub use baskrel_catalog::choices::{Attribute, VariantChoice};
+use baskrel_catalog::choices::{ChoiceError, Prepared};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Attribute {
-    pub key: String,
-    pub values: Vec<String>,
-    pub default: Option<String>,
-    /// Snapshot this store's taxonomy slugs at save time.
-    pub global: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VariantChoice {
-    pub variant_id: i64,
-    /// Omit a key to accept any declared value for it.
-    pub values: BTreeMap<String, String>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VariantChoices {
@@ -38,62 +23,14 @@ pub struct StoredVariantChoices {
     pub updated_at_ms: i64,
 }
 
-impl Attribute {
-    fn validate(&self) -> Result<(), Error> {
-        // Keep keys and values usable as search facets.
-        validate_text(&self.key, 64)?;
-        if !self.key.bytes().enumerate().all(|(i, b)| {
-            b.is_ascii_lowercase()
-                || b.is_ascii_digit()
-                || (i > 0 && matches!(b, b'.' | b'_' | b'-'))
-        }) || !(1..=128).contains(&self.values.len())
-        {
-            return Err(Error::Invalid);
-        }
-        let mut unique = BTreeSet::new();
-        for value in &self.values {
-            validate_text(value, 128)?;
-            if !unique.insert(value) {
-                return Err(Error::Invalid);
-            }
-        }
-        if self.default.as_ref().is_some_and(|v| !unique.contains(v)) {
-            return Err(Error::Invalid);
-        }
-        Ok(())
-    }
-}
-
 impl VariantChoices {
-    fn validate(&self) -> Result<(), Error> {
-        require_positive_i64(self.product_id)?;
-        if self.attributes.len() > 64 {
-            return Err(Error::Invalid);
-        }
-        let mut allowed = BTreeMap::new();
-        for attr in &self.attributes {
-            attr.validate()?;
-            if allowed.insert(&attr.key, &attr.values).is_some() {
-                return Err(Error::Invalid);
-            }
-        }
-        let mut ids = BTreeSet::new();
-        let mut combinations = BTreeSet::new();
-        for row in &self.variants {
-            require_positive_i64(row.variant_id)?;
-            for (key, value) in &row.values {
-                if !allowed
-                    .get(key)
-                    .is_some_and(|values| values.contains(value))
-                {
-                    return Err(Error::Invalid);
-                }
-            }
-            if !ids.insert(row.variant_id) || !combinations.insert(&row.values) {
-                return Err(Error::Conflict);
-            }
-        }
-        Ok(())
+    fn prepare(&self) -> Result<Prepared, Error> {
+        Prepared::new(self.product_id, &self.attributes, &self.variants).map_err(
+            |error| match error {
+                ChoiceError::Ambiguous { .. } | ChoiceError::DuplicateVariant(_) => Error::Conflict,
+                _ => Error::Invalid,
+            },
+        )
     }
 
     /// Search facets for a single row before applying precedence and visibility filters.
@@ -101,7 +38,7 @@ impl VariantChoices {
         &self,
         variant_id: i64,
     ) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
-        self.validate()?;
+        self.prepare()?;
         let row = self
             .variants
             .iter()
@@ -118,32 +55,13 @@ impl VariantChoices {
         Ok(facets)
     }
 
-    /// Resolve in display order. Check publication, active status and stock separately.
+    /// Resolve the most specific assignment. Check publication, active status and stock separately.
     pub fn resolve(&self, selection: &BTreeMap<String, String>) -> Result<Option<i64>, Error> {
-        self.validate()?;
-        let mut selected = BTreeMap::new();
-        for attr in &self.attributes {
-            let value = selection
-                .get(&attr.key)
-                .or(attr.default.as_ref())
-                .ok_or(Error::Invalid)?;
-            if !attr.values.contains(value) {
-                return Err(Error::Invalid);
-            }
-            selected.insert(&attr.key, value);
+        match self.prepare()?.resolve(selection, true) {
+            Ok((id, _)) => Ok(Some(id)),
+            Err(ChoiceError::NoMatch) => Ok(None),
+            Err(_) => Err(Error::Invalid),
         }
-        if selection.keys().any(|key| !selected.contains_key(key)) {
-            return Err(Error::Invalid);
-        }
-        Ok(self
-            .variants
-            .iter()
-            .find(|row| {
-                row.values
-                    .iter()
-                    .all(|(key, value)| selected.get(key) == Some(&value))
-            })
-            .map(|row| row.variant_id))
     }
 }
 
@@ -192,7 +110,7 @@ pub async fn upsert_variant_choices(
     let actor_id = to_positive_i64(actor)?;
     require_positive_i64(now_ms)?;
     let (expected, next) = next_revision_i64(expected_revision)?;
-    choices.validate()?;
+    choices.prepare()?;
     check_references(tx, store_id, choices).await?;
     let attributes = serde_json::to_string(&choices.attributes).map_err(|_| Error::Invalid)?;
     let variants = serde_json::to_string(&choices.variants).map_err(|_| Error::Invalid)?;
@@ -254,7 +172,7 @@ pub async fn load_variant_choices(
         attributes: serde_json::from_str(&attributes).map_err(|_| Error::Invalid)?,
         variants: serde_json::from_str(&variants).map_err(|_| Error::Invalid)?,
     };
-    choices.validate()?;
+    choices.prepare()?;
     Ok(Some(StoredVariantChoices {
         store,
         choices,

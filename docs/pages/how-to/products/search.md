@@ -20,7 +20,7 @@ On a dedicated migration connection, run `baskrel_search_postgres::migrate`. Use
 
 Decide whether a result opens a product page or a particular SKU. Give each result one stable `doc_id` within the store. Two indexed sizes count as two results even when both have the same parent. For a single product card, project the publicly eligible variants into one document and make the price and availability labels reflect that choice. If only the small size comes in red, combining both sizes and both colours in one document can match a large red item you don't sell. Index each valid combination separately when those filters must hold together.
 
-For [saved variant choices](variants.md#match-a-size-to-a-variant), start with `stored.choices.attributes_for(variant_id)?` to build `SearchDocument.attributes`. A row that accepts any colour includes every declared colour. If an earlier row claims medium blue, check `resolve` for each combination and index medium blue only under the winning variant. Recheck visibility and availability, then refresh the index when choices or their order change.
+For [saved variant choices](variants.md#match-a-size-to-a-variant), start with `stored.choices.attributes_for(variant_id)?` to build `SearchDocument.attributes`. A row that accepts any colour includes every declared colour. If a more specific row claims medium blue, check `resolve` for each combination and index medium blue only under the winning variant. Recheck visibility and availability, then refresh the index when choices change.
 
 ## Build the searchable record
 
