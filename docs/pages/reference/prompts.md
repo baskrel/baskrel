@@ -40,6 +40,14 @@ Read the Baskrel guide page about updating and list what I must check before ins
 
 Staff tools from `baskrel-inventory-postgres` with the `mcp` feature.
 
+### `inventory.get_stock`
+
+`InventoryPermission::ReadStock`, routine.
+
+```text
+How many units of variant 4101 are on hand and available at location 4?
+```
+
 ### `inventory.list_low_stock`
 
 `InventoryPermission::ListLowStock`, routine.
@@ -50,9 +58,41 @@ What do I need to reorder this week at location 4? Show the free quantity and th
 
 ## Products and options
 
-Staff tools from `baskrel-catalog-postgres` with the `mcp` feature. The permission is a `CatalogPermission` value. There is no tool that lists products, so give a product ID.
+Staff tools from `baskrel-catalog-postgres` with the `mcp` feature. The permission is a `CatalogPermission` value.
 
-Only products can be read back. No supplied tool shows a variant, gallery, bundle, option group or fee override. To change one, get its current revision and terms from your store’s own screens or a tool your developer adds. Saving a product, variant, bundle or option group replaces the whole record, so the assistant must have every field.
+No supplied tool shows a gallery, bundle, option group or fee override. To change one, get its current revision and terms from your store’s own screens or a tool your developer adds. Saving a product, variant, bundle or option group replaces the whole record, so the assistant must have every field.
+
+### `catalog.list_products`
+
+`Browse`, routine.
+
+```text
+Show the first 20 products by ID. Include their titles.
+```
+
+### `catalog.list_variants`
+
+`Browse`, routine.
+
+```text
+Show the SKUs and variant IDs for product 41.
+```
+
+### `catalog.get_variant`
+
+`Browse`, routine.
+
+```text
+Show the price and current revision of variant 4101.
+```
+
+### `catalog.list_categories`
+
+`Browse`, routine.
+
+```text
+List our product categories with their parent categories.
+```
 
 ### `catalog.get_product`
 

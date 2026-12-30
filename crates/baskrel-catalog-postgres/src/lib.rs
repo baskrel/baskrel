@@ -28,12 +28,13 @@ pub use options_store::{
 };
 pub use products::{
     BarcodeTarget, CATEGORY_TAXONOMY, CatalogTarget, Measurements, ProductInput, ProductStatus,
-    StoredProduct, StoredTaxonomyTerm, StoredVariant, TaxonomyTermInput, UnitOverrideAuditRow,
-    VariantInput, VariantStatus, assign_barcode, assign_product_term,
-    check_and_audit_variant_quantity, list_product_terms, list_products, list_unit_override_audits,
+    StoredProduct, StoredTaxonomyTerm, StoredVariant, TaxonomyTermInput, TermDetails,
+    UnitOverrideAuditRow, VariantInput, VariantStatus, assign_barcode, assign_product_term,
+    check_and_audit_variant_quantity, delete_taxonomy_term, list_product_terms, list_products,
+    list_products_page, list_taxonomy_terms, list_term_products, list_unit_override_audits,
     list_variants_for_product, load_barcode, load_product, load_upsell_links, load_variant,
     lookup_barcode, remove_barcode, remove_product_term, replace_upsells, select_visible_upsells,
-    set_measurements, upsert_product, upsert_taxonomy_term, upsert_variant,
+    set_measurements, set_term_details, upsert_product, upsert_taxonomy_term, upsert_variant,
 };
 pub use variant_choices::{
     Attribute, StoredVariantChoices, VariantChoice, VariantChoices, load_variant_choices,

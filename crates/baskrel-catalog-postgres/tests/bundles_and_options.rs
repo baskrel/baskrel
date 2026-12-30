@@ -410,6 +410,16 @@ async fn options_fee_overrides_and_conditional_attachment_idempotency() {
     .await
     .unwrap();
 
+    // Even an unassigned category can still control option fees.
+    let deletion = transaction(&mut db, async |tx| {
+        for id in [1, 2] {
+            baskrel_catalog_postgres::remove_product_term(tx, store, id, 100).await?;
+        }
+        baskrel_catalog_postgres::delete_taxonomy_term(tx, store, 100, 1).await
+    })
+    .await;
+    assert!(matches!(deletion, Err(Error::Conflict)));
+
     // Zero override on product 1 choice 2; positive override on product 2 choice 1 (must not affect product 1).
     transaction(&mut db, async |tx| {
         upsert_product_fee_override(

@@ -36,12 +36,15 @@ pub enum CatalogPermission {
     UpsertOptionGroup,
     DeactivateOptionGroup,
     UpsertFeeOverride,
+    /// Enumerate products and categories and inspect variants. Excludes stock.
+    Browse,
 }
 
 impl Permission for CatalogPermission {
     fn protection(self) -> Protection {
         match self {
             Self::Read
+            | Self::Browse
             | Self::UpsertProduct
             | Self::UpsertVariant
             | Self::EditGallery
@@ -59,6 +62,17 @@ impl Permission for CatalogPermission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CatalogAction {
+    ListProducts {
+        after_product_id: Option<i64>,
+        limit: i64,
+    },
+    ListVariants {
+        product_id: i64,
+    },
+    GetVariant {
+        variant_id: i64,
+    },
+    ListCategories,
     GetProduct {
         product_id: i64,
     },
@@ -121,6 +135,10 @@ impl Operation for CatalogCommand {
 
     fn permission(&self) -> Self::Permission {
         match &self.action {
+            CatalogAction::ListProducts { .. }
+            | CatalogAction::ListVariants { .. }
+            | CatalogAction::GetVariant { .. }
+            | CatalogAction::ListCategories => CatalogPermission::Browse,
             CatalogAction::GetProduct { .. } => CatalogPermission::Read,
             CatalogAction::UpsertProduct { .. } => CatalogPermission::UpsertProduct,
             CatalogAction::ArchiveProduct { .. } => CatalogPermission::ArchiveProduct,
@@ -137,7 +155,12 @@ impl Operation for CatalogCommand {
 
     fn target(&self) -> u64 {
         let id = match &self.action {
-            CatalogAction::GetProduct { product_id }
+            CatalogAction::ListProducts { .. } | CatalogAction::ListCategories => {
+                return self.store;
+            }
+            CatalogAction::GetVariant { variant_id } => *variant_id,
+            CatalogAction::ListVariants { product_id }
+            | CatalogAction::GetProduct { product_id }
             | CatalogAction::ArchiveProduct { product_id, .. }
             | CatalogAction::EditGallery { product_id, .. } => *product_id,
             CatalogAction::UpsertProduct { input, .. } => input.product_id,
@@ -817,9 +840,77 @@ fn prepare_upsert_fee_override(
     })
 }
 
-/// Build the closed set of catalog MCP tools.
+/// Build the closed set of catalog MCP tools. For Browse, supply the trusted
+/// store and dispatch to [`crate::list_products_page`], [`crate::list_variants_for_product`],
+/// [`crate::load_variant`] or [`crate::list_taxonomy_terms`] (only [`crate::CATEGORY_TAXONOMY`]).
+/// Apply host visibility and field restrictions before returning results.
 pub fn tools() -> Vec<Tool<CatalogCommand, CatalogSnapshot>> {
     vec![
+        Tool {
+            name: "catalog.list_products",
+            description: "List permitted products by ascending ID with a limit of 1 to 500. Pass empty after_product_id for the first page or the last ID as text.",
+            permission: CatalogPermission::Browse,
+            inputs: &[
+                Input::Text("after_product_id", 20),
+                Input::Positive("limit"),
+            ],
+            prepare: |snapshot, args| {
+                let cursor = args.text("after_product_id")?;
+                let after_product_id = (!cursor.is_empty())
+                    .then(|| parse_non_negative_i64(cursor))
+                    .transpose()?;
+                let limit = parse_positive_i64_arg(args, "limit")?;
+                crate::products::product_cursor(after_product_id, limit)
+                    .map_err(|_| McpError::InvalidArguments)?;
+                Ok(CatalogCommand {
+                    store: ensure_store(snapshot)?,
+                    action: CatalogAction::ListProducts {
+                        after_product_id,
+                        limit,
+                    },
+                })
+            },
+        },
+        Tool {
+            name: "catalog.list_variants",
+            description: "List permitted variants of one product with their IDs and SKUs.",
+            permission: CatalogPermission::Browse,
+            inputs: GET_PRODUCT_INPUTS,
+            prepare: |snapshot, args| {
+                Ok(CatalogCommand {
+                    store: ensure_store(snapshot)?,
+                    action: CatalogAction::ListVariants {
+                        product_id: parse_positive_i64_arg(args, "product_id")?,
+                    },
+                })
+            },
+        },
+        Tool {
+            name: "catalog.get_variant",
+            description: "Read a variant by ID with its current revision and permitted details.",
+            permission: CatalogPermission::Browse,
+            inputs: &[Input::Positive("variant_id")],
+            prepare: |snapshot, args| {
+                Ok(CatalogCommand {
+                    store: ensure_store(snapshot)?,
+                    action: CatalogAction::GetVariant {
+                        variant_id: parse_positive_i64_arg(args, "variant_id")?,
+                    },
+                })
+            },
+        },
+        Tool {
+            name: "catalog.list_categories",
+            description: "List permitted product categories and their parent IDs in this store.",
+            permission: CatalogPermission::Browse,
+            inputs: &[],
+            prepare: |snapshot, _| {
+                Ok(CatalogCommand {
+                    store: ensure_store(snapshot)?,
+                    action: CatalogAction::ListCategories,
+                })
+            },
+        },
         Tool {
             name: "catalog.get_product",
             description: "Read a catalog product by ID within the authorized store.",

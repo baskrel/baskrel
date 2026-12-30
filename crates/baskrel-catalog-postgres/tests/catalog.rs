@@ -233,6 +233,17 @@ async fn product_variant_crud_pricing_checks_and_filtering() {
         vec![1, 2, 3]
     );
 
+    transaction(&mut db, async |tx| {
+        use baskrel_catalog_postgres::list_products_page;
+        let page = list_products_page(tx, store, true, true, None, 1).await?;
+        assert_eq!(page, all[..1]);
+        let next = list_products_page(tx, store, false, true, Some(page[0].product_id), 1).await?;
+        assert_eq!(next, all[2..]);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
     // Variant CRUD and strictly-less sale pricing.
     let v_sale = transaction(&mut db, async |tx| {
         upsert_variant(
@@ -1370,6 +1381,221 @@ async fn measurements_reject_negative_and_stale_edits_without_losing_zero() {
         set_measurements(tx, store, Variant(2), clear, saved.revision, 1, 1005).await?;
         let variants = list_variants_for_product(tx, store, 1, true, false).await?;
         assert_eq!(variants[0].measurements, clear);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn browse_category_tree_without_duplicate_or_unpublished_products() {
+    use baskrel_catalog_postgres::{
+        TermDetails, list_taxonomy_terms, list_term_products, set_term_details,
+    };
+    let mut db = connect().await;
+    let store = 10_150;
+    let details = TermDetails {
+        parent_id: Some(7),
+        position: 1,
+        description: "Small batches".into(),
+        thumbnail_id: Some(81),
+    };
+    transaction(&mut db, async |tx| {
+        for (term_id, name) in [(7, "chocolate"), (8, "dark"), (9, "bitter"), (10, "white")] {
+            let input = TaxonomyTermInput {
+                term_id,
+                taxonomy: "category".into(),
+                slug: name.into(),
+                label: name.into(),
+            };
+            upsert_taxonomy_term(tx, store, &input, None, 1, 100).await?;
+        }
+        for (id, parent, position) in [(8, 7, 1), (9, 8, 0), (10, 7, 0)] {
+            let edit = TermDetails {
+                parent_id: Some(parent),
+                position,
+                ..details.clone()
+            };
+            set_term_details(tx, store, id, &edit, 1, 2, 101).await?;
+        }
+        for (id, name, status) in [
+            (41, "bar", ProductStatus::Published),
+            (42, "box", ProductStatus::Published),
+            (43, "sample", ProductStatus::Hidden),
+            (44, "old", ProductStatus::Archived),
+        ] {
+            upsert_product(
+                tx,
+                store,
+                &product_input(id, name, name, status),
+                None,
+                1,
+                100,
+            )
+            .await?;
+            assign_product_term(tx, store, id, 9).await?;
+        }
+        assign_product_term(tx, store, 41, 7).await?;
+        let terms = list_taxonomy_terms(tx, store).await?;
+        assert_eq!(
+            terms.iter().map(|t| t.term_id).collect::<Vec<_>>(),
+            [7, 10, 8, 9]
+        );
+        assert_eq!(terms[2].details, details);
+        assert_eq!(terms[2].revision, 2);
+        assert_eq!(list_product_terms(tx, store, 42).await?[0], terms[3]);
+        let direct = list_term_products(tx, store, 7, false).await?;
+        assert_eq!(
+            direct.iter().map(|p| p.product_id).collect::<Vec<_>>(),
+            [41]
+        );
+        let all = list_term_products(tx, store, 7, true).await?;
+        assert_eq!(
+            all.iter().map(|p| p.product_id).collect::<Vec<_>>(),
+            [41, 42]
+        );
+        assert!(list_term_products(tx, store + 1, 7, true).await?.is_empty());
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let moved = TaxonomyTermInput {
+        term_id: 7,
+        taxonomy: "brand".into(),
+        slug: "chocolate".into(),
+        label: "Chocolate".into(),
+    };
+    let result = transaction(&mut db, async |tx| {
+        upsert_taxonomy_term(tx, store, &moved, Some(1), 2, 102).await
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Conflict)), "{result:?}");
+    for parent_id in [7, 9] {
+        let cycle = TermDetails {
+            parent_id: Some(parent_id),
+            ..Default::default()
+        };
+        let result = transaction(&mut db, async |tx| {
+            set_term_details(tx, store, 7, &cycle, 1, 2, 102).await
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Invalid)), "{result:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn term_edits_respect_taxonomy_revision_and_store() {
+    use baskrel_catalog_postgres::{TermDetails, set_term_details};
+    let mut db = connect().await;
+    let store = 10_160;
+    let brand = TaxonomyTermInput {
+        term_id: 1,
+        taxonomy: "brand".into(),
+        slug: "mill".into(),
+        label: "Mill".into(),
+    };
+    transaction(&mut db, async |tx| {
+        upsert_taxonomy_term(tx, store, &brand, None, 1, 100).await?;
+        let category = TaxonomyTermInput {
+            term_id: 2,
+            taxonomy: "category".into(),
+            ..brand.clone()
+        };
+        upsert_taxonomy_term(tx, store, &category, None, 1, 100).await?;
+        upsert_taxonomy_term(tx, store + 1, &brand, None, 1, 100).await
+    })
+    .await
+    .unwrap();
+    let wrong_parent = TermDetails {
+        parent_id: Some(2),
+        ..Default::default()
+    };
+    for target in [store, store + 1] {
+        let result = transaction(&mut db, async |tx| {
+            set_term_details(tx, target, 1, &wrong_parent, 1, 2, 101).await
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Missing)));
+    }
+    let logo = TermDetails {
+        thumbnail_id: Some(71),
+        ..Default::default()
+    };
+    let edited = transaction(&mut db, async |tx| {
+        let saved = set_term_details(tx, store, 1, &logo, 1, 2, 101).await?;
+        upsert_taxonomy_term(tx, store, &brand, Some(saved.revision), 2, 102).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(edited.details, logo);
+    for (id, rev) in [(1, 1), (3, 1)] {
+        let result = transaction(&mut db, async |tx| {
+            set_term_details(tx, store, id, &logo, rev, 2, 103).await
+        })
+        .await;
+        assert!(
+            matches!(
+                (id, &result),
+                (1, Err(Error::Conflict)) | (3, Err(Error::Missing))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn delete_only_unassigned_leaves_at_the_reviewed_revision() {
+    use baskrel_catalog_postgres::{
+        TermDetails, delete_taxonomy_term, list_taxonomy_terms, set_term_details,
+    };
+    let mut db = connect().await;
+    let store = 10_170;
+    transaction(&mut db, async |tx| {
+        for (term_id, slug) in [(1, "tea"), (2, "green")] {
+            let term = TaxonomyTermInput {
+                term_id,
+                taxonomy: "category".into(),
+                slug: slug.into(),
+                label: slug.into(),
+            };
+            upsert_taxonomy_term(tx, store, &term, None, 1, 100).await?;
+        }
+        let child = TermDetails {
+            parent_id: Some(1),
+            ..Default::default()
+        };
+        set_term_details(tx, store, 2, &child, 1, 2, 101).await?;
+        let tea = product_input(41, "tea", "Tea", ProductStatus::Hidden);
+        upsert_product(tx, store, &tea, None, 1, 100).await?;
+        assign_product_term(tx, store, 41, 2).await
+    })
+    .await
+    .unwrap();
+    for (id, rev) in [(1, 1), (2, 2)] {
+        let result = transaction(&mut db, async |tx| {
+            delete_taxonomy_term(tx, store, id, rev).await
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Conflict)), "{result:?}");
+    }
+    transaction(&mut db, async |tx| {
+        remove_product_term(tx, store, 41, 2).await
+    })
+    .await
+    .unwrap();
+    let stale = transaction(&mut db, async |tx| {
+        delete_taxonomy_term(tx, store, 2, 1).await
+    })
+    .await;
+    assert!(matches!(stale, Err(Error::Conflict)));
+    transaction(&mut db, async |tx| {
+        delete_taxonomy_term(tx, store, 2, 2).await?;
+        let left = list_taxonomy_terms(tx, store).await?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].term_id, 1);
         Ok::<_, Error>(())
     })
     .await

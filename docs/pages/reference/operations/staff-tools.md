@@ -26,10 +26,14 @@ The preview produces a private path. Publishing changes a layout revision and ha
 
 ## Catalogue
 
-The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. No tool lists products, so the caller supplies an ID. An empty `expected_revision` creates a record, where the tool can create one.
+The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. For browsing, supply the authenticated store in `CatalogSnapshot`. Grant `Browse` separately from single-product `Read`. An empty `expected_revision` creates a record, where the tool can create one.
 
 | Tool | Inputs | Permission |
 | --- | --- | --- |
+| `catalog.list_products` | `after_product_id` (text), `limit` | `Browse`, routine |
+| `catalog.list_variants` | `product_id` | `Browse`, routine |
+| `catalog.get_variant` | `variant_id` | `Browse`, routine |
+| `catalog.list_categories` | none | `Browse`, routine |
 | `catalog.get_product` | `product_id` | `Read`, routine |
 | `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class`, `expected_revision` | `UpsertProduct`, routine |
 | `catalog.archive_product` | `product_id`, `expected_revision` | `ArchiveProduct`, confirm |
@@ -42,19 +46,24 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. No tool 
 | `catalog.deactivate_option_group` | `group_id`, `expected_revision` | `DeactivateOptionGroup`, confirm |
 | `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor`, `expected_revision` | `UpsertFeeOverride`, routine |
 
+Use `list_products_page` with a limit of 1–500. Supply empty text for the first page or the last positive product ID in decimal (up to 20 digits, within signed 64-bit range). Dispatch the other reads to `list_variants_for_product`, `load_variant` and `list_taxonomy_terms` respectively. Filter terms to `CATEGORY_TAXONOMY`. Apply visibility, parent and field access checks before projecting any results.
+
 Include `description` in `variant_json`. For both upserts, an empty string clears a description or purchase note. See [catalogue text limits](../products/catalogue.md#text-limits).
 
 A product status is `published`, `hidden` or `archived`. A variant status is `active`, `hidden` or `archived`. The routine upsert tools cannot archive a record. `fee_minor` is text holding an amount in the smallest currency unit. The JSON shapes are in the [catalogue tool source](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs).
 
 ## Inventory
 
-Enable `mcp` on `baskrel-inventory-postgres` and register `mcp::tools()`.
+Enable `mcp` on `baskrel-inventory-postgres` and register `mcp::tools()` for low stock or `mcp::stock_tools()` for individual balances. Use separate registries for `LowStockCommand` and `StockCommand`.
 
 | Tool | Inputs | Permission |
 | --- | --- | --- |
+| `inventory.get_stock` | `location_id`, `variant_id` | `ReadStock`, routine |
 | `inventory.list_low_stock` | `location_id` | `ListLowStock`, routine |
 
-The grant covers every location in the authenticated store. Supply the trusted store ID as the snapshot and check any tighter location policy before execution. Call [`low_stock`](../products/inventory.md#low-stock-alerts) on that store's connection with the authorized command's location. Return each variant ID with its free quantity and threshold in thousandths. Preserve large integers as decimal text.
+Each grant covers every location in the authenticated store. Supply the trusted store ID as the snapshot and check any tighter location and variant policy before execution. For `get_stock`, use the store's own connection and trusted channel with [`availability(db, channel, &[command.key])`](../../how-to/products/availability.md#read-the-affected-channel). Report on-hand and available quantities in thousandths. A missing key means unknown stock. This read reserves nothing.
+
+For `list_low_stock`, call [`low_stock`](../products/inventory.md#low-stock-alerts) on that store's connection with the authorized command's location. Return each variant ID with its free quantity and threshold in thousandths. Preserve large integers as decimal text.
 
 ## Search engine pages and redirects
 

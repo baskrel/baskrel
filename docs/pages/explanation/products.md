@@ -11,7 +11,7 @@ This describes a custom Core integration. The starter Storefront has a flat list
 | Product | Title, slug, short and long descriptions, purchase note, publication status and tax class | Page layout and when to show the purchase note |
 | Variant | SKU, description, price, sale price, shipping class, selling unit and order limits | Where to offer the SKU |
 | Variant choices | Ordered rules matching size, colour or other attributes to a variant | The selector shoppers use |
-| Term | A category, tag, brand or other grouping linked to products | Nesting, order, pages and images |
+| Term | A category, tag, brand or other grouping with a parent, position, description and thumbnail ID | Browsing pages and image access |
 | Gallery | Ordered photo IDs, alternative text and an optional variant for each photo | Image addresses and resizing |
 | Option group | Extra choices with fees and customer files, for a product or a category | Stock for those extras |
 | Bundle | A fixed price for a box the buyer fills from other variants | The picker |

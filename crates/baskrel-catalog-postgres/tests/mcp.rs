@@ -55,6 +55,7 @@ async fn connect() -> PgConnection {
 fn setup_access(store: u64) -> (Directory, Session, Session, Session) {
     let all_perms = [
         CatalogPermission::Read,
+        CatalogPermission::Browse,
         CatalogPermission::UpsertProduct,
         CatalogPermission::ArchiveProduct,
         CatalogPermission::UpsertVariant,
@@ -114,7 +115,25 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
 
     // Grant-scoped discovery.
     let admin_tools = registry.list(staff(&mut access, admin)).unwrap();
-    assert_eq!(admin_tools["tools"].as_array().unwrap().len(), 11);
+    for name in [
+        "catalog.list_products",
+        "catalog.list_variants",
+        "catalog.get_variant",
+        "catalog.list_categories",
+    ] {
+        assert!(
+            admin_tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name),
+            "missing {name}"
+        );
+        assert!(matches!(
+            registry.begin(staff(&mut access, viewer), name, "{}"),
+            Err(McpError::UnknownTool)
+        ));
+    }
     let viewer_tools = registry.list(staff(&mut access, viewer)).unwrap();
     let viewer_names: Vec<&str> = viewer_tools["tools"]
         .as_array()
@@ -323,6 +342,8 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         variant: stored_parent_var,
         ..CatalogSnapshot::default()
     };
+
+    check_browse(&mut db, &registry, &mut access, admin, &empty).await;
 
     // Routine upsert_variant rejects archiving directly and zero regular/sale prices.
     let archive_var_bypass = json!({
@@ -878,4 +899,142 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
             .unwrap()
             .is_some()
     );
+}
+
+async fn check_browse(
+    db: &mut PgConnection,
+    registry: &Registry<CatalogCommand, CatalogSnapshot>,
+    access: &mut Directory,
+    session: Session,
+    snapshot: &CatalogSnapshot,
+) {
+    use baskrel_catalog_postgres::{
+        CATEGORY_TAXONOMY, TaxonomyTermInput, list_products_page, list_taxonomy_terms,
+        list_variants_for_product, upsert_taxonomy_term,
+    };
+
+    transaction(db, async |tx| {
+        upsert_taxonomy_term(
+            tx,
+            snapshot.store,
+            &TaxonomyTermInput {
+                term_id: 9,
+                taxonomy: CATEGORY_TAXONOMY.into(),
+                slug: "boxes".into(),
+                label: "Boxes".into(),
+            },
+            None,
+            1,
+            1000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    for (name, args, expected) in [
+        (
+            "catalog.list_products",
+            r#"{"after_product_id":"","limit":1}"#,
+            "Truffle Box",
+        ),
+        (
+            "catalog.list_products",
+            r#"{"after_product_id":"1","limit":1}"#,
+            "",
+        ),
+        (
+            "catalog.list_variants",
+            r#"{"product_id":1}"#,
+            "BOX-3,PIECE-A",
+        ),
+        ("catalog.get_variant", r#"{"variant_id":11}"#, "PIECE-A"),
+        ("catalog.list_categories", "{}", "Boxes"),
+    ] {
+        let reply = registry
+            .begin(staff(access, session), name, args)
+            .unwrap()
+            .complete_async(100, snapshot, async |permit| {
+                let (_, cmd) = permit.into_parts();
+                let text = transaction(db, async |tx| {
+                    let store = cmd.store;
+                    Ok::<_, baskrel_catalog_postgres::Error>(match cmd.action {
+                        CatalogAction::ListProducts {
+                            after_product_id,
+                            limit,
+                        } => list_products_page(tx, store, false, false, after_product_id, limit)
+                            .await?
+                            .into_iter()
+                            .map(|p| p.title)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        CatalogAction::ListVariants { product_id } => {
+                            list_variants_for_product(tx, store, product_id, false, false)
+                                .await?
+                                .into_iter()
+                                .map(|v| v.sku)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }
+                        CatalogAction::GetVariant { variant_id } => {
+                            load_variant(tx, store, variant_id).await?.unwrap().sku
+                        }
+                        CatalogAction::ListCategories => list_taxonomy_terms(tx, store)
+                            .await?
+                            .into_iter()
+                            .filter(|t| t.taxonomy == CATEGORY_TAXONOMY)
+                            .map(|t| t.label)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        _ => panic!("unexpected action"),
+                    })
+                })
+                .await
+                .unwrap();
+                Ok([(
+                    "items",
+                    Field::Untrusted {
+                        source: "catalog",
+                        text,
+                    },
+                )]
+                .into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.result()["structuredContent"]["items"]["text"],
+            expected
+        );
+    }
+    for args in [
+        r#"{"after_product_id":"","limit":501}"#,
+        r#"{"after_product_id":"0","limit":1}"#,
+        r#"{"after_product_id":"9223372036854775808","limit":1}"#,
+    ] {
+        assert!(matches!(
+            registry.call(
+                staff(access, session),
+                "catalog.list_products",
+                args,
+                snapshot,
+                |_| panic!("invalid page")
+            ),
+            Err(McpError::InvalidArguments)
+        ));
+    }
+    let other = CatalogSnapshot {
+        store: snapshot.store + 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        registry.call(
+            staff(access, session),
+            "catalog.get_variant",
+            r#"{"variant_id":11}"#,
+            &other,
+            |_| panic!("wrong store")
+        ),
+        Err(McpError::Denied(_))
+    ));
 }

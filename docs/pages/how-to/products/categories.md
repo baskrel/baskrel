@@ -36,18 +36,37 @@ assign_product_term(tx, store, 41, term.term_id).await?;
 
 Repeat with term 8 using the collection row. Both terms start at revision 1. For a later product, reuse the existing IDs and call only `assign_product_term`. Assigning the same pair twice is safe. Supplying `None` to create the same term twice produces a conflict. Propagate errors to roll back the whole save, including any new terms.
 
-Save the returned term and revision in your store’s term mapping. The adapter lists terms through assigned products. Once you remove the last assignment, that list can no longer help you recover the term for the next season.
+Save the returned revision for the next edit. Use `list_taxonomy_terms(tx, store)` to find a term again, even after removing its last assignment.
+
+## Add a subcategory
+
+Create term 9 with taxonomy `category`, slug `dark-chocolate` and label “Dark chocolate”. Keep the returned record as `dark`. In the same transaction, place it under Chocolate and assign a second published product, box 42, to Dark chocolate alone. Verify that photo 81 belongs to this store and is approved for display.
+
+```rust
+use baskrel_catalog_postgres::{TermDetails, set_term_details};
+
+let details = TermDetails {
+    parent_id: Some(7),
+    position: 0,
+    description: "Dark bars and boxes".into(),
+    thumbnail_id: Some(81),
+};
+let dark = set_term_details(tx, store, 9, &details, dark.revision, actor, now_ms).await?;
+assign_product_term(tx, store, 42, dark.term_id).await?;
+```
+
+Group the [term list](../../reference/products/catalogue.md#taxonomy-terms) by parent and show siblings in the order returned. To move a term to the top level, copy its current details and set `parent_id` to `None`. Trying to put Chocolate under Dark chocolate creates a cycle and returns `Invalid`. Roll back the edit.
 
 ## Build the browsing page
 
-Read `list_product_terms(tx, store, 41)`. Expect Chocolate followed by Winter gifts, ordered by taxonomy then slug. Filter by taxonomy when rendering the category list. Assignments belong to the whole product. Keep variant-specific choices such as package size in your [variant mapping](variants.md).
+Finish [publishing product 41](publish.md) before checking these listings. While 41 is hidden, Chocolate shows only 42 with descendants and no products with direct assignments alone.
 
-The adapter supplies flat terms and links. Your application supplies category routes, nesting, display order and the reverse lookup from a term to public products.
+1. Resolve the requested taxonomy and slug to a term ID in the current store. Give a collection and a category separate routes when they share a slug.
+2. Call `list_term_products(tx, store, 7, true)` for Chocolate. Expect published products 41 and 42 once each. Pass `false` for direct assignments only and expect 41 alone.
+3. Check channel visibility and availability before showing a product. Render only public fields. Keep purchase notes out of listings.
+4. Temporarily hide product 41 in your test shop. It should disappear from Chocolate and Winter gifts while `list_product_terms(tx, store, 41)` still returns both direct assignments. Restore publication and recheck both pages.
 
-1. Resolve the requested taxonomy and slug to a term ID in the current store. Give the collection and category separate routes when they share a slug.
-2. For a small catalogue, start with `list_products(tx, store, false, false)` and keep products whose terms include that ID. For a larger catalogue, project the assignments into [search facets](search.md) and recheck publication and channel rules before display.
-3. Open both groups with product 41 published and available. Expect it once in each, even when both the box and loose truffle are active. If a shopper selects both groups and your store offers a union of matches, deduplicate by product ID before counting products or paginating.
-4. Temporarily hide product 41 in your test shop. It should disappear from both public groups while `list_product_terms` still returns both terms. Restore publication and recheck the two pages before testing removal.
+Nesting affects browsing. It leaves option and coupon rules alone. Keep variant-specific choices such as package size in your [variant mapping](variants.md).
 
 ## Rename or remove a placement
 
@@ -55,17 +74,19 @@ The adapter supplies flat terms and links. Your application supplies category ro
 - **Remove one product.** Call `remove_product_term(tx, store, 41, 8)`. Expect `true` the first time and `false` on a repeat. The term remains available to other products.
 - **Replace a category.** Assign the new term and remove the old link in one transaction. Coordinate concurrent bulk edits in the application. Link operations do not take an expected product revision.
 
-To move **just one product** between taxonomies, create or reuse the destination term and replace that product’s link. Editing the taxonomy on term 8 moves every assignment to the new taxonomy. A term update increments its revision independently of the linked products.
+To move **just one product** between taxonomies, create or reuse the destination term and replace that product’s link. Changing the taxonomy on term 8 moves every assignment to the new taxonomy. Detach the term from its parent and move its children first. A term update increments its revision independently of the linked products.
+
+**Optional deletion.** To retire a term, move its children and remove all product links. Move every option group that targets the category to a valid new scope first. Even an inactive group blocks deletion with `Conflict`. Check coupon rules and saved variant choices too. Serialize retirement with option group edits in your application. Before creating or moving a group, verify its category still exists. Call `delete_taxonomy_term(tx, store, term_id, expected_revision)` in a read-committed transaction and record the deletion in your audit log. Never reuse the ID. Refresh affected routes and search results.
 
 ## Check the result
 
-Reload 41 after removing term 8. Chocolate should remain, the gift page should omit this box, and other eligible products in the collection should remain visible.
+Reload product 41 after removing its link to term 8. Chocolate should remain, the gift page should omit this box, and other eligible products in the collection should remain visible.
 
 | Problem | What to check |
 | --- | --- |
 | Assignment returns `Missing` | Roll back. Check the product and term IDs in the same store. An empty term list can mean the product does not exist. Use `load_product` to distinguish it from an unassigned product. |
-| Term save returns `Conflict` | Compare the ID and taxonomy/slug pair with your mapping. Reload the term through a linked product or use your store’s term lookup if no assignments remain. Compare the saved revision and label before resubmitting. |
+| Term save returns `Conflict` | Compare the ID and taxonomy/slug pair with your mapping. Reload with `list_taxonomy_terms`. Even with the current revision and a unique slug, `upsert_taxonomy_term` rejects a change of taxonomy if the term has a parent or children. Detach the term and move its children first, then retry with the refreshed revision. |
 | The gift page still shows the box | Check the current assignments first. If 8 is absent, refresh the derived page and [check index freshness](freshness.md). |
 | A removal timed out | Read the links again. If the link is already absent, the desired state holds. If it is present, check for another editor’s change before removing it. |
 
-Run the [catalogue suite](publish.md#recover-a-failed-save) to check `taxonomy_terms_upsells_and_gallery_edits` against disposable PostgreSQL.
+Run the [catalogue suite](publish.md#recover-a-failed-save) against disposable PostgreSQL. The test `browse_category_tree_without_duplicate_or_unpublished_products` covers nested listings and cycle rejection.

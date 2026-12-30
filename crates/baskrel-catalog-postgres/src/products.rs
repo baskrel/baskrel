@@ -178,8 +178,18 @@ pub struct TaxonomyTermInput {
     pub label: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct TermDetails {
+    pub parent_id: Option<i64>,
+    pub position: i32,
+    pub description: String,
+    /// The host must authorize this media ID for the store.
+    pub thumbnail_id: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredTaxonomyTerm {
+    pub details: TermDetails,
     pub store: u64,
     pub term_id: i64,
     pub taxonomy: String,
@@ -301,6 +311,8 @@ impl VariantRow {
 
 #[derive(sqlx::FromRow)]
 struct TaxonomyTermRow {
+    #[sqlx(flatten)]
+    details: TermDetails,
     store: i64,
     term_id: i64,
     taxonomy: String,
@@ -314,6 +326,7 @@ struct TaxonomyTermRow {
 impl TaxonomyTermRow {
     fn into_stored(self) -> Result<StoredTaxonomyTerm, Error> {
         Ok(StoredTaxonomyTerm {
+            details: self.details,
             store: to_positive_u64(self.store)?,
             term_id: require_positive_i64(self.term_id)?,
             taxonomy: self.taxonomy,
@@ -531,21 +544,66 @@ pub async fn list_products(
     include_hidden: bool,
     include_archived: bool,
 ) -> Result<Vec<StoredProduct>, Error> {
+    product_rows(tx, store, include_hidden, include_archived, 0, None).await
+}
+
+pub(crate) fn product_cursor(after_product_id: Option<i64>, limit: i64) -> Result<i64, Error> {
+    if !(1..=500).contains(&limit) {
+        return Err(Error::Invalid);
+    }
+    Ok(after_product_id
+        .map(require_positive_i64)
+        .transpose()?
+        .unwrap_or(0))
+}
+
+/// List products in ascending ID order with a limit of 1–500. Start with None,
+/// then pass the last product ID of the previous page.
+pub async fn list_products_page(
+    tx: &mut Tx<'_>,
+    store: u64,
+    include_hidden: bool,
+    include_archived: bool,
+    after_product_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<StoredProduct>, Error> {
+    let after = product_cursor(after_product_id, limit)?;
+    product_rows(
+        tx,
+        store,
+        include_hidden,
+        include_archived,
+        after,
+        Some(limit),
+    )
+    .await
+}
+
+async fn product_rows(
+    tx: &mut Tx<'_>,
+    store: u64,
+    include_hidden: bool,
+    include_archived: bool,
+    after: i64,
+    limit: Option<i64>,
+) -> Result<Vec<StoredProduct>, Error> {
     let store_i64 = to_positive_i64(store)?;
     let rows = sqlx::query_as::<_, ProductRow>(
         "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
             description, short_description, purchase_note,
             weight_g, length_mm, width_mm, height_mm
          FROM baskrel_catalog.products
-         WHERE store = $1
+         WHERE store = $1 AND product_id > $4
            AND (status = 'published'
                 OR ($2 AND status = 'hidden')
                 OR ($3 AND status = 'archived'))
-         ORDER BY product_id ASC",
+         ORDER BY product_id ASC LIMIT $5",
     )
     .bind(store_i64)
     .bind(include_hidden)
     .bind(include_archived)
+    .bind(after)
+    .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
     rows.into_iter().map(ProductRow::into_stored).collect()
@@ -736,7 +794,8 @@ pub async fn upsert_taxonomy_term(
             "INSERT INTO baskrel_catalog.taxonomy_terms
              (store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms",
+             RETURNING store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms,
+                       parent_id, position, description, thumbnail_id",
         )
         .bind(store_i64)
         .bind(input.term_id)
@@ -759,7 +818,8 @@ pub async fn upsert_taxonomy_term(
                      updated_by = $8,
                      updated_at_ms = $9
                  WHERE store = $1 AND term_id = $2 AND revision = $3
-                 RETURNING store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms",
+                 RETURNING store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms,
+                       parent_id, position, description, thumbnail_id",
             )
             .bind(store_i64)
             .bind(input.term_id)
@@ -772,30 +832,192 @@ pub async fn upsert_taxonomy_term(
             .bind(now_ms)
             .fetch_optional(&mut **tx)
             .await
-            .map_err(map_write_err)?;
-            match updated {
-                Some(row) => row,
-                None => {
-                    let exists: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM baskrel_catalog.taxonomy_terms
-                             WHERE store = $1 AND term_id = $2
-                         )",
-                    )
-                    .bind(store_i64)
-                    .bind(input.term_id)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                    return Err(if exists {
-                        Error::Conflict
-                    } else {
-                        Error::Missing
-                    });
+            .map_err(|err| {
+                if is_foreign_key_violation(&err) {
+                    Error::Conflict
+                } else {
+                    map_write_err(err)
                 }
-            }
+            })?;
+            return finish_term_edit(tx, store_i64, input.term_id, updated).await;
         }
     };
     row.into_stored()
+}
+
+async fn finish_term_edit(
+    tx: &mut Tx<'_>,
+    store: i64,
+    term_id: i64,
+    updated: Option<TaxonomyTermRow>,
+) -> Result<StoredTaxonomyTerm, Error> {
+    if let Some(row) = updated {
+        return row.into_stored();
+    }
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM baskrel_catalog.taxonomy_terms
+                       WHERE store = $1 AND term_id = $2)",
+    )
+    .bind(store)
+    .bind(term_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Err(if exists {
+        Error::Conflict
+    } else {
+        Error::Missing
+    })
+}
+
+/// Replace all browsing details at the current term revision.
+pub async fn set_term_details(
+    tx: &mut Tx<'_>,
+    store: u64,
+    term_id: i64,
+    details: &TermDetails,
+    expected_revision: u64,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredTaxonomyTerm, Error> {
+    require_read_committed(tx).await?;
+    let store = to_positive_i64(store)?;
+    require_positive_i64(term_id)?;
+    let actor = to_positive_i64(actor)?;
+    require_positive_i64(now_ms)?;
+    let (expected, next) = next_revision_i64(Some(expected_revision))?;
+    validate_optional_text(&details.description, DESCRIPTION_BYTES)?;
+    if details.position < 0 || details.thumbnail_id.is_some_and(|id| id <= 0) {
+        return Err(Error::Invalid);
+    }
+    if let Some(parent) = details.parent_id {
+        require_positive_i64(parent)?;
+        // Serialize new edges before reading ancestors so concurrent moves cannot form a cycle.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('catalog.term_parent', $1))")
+            .bind(store)
+            .execute(&mut **tx)
+            .await?;
+        let cycle: bool = sqlx::query_scalar(
+            "WITH RECURSIVE ancestors(id) AS (
+                SELECT $2::bigint
+                UNION
+                SELECT t.parent_id FROM baskrel_catalog.taxonomy_terms t
+                JOIN ancestors a ON t.term_id = a.id
+                WHERE t.store = $1 AND t.parent_id IS NOT NULL
+             )
+             SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = $3)",
+        )
+        .bind(store)
+        .bind(parent)
+        .bind(term_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if cycle {
+            return Err(Error::Invalid);
+        }
+    }
+    let updated = sqlx::query_as::<_, TaxonomyTermRow>(
+        "UPDATE baskrel_catalog.taxonomy_terms
+         SET parent_id = $4, position = $5, description = $6, thumbnail_id = $7,
+             revision = $8, updated_by = $9, updated_at_ms = $10
+         WHERE store = $1 AND term_id = $2 AND revision = $3
+         RETURNING store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms,
+                   parent_id, position, description, thumbnail_id",
+    )
+    .bind(store)
+    .bind(term_id)
+    .bind(expected)
+    .bind(details.parent_id)
+    .bind(details.position)
+    .bind(&details.description)
+    .bind(details.thumbnail_id)
+    .bind(next)
+    .bind(actor)
+    .bind(now_ms)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_write_err)?;
+    finish_term_edit(tx, store, term_id, updated).await
+}
+
+/// Delete an unassigned leaf. Retire its ID permanently in the store's ID allocator.
+/// Serialize with category option group edits in the host and verify new scopes.
+pub async fn delete_taxonomy_term(
+    tx: &mut Tx<'_>,
+    store: u64,
+    term_id: i64,
+    expected_revision: u64,
+) -> Result<(), Error> {
+    require_read_committed(tx).await?;
+    // Product and child links have foreign keys. Option scopes are polymorphic.
+    let result = sqlx::query(
+        "DELETE FROM baskrel_catalog.taxonomy_terms t
+         WHERE store = $1 AND term_id = $2 AND revision = $3
+           AND NOT EXISTS (
+               SELECT 1 FROM baskrel_catalog.option_groups g
+               WHERE g.store = t.store AND g.scope_kind = $4
+                 AND t.taxonomy = $4 AND g.scope_id = t.term_id
+           )",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(require_positive_i64(term_id)?)
+    .bind(to_positive_i64(expected_revision)?)
+    .bind(CATEGORY_TAXONOMY)
+    .execute(&mut **tx)
+    .await;
+    match result {
+        Ok(done) if done.rows_affected() == 1 => Ok(()),
+        Err(err) if !is_foreign_key_violation(&err) => Err(err.into()),
+        _ => Err(Error::Conflict),
+    }
+}
+
+/// List even unassigned terms, grouped by taxonomy and parent, with siblings in display order.
+pub async fn list_taxonomy_terms(
+    tx: &mut Tx<'_>,
+    store: u64,
+) -> Result<Vec<StoredTaxonomyTerm>, Error> {
+    let rows = sqlx::query_as::<_, TaxonomyTermRow>(
+        "SELECT store, term_id, taxonomy, slug, label, revision, updated_by, updated_at_ms,
+                parent_id, position, description, thumbnail_id
+         FROM baskrel_catalog.taxonomy_terms WHERE store = $1
+         ORDER BY taxonomy, parent_id NULLS FIRST, position, slug",
+    )
+    .bind(to_positive_i64(store)?)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter().map(TaxonomyTermRow::into_stored).collect()
+}
+
+/// Published products only, once each. Apply channel permissions before display.
+pub async fn list_term_products(
+    tx: &mut Tx<'_>,
+    store: u64,
+    term_id: i64,
+    include_descendants: bool,
+) -> Result<Vec<StoredProduct>, Error> {
+    let rows = sqlx::query_as::<_, ProductRow>(
+        "WITH RECURSIVE terms(id) AS (
+            SELECT $2::bigint
+            UNION
+            SELECT t.term_id FROM baskrel_catalog.taxonomy_terms t
+            JOIN terms ON t.parent_id = terms.id
+            WHERE t.store = $1 AND $3
+         )
+         SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
+                description, short_description, purchase_note, weight_g, length_mm, width_mm, height_mm
+         FROM baskrel_catalog.products
+         WHERE store = $1 AND status = 'published' AND product_id IN (
+             SELECT pt.product_id FROM baskrel_catalog.product_terms pt
+             JOIN terms ON terms.id = pt.term_id WHERE pt.store = $1
+         )
+         ORDER BY product_id",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(require_positive_i64(term_id)?)
+    .bind(include_descendants)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter().map(ProductRow::into_stored).collect()
 }
 
 /// A product family or a specific variant in the authenticated store.
@@ -1049,7 +1271,8 @@ pub async fn list_product_terms(
     require_positive_i64(product_id)?;
     let rows = sqlx::query_as::<_, TaxonomyTermRow>(
         "SELECT tt.store, tt.term_id, tt.taxonomy, tt.slug, tt.label,
-                tt.revision, tt.updated_by, tt.updated_at_ms
+                tt.revision, tt.updated_by, tt.updated_at_ms,
+                tt.parent_id, tt.position, tt.description, tt.thumbnail_id
          FROM baskrel_catalog.product_terms pt
          JOIN baskrel_catalog.taxonomy_terms tt
            ON tt.store = pt.store AND tt.term_id = pt.term_id

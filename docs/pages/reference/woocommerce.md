@@ -14,13 +14,14 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | --- | --- | --- |
 | Simple products | [CSV import](../how-to/import.md) or [saved products](../how-to/products/publish.md) | Starter, Core |
 | Variable products | [Variants](../how-to/products/variants.md). For the starter, list each variation as its own simple product. | Core |
-| Categories and tags | One [browsing category](storefront/csv.md) per item in the starter, or [several per product](../how-to/products/categories.md) | Starter, Core |
-| Brands | [Brand records](../how-to/discovery/brands.md) | Core |
+| Categories and tags | One [browsing category](storefront/csv.md) per item in the starter, or [ordered subcategories and multiple terms per product](../how-to/products/categories.md) | Starter, Core |
+| Brands | [Brand hierarchies, descriptions and thumbnails](../how-to/discovery/brands.md) | Core |
 | Product add-ons | [Paid options and artwork](../how-to/products/options.md) | Core |
 | Bundles | [Fixed-price bundles](../how-to/products/bundles.md) | Core |
 | Upsells and cross-sells | [Recommendations](../how-to/products/recommendations.md) | Core |
 | Galleries | [Gallery and cover photos](../how-to/products/gallery.md) | Core |
 | Bulk editing | [Bulk price changes](../how-to/products/bulk.md) | Core |
+| Staff product list | [Browse products, categories and variants and check stock through MCP](../how-to/products/staff-tools.md#check-variants-and-stock) | Core |
 | Stock management | [Counts](../how-to/products/counts.md) and [reservations](../how-to/products/reservations.md) | Core |
 | Backorders | [Backorder claims](../how-to/products/backorders.md) | Core |
 | Product search and filters | Name and SKU search in the starter, or [ranked search with filters](../how-to/products/search.md) | Starter, Core |
@@ -50,7 +51,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Coupons | [Limited-use coupons](../how-to/selling/coupons.md) and [coupon list with usage and expiry](../how-to/selling/coupons.md#list-coupons-and-check-expiry) | Core |
 | Gift cards | [Stored value](../how-to/selling/gift-cards.md) | Core |
 | Quantity discounts | [Quantity prices](../how-to/selling/pricing.md) | Core |
-| Tax rates and classes | [Dated tax rates](../how-to/selling/tax.md). You supply the rates. | Core |
+| Tax rates and classes | [List, import and export dated rates by class](../how-to/selling/tax.md#list-and-transfer-schedules) in Core CSV format. You supply the rates and can remove future schedules. | Core |
 | Shipping zones | [Zones by country, region and postal code](../how-to/selling/shipping-zones.md) | Core |
 | Flat rate and free shipping | [Delivery rates](../how-to/selling/shipping-rates.md) | Core |
 | Local pickup | [Pickup checkout](../tutorials/pickup.md) in the starter, or [pickup rates](../how-to/selling/shipping-rates.md) | Starter, Core |

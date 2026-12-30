@@ -71,10 +71,12 @@ Shipping is also [rounded at a different precision](../../reference/selling/tax-
 | --- | --- | --- |
 | `tax schedule effective window overlaps existing schedule` | Another schedule with the same place and class covers part of the period. | Retire an open schedule first, in the same transaction. If the other schedule already has an end date, choose dates that don’t overlap it. |
 | `invalid tax schedule argument or transaction state` | A malformed field, a postal prefix without a region, a taxable schedule with no rates, repeated rate codes, a schedule already closed, or an isolation level other than `READ COMMITTED`. | Correct the input. |
-| `tax schedule not found` | No schedule has that ID. | Resolve the address again and use the returned `schedule_id`. |
+| `tax schedule not found` | The requested schedule is missing or the database declined to delete it. | Call `list_schedules` for the class. Verify the original ID, jurisdiction and effective window. Stop if the intended schedule is gone. Never substitute the ID from `resolve` for a deletion. It may identify a broader fallback. |
 | `database error: …` | PostgreSQL failed, or the migrations have not run. | Read the database message. |
 
-Core cannot delete a schedule or reopen a closed one.
+For a [CSV import](tax.md#list-and-transfer-schedules), compare `list_schedules` with every window in the file. Check the header, number of fields and component grouping. A single overlap or invalid component rejects the file. Correct the source and retry the whole batch.
+
+For a [deletion](tax.md#remove-a-future-schedule), `Invalid` also covers a schedule that has already started, including the start instant itself. Retire an active open-ended schedule and define its replacement. A closed schedule cannot be reopened.
 
 ## The calculation returns an error
 
