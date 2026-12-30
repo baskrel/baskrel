@@ -1,6 +1,7 @@
 //! Full-year synthetic replay harness for Baskrel Core.
 pub mod clock;
 pub mod cluster;
+pub mod effects;
 pub mod scenario;
 
 use baskrel_orders_postgres::Currency;
