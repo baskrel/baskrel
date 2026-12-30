@@ -28,7 +28,8 @@ use baskrel_companies::{
 };
 use baskrel_companies_postgres::{
     BootstrapManagerInput, CompanyInput, bootstrap_initial_manager, checkout as company_checkout,
-    list_memberships_for_buyer, purchase as company_purchase, revoke_all_for_buyer, upsert_company,
+    list_memberships_for_buyer, lock_company_snapshot, purchase as company_purchase,
+    revoke_all_for_buyer, upsert_company,
 };
 use baskrel_coupons::allocation::{
     GiftCardAllocationItem, GiftCardAllocationRequest, GiftCardAllocationTransition,
@@ -43,9 +44,9 @@ use baskrel_coupons_postgres::{
 };
 use baskrel_customer_accounts_postgres::{
     AccountEventKind, ApprovalStatus, ProfileFieldDefInput, RegistrationInput, TierDefInput,
-    block_account_and_revoke_delegations, checkout_signup_and_guard, list_account_events,
-    load_account, set_approval_status, unblock_account, upsert_profile_field_def, upsert_tier_def,
-    verify_session_revision,
+    block_account_and_revoke_delegations, checkout_signup_and_guard, enforce_login_standing,
+    list_account_events, load_account, set_approval_status, unblock_account,
+    upsert_profile_field_def, upsert_tier_def, verify_session_revision,
 };
 use baskrel_customer_postgres::Authority as CustomerAuthority;
 use baskrel_feeds::analytics::{
@@ -1492,8 +1493,36 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     )
     .await
     .map_err(text)?;
-    if before_purchase.scope().choice != CompanyChoice::Company(COMPANY_ID) {
-        return Err("delegated company purchase resolved wrong scope".to_owned());
+    let snapshot = lock_company_snapshot(&mut tx, store, COMPANY_ID)
+        .await
+        .map_err(text)?
+        .ok_or("delegated company snapshot missing")?;
+    let expected_membership = delegation
+        .subject()
+        .membership
+        .ok_or("delegation missing membership binding")? as u64;
+    let live_membership = snapshot
+        .memberships
+        .iter()
+        .find(|mb| mb.membership_id == expected_membership)
+        .ok_or("delegated membership missing from locked company snapshot")?;
+    let read_at_ms = now_ms + 1_500;
+    if live_membership.buyer_person != delegation.subject().customer as u64
+        || live_membership
+            .revoked_at_ms
+            .is_some_and(|at| at <= read_at_ms)
+        || read_at_ms < live_membership.validity.from_ms
+        || live_membership
+            .validity
+            .until_ms
+            .is_some_and(|end| read_at_ms >= end)
+    {
+        return Err("delegated membership is inactive or bound to wrong buyer".to_owned());
+    }
+    if before_purchase.scope().choice != CompanyChoice::Company(COMPANY_ID)
+        || before_purchase.scope().membership != Some(expected_membership)
+    {
+        return Err("delegated company purchase resolved wrong scope or membership".to_owned());
     }
     tx.commit().await.map_err(text)?;
 
@@ -1856,6 +1885,19 @@ async fn run_guest_exact_order(
     accept_order(&mut tx, ORDER_GUEST_EXACT, &order)
         .await
         .map_err(text)?;
+    save_line_metadata(
+        &mut tx,
+        ORDER_GUEST_EXACT,
+        0,
+        &[LineMetadata {
+            line_id: 1,
+            description: truffle.title_en.clone(),
+            sku: Some(truffle.sku.clone()),
+            label: None,
+        }],
+    )
+    .await
+    .map_err(text)?;
     let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
@@ -2056,17 +2098,10 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
         .await
         .map_err(text)?;
 
-    // Load buyer identity strictly from persisted customer account state (never fixture literal).
-    let approved_acct = load_account(&mut tx, store, ACCT_B2B_APPROVED)
+    // Load and shared-lock buyer standing (checks BOTH approval and unblocked standing).
+    let approved_acct = enforce_login_standing(&mut tx, store, ACCT_B2B_APPROVED, now_ms)
         .await
-        .map_err(text)?
-        .ok_or("approved B2B account missing")?;
-    if approved_acct.approval_status != ApprovalStatus::Approved {
-        return Err(format!(
-            "B2B account not approved: {:?}",
-            approved_acct.approval_status
-        ));
-    }
+        .map_err(text)?;
     let approved_customer = approved_acct.customer_id;
     let purchase = company_purchase(
         &mut tx,
@@ -2815,19 +2850,11 @@ async fn run_over_capture_order(
             "over-capture timestamps out of order: accept={now_ms} auth={auth_occurred_ms} req={cap_req_ms} cap={cap_occurred_ms} rec={cap_reconcile_ms}"
         ));
     }
+    // Canonical lock order: order -> reservation -> stock -> linked payment auth -> complete.
     let mut tx = db.begin().await.map_err(text)?;
-    reconcile_order::<Cad, i64>(
-        &mut tx,
-        ORDER_OVER_CAPTURE,
-        1_030_032,
-        Stamp {
-            actor,
-            at_ms: cap_reconcile_ms,
-        },
-        capture_resolution(attempt, cap)?,
-    )
-    .await
-    .map_err(text)?;
+    let _ = load_order::<Cad, i64>(&mut tx, ORDER_OVER_CAPTURE, Cad)
+        .await
+        .map_err(text)?;
     let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
@@ -2845,6 +2872,18 @@ async fn run_over_capture_order(
     .await
     .map_err(text)?;
     capture_stock_checked(&mut tx, &format!("web-res-{ORDER_OVER_CAPTURE}"), false).await?;
+    reconcile_order::<Cad, i64>(
+        &mut tx,
+        ORDER_OVER_CAPTURE,
+        1_030_032,
+        Stamp {
+            actor,
+            at_ms: cap_reconcile_ms,
+        },
+        capture_resolution(attempt, cap)?,
+    )
+    .await
+    .map_err(text)?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_OVER_CAPTURE,
@@ -3175,19 +3214,11 @@ async fn run_uncertain_capture_order(
             "uncertain capture timestamps out of order: accept={now_ms} auth={auth_occurred_ms} req={cap_req_ms} cap={cap_occurred_ms} rec={cap_reconcile_ms}"
         ));
     }
+    // Canonical lock order: order -> reservation -> stock -> linked payment auth -> complete.
     let mut tx = db.begin().await.map_err(text)?;
-    reconcile_order::<Cad, i64>(
-        &mut tx,
-        recovered.pending.order_id,
-        1_030_041,
-        Stamp {
-            actor,
-            at_ms: cap_reconcile_ms,
-        },
-        capture_resolution(attempt, recovered.outcome.clone())?,
-    )
-    .await
-    .map_err(text)?;
+    let _ = load_order::<Cad, i64>(&mut tx, recovered.pending.order_id, Cad)
+        .await
+        .map_err(text)?;
     let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
@@ -3210,6 +3241,18 @@ async fn run_uncertain_capture_order(
         false,
     )
     .await?;
+    reconcile_order::<Cad, i64>(
+        &mut tx,
+        recovered.pending.order_id,
+        1_030_041,
+        Stamp {
+            actor,
+            at_ms: cap_reconcile_ms,
+        },
+        capture_resolution(attempt, recovered.outcome.clone())?,
+    )
+    .await
+    .map_err(text)?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_UNCERTAIN_CAPTURE,
@@ -4778,7 +4821,12 @@ async fn run_storefront_ops(
                 .iter()
                 .find(|m| m.line_id == line.id)
                 .and_then(|m| m.sku.clone())
-                .unwrap_or_else(|| format!("line-{}", line.id));
+                .ok_or_else(|| {
+                    format!(
+                        "guest order line {} missing persisted SKU metadata",
+                        line.id
+                    )
+                })?;
             match line.kind {
                 CartKind::Product {
                     unit_price,
@@ -5220,7 +5268,18 @@ pub async fn observe(
         "orders/bundle/return_replayed_cleanly".into(),
         json!(bundle_comp_count == 2),
     )?;
-    let bundle_deltas_verified = bundle_restock_deltas == vec![(1001, 1000, 0), (1004, 1000, 0)];
+    let bundle_oats = find_sku(scenario, "BP-OATS-1KG")?;
+    let bundle_truffle = find_sku(scenario, "BP-TRUFFLE-12")?;
+    let ret_spark = find_sku(scenario, "BP-SPARK-4PK")?;
+    let ret_honey = find_sku(scenario, "BP-HONEY-375")?;
+    let mut expected_bundle_deltas = vec![
+        (bundle_oats.variant_id, 1000, 0),
+        (bundle_truffle.variant_id, 1000, 0),
+    ];
+    expected_bundle_deltas.sort();
+    let mut observed_bundle_deltas = bundle_restock_deltas.clone();
+    observed_bundle_deltas.sort();
+    let bundle_deltas_verified = observed_bundle_deltas == expected_bundle_deltas;
     record(
         seen,
         "orders/bundle/return_deltas_verified".into(),
@@ -5276,8 +5335,15 @@ pub async fn observe(
         "orders/returns_credit/dispositions".into(),
         json!(dispositions),
     )?;
-    let return_deltas_verified =
-        return_adjustments == vec![(1001, 1000, 0), (1003, 1000, 1000), (1007, 0, 0)];
+    let mut expected_return_deltas = vec![
+        (bundle_oats.variant_id, 1000, 0),
+        (ret_honey.variant_id, 1000, 1000),
+        (ret_spark.variant_id, 0, 0),
+    ];
+    expected_return_deltas.sort();
+    let mut observed_return_deltas = return_adjustments.clone();
+    observed_return_deltas.sort();
+    let return_deltas_verified = observed_return_deltas == expected_return_deltas;
     record(
         seen,
         "orders/returns_credit/stock_deltas_verified".into(),
@@ -5737,7 +5803,7 @@ pub async fn replay(
     let spark = find_sku(scenario, "BP-SPARK-4PK")?.clone();
     let honey = find_sku(scenario, "BP-HONEY-375")?.clone();
     let tea = find_sku(scenario, "BP-TEA-100G")?.clone();
-    let approved_customer = scenario.buyers[5].buyer_id as u64;
+    let lease_exp = stock_expiry_ms(scenario);
     let buyer0 = scenario.buyers[0].clone();
     let buyer3 = scenario.buyers[3].clone();
     let buyer4 = scenario.buyers[4].clone();
@@ -5795,10 +5861,15 @@ pub async fn replay(
         results.push(("order.accept.guest".into(), val));
     }
 
-    // 2. B2B order acceptance, captured stock, coupon reserve/commit, payment, and completion replay.
+    // 2. B2B order acceptance, reservation/capture replay, coupon reserve/commit, payment, and completion replay.
     if let Some(val) = recorder
         .run(db, "web/b2b_coupon_and_stock", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
+            let approved_acct =
+                enforce_login_standing(&mut tx, store, ACCT_B2B_APPROVED, m.feb_leap_day)
+                    .await
+                    .map_err(text)?;
+            let approved_customer = approved_acct.customer_id;
             let existing_b2b = load_order::<Cad, i64>(&mut tx, ORDER_B2B_COUPON, Cad)
                 .await
                 .map_err(text)?;
@@ -5810,6 +5881,26 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            let stock_res = reserve_stock(
+                &mut tx,
+                &format!("web-res-{ORDER_B2B_COUPON}"),
+                WEB_CHANNEL,
+                lease_exp,
+                &[Quantity::from_thousandths(
+                    units(3),
+                    StockKey {
+                        location: loc,
+                        variant: truffle.variant_id,
+                    },
+                )],
+            )
+            .await
+            .map_err(text)?;
+            if !stock_res.replayed || stock_res.value != StockState::Captured {
+                return Err(format!(
+                    "expected replayed Captured B2B stock reservation, got {stock_res:?}"
+                ));
+            }
             capture_stock_checked(&mut tx, &format!("web-res-{ORDER_B2B_COUPON}"), true).await?;
             let stored = load_rule_by_id(&mut tx, store, COUPON_WINTER10_ID)
                 .await
@@ -5880,18 +5971,19 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            tx.commit().await.map_err(text)?;
             let agreed = !b2b_inserted
+                && stock_res.replayed
                 && res_u.replayed
                 && com_u.replayed
                 && pay_r.replayed
                 && comp_r.replayed;
             if !agreed {
                 return Err(format!(
-                    "B2B replay receipt mismatch: inserted={b2b_inserted} res={} com={} pay={} comp={}",
-                    res_u.replayed, com_u.replayed, pay_r.replayed, comp_r.replayed
+                    "B2B replay receipt mismatch: inserted={b2b_inserted} stock={} res={} com={} pay={} comp={}",
+                    stock_res.replayed, res_u.replayed, com_u.replayed, pay_r.replayed, comp_r.replayed
                 ));
             }
+            tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": agreed }))
         })
         .await?
@@ -5902,7 +5994,29 @@ pub async fn replay(
     // 3. Multi-card issuance + mail enqueue + redemption replays.
     if let Some(val) = recorder
         .run(db, "web/gift_card_issue", async |db| {
+            // Canonical lock order: order FIRST, then gift-card batch issuance (matches fresh).
             let mut tx = db.begin().await.map_err(text)?;
+            let q_issue = build_product_quote(
+                vec![unit_product_line(
+                    1,
+                    gc.unit_price_minor,
+                    gc.variant_id,
+                    2,
+                    Treatment::Exempt,
+                )],
+                Promotion::None,
+            )?;
+            let issue_order = Order::new(
+                q_issue,
+                Stamp {
+                    actor,
+                    at_ms: m.mar_dst_spring,
+                },
+            )
+            .map_err(text)?;
+            let inserted = accept_order(&mut tx, ORDER_GIFT_CARD_ISSUE, &issue_order)
+                .await
+                .map_err(text)?;
             let cards: Vec<GiftCard> = gc_digests
                 .iter()
                 .map(|digest| GiftCard {
@@ -5931,31 +6045,54 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            // Independently reconstruct expected post-redemption balances from the redemption order quote.
+            let tax = resolve_tax(
+                &mut tx,
+                &Jurisdiction {
+                    country: "CA".to_owned(),
+                    region: Some("ON".to_owned()),
+                    postal_prefix: None,
+                },
+                "taxable",
+                m.mar_dst_spring,
+            )
+            .await
+            .map_err(text)?;
+            let expected_redeem_q = build_product_quote(
+                vec![
+                    unit_product_line(
+                        1,
+                        coffee.unit_price_minor,
+                        coffee.variant_id,
+                        2,
+                        Treatment::ZeroRated,
+                    ),
+                    unit_product_line(
+                        2,
+                        truffle.unit_price_minor,
+                        truffle.variant_id,
+                        2,
+                        tax.as_treatment(),
+                    ),
+                ],
+                Promotion::None,
+            )?;
+            let expected_gross = expected_redeem_q.totals.gross.minor;
+            let expected_leg0 = 4500_i64.min(expected_gross);
+            let expected_leg1 = expected_gross - expected_leg0;
+            let expected_balances = [5000 - expected_leg0, 5000 - expected_leg1];
             let balances_ok = balances.len() == 2
                 && balances
                     .iter()
-                    .all(|b| b.balance >= 0 && b.balance <= 5000 && b.available == b.balance);
-            let q_issue = build_product_quote(
-                vec![unit_product_line(
-                    1,
-                    gc.unit_price_minor,
-                    gc.variant_id,
-                    2,
-                    Treatment::Exempt,
-                )],
-                Promotion::None,
-            )?;
-            let issue_order = Order::new(
-                q_issue,
-                Stamp {
-                    actor,
-                    at_ms: m.mar_dst_spring,
-                },
-            )
-            .map_err(text)?;
-            let inserted = accept_order(&mut tx, ORDER_GIFT_CARD_ISSUE, &issue_order)
-                .await
-                .map_err(text)?;
+                    .zip(expected_balances.iter())
+                    .all(|(b, &expected_bal)| {
+                        b.balance == expected_bal && b.available == expected_bal
+                    });
+            if inserted || !balances_ok {
+                return Err(format!(
+                    "gift-card issuance replay mismatch: inserted={inserted}, balances={balances:?}, expected={expected_balances:?}"
+                ));
+            }
             tx.commit().await.map_err(text)?;
             Ok(json!({
                 "replayed": balances_ok && !inserted,
@@ -6058,6 +6195,35 @@ pub async fn replay(
             let redeem_inserted = accept_order(&mut tx, ORDER_MULTI_GC_REDEEM, &redeem_order)
                 .await
                 .map_err(text)?;
+            let redeem_stock_res = reserve_stock(
+                &mut tx,
+                &format!("web-res-{ORDER_MULTI_GC_REDEEM}"),
+                WEB_CHANNEL,
+                lease_exp,
+                &[
+                    Quantity::from_thousandths(
+                        units(2),
+                        StockKey {
+                            location: loc,
+                            variant: coffee.variant_id,
+                        },
+                    ),
+                    Quantity::from_thousandths(
+                        units(2),
+                        StockKey {
+                            location: loc,
+                            variant: truffle.variant_id,
+                        },
+                    ),
+                ],
+            )
+            .await
+            .map_err(text)?;
+            if !redeem_stock_res.replayed || redeem_stock_res.value != StockState::Captured {
+                return Err(format!(
+                    "expected replayed Captured gift-card redeem reservation, got {redeem_stock_res:?}"
+                ));
+            }
             capture_stock_checked(&mut tx, &format!("web-res-{ORDER_MULTI_GC_REDEEM}"), true)
                 .await?;
             let gross = redeem_order.totals().gross.minor;
@@ -6138,18 +6304,19 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            tx.commit().await.map_err(text)?;
             let agreed = !redeem_inserted
+                && redeem_stock_res.replayed
                 && r_res.replayed
                 && r_cap.replayed
                 && pay_r.replayed
                 && comp_r.replayed;
             if !agreed {
                 return Err(format!(
-                    "gift-card redeem replay receipt mismatch: inserted={redeem_inserted} res={} cap={} pay={} comp={}",
-                    r_res.replayed, r_cap.replayed, pay_r.replayed, comp_r.replayed
+                    "gift-card redeem replay receipt mismatch: inserted={redeem_inserted} stock={} res={} cap={} pay={} comp={}",
+                    redeem_stock_res.replayed, r_res.replayed, r_cap.replayed, pay_r.replayed, comp_r.replayed
                 ));
             }
+            tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": agreed }))
         })
         .await?
@@ -6165,6 +6332,28 @@ pub async fn replay(
                 .await
                 .map_err(text)?;
             let new_gross = ord.totals().gross;
+            // Canonical lock order: order -> reservation -> stock -> payment auth -> complete.
+            let stock_res = reserve_stock(
+                &mut tx,
+                &format!("web-res-{ORDER_OVER_CAPTURE}"),
+                WEB_CHANNEL,
+                lease_exp,
+                &[Quantity::from_thousandths(
+                    units(4),
+                    StockKey {
+                        location: loc,
+                        variant: oats.variant_id,
+                    },
+                )],
+            )
+            .await
+            .map_err(text)?;
+            if !stock_res.replayed || stock_res.value != StockState::Captured {
+                return Err(format!(
+                    "expected replayed Captured over-capture reservation, got {stock_res:?}"
+                ));
+            }
+            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_OVER_CAPTURE}"), true).await?;
             let auth_id_text: String = sqlx::query_scalar(
                 "SELECT authorization_id::text FROM baskrel_payments.authorizations WHERE order_id = $1",
             )
@@ -6219,7 +6408,6 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_OVER_CAPTURE}"), true).await?;
             let complete = apply_order::<Cad, i64>(
                 &mut tx,
                 ORDER_OVER_CAPTURE,
@@ -6236,8 +6424,14 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            let agreed = stock_res.replayed && req_cap.replayed && rec_cap.replayed && complete.replayed;
+            if !agreed {
+                return Err(format!(
+                    "over-capture replay disagreed: stock={} req={} rec={} complete={}",
+                    stock_res.replayed, req_cap.replayed, rec_cap.replayed, complete.replayed
+                ));
+            }
             tx.commit().await.map_err(text)?;
-            let agreed = req_cap.replayed && rec_cap.replayed && complete.replayed;
             Ok(json!({ "replayed": agreed }))
         })
         .await?
@@ -6252,6 +6446,59 @@ pub async fn replay(
             let ord = load_order::<Cad, i64>(&mut tx, uncertain_id, Cad)
                 .await
                 .map_err(text)?;
+            let gross = ord.totals().gross;
+            // Canonical lock order: order -> reservation -> stock -> payment auth -> complete.
+            let stock_res = reserve_stock(
+                &mut tx,
+                &format!("web-res-{uncertain_id}"),
+                WEB_CHANNEL,
+                lease_exp,
+                &[Quantity::from_thousandths(
+                    units(2),
+                    StockKey {
+                        location: loc,
+                        variant: maple.variant_id,
+                    },
+                )],
+            )
+            .await
+            .map_err(text)?;
+            if !stock_res.replayed || stock_res.value != StockState::Captured {
+                return Err(format!(
+                    "expected replayed Captured uncertain-capture reservation, got {stock_res:?}"
+                ));
+            }
+            capture_stock_checked(&mut tx, &format!("web-res-{uncertain_id}"), true).await?;
+            let auth_id_text: String = sqlx::query_scalar(
+                "SELECT authorization_id::text FROM baskrel_payments.authorizations WHERE order_id = $1",
+            )
+            .bind(uncertain_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(text)?;
+            let auth_id = auth_id_text.parse::<u64>().map_err(text)?;
+            let req_cap = request_capture_from_authorization::<Cad, i64>(
+                &mut tx,
+                uncertain_id,
+                Cad,
+                auth_id,
+                OverCapturePolicy::none(),
+                OrderCommand {
+                    id: 1_030_040,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.jun_midyear + 3_602_000,
+                    },
+                    action: OrderAction::RequestCapture(baskrel_orders::payments::Attempt {
+                        id: PAY_UNCERTAIN_CAPTURE,
+                        account: MONERIS_ACCOUNT.to_owned(),
+                        amount: gross,
+                    }),
+                },
+            )
+            .await
+            .map_err(text)?;
             let res = ord
                 .history()
                 .iter()
@@ -6272,7 +6519,6 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            capture_stock_checked(&mut tx, &format!("web-res-{uncertain_id}"), true).await?;
             let complete = apply_order::<Cad, i64>(
                 &mut tx,
                 uncertain_id,
@@ -6289,10 +6535,15 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
-            // Confirm maple order exists on replay too.
-            let _ = &maple;
+            let agreed = stock_res.replayed && req_cap.replayed && rec.replayed && complete.replayed;
+            if !agreed {
+                return Err(format!(
+                    "uncertain-capture replay disagreed: stock={} req={} rec={} complete={}",
+                    stock_res.replayed, req_cap.replayed, rec.replayed, complete.replayed
+                ));
+            }
             tx.commit().await.map_err(text)?;
-            Ok(json!({ "replayed": rec.replayed && complete.replayed }))
+            Ok(json!({ "replayed": agreed }))
         })
         .await?
     {
@@ -6436,6 +6687,29 @@ pub async fn replay(
             let ord = load_order::<Cad, i64>(&mut tx, ret_id, Cad)
                 .await
                 .map_err(text)?;
+            let req_ref = apply_order::<Cad, i64>(
+                &mut tx,
+                ret_id,
+                Cad,
+                OrderCommand {
+                    id: 1_030_077,
+                    expected: 7,
+                    stamp: Stamp {
+                        actor: finance_actor(scenario),
+                        at_ms: base + 10_000,
+                    },
+                    action: OrderAction::RequestRefund {
+                        capture_id: PAY_RETURNS_CAPTURE,
+                        attempt: baskrel_orders::payments::Attempt {
+                            id: PAY_RETURNS_REFUND,
+                            account: MONERIS_ACCOUNT.to_owned(),
+                            amount: cad(575),
+                        },
+                    },
+                },
+            )
+            .await
+            .map_err(text)?;
             let refund_res = ord
                 .history()
                 .iter()
@@ -6457,8 +6731,16 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            let agreed =
+                r1.replayed && r2.replayed && r3.replayed && req_ref.replayed && ref_rec.replayed;
+            if !agreed {
+                return Err(format!(
+                    "returns/refund replay disagreed: r1={} r2={} r3={} req_ref={} ref_rec={}",
+                    r1.replayed, r2.replayed, r3.replayed, req_ref.replayed, ref_rec.replayed
+                ));
+            }
             tx.commit().await.map_err(text)?;
-            Ok(json!({ "replayed": r1.replayed && r2.replayed && r3.replayed && ref_rec.replayed }))
+            Ok(json!({ "replayed": agreed }))
         })
         .await?
     {
@@ -6565,14 +6847,20 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            let replayed = matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
-            if !replayed {
+            let outcome_replayed =
+                matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            if !outcome_replayed {
                 return Err(format!(
                     "expected marketing Enqueued replay receipt, got {:?}",
                     r.outcome
                 ));
             }
-            Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
+            Ok(json!({
+                "replayed": outcome_replayed,
+                "outcome_kind": "enqueued_replay",
+                "outcome_replayed": outcome_replayed,
+                "outcome": format!("{:?}", r.outcome),
+            }))
         })
         .await?
     {
@@ -6613,14 +6901,20 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            let replayed = matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
-            if !replayed {
+            let outcome_replayed =
+                matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            if !outcome_replayed {
                 return Err(format!(
                     "expected marketing Enqueued replay receipt, got {:?}",
                     r.outcome
                 ));
             }
-            Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
+            Ok(json!({
+                "replayed": outcome_replayed,
+                "outcome_kind": "enqueued_replay",
+                "outcome_replayed": outcome_replayed,
+                "outcome": format!("{:?}", r.outcome),
+            }))
         })
         .await?
     {
@@ -6661,14 +6955,20 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            let replayed = matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
-            if !replayed {
+            let outcome_replayed =
+                matches!(r.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            if !outcome_replayed {
                 return Err(format!(
                     "expected marketing Enqueued replay receipt, got {:?}",
                     r.outcome
                 ));
             }
-            Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
+            Ok(json!({
+                "replayed": outcome_replayed,
+                "outcome_kind": "enqueued_replay",
+                "outcome_replayed": outcome_replayed,
+                "outcome": format!("{:?}", r.outcome),
+            }))
         })
         .await?
     {
@@ -6708,16 +7008,19 @@ pub async fn replay(
             .await
             .map_err(text)?;
             tx.commit().await.map_err(text)?;
-            let replayed = matches!(ann.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
-            if !replayed {
+            let outcome_replayed =
+                matches!(ann.outcome, TriggerOutcome::Enqueued { replayed: true, .. });
+            if !outcome_replayed {
                 return Err(format!(
                     "expected anniversary Enqueued replay receipt, got {:?}",
                     ann.outcome
                 ));
             }
             Ok(json!({
-                "replayed": replayed,
+                "replayed": outcome_replayed,
                 "deleted": ann_cleanup.deleted_coupon_ids.len(),
+                "outcome_kind": "enqueued_replay",
+                "outcome_replayed": outcome_replayed,
                 "outcome": format!("{:?}", ann.outcome),
             }))
         })
@@ -6753,11 +7056,23 @@ pub async fn replay(
             )
             .await
             .map_err(text)?;
+            let auth_candidates = auth_report.approved
+                + auth_report.declined
+                + auth_report.still_pending
+                + auth_report.errors;
             Ok(json!({
                 "candidates": cands.len(),
                 "approved": attempt_report.approved,
+                "declined": attempt_report.declined,
+                "still_pending": attempt_report.still_pending,
+                "errors": attempt_report.errors,
+                "escalated": attempt_report.escalated.len(),
+                "auth_candidates": auth_candidates,
                 "auth_approved": auth_report.approved,
+                "auth_declined": auth_report.declined,
+                "auth_still_pending": auth_report.still_pending,
                 "auth_errors": auth_report.errors,
+                "auth_escalated": auth_report.escalated.len(),
             }))
         })
         .await?
@@ -6785,8 +7100,12 @@ pub async fn replay(
             .await
             .map_err(text)?;
             Ok(json!({
+                "claimed": mail_report.claimed,
                 "sent": mail_report.sent,
                 "suppressed": mail_report.suppressed,
+                "retried": mail_report.retried,
+                "dead_lettered": mail_report.dead_lettered,
+                "lease_lost": mail_report.lease_lost,
             }))
         })
         .await?
