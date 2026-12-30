@@ -28,7 +28,7 @@ Grant `List` only to staff who may see every code in this store. The [coupons.li
 
 In the application, call `baskrel_coupons_postgres::list_rules(tx, store, None, 50)` with the authenticated store ID. Each pair contains a `StoredRule` and its count of reserved plus committed uses. Released holds do not count. Read the discount from `rule.benefit` and compare `rule.expires_at` in Unix seconds with the month boundaries in the store’s time zone. Skip `None` for this question.
 
-Pass `Some(last.rule.id)` from the last **unfiltered** row for the next page. Continue until the page is shorter than the requested limit. Each query reads current data, so counts can change between pages.
+Stop when the page is shorter than the requested limit. Otherwise, pass `page.last().map(|(stored, _)| stored.rule.id)` as the next cursor, using the **unfiltered** page. Each query reads current data, so counts can change between pages.
 
 ## Know the limits
 

@@ -9,7 +9,8 @@ This describes a custom Core integration. The starter Storefront has a flat list
 | Piece | What it holds | What it leaves to you |
 | --- | --- | --- |
 | Product | Title, slug, short and long descriptions, purchase note, publication status and tax class | Page layout and when to show the purchase note |
-| Variant | SKU, description, price, sale price, shipping class, selling unit and order limits | Choices such as size or colour |
+| Variant | SKU, description, price, sale price, shipping class, selling unit and order limits | Where to offer the SKU |
+| Variant choices | Ordered rules matching size, colour or other attributes to a variant | The selector shoppers use |
 | Term | A category, tag, brand or other grouping linked to products | Nesting, order, pages and images |
 | Gallery | Ordered photo IDs, alternative text and an optional variant for each photo | Image addresses and resizing |
 | Option group | Extra choices with fees and customer files, for a product or a category | Stock for those extras |
@@ -50,6 +51,6 @@ The search index, recommendations, feeds and page metadata are copies you build 
 
 ## If you come from WooCommerce
 
-A simple product becomes a product with one variant. A variable product becomes a product with several variants, and your application records which size or colour each one is. Categories, tags and brands are all terms. "Manage stock" becomes balances at locations, and backorders become separate [obligations](../how-to/products/backorders.md) instead of a negative count. The [feature table](../reference/woocommerce.md) lists what has no counterpart.
+A simple product becomes a product with one variant. A variable product becomes a product with several variants. [Saved choices](../how-to/products/variants.md#match-a-size-to-a-variant) connect a selection such as medium blue to a SKU. Editing its price leaves that mapping intact. Categories, tags and brands are all terms. "Manage stock" becomes balances at locations, and backorders become separate [obligations](../how-to/products/backorders.md) instead of a negative count. The [feature table](../reference/woocommerce.md) lists what has no counterpart.
 
 Ready to try it? [Publish a product](../how-to/products/publish.md). Something already wrong? [Start from the symptom](../how-to/products/troubleshoot.md).

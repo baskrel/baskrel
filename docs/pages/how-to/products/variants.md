@@ -40,6 +40,20 @@ Set the step and minimum in thousandths of the **selling unit**. Both must be po
 
 For truffles sold by weight, use a separate SKU priced per kilogram. If the stock unit is a gram, set `selling_unit` to `kg`, `pieces_per_unit` to 1000, step to 250 and minimum to 500. An order of 750 thousandths of a kilogram passes and converts to 750,000 thousandths of a gram. An order of 600 fails the step. Keep measured quantities exact through [pricing](../selling/pricing.md).
 
+## Match a size to a variant
+
+“Which sizes do we sell for product 41?” To answer this in a custom shop, load the saved choices and check each matching offer. The supplied staff tools cannot read or edit these choices.
+
+In a separate test shop, use product 41 for a T-shirt with active variants 4101 (small) and 4102 (medium). Run the catalogue migrations first.
+
+1. Build a `VariantChoices` for product 41. In `attributes`, add an `Attribute` with key `size`, values `S` and `M` in display order, default `Some("S".into())` and `global: false`.
+2. In `variants`, add a `VariantChoice` for each ID. Set the `values` map to `size` → `S` for 4101 and `size` → `M` for 4102.
+3. In a read-committed transaction, call `upsert_variant_choices(tx, store, &choices, None, actor, now_ms)`. Expect revision 1. On later edits, submit the entire definition with its own expected revision. Giving both variants the same combination returns `Conflict`.
+4. Call `load_variant_choices(tx, store, 41)`. With the returned record, try `stored.choices.resolve(&selection)` using a `BTreeMap<String, String>` containing `size` → `M`. Expect `Ok(Some(4102))`. An empty map picks 4101 by default.
+5. Before offering either size, check the product is published, the selected variant is active and the channel can [sell it](availability.md).
+
+If you add a colour, put a specific match such as medium blue before a medium variant that accepts any colour. [The first matching row wins](../../reference/products/catalogue.md#variant-choices).
+
 ## Change a price without changing the product
 
 1. Read `load_variant(tx, store, 4101)`. Check the product ID, SKU, currency and revision.

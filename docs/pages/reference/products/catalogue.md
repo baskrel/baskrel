@@ -62,6 +62,20 @@ These ranges apply to the direct Rust adapter. The [staff tool](#staff-mcp-tools
 
 See [value types](../values.md), [a worked box conversion](../../how-to/products/variants.md) and [bulk price changes](../../how-to/products/bulk.md).
 
+## Variant choices
+
+`baskrel_catalog_postgres::upsert_variant_choices(tx, store, &choices, expected_revision, actor, now_ms)` replaces a product’s complete `VariantChoices` in a read-committed transaction. It returns `StoredVariantChoices` with a revision independent of the product and variant revisions. Use `None` to create and `Some(current_revision)` to edit. `load_variant_choices(tx, store, product_id)` returns `Ok(None)` when that store has no saved definition for the product.
+
+| Part | Contract |
+| --- | --- |
+| `attributes` | Up to 64 ordered attributes with unique keys matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Each has 1–128 distinct, nonempty values in display order. Each value allows up to 128 UTF-8 bytes without controls or surrounding whitespace. An optional default must be a listed value. |
+| `Attribute.global` | When true, each key and value must match a taxonomy and slug in the same store at save time. The definition keeps a snapshot. Save it again with the new names after renaming terms. When false, the product defines its own values. |
+| `variants` | Each row maps a variant of this product in this store to a set of attribute values. An omitted key accepts any listed value. A repeated variant ID or identical combination gives `Conflict`. Overlapping rows are allowed and the first match wins. |
+
+`stored.choices.resolve(&selection)` accepts a `BTreeMap<String, String>`. It fills omitted keys from defaults. Unknown keys, unlisted values and missing selections without defaults give `Invalid`. A valid selection returns `Ok(Some(variant_id))` or `Ok(None)` if no row matches. Check publication, variant status and availability separately.
+
+`stored.choices.attributes_for(variant_id)` returns a `BTreeMap<String, BTreeSet<String>>` on success. It expands omitted keys to all their values, even those matched by earlier rows. See [search filters](../../how-to/products/search.md#choose-what-one-result-means).
+
 ## Read filters
 
 `list_products` returns published rows in ascending product ID order. `list_variants_for_product` returns active variants in ascending variant ID order. Both accept `include_hidden` and `include_archived` independently. Each flag adds the corresponding status. Variant filtering is independent of parent status.
@@ -82,7 +96,7 @@ These link writes require read-committed isolation. They take no expected revisi
 
 ## Revision and error behaviour
 
-The three upserts require a read-committed transaction. `expected_revision = None` inserts revision 1. `Some(n)` updates a matching row to revision `n + 1`. Both `n` and its successor must fit a positive signed 64-bit integer, even though the API accepts `u64`. Stored results expose the revision, editor and timestamp. The upserts accept complete records.
+Product, variant and term upserts require a read-committed transaction. `expected_revision = None` inserts revision 1. `Some(n)` updates a matching row to revision `n + 1`. Both `n` and its successor must fit a positive signed 64-bit integer, even though the API accepts `u64`. Stored results expose the revision, editor and timestamp. The upserts accept complete records.
 
 | Outcome | Meaning for these writes |
 | --- | --- |

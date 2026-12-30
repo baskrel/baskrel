@@ -7,7 +7,7 @@ The isolated workspace keeps libFuzzer out of store builds.
 From the repository root with nightly Rust installed, run
 
 ```sh
-cargo +stable install cargo-fuzz --version 0.13.2 --locked
+cargo +nightly install --locked cargo-fuzz --version 0.13.2
 cargo +nightly fuzz run -s none credit_partition -- -runs=10000 -seed=42 -max_len=24 -len_control=0
 ```
 
