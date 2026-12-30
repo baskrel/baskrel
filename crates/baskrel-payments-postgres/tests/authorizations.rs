@@ -3551,7 +3551,7 @@ async fn poll_pending_attempts_uses_elapsed_time_after_slow_inquiry() {
 }
 
 struct LockDuringFirstDupLookupGateway {
-    db_url: String,
+    db_opts: sqlx::postgres::PgConnectOptions,
     worker_pid: i32,
     first_id: u64,
     second_id: u64,
@@ -3587,7 +3587,8 @@ impl PaymentGateway<u8> for LockDuringFirstDupLookupGateway {
     ) -> Result<StatusResult, GatewayError> {
         self.calls.lock().unwrap().push(request.attempt_id);
         if request.attempt_id == self.first_id {
-            let mut locker = PgConnection::connect(&self.db_url).await.unwrap();
+            let mut locker = PgConnection::connect_with(&self.db_opts).await.unwrap();
+            let mut observer = PgConnection::connect_with(&self.db_opts).await.unwrap();
             sqlx::query("SET lock_timeout = '5s'")
                 .execute(&mut locker)
                 .await
@@ -3598,10 +3599,8 @@ impl PaymentGateway<u8> for LockDuringFirstDupLookupGateway {
                 .await
                 .unwrap();
 
-            let db_url = self.db_url.clone();
             let worker_pid = self.worker_pid;
             let handle = tokio::spawn(async move {
-                let mut observer = PgConnection::connect(&db_url).await.unwrap();
                 let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 let mut saw_dup_wait = false;
                 while std::time::Instant::now() < wait_deadline {
@@ -3675,8 +3674,8 @@ impl PaymentGateway<u8> for LockDuringFirstDupLookupGateway {
     }
 }
 
-async fn run_dup_lookup_err_test(url: String) {
-    let mut db = PgConnection::connect(&url).await.unwrap();
+async fn run_dup_lookup_err_test(opts: sqlx::postgres::PgConnectOptions) {
+    let mut db = PgConnection::connect_with(&opts).await.unwrap();
     migrate(&mut db).await.unwrap();
     let account = "worker-dup-lookup-err/shop";
     let policy = OverCapturePolicy::none();
@@ -3754,7 +3753,7 @@ async fn run_dup_lookup_err_test(url: String) {
         .unwrap();
 
     let gateway = LockDuringFirstDupLookupGateway {
-        db_url: url,
+        db_opts: opts,
         worker_pid,
         first_id: id_a,
         second_id: id_b,
@@ -3822,20 +3821,17 @@ async fn poll_pending_attempts_preserves_seen_ref_after_duplicate_lookup_error()
     .execute(&mut admin)
     .await
     .unwrap();
-    let url = {
-        let mut parts = base_url.splitn(2, '?');
-        let without_query = parts.next().unwrap();
-        let query = parts.next().map(|q| format!("?{q}")).unwrap_or_default();
-        let base = without_query.rsplit_once('/').unwrap().0;
-        format!("{base}/{isolated_db}{query}")
-    };
+    let opts = base_url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap()
+        .database(&isolated_db);
 
     let body = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(run_dup_lookup_err_test(url));
+        rt.block_on(run_dup_lookup_err_test(opts));
     })
     .await;
 
@@ -4162,20 +4158,26 @@ async fn poll_pending_attempts_serializes_concurrent_pollers_per_account_currenc
         (db_a, res)
     });
 
-    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("worker A must enter inquire_status");
 
     // While Worker A holds the per-(account, currency) poll advisory lock during id1's
     // HTTP call, Worker B must return immediately without touching id2 or calling HTTP.
-    let (candidates_b, report_b) = poll_pending_attempts(
-        &mut db_b,
-        &gateway_b,
-        account,
-        "CAD",
-        1,
-        305,
-        PaymentInquiryPolicy::single_shot(),
+    let (candidates_b, report_b) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        poll_pending_attempts(
+            &mut db_b,
+            &gateway_b,
+            account,
+            "CAD",
+            1,
+            305,
+            PaymentInquiryPolicy::single_shot(),
+        ),
     )
     .await
+    .expect("competing poll must not block")
     .unwrap();
     let id2_attempts_mid: Option<i32> = sqlx::query_scalar(
         "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
@@ -4187,7 +4189,10 @@ async fn poll_pending_attempts_serializes_concurrent_pollers_per_account_currenc
     .unwrap();
 
     release.notify_one();
-    let (db_a, res_a) = worker_a.await.unwrap();
+    let (db_a, res_a) = tokio::time::timeout(std::time::Duration::from_secs(5), worker_a)
+        .await
+        .expect("worker A must complete")
+        .unwrap();
     let (candidates_a, report_a) = res_a.unwrap();
 
     assert!(candidates_b.is_empty());
@@ -4229,4 +4234,302 @@ async fn poll_pending_attempts_serializes_concurrent_pollers_per_account_currenc
 
     db_a.close().await.unwrap();
     db_b.close().await.unwrap();
+}
+
+struct StallOnFirstGateway {
+    first_id: u64,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl PaymentGateway<u8> for StallOnFirstGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        if request.attempt_id == self.first_id {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+        unreachable!("worker A must stall on first attempt")
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn poll_pending_attempts_releases_advisory_lock_when_cancelled_and_reused() {
+    let mut conn_a = database().await;
+    let mut conn_b = database().await;
+    let account = "worker-cancel-reuse/shop";
+    let policy = OverCapturePolicy::none();
+    let order_id = "ord-cancel-reuse";
+
+    let auth1 = 59101u64;
+    let id1 = 59102u64;
+    let auth2 = 59103u64;
+    let id2 = 59104u64;
+
+    transaction(&mut conn_a, async |tx| {
+        for (auth_id, auth_txn, pay_id, amt) in [
+            (auth1, "auth-txn-c1", id1, 500),
+            (auth2, "auth-txn-c2", id2, 600),
+        ] {
+            assert!(
+                start_authorize(
+                    tx,
+                    auth_id as i64,
+                    auth_id,
+                    account,
+                    "CAD",
+                    cad(amt),
+                    cad(amt),
+                    0,
+                    order_id,
+                    100,
+                    10_000,
+                )
+                .await?
+            );
+            resolve_authorize(
+                tx,
+                auth_id,
+                "CAD",
+                1,
+                &GatewayOutcome::Approved {
+                    provider_ref: pref(order_id, auth_txn),
+                    occurred_ms: 110,
+                },
+            )
+            .await?;
+            start_capture_from_authorization(
+                tx,
+                auth_id as i64,
+                2,
+                "CAD",
+                auth_id,
+                &Attempt {
+                    id: pay_id,
+                    account: account.into(),
+                    amount: cad(amt),
+                },
+                cad(amt),
+                0,
+                cad(0),
+                policy,
+                200,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let conn_a_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut conn_a)
+        .await
+        .unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gateway_a = StallOnFirstGateway {
+        first_id: id1,
+        entered: Arc::clone(&entered),
+    };
+
+    {
+        let mut poll_a = Box::pin(poll_pending_attempts(
+            &mut conn_a,
+            &gateway_a,
+            account,
+            "CAD",
+            1,
+            300,
+            PaymentInquiryPolicy::single_shot(),
+        ));
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                panic!("worker A never entered inquire_status");
+            }
+            res = &mut poll_a => panic!("worker A exited unexpectedly: {res:?}"),
+            () = entered.notified() => {}
+        }
+        let timed_out =
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut poll_a).await;
+        assert!(timed_out.is_err(), "worker A must time out while stalled");
+        // Dropping `poll_a` here cancels Worker A while keeping `conn_a` alive.
+    }
+
+    // Simulate connection reuse / pool return flush while keeping `conn_a` open.
+    sqlx::query("SELECT 1").execute(&mut conn_a).await.unwrap();
+
+    let held_on_a: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = $1",
+    )
+    .bind(conn_a_pid)
+    .fetch_one(&mut conn_a)
+    .await
+    .unwrap();
+    assert_eq!(
+        held_on_a, 0,
+        "conn_a must not retain any advisory lock after cancellation and reuse"
+    );
+
+    let calls_b = Arc::new(Mutex::new(Vec::new()));
+    let gateway_b = RecordingSharedRefGateway {
+        shared_order_id: order_id.to_string(),
+        shared_txn_number: "cap-cancel-reuse".to_string(),
+        calls: Arc::clone(&calls_b),
+    };
+    let (candidates_b, report_b) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        poll_pending_attempts(
+            &mut conn_b,
+            &gateway_b,
+            account,
+            "CAD",
+            1,
+            305,
+            PaymentInquiryPolicy::single_shot(),
+        ),
+    )
+    .await
+    .expect("worker B must finish")
+    .unwrap();
+
+    assert_eq!(*calls_b.lock().unwrap(), vec![id2]);
+    assert_eq!(candidates_b.len(), 1);
+    assert_eq!(candidates_b[0].pending.payment_id, id2);
+    assert_eq!(report_b.approved, 1);
+    assert_eq!(report_b.errors, 1);
+    assert_eq!(report_b.escalated, vec![id1]);
+
+    // Follow-up check on `conn_a` verifies it is not double-locked and releases cleanly.
+    let (candidates_a_followup, report_a_followup) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        poll_pending_attempts(
+            &mut conn_a,
+            &gateway_b,
+            account,
+            "CAD",
+            1,
+            310,
+            PaymentInquiryPolicy::single_shot(),
+        ),
+    )
+    .await
+    .expect("follow-up poll on conn_a must finish")
+    .unwrap();
+    assert!(candidates_a_followup.is_empty());
+    assert_eq!(report_a_followup.errors, 2);
+    assert_eq!(report_a_followup.escalated, vec![id1, id2]);
+
+    let held_on_a_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = $1",
+    )
+    .bind(conn_a_pid)
+    .fetch_one(&mut conn_a)
+    .await
+    .unwrap();
+    assert_eq!(
+        held_on_a_after, 0,
+        "conn_a must not retain any advisory lock after follow-up poll"
+    );
+
+    conn_a.close().await.unwrap();
+    conn_b.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn reconcile_pending_authorization_ops_revalidates_age_after_slow_token_lookup() {
+    let mut db = database().await;
+    let account = "worker-slow-token-age/shop";
+    let op = 59201u64;
+
+    transaction(&mut db, async |tx| {
+        start_authorize(
+            tx,
+            op as i64,
+            op,
+            account,
+            "CAD",
+            cad(500),
+            cad(500),
+            0,
+            "ord-59201",
+            100,
+            10_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gateway = RecordingSharedRefGateway {
+        shared_order_id: "ord-59201".to_string(),
+        shared_txn_number: "txn-59201".to_string(),
+        calls: Arc::clone(&calls),
+    };
+    let policy = PaymentInquiryPolicy {
+        max_inquiries: 1,
+        max_age_ms: Some(100),
+    };
+
+    // Operation age is 50ms at start (150 - 100); token lookup sleeps 150ms, pushing
+    // elapsed age past max_age_ms (100ms) before the inquiry budget update executes.
+    let report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        150,
+        policy,
+        |id| {
+            assert_eq!(id, op);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            Some("tok-slow-59201".to_string())
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.errors, 1);
+    assert_eq!(report.escalated, vec![op]);
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "expired operation must not dispatch HTTP after slow token lookup"
+    );
+    let inquiry_attempts: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.authorization_operations
+         WHERE operation_id = $1::text::numeric",
+    )
+    .bind(op.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        inquiry_attempts, 0,
+        "expired operation must not burn inquiry budget after slow token lookup"
+    );
+
+    db.close().await.unwrap();
 }
