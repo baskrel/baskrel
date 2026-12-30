@@ -416,6 +416,16 @@ pub async fn transition_receipt(
     })
 }
 
+/// Inspect a reservation's current lifecycle state under `READ COMMITTED`
+/// locking without attempting a transition (so replay checks can accept
+/// post-capture terminal states such as [`State::Restocked`]).
+pub async fn reservation_state(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+) -> Result<Option<State>, Error> {
+    Ok(lock_request(tx, key).await?.map(|claim| claim.lease.state))
+}
+
 /// Close an uncaptured order's hold under its current stock revision.
 /// The caller must verify the order binding and handle exact command retries
 /// before calling. A final adjustment may already have exhausted the hold.
