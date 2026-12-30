@@ -30,6 +30,11 @@ pub(super) async fn search(
     sql.push(
         "products AS NOT MATERIALIZED (
             SELECT p.* FROM baskrel_search.products p JOIN scope USING (store,channel,currency,build)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM baskrel_search.refresh_work w
+                WHERE w.withdrawal AND (w.store,w.channel,w.currency,w.product)
+                                      =(p.store,p.channel,p.currency,p.product)
+            )
          ), ",
     );
     if !summary {

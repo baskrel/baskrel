@@ -5,7 +5,7 @@ use crate::{
 use baskrel_catalog::choices::Group;
 use baskrel_search::{
     Dictionary,
-    catalogue::{Context, Offer, Projection},
+    catalogue::{Offer, Projection},
     normalize_text, trigrams,
 };
 use serde::Serialize;
@@ -34,6 +34,7 @@ pub async fn publish(
     let regconfig = regconfig_sql(&dict)?;
     let schema = validated_and_probed_schema(tx, ext).await?;
 
+    crate::refresh::lock_product(tx, context, p.product(), true).await?;
     let applied = sqlx::query(
         "INSERT INTO baskrel_search.product_revisions AS r
             (store,channel,currency,build,product,generation,deleted)
@@ -170,16 +171,79 @@ pub async fn publish(
         .bind(Json(rows))
         .execute(&mut **tx)
         .await?;
-    refresh_summary(tx, context, LIVE_BUILD, p.product()).await?;
+    refresh_summary(tx, p, LIVE_BUILD).await?;
     Ok(outcome)
 }
 
-async fn refresh_summary(
+pub(super) async fn refresh_offers(
     tx: &mut Tx<'_>,
-    ctx: &Context,
+    p: &Projection,
     build: i64,
-    product: u64,
+    variants: &BTreeSet<u64>,
 ) -> Result<(), Error> {
+    let ctx = p.context();
+    let store = positive_i64(ctx.store)?;
+    let currency = currency_to_string(ctx.currency);
+    let product = positive_i64(p.product())?;
+    // An offer event cannot create a product or undo a tombstone.
+    let deleted: Option<bool> = sqlx::query_scalar(
+        "INSERT INTO baskrel_search.product_revisions AS r
+            (store,channel,currency,build,product,generation,deleted)
+         VALUES ($1,$2,$3,$4,$5,$6,true)
+         ON CONFLICT (store,channel,currency,build,product) DO UPDATE
+            SET generation=excluded.generation WHERE r.generation < excluded.generation
+         RETURNING deleted",
+    )
+    .bind(store)
+    .bind(&ctx.channel)
+    .bind(&currency)
+    .bind(build)
+    .bind(product)
+    .bind(positive_i64(p.generation())?)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if deleted.ok_or(Error::InvalidState)? {
+        return Ok(());
+    }
+    #[derive(Serialize)]
+    struct Update {
+        variant: u64,
+        price: Option<i64>,
+        stock: &'static str,
+        updated: i64,
+    }
+    let rows: Vec<_> = p
+        .offers()
+        .iter()
+        .map(Offer::document)
+        .filter(|doc| variants.contains(&doc.doc_id))
+        .map(|doc| Update {
+            variant: doc.doc_id,
+            price: doc.price_cents,
+            stock: doc.availability.as_str(),
+            updated: doc.updated_at_ms,
+        })
+        .collect();
+    sqlx::query(
+        "UPDATE baskrel_search.offers o SET price_cents=i.price,availability=i.stock,updated_at_ms=i.updated
+         FROM jsonb_to_recordset($6) AS i(variant bigint,price bigint,stock text,updated bigint)
+         WHERE (o.store,o.channel,o.currency,o.build,o.product)=($1,$2,$3,$4,$5)
+           AND o.variant=i.variant AND (o.price_cents,o.availability,o.updated_at_ms)
+           IS DISTINCT FROM (i.price,i.stock,i.updated)"
+    )
+    .bind(store)
+    .bind(&ctx.channel)
+    .bind(currency)
+    .bind(build)
+    .bind(product)
+    .bind(Json(rows))
+    .execute(&mut **tx)
+    .await?;
+    refresh_summary(tx, p, build).await
+}
+
+async fn refresh_summary(tx: &mut Tx<'_>, p: &Projection, build: i64) -> Result<(), Error> {
+    let ctx = p.context();
     let sql = format!(
         "WITH offers AS (
             SELECT variant, sku, price_cents, availability, updated_at_ms, attributes
@@ -193,7 +257,7 @@ async fn refresh_summary(
             WHERE (g.store,g.channel,g.currency,g.build,g.product)=($1,$2,$3,$4,$5)
             GROUP BY a.key
          )
-         UPDATE baskrel_search.products SET
+         UPDATE baskrel_search.products SET generation=$6,
             representative_variant=r.variant, sku=r.sku, price_cents=r.price_cents,
             availability=r.availability, updated_at_ms=(SELECT max(updated_at_ms) FROM offers),
             availability_buckets=ARRAY(SELECT DISTINCT availability FROM offers),
@@ -206,7 +270,8 @@ async fn refresh_summary(
         .bind(&ctx.channel)
         .bind(currency_to_string(ctx.currency))
         .bind(build)
-        .bind(positive_i64(product)?)
+        .bind(positive_i64(p.product())?)
+        .bind(positive_i64(p.generation())?)
         .execute(&mut **tx)
         .await?;
     Ok(())

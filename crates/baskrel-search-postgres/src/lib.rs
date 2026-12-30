@@ -21,10 +21,12 @@ mod catalogue;
 mod limits;
 mod pool;
 mod projection;
+mod refresh;
 
 pub use limits::{SearchLimits, search_limits, set_search_limits};
 pub use pool::SearchPool;
 pub use projection::publish;
+pub use refresh::{Change, Work, claim, enqueue, finish};
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
 

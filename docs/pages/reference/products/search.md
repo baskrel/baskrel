@@ -59,9 +59,25 @@ Grant the publisher `USAGE` on `baskrel_search`, `SELECT`, `INSERT` and `UPDATE`
 
 Each publication refreshes the product summary from public offers and winning groups in the same transaction. If an earlier publisher left summaries incomplete, stop that publisher and republish the affected products at a higher generation before enabling catalogue reads.
 
+## Refresh changed products
+
+Apply `0004_refresh_work.sql` before enabling catalogue traffic. Give each role schema `USAGE`. Source writers need `INSERT` on `baskrel_search.refresh_work`. Give the maintenance worker the publisher grants, `UPDATE` on `offers`, `SELECT`, `UPDATE` for row locking and `DELETE` on `refresh_work`, and permission to reread the source.
+
+In the transaction that changes the source, call `enqueue(tx, &context, product, change).await?` for each affected context. Roll back the source change if enqueue fails.
+
+| Source change | Event |
+| --- | --- |
+| Definition, title or publication | `Change::Rebuild` replaces the public projection. |
+| Withdrawal, hidden variant or newly private text | `Change::Withdraw` hides the whole product from both modes, totals and buckets at commit until a fresh public projection commits. |
+| Price or stock | `Change::Offer(variant_id)` for **each** affected offer, including all variants sharing a balance. Displayed values may lag. Recheck them at checkout. |
+
+Run a separate bounded maintenance pool. In one short `READ COMMITTED` transaction, call `claim(tx, limit).await?` once. The limit counts events. Locked work can be skipped. For each returned `Work`, reread current source data **after** claiming, build the complete public projection with `work.generation` and call `finish(tx, &work, &projection, dictionary, &extensions).await?`. Pass no winning offers for a withdrawn product. Offer-only batches update existing offers and one summary, preserving choice groups and deletions.
+
+Commit the whole batch or roll it back on any error. On a later attempt, claim and reread again. Discard previous work and projections. Event IDs can commit out of order. Never use the last processed ID as a cursor. Keep generic search documents current separately.
+
 ## Browse the public catalogue
 
-Give the dedicated search reader schema access and `SELECT` on `baskrel_search.search_limits`, `products`, `offers` and `offer_groups`. Pass a trusted context to `baskrel_search::catalogue::CatalogueQuery::storefront(context)`. Set structured filters on `q.query.facets` and call `pool.catalogue(&q, &extensions).await?` under the [same search limits](#store-search-limits). A different store or currency, hidden or archived access and invalid query limits fail validation.
+Give the dedicated search reader schema access and `SELECT` on `baskrel_search.search_limits`, `products`, `offers`, `offer_groups` and `refresh_work`. Pass a trusted context to `baskrel_search::catalogue::CatalogueQuery::storefront(context)`. Set structured filters on `q.query.facets` and call `pool.catalogue(&q, &extensions).await?` under the [same search limits](#store-search-limits). A different store or currency, hidden or archived access and invalid query limits fail validation.
 
 Set `q.query.text` for [text search](#text-matching-and-ranking). The default `TextScope::All` searches shared and variant fields, including SKUs and winning choice values. Set `q.text_scope = TextScope::Shared` to search only the shared document. Both scopes apply all structured filters. Use the same extension configuration when publishing and searching. With extensions, the publisher needs access to `show_trgm(text)` as well as `unaccent` in the extension schema. Republish at a higher generation after changing configuration.
 

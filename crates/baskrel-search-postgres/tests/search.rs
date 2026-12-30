@@ -9,8 +9,9 @@ use baskrel_search::{
     SortOrder, Visibility,
 };
 use baskrel_search_postgres::{
-    Error, ExtensionConfig, SearchPool, UpsertOutcome, delete, install_extensions, migrate,
-    probe_extensions, publish, search, search_limits, set_search_limits, upsert,
+    Change, Error, ExtensionConfig, SearchPool, UpsertOutcome, claim, delete, enqueue, finish,
+    install_extensions, migrate, probe_extensions, publish, search, search_limits,
+    set_search_limits, upsert,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
@@ -2117,7 +2118,7 @@ async fn summary_matches_grouped_results() {
     sqlx::raw_sql(
         "CREATE ROLE summary_reader;
         GRANT USAGE ON SCHEMA baskrel_search TO summary_reader;
-        GRANT SELECT ON baskrel_search.search_limits, baskrel_search.products TO summary_reader",
+        GRANT SELECT ON baskrel_search.search_limits, baskrel_search.products, baskrel_search.refresh_work TO summary_reader",
     )
     .execute(&mut db)
     .await
@@ -2692,4 +2693,297 @@ async fn catalogue_extension_similarity_beyond_trigram_cap() {
         assert_eq!(result.total, 1);
         assert_eq!(result.hits[0].hit.score, documents.hits[0].score);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn withdrawal_beats_a_late_refresh() {
+    let (url, mut db) = connect_isolated("search_withdrawal").await;
+    let maintenance = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let reader = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let ext = ExtensionConfig::default();
+    let (ctx, shared, offers, choices) = shirt();
+    let project = |generation, offers| {
+        Projection::from_catalogue(
+            ctx.clone(),
+            generation,
+            shared.clone(),
+            offers,
+            Some(&choices),
+        )
+        .unwrap()
+    };
+    index_product(&mut db, project(8, offers.clone())).await;
+    let mut q = CatalogueQuery::storefront(ctx.clone());
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 1);
+    sqlx::raw_sql(
+        "CREATE TABLE publication (visible boolean);
+         CREATE ROLE refresh_source;
+         GRANT USAGE ON SCHEMA baskrel_search TO refresh_source;
+         GRANT INSERT ON baskrel_search.refresh_work TO refresh_source;
+         GRANT INSERT, UPDATE ON publication TO refresh_source;
+         SET ROLE refresh_source",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let mut source = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO publication VALUES (true)")
+        .execute(&mut *source)
+        .await
+        .unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Rebuild)
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+
+    let mut worker = maintenance.begin().await.unwrap();
+    let work = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    assert_eq!(work.generation, 9);
+    let reread = async |tx: &mut baskrel_search_postgres::Tx<'_>, generation| {
+        let visible: bool = sqlx::query_scalar("SELECT visible FROM publication")
+            .fetch_one(&mut **tx)
+            .await
+            .unwrap();
+        project(generation, if visible { offers.clone() } else { vec![] })
+    };
+    let old = reread(&mut worker, work.generation).await;
+    let mut source = db.begin().await.unwrap();
+    sqlx::query("UPDATE publication SET visible=false")
+        .execute(&mut *source)
+        .await
+        .unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Withdraw)
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    let cards = reader.catalogue(&q, &ext).await.unwrap();
+    q.mode = Mode::Variant;
+    let variants = reader.catalogue(&q, &ext).await.unwrap();
+    assert_eq!((cards.total, variants.total), (0, 0));
+    assert!(cards.facets.attributes.is_empty());
+    assert_eq!(variants.facets, FacetBuckets::default());
+    let mut competing = maintenance.begin().await.unwrap();
+    assert!(claim(&mut competing, 2).await.unwrap().is_empty());
+    competing.rollback().await.unwrap();
+
+    finish(&mut worker, &work, &old, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    worker.commit().await.unwrap();
+    q.mode = Mode::Product;
+    let after_worker = reader.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(after_worker.total, 0);
+
+    let mut worker = maintenance.begin().await.unwrap();
+    let withdrawal = claim(&mut worker, 2).await.unwrap().pop().unwrap();
+    assert_eq!(withdrawal.events[0].1, Change::Withdraw);
+    assert!(
+        finish(&mut worker, &withdrawal, &old, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    worker.rollback().await.unwrap();
+    let mut worker = maintenance.begin().await.unwrap();
+    let mut altered = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    altered.events[0].1 = Change::Offer(4101);
+    let current = reread(&mut worker, altered.generation).await;
+    assert!(
+        finish(&mut worker, &altered, &current, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    worker.rollback().await.unwrap();
+
+    let mut worker = maintenance.begin().await.unwrap();
+    let retry = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    let current = reread(&mut worker, retry.generation).await;
+    assert!(
+        finish(&mut worker, &withdrawal, &current, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    worker.rollback().await.unwrap();
+    for commit in [false, true] {
+        let mut worker = maintenance.begin().await.unwrap();
+        let retry = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+        let current = reread(&mut worker, retry.generation).await;
+        finish(&mut worker, &retry, &current, Dictionary::Simple, &ext)
+            .await
+            .unwrap();
+        if commit {
+            worker.commit().await.unwrap();
+        } else {
+            worker.rollback().await.unwrap();
+        }
+        assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+    }
+    sqlx::query("RESET ROLE").execute(&mut db).await.unwrap();
+    index_product(&mut db, old).await;
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+    // An inventory update after deletion must leave the tombstone intact.
+    let mut source = db.begin().await.unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Offer(4102))
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    let mut worker = maintenance.begin().await.unwrap();
+    let pending = claim(&mut worker, 2).await.unwrap();
+    assert_eq!(pending[0].events.len(), 1);
+    let current = reread(&mut worker, pending[0].generation).await;
+    finish(&mut worker, &pending[0], &current, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    worker.commit().await.unwrap();
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn event_ids_are_not_commit_order() {
+    let (url, mut db) = connect_isolated("search_events").await;
+    let maintenance = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let ext = ExtensionConfig::default();
+    let (ctx, shared, mut offers, choices) = shirt();
+    let project = |generation, offers| {
+        Projection::from_catalogue(
+            ctx.clone(),
+            generation,
+            shared.clone(),
+            offers,
+            Some(&choices),
+        )
+        .unwrap()
+    };
+    index_product(&mut db, project(1, offers.clone())).await;
+    // Physical group versions must survive an offer-only refresh.
+    let groups = async |db: &mut PgConnection| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM baskrel_search.offer_groups ORDER BY variant,ordinal",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let groups_before = groups(&mut db).await;
+    sqlx::raw_sql(
+        "CREATE TABLE balance (units integer); INSERT INTO balance VALUES (1);
+        CREATE TABLE price (cents bigint); INSERT INTO price VALUES (900)",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let stock = async |tx: &mut baskrel_search_postgres::Tx<'_>, units: i32| {
+        sqlx::query("UPDATE balance SET units=$1")
+            .bind(units)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+        for offer in &offers {
+            enqueue(tx, &ctx, 41, Change::Offer(offer.doc_id))
+                .await
+                .unwrap();
+        }
+    };
+    let mut source = db.begin().await.unwrap();
+    stock(&mut source, 2).await;
+    source.rollback().await.unwrap();
+    let mut late = db.begin().await.unwrap();
+    stock(&mut late, 0).await;
+    let late_id: i64 = sqlx::query_scalar("SELECT min(id) FROM baskrel_search.refresh_work")
+        .fetch_one(&mut *late)
+        .await
+        .unwrap();
+
+    let mut prices = PgConnection::connect(&url).await.unwrap();
+    let mut price = prices.begin().await.unwrap();
+    sqlx::query("UPDATE price SET cents=800")
+        .execute(&mut *price)
+        .await
+        .unwrap();
+    enqueue(&mut price, &ctx, 41, Change::Offer(4102))
+        .await
+        .unwrap();
+    price.commit().await.unwrap();
+    let mut worker = maintenance.begin().await.unwrap();
+    let batch = claim(&mut worker, 8).await.unwrap();
+    assert_eq!(batch.len(), 1);
+    let price = &batch[0];
+    assert_eq!(price.events.len(), 1);
+    assert!(price.events[0].0 > late_id);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT units FROM balance")
+            .fetch_one(&mut *worker)
+            .await
+            .unwrap(),
+        1
+    );
+    offers[1].price_cents = sqlx::query_scalar("SELECT cents FROM price")
+        .fetch_one(&mut *worker)
+        .await
+        .unwrap();
+    let priced = project(price.generation, offers.clone());
+    late.commit().await.unwrap();
+    finish(&mut worker, price, &priced, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    worker.commit().await.unwrap();
+
+    let mut worker = maintenance.begin().await.unwrap();
+    let batch = claim(&mut worker, 1).await.unwrap();
+    assert_eq!(batch[0].events.len(), 1);
+    worker.rollback().await.unwrap();
+    let mut worker = maintenance.begin().await.unwrap();
+    let batch = claim(&mut worker, 8).await.unwrap();
+    assert_eq!(batch.len(), 1);
+    let retry = &batch[0];
+    let retry_ids: Vec<_> = retry.events.iter().map(|&(id, _)| id).collect();
+    assert!(retry_ids.contains(&late_id));
+    assert_eq!(retry_ids.len(), 2);
+    assert_eq!(retry.generation, price.generation + 1);
+    let units: i32 = sqlx::query_scalar("SELECT units FROM balance")
+        .fetch_one(&mut *worker)
+        .await
+        .unwrap();
+    assert_eq!(units, 0);
+    for offer in &mut offers {
+        offer.availability = Availability::Backorder;
+        offer.updated_at_ms = 17;
+    }
+    let refreshed = project(retry.generation, offers);
+    finish(&mut worker, retry, &refreshed, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    worker.commit().await.unwrap();
+    let groups_after = groups(&mut db).await;
+    assert_eq!(groups_before, groups_after);
+    let remaining_events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM baskrel_search.refresh_work")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(remaining_events, 0);
+    let reader = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let mut q = CatalogueQuery::storefront(ctx);
+    let cards = reader.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(cards.hits[0].variant, 4102);
+    assert_eq!(cards.hits[0].hit.price_cents, Some(800));
+    assert_eq!(cards.hits[0].hit.updated_at_ms, 17);
+    q.mode = Mode::Variant;
+    let variants = reader.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(variants.total, 2);
+    assert!(
+        variants
+            .hits
+            .iter()
+            .all(|v| v.hit.availability == Availability::Backorder)
+    );
 }
