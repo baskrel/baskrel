@@ -145,7 +145,7 @@ impl OutcomeDecision {
 /// Rejects callers with an active transaction on `db` (including raw SQL `BEGIN`),
 /// claims one row at a time in a short `READ COMMITTED` transaction using a fresh
 /// timestamp from `now_ms`, verifies message integrity, renews the lease for
-/// marketing mail, runs the final marketing consent check immediately before
+/// marketing mail, checks linked coupon expiry and fresh consent before
 /// invoking `transport.send` strictly outside any database transaction, then
 /// commits the fenced outcome and scrubs `RedactedAudit` and `IntegrityFailed`
 /// payloads atomically on terminal states.
@@ -210,14 +210,10 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
                         report.lease_lost += 1;
                         continue;
                     }
-                    if let Some(outcome) = check_marketing_consent(
-                        &claimed,
-                        &dispatch.message,
-                        policy,
-                        consent,
-                        &mut now_ms,
-                    )
-                    .await?
+                    let check = check_marketing_consent(&claimed, &dispatch.message, consent).await;
+                    let post_consent_now = non_negative_timestamp(now_ms())?;
+                    if let Some(outcome) =
+                        marketing_outcome(&claimed, policy, check, post_consent_now)
                     {
                         let commit_now_ms = non_negative_timestamp(now_ms())?;
                         if commit_outcome(db, &claimed, commit_now_ms, &outcome).await? {
@@ -227,7 +223,6 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
                         }
                         continue;
                     }
-                    let post_consent_now = non_negative_timestamp(now_ms())?;
                     if post_consent_now >= new_expiry {
                         record_lease_lost(db, &claimed, post_consent_now).await?;
                         report.lease_lost += 1;
@@ -503,51 +498,67 @@ fn prepare_dispatch(claimed: &ClaimedItem, policy: &RetryPolicy) -> Result<PreDi
 async fn check_marketing_consent<C: ConsentChecker>(
     claimed: &ClaimedItem,
     message: &OutboundMessage,
-    policy: &RetryPolicy,
     consent: &C,
-    now_ms: &mut impl FnMut() -> i64,
-) -> Result<Option<OutcomeDecision>, Error> {
-    let Some(consent_subject) = message.consent_subject.as_deref() else {
-        return Ok(Some(OutcomeDecision::Suppressed {
-            error_code: "missing_consent_subject".to_owned(),
-        }));
+) -> Result<(ConsentDecision, Option<i64>), ConsentError> {
+    let Some(subject) = message.consent_subject.as_deref() else {
+        return Ok((
+            ConsentDecision::Denied {
+                reason: "missing_consent_subject".to_owned(),
+            },
+            None,
+        ));
     };
-    match consent
+    let expiry = consent
+        .marketing_coupon_expiry(claimed.store, subject, claimed.id)
+        .await?;
+    let decision = consent
         .check_marketing_consent(
             claimed.store,
-            consent_subject,
+            subject,
             &message.to_email,
             &message.event_key,
         )
-        .await
-    {
-        Ok(ConsentDecision::Allowed) => Ok(None),
-        Ok(ConsentDecision::Denied { reason }) => Ok(Some(OutcomeDecision::Suppressed {
-            error_code: outcome_error_code(
-                claimed.sensitivity,
-                AuditOutcome::Suppressed,
-                &reason,
-                "consent_denied",
-            ),
-        })),
+        .await?;
+    Ok((decision, expiry))
+}
+
+fn marketing_outcome(
+    claimed: &ClaimedItem,
+    policy: &RetryPolicy,
+    check: Result<(ConsentDecision, Option<i64>), ConsentError>,
+    now_ms: i64,
+) -> Option<OutcomeDecision> {
+    let reason = match check {
+        Ok((ConsentDecision::Allowed, Some(expiry))) if now_ms / 1000 >= expiry => {
+            "coupon_expired".to_owned()
+        }
+        Ok((ConsentDecision::Allowed, _)) => return None,
+        Ok((ConsentDecision::Denied { reason }, _)) => reason,
         Err(err) => {
             let (raw_code, redacted_code) = match &err {
                 ConsentError::Transient { code } => (code.as_str(), "consent_transient"),
                 ConsentError::Unavailable { code } => (code.as_str(), "consent_unavailable"),
                 _ => ("consent_error", "consent_error"),
             };
-            let failure_now_ms = non_negative_timestamp(now_ms())?;
-            Ok(Some(retry_or_dead_letter(
+            return Some(retry_or_dead_letter(
                 claimed.sensitivity,
                 policy,
-                failure_now_ms,
+                now_ms,
                 claimed.attempt,
                 None,
                 raw_code,
                 redacted_code,
-            )))
+            ));
         }
-    }
+    };
+    Some(OutcomeDecision::Suppressed {
+        error_code: outcome_error_code(
+            claimed.sensitivity,
+            AuditOutcome::Suppressed,
+            &reason,
+            "consent_denied",
+        ),
+    })
 }
 
 async fn dispatch_with_transport<T: MailTransport>(

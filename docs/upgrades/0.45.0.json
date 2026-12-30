@@ -3,7 +3,7 @@
   "version": "0.45.0",
   "from": "0.44.0",
   "status": "unreleased",
-  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres. Adds an opt-in invoice itemized reconciliation check.",
+  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres. Adds an opt-in invoice itemized reconciliation check. Mail workers using PgConsentLedger suppress expired anniversary rewards on first delivery and retries, including after coupon cleanup.",
   "api": {
     "added": [
       "baskrel-seo: Error::Schema (#[non_exhaustive])",
@@ -75,7 +75,8 @@
       "baskrel-seo-postgres: mcp::seo_tools (feature mcp)",
       "baskrel-seo-postgres: mcp::render_preview (feature mcp)",
       "baskrel-seo-postgres: mcp::execute (feature mcp)",
-      "baskrel-invoices: Snapshot::itemized_reconciles"
+      "baskrel-invoices: Snapshot::itemized_reconciles",
+      "baskrel-mail: ConsentChecker::marketing_coupon_expiry (defaults to no deadline)"
     ],
     "changed": [
       {
@@ -109,11 +110,11 @@
       "review": "Cart, checkout, payment, and order crates were untouched. The invoice check does not change orders or automatically prevent rendering."
     },
     "reports": {
-      "changed": false,
-      "review": "Reporting crates and views were untouched. No report database views were added or modified. The invoice check adds no database views or report columns."
+      "changed": true,
+      "review": "For otherwise eligible anniversary emails with expired or cleaned-up coupons, process_outbox with PgConsentLedger increments DeliveryReport.suppressed instead of DeliveryReport.sent. The delivery audit records Suppressed. Report database views and columns are unchanged."
     }
   },
-  "config": "Adds serde (with derive) to baskrel-seo so SEO types, RobotsDirective, EditorialOverride, and SiteSeoSettings support JSON serialization. Adds serde (with derive) and serde_json to baskrel-seo-postgres, plus opt-in feature mcp (off by default, preserving --no-default-features) wiring workspace crates baskrel-access, baskrel-mcp, baskrel-previews, and optional sha2 0.11. Zero new external crates are added to Cargo.lock.",
+  "config": "Adds serde (with derive) to baskrel-seo so SEO types, RobotsDirective, EditorialOverride, and SiteSeoSettings support JSON serialization. Adds serde (with derive) and serde_json to baskrel-seo-postgres, plus opt-in feature mcp (off by default, preserving --no-default-features) wiring workspace crates baskrel-access, baskrel-mcp, baskrel-previews, and optional sha2 0.11. Zero new external crates are added to Cargo.lock. PgConsentLedger needs read access to baskrel_marketing.triggers as well as consents.",
   "migrations": [
     {
       "crate": "baskrel-seo-postgres",
@@ -123,7 +124,7 @@
   ],
   "rollback": {
     "safe_after_migration": false,
-    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back."
+    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back. Older workers can send pending expired rewards. Already suppressed messages remain terminal."
   },
   "actions": [
     "Back up the database before applying migrations and rehearse the upgrade on a disposable copy.",
@@ -132,7 +133,8 @@
     "If using baskrel-seo-postgres, run baskrel_seo_postgres::migrate() to apply additive migration 0002_seo_specialist_fields.sql after 0001_seo.sql (existing 0001 rows backfill robots_noimageindex = false when robots_index IS NOT NULL and default new specialist columns to NULL or empty arrays).",
     "Optionally adopt Page::head_with_options, RobotsTxt, rich_sitemap_index, audit_routes, audit_redirects, render_serp_preview, and SiteSeoSettings where your storefront renders public metadata and sitemaps.",
     "If enabling optional feature mcp on baskrel-seo-postgres, register seo_tools() behind authorized staff profiles, grant SeoPermission::Read separately from Confirm-protected mutations (EditEditorial, ResetEditorial, ManageRedirects, EditSiteSettings), populate SeoSnapshot from locked store data (including live_paths and audited_routes), and treat all returned Field::Untrusted JSON payloads as untrusted text.",
-    "Run scripts/check-store.sh against your previous revision and verify prices, tax, stock, orders, and reports remain unchanged.",
-    "For itemized invoices, call Snapshot::itemized_reconciles before rendering and handle a false result; reconciles remains summary-only and rendering does not reconcile automatically."
+    "Run scripts/check-store.sh against your previous revision and verify prices, tax, stock and orders remain unchanged. In a disposable queue, verify that expired anniversary rewards count as suppressed and that unrelated report totals stay the same.",
+    "For itemized invoices, call Snapshot::itemized_reconciles before rendering and handle a false result; reconciles remains summary-only and rendering does not reconcile automatically.",
+    "Use PgConsentLedger with process_outbox for anniversary rewards. Verify the worker can read marketing triggers before resuming the queue. Custom ConsentChecker implementations must provide marketing_coupon_expiry in Unix seconds to enforce this deadline."
   ]
 }
