@@ -10,8 +10,8 @@ use baskrel_coupons::allocation::{
     GiftCardRefundRequest,
 };
 use baskrel_coupons::usage::{
-    CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition, UsageError,
-    UsageState,
+    CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition, RuleSnapshot,
+    UsageError, UsageState,
 };
 use baskrel_coupons::{Benefit, Context, Rule};
 use baskrel_evidence_postgres as evidence;
@@ -212,15 +212,59 @@ async fn setup_fake_tables(db: &mut PgConnection) {
     .unwrap();
 }
 
+type CouponRuleMap =
+    Arc<std::sync::Mutex<std::collections::BTreeMap<(u64, u64), RuleSnapshot<[u8; 3]>>>>;
+
 #[derive(Clone, Default)]
 struct FakeCouponUsage {
     calls: Arc<AtomicUsize>,
     force_reserve_replayed: Arc<AtomicBool>,
+    rules: CouponRuleMap,
 }
 
 impl FakeCouponUsage {
     fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn register_rule(&self, store: u64, rule: &Rule<Cad>, revision: u64, active: bool) {
+        let map_money = |m: Money<Cad>| Money::from_minor(m.minor, *b"CAD");
+        let benefit = match rule.benefit {
+            Benefit::Percent(bps) => Benefit::Percent(bps),
+            Benefit::FixedCart(m) => Benefit::FixedCart(map_money(m)),
+            Benefit::FixedProduct(m) => Benefit::FixedProduct(map_money(m)),
+            Benefit::StoreCredit => Benefit::StoreCredit,
+        };
+        let mapped = Rule {
+            id: rule.id,
+            currency: *b"CAD",
+            benefit,
+            minimum: rule.minimum.map(map_money),
+            maximum: rule.maximum.map(map_money),
+            cap: rule.cap.map(map_money),
+            usage_limit: rule.usage_limit,
+            per_customer_limit: rule.per_customer_limit,
+            item_limit: rule.item_limit,
+            expires_at: rule.expires_at,
+            individual_use: rule.individual_use,
+            exclude_sale_items: rule.exclude_sale_items,
+            recipient_required: rule.recipient_required,
+            first_order_only: rule.first_order_only,
+            allowed_roles: rule.allowed_roles.clone(),
+            excluded_roles: rule.excluded_roles.clone(),
+            products: rule.products.clone(),
+            excluded_products: rule.excluded_products.clone(),
+            categories: rule.categories.clone(),
+            excluded_categories: rule.excluded_categories.clone(),
+        };
+        self.rules.lock().unwrap().insert(
+            (store, rule.id),
+            RuleSnapshot {
+                rule: mapped,
+                revision,
+                active,
+            },
+        );
     }
 }
 
@@ -418,6 +462,22 @@ impl<'t> CouponUsageStore<Transaction<'t, Postgres>> for FakeCouponUsage {
             state,
             replayed: false,
         }))
+    }
+
+    async fn load_rule(
+        &self,
+        _tx: &mut Transaction<'t, Postgres>,
+        store: u64,
+        coupon_id: u64,
+        currency: [u8; 3],
+    ) -> Result<Option<RuleSnapshot<[u8; 3]>>, UsageError> {
+        let Some(snap) = self.rules.lock().unwrap().get(&(store, coupon_id)).cloned() else {
+            return Ok(None);
+        };
+        if snap.rule.currency != currency {
+            return Err(UsageError::Conflict);
+        }
+        Ok(Some(snap))
     }
 }
 
@@ -1388,6 +1448,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
     // Quote with 10% coupon on catalog item (1000 - 100 = 900 net, +135 tax = 1035 gross)
     // + exempt custom item (203) => 1238 exact pennies!
     let rule = Rule::new(42, Cad, Benefit::Percent(1_000));
+    coupons.register_rule(store, &rule, 1, true);
     let ctx = Context {
         now: (opened_at_ms + 5_000).div_euclid(1_000),
         roles: Some(&[]),
@@ -1455,14 +1516,16 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
                 line_metadata: &line_meta,
                 channel: "pos",
                 stock_lines: &stock_lines,
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 42,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some(cq_42),
+                tier_discount: None,
                 entries: &entries,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
@@ -1545,14 +1608,16 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
                 line_metadata: &line_meta,
                 channel: "pos",
                 stock_lines: &stock_lines,
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 42,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some(cq_42),
+                tier_discount: None,
                 entries: &entries,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
@@ -1736,6 +1801,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
     };
 
     let rule_71 = Rule::new(71, Cad, Benefit::Percent(1_000));
+    coupons.register_rule(store, &rule_71, 1, true);
     let ctx_71 = Context {
         now: (t0 + 1_000).div_euclid(1_000),
         roles: Some(&[]),
@@ -1791,14 +1857,16 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                 line_metadata: &meta_a,
                 channel: "pos",
                 stock_lines: &stock_a,
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 71,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_71, &ctx_71)),
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -2047,6 +2115,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
 
     // Sale B (order 60002): cash 400 captured + gc_b 200 held + coupon 72 reserved -> abort cleanly!
     let rule_72 = Rule::new(72, Cad, Benefit::Percent(1_000));
+    coupons.register_rule(store, &rule_72, 1, true);
     let mut ctx_72 = ctx_71;
     ctx_72.now = (t0 + 25_000).div_euclid(1_000);
     let (basket_b, order_b, meta_b) = make_coupon_order(102, t0 + 25_000, 72);
@@ -2067,14 +2136,16 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                 line_metadata: &meta_b,
                 channel: "pos",
                 stock_lines: &stock_a,
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 72,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_72, &ctx_72)),
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -2334,6 +2405,7 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[ShortfallOverride {
                     line_id: 1,
@@ -2341,6 +2413,7 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
                 }],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -2712,6 +2785,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
         .await
         .unwrap();
     let rule_99 = Rule::new(99, Cad, Benefit::Percent(1_000));
+    bad_coupons.register_rule(store, &rule_99, 1, true);
     let ctx_99 = Context {
         now: (t0 + 1_000).div_euclid(1_000),
         roles: Some(&[]),
@@ -2758,14 +2832,16 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp_dur,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 99,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_99, &ctx_99)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 450,
@@ -2841,10 +2917,12 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp_dur,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -3313,10 +3391,12 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                             line_id: 1,
                             stock: Quantity::from_thousandths(1_000, key_c1),
                         }],
+                        bundle_lines: &[],
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
+                        tier_discount: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -3368,10 +3448,12 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                             line_id: 1,
                             stock: Quantity::from_thousandths(1_000, key_c2),
                         }],
+                        bundle_lines: &[],
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
+                        tier_discount: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -3440,10 +3522,12 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                             line_id: 1,
                             stock: Quantity::from_thousandths(1_000, key_c1),
                         }],
+                        bundle_lines: &[],
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
+                        tier_discount: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "cash".into(),
@@ -3495,10 +3579,12 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                             line_id: 1,
                             stock: Quantity::from_thousandths(1_000, key_c2),
                         }],
+                        bundle_lines: &[],
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
+                        tier_discount: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "cash".into(),
@@ -3664,10 +3750,12 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -3753,6 +3841,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                         stock: Quantity::from_thousandths(1_000, key_b),
                     },
                 ],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[ShortfallOverride {
                     line_id: 1,
@@ -3760,6 +3849,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 }],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -3805,10 +3895,12 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -3977,10 +4069,12 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -4068,6 +4162,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
     // 5. Critical #3 + Important #5: partial with held gift card rejects new gift card on leg 2;
     //    commit_sale replay mismatch returns Conflict; complete_partial_sale replay works after return.
     let rule_55 = Rule::new(55, Cad, Benefit::Percent(1_000));
+    coupons.register_rule(store, &rule_55, 1, true);
     let ctx_55 = Context {
         now: (t0 + 5_000).div_euclid(1_000),
         roles: Some(&[]),
@@ -4120,14 +4215,16 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 55,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_55, &ctx_55)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -4171,14 +4268,16 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 55,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_55, &ctx_55)),
+                tier_discount: None,
                 entries: &[],
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -4216,14 +4315,16 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 999,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_55, &ctx_55)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -4517,10 +4618,12 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -4697,10 +4800,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 line_metadata: &meta_c1,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -4741,10 +4846,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     line_metadata: &meta_c1,
                     channel: "pos",
                     stock_lines: &sl_1,
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: code.into(),
                         amount_minor: amt,
@@ -4788,10 +4895,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 line_metadata: &meta_i1,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 500,
@@ -4864,10 +4973,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 line_metadata: &meta_i1,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 500,
@@ -4911,10 +5022,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 line_metadata: &meta_gc2,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -5048,10 +5161,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 line_metadata: &meta_ov,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5091,10 +5206,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 line_metadata: &meta_ov,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5155,10 +5272,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 line_metadata: &meta_ov,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5210,10 +5329,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     line_metadata: &meta_c3,
                     channel: "pos",
                     stock_lines: bad_sl,
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 1_000,
@@ -5256,10 +5377,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     line_metadata: &meta_c1,
                     channel: "pos",
                     stock_lines: &sl_1,
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: code.into(),
                         amount_minor: 1_000,
@@ -5305,10 +5428,12 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 line_metadata: &meta_i11,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 400,
@@ -5457,10 +5582,12 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                     line_metadata: &meta,
                     channel: "pos",
                     stock_lines: &sl_1,
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: tendered,
@@ -5620,10 +5747,12 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 line_metadata: &meta_cust,
                 channel: "pos",
                 stock_lines: &[],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -5750,10 +5879,12 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 line_metadata: &meta_zero,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[],
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -5857,10 +5988,12 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                         stock: Quantity::from_thousandths(1_000, key),
                     },
                 ],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -5980,10 +6113,12 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 line_metadata: &meta_part,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -6132,10 +6267,12 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 line_metadata: &meta_part,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 1_000,
@@ -6296,10 +6433,12 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 line_metadata: &meta_term,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 800,
@@ -6334,10 +6473,12 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 line_metadata: &meta_term,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -6805,10 +6946,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_b),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -6902,14 +7045,16 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 901,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_c, &ctx_c)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -6990,14 +7135,16 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 901,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_c, &ctx_c)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7058,14 +7205,16 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 901,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7109,10 +7258,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7200,10 +7351,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -7330,10 +7483,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -7518,10 +7673,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7588,10 +7745,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7661,10 +7820,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7708,10 +7869,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7872,10 +8035,12 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(50_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash_exact".into(),
                     amount_minor: 100,
@@ -8175,10 +8340,12 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 line_metadata: &meta_800,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -8213,10 +8380,12 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 line_metadata: &meta_2c,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -8460,10 +8629,12 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 line_metadata: &meta_rc,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -8684,10 +8855,12 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                     line_metadata: meta,
                     channel: "pos",
                     stock_lines: sl,
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
+                    tier_discount: None,
                     entries: &[
                         TenderSplitEntry {
                             tender_code: "cash".into(),
@@ -8732,10 +8905,12 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 line_metadata: &meta_k_part,
                 channel: "pos",
                 stock_lines: &sl_1,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -8915,10 +9090,12 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                         line_metadata: &meta_k_full,
                         channel: "pos",
                         stock_lines: &sl_2,
+                        bundle_lines: &[],
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
+                        tier_discount: None,
                         entries: &[TenderSplitEntry {
                             tender_code: "cash".into(),
                             amount_minor: 600,
@@ -9062,6 +9239,7 @@ async fn fix_pass_3_regressions() {
 
     let mut rule_a_only = Rule::new(951, Cad, Benefit::Percent(1_000));
     rule_a_only.products = vec![var_a as u64];
+    coupons.register_rule(store, &rule_a_only, 1, true);
     let ctx_ab = Context {
         now: (t0 + 100).div_euclid(1_000),
         roles: Some(&[]),
@@ -9151,14 +9329,16 @@ async fn fix_pass_3_regressions() {
                 line_metadata: &meta_ba,
                 channel: "pos",
                 stock_lines: &sl_ab,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 951,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_a_only, &ctx_ab)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_900,
@@ -9220,14 +9400,16 @@ async fn fix_pass_3_regressions() {
                 line_metadata: &meta_ba,
                 channel: "pos",
                 stock_lines: &sl_ab,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 951,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_a_only, &ctx_ab)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_900,
@@ -9291,10 +9473,12 @@ async fn fix_pass_3_regressions() {
                         },
                     ),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -9346,10 +9530,12 @@ async fn fix_pass_3_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(2_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 400,
@@ -9443,10 +9629,12 @@ async fn fix_pass_3_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -9573,10 +9761,12 @@ async fn fix_pass_3_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -9621,10 +9811,12 @@ async fn fix_pass_3_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 400,
@@ -10738,6 +10930,7 @@ async fn fix_pass_4_regressions() {
 
     let mut rule_lim = Rule::new(401, Cad, Benefit::Percent(1_000));
     rule_lim.item_limit = Some(1);
+    coupons.register_rule(store, &rule_lim, 1, true);
     let sale_ms = t0 + 100;
     let ctx_lim = Context {
         now: sale_ms.div_euclid(1_000),
@@ -10824,14 +11017,16 @@ async fn fix_pass_4_regressions() {
                 line_metadata: &meta_ba,
                 channel: "pos",
                 stock_lines: &sl_ab,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 401,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_lim, &ctx_lim)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 9_100,
@@ -10895,14 +11090,16 @@ async fn fix_pass_4_regressions() {
                     line_metadata: &meta_ba,
                     channel: "pos",
                     stock_lines: &sl_ab,
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: Some(CouponCommitSpec {
                         coupon_id: 401,
                         customer_id: None,
-                        expected_rule_revision: None,
+                        expected_rule_revision: Some(1),
                     }),
                     coupon_rule: Some((&rule_lim, bad_ctx)),
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 10_090,
@@ -10947,14 +11144,16 @@ async fn fix_pass_4_regressions() {
                 line_metadata: &meta_ba,
                 channel: "pos",
                 stock_lines: &sl_ab,
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 401,
                     customer_id: None,
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_lim, &ctx_lim)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 10_090,
@@ -10995,6 +11194,7 @@ async fn fix_pass_4_regressions() {
         .await
         .unwrap();
     let rule_role = Rule::new(402, Cad, Benefit::Percent(1_000));
+    coupons.register_rule(store, &rule_role, 1, true);
     let role_ms = t0 + 2_000;
     let ctx_role_ok = Context {
         now: role_ms.div_euclid(1_000),
@@ -11049,14 +11249,16 @@ async fn fix_pass_4_regressions() {
                         line_id: 1,
                         stock: Quantity::from_thousandths(1_000, key_a),
                     }],
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: Some(CouponCommitSpec {
                         coupon_id: 402,
                         customer_id: Some(77),
-                        expected_rule_revision: None,
+                        expected_rule_revision: Some(1),
                     }),
                     coupon_rule: Some((&rule_role, &bad_ctx)),
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 900,
@@ -11102,14 +11304,16 @@ async fn fix_pass_4_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: 402,
                     customer_id: Some(77),
-                    expected_rule_revision: None,
+                    expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_role, &ctx_role_ok)),
+                tier_discount: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -11203,14 +11407,16 @@ async fn fix_pass_4_regressions() {
                         line_id: 1,
                         stock: Quantity::from_thousandths(1_000, key_a),
                     }],
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: Some(CouponCommitSpec {
                         coupon_id: 403,
                         customer_id: Some(77),
-                        expected_rule_revision: None,
+                        expected_rule_revision: Some(1),
                     }),
                     coupon_rule: Some((&rule_excl, &bad_ctx)),
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 900,
@@ -11283,10 +11489,12 @@ async fn fix_pass_4_regressions() {
                     line_metadata: &meta_1,
                     channel: "pos",
                     stock_lines: &sl_ab,
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 500,
@@ -11321,10 +11529,12 @@ async fn fix_pass_4_regressions() {
                     line_metadata: &meta_2,
                     channel: "pos",
                     stock_lines: &sl_ab,
+                    bundle_lines: &[],
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
+                    tier_discount: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 500,
@@ -11520,10 +11730,12 @@ async fn fix_pass_4_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -11624,10 +11836,12 @@ async fn fix_pass_4_regressions() {
                             line_id: 1,
                             stock: Quantity::from_thousandths(1_000, key_b),
                         }],
+                        bundle_lines: &[],
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
+                        tier_discount: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -11689,10 +11903,12 @@ async fn fix_pass_4_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -11797,10 +12013,12 @@ async fn fix_pass_4_regressions() {
                             line_id: 1,
                             stock: Quantity::from_thousandths(1_000, key_b),
                         }],
+                        bundle_lines: &[],
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
+                        tier_discount: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -11868,10 +12086,12 @@ async fn fix_pass_4_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_a),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -11918,10 +12138,12 @@ async fn fix_pass_4_regressions() {
                     line_id: 1,
                     stock: Quantity::from_thousandths(1_000, key_b),
                 }],
+                bundle_lines: &[],
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
+                tier_discount: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
