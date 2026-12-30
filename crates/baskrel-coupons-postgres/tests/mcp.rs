@@ -7,9 +7,10 @@ use baskrel_coupons_postgres::mcp::{
     CouponAction, CouponCommand, CouponPermission, CouponSnapshot, tools,
 };
 use baskrel_coupons_postgres::{
-    CleanupCandidate, Error as StoreError, cleanup_expired_candidates,
+    CleanupCandidate, Error as StoreError, cleanup_expired_candidates, deactivate_rule_checked,
     load_expired_cleanup_snapshot, load_rule_by_code, load_rule_by_id,
-    lock_and_verify_cleanup_candidates, migrate, upsert_rule, upsert_tier_schedule,
+    lock_and_verify_cleanup_candidates, migrate, upsert_rule, upsert_rule_checked,
+    upsert_tier_schedule,
 };
 use baskrel_mcp::{Error as McpError, Field, Registry, Staff};
 use baskrel_postgres::transaction;
@@ -772,6 +773,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
             rule: Box::new(confirm_hundred_rule),
             active: true,
             expected_revision: None,
+            expected_instance_id: None,
         },
     });
     let Outcome::Permit(confirm_rule_permit) = access
@@ -792,18 +794,20 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         rule,
         active,
         expected_revision,
+        expected_instance_id,
     } = confirmed_cmd.action
     else {
         panic!("unexpected action");
     };
     let persisted_100 = transaction(&mut db, async |tx| {
-        upsert_rule(
+        upsert_rule_checked(
             tx,
             confirmed_cmd.store,
             &code,
             &rule,
             active,
             expected_revision,
+            expected_instance_id,
             who.person,
             1_800,
         )
@@ -911,6 +915,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         action: CouponAction::DeactivateRule {
             coupon_id: 701,
             expected_revision: 1,
+            expected_instance_id: stored_rule.instance_id,
         },
     });
     let Outcome::Permit(permit) = access
@@ -924,22 +929,12 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         cmd.action,
         CouponAction::DeactivateRule {
             coupon_id: 701,
-            expected_revision: 1
+            expected_revision: 1,
+            expected_instance_id: stored_rule.instance_id,
         }
     );
     transaction(&mut db, async |tx| {
-        let existing = load_rule_by_id(tx, store, 701).await?.unwrap();
-        upsert_rule(
-            tx,
-            store,
-            &existing.code,
-            &existing.rule,
-            false,
-            Some(1),
-            1,
-            2_000,
-        )
-        .await
+        deactivate_rule_checked(tx, store, 701, 1, stored_rule.instance_id, 1, 2_000).await
     })
     .await
     .unwrap();
@@ -1153,35 +1148,42 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         })
         .unwrap();
     let cleanup_challenge = cleanup_reply.challenge().expect("confirm challenge");
-    let cleanup_req = Request::Perform(CouponCommand {
-        store,
-        action: CouponAction::CleanupExpired {
-            cutoff_sec: server_now_sec,
-            candidates: vec![cand_701],
-        },
-    });
-    let Outcome::Permit(cleanup_permit) = access
-        .confirm(
-            admin,
-            100,
-            cleanup_challenge,
-            &cleanup_challenge,
-            cleanup_req,
-        )
-        .unwrap()
-    else {
-        panic!("expected permit");
-    };
-    let (_, cleanup_cmd) = cleanup_permit.into_parts();
-    let CouponAction::CleanupExpired {
-        cutoff_sec,
-        candidates,
-    } = cleanup_cmd.action
-    else {
-        panic!("unexpected action");
-    };
+    let expected_candidates = vec![cand_701];
+    // N5 single-transaction contract: lock & verify -> confirm -> delete in ONE transaction.
     let report = transaction(&mut db, async |tx| {
-        cleanup_expired_candidates(tx, store, cutoff_sec, &candidates).await
+        let verified =
+            lock_and_verify_cleanup_candidates(tx, store, server_now_sec, &expected_candidates)
+                .await?;
+        let cleanup_req = Request::Perform(CouponCommand {
+            store,
+            action: CouponAction::CleanupExpired {
+                cutoff_sec: server_now_sec,
+                candidates: verified.clone(),
+            },
+        });
+        let Outcome::Permit(cleanup_permit) = access
+            .confirm(
+                admin,
+                100,
+                cleanup_challenge,
+                &cleanup_challenge,
+                cleanup_req,
+            )
+            .unwrap()
+        else {
+            panic!("expected permit");
+        };
+        let (_, cleanup_cmd) = cleanup_permit.into_parts();
+        let CouponAction::CleanupExpired {
+            cutoff_sec,
+            candidates,
+        } = cleanup_cmd.action
+        else {
+            panic!("unexpected action");
+        };
+        assert_eq!(cutoff_sec, server_now_sec);
+        assert_eq!(candidates, verified);
+        cleanup_expired_candidates(tx, store, cutoff_sec, &verified).await
     })
     .await
     .unwrap();
@@ -1321,4 +1323,441 @@ fn c2_routine_upsert_rejects_zero_max_missing_clock_and_over_90_percent() {
             .unwrap();
         assert_eq!(reply.result()["structuredContent"]["ok"], true);
     }
+}
+
+#[test]
+fn c2_routine_tier_rejects_over_90_percent() {
+    let store = 741_301;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, _, _) = setup_access(store);
+    let snap = CouponSnapshot {
+        store,
+        rule: None,
+        tier_schedule: None,
+        server_now_sec: 50,
+        expired_unreferenced: Vec::new(),
+    };
+    let make_tier = |bps: u16| {
+        json!({
+            "id": 910,
+            "revision": 1,
+            "company_id": 50,
+            "currency": [67, 65, 68],
+            "priority": 10,
+            "tiers": [{ "minimum_minor": 0, "basis_points": bps }],
+            "exclude_sale_items": false
+        })
+        .to_string()
+    };
+
+    for bps in [9_001_u16, 9_999] {
+        let args = json!({
+            "schedule_json": make_tier(bps),
+            "active": true,
+            "expected_revision": ""
+        })
+        .to_string();
+        let res = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_tier_schedule",
+                &args,
+            )
+            .unwrap()
+            .complete(100, &snap, |_| {
+                panic!("tier above 9_000 bps must not execute as Routine")
+            });
+        assert!(
+            matches!(res, Err(McpError::InvalidArguments)),
+            "expected Routine rejection for bps={bps}"
+        );
+
+        let confirm_reply = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_tier_schedule_confirmed",
+                &args,
+            )
+            .unwrap()
+            .complete(100, &snap, |_| {
+                panic!("ConfirmUpsertTierSchedule must return challenge")
+            })
+            .unwrap();
+        assert!(confirm_reply.challenge().is_some());
+    }
+
+    let ok_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_tier_schedule",
+            &json!({
+                "schedule_json": make_tier(9_000),
+                "active": true,
+                "expected_revision": ""
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &snap, |_| Ok([("ok", Field::Flag(true))].into()))
+        .unwrap();
+    assert_eq!(ok_reply.result()["structuredContent"]["ok"], true);
+}
+
+#[test]
+fn c2_routine_rule_rejects_contradictory_eligibility() {
+    let store = 741_302;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, _, _) = setup_access(store);
+    let snap = CouponSnapshot {
+        store,
+        rule: None,
+        tier_schedule: None,
+        server_now_sec: 50,
+        expired_unreferenced: Vec::new(),
+    };
+    let base_rule = json!({
+        "id": 920,
+        "currency": [67, 65, 68],
+        "benefit": { "Percent": 1_000 },
+        "minimum": null,
+        "maximum": null,
+        "cap": null,
+        "usage_limit": 1,
+        "per_customer_limit": null,
+        "item_limit": null,
+        "expires_at": 100,
+        "individual_use": false,
+        "exclude_sale_items": false,
+        "recipient_required": false,
+        "first_order_only": false,
+        "allowed_roles": [],
+        "excluded_roles": [],
+        "products": [],
+        "excluded_products": [],
+        "categories": [],
+        "excluded_categories": []
+    });
+
+    let mut prod_conflict = base_rule.clone();
+    prod_conflict["products"] = json!([10, 20]);
+    prod_conflict["excluded_products"] = json!([20, 10, 30]);
+
+    let mut cat_conflict = base_rule.clone();
+    cat_conflict["categories"] = json!([5, 6]);
+    cat_conflict["excluded_categories"] = json!([6, 5]);
+
+    let mut role_conflict = base_rule.clone();
+    role_conflict["allowed_roles"] = json!(["vip", "wholesale"]);
+    role_conflict["excluded_roles"] = json!(["wholesale", "vip"]);
+
+    for candidate in [&prod_conflict, &cat_conflict, &role_conflict] {
+        let active_args = json!({
+            "code": "contra",
+            "rule_json": candidate.to_string(),
+            "active": true,
+            "expected_revision": ""
+        })
+        .to_string();
+        let res = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_rule",
+                &active_args,
+            )
+            .unwrap()
+            .complete(100, &snap, |_| {
+                panic!("contradictory active rule must fail Routine")
+            });
+        assert!(
+            matches!(res, Err(McpError::InvalidArguments)),
+            "expected rejection for contradictory rule {candidate}"
+        );
+
+        let confirm_reply = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_rule_confirmed",
+                &active_args,
+            )
+            .unwrap()
+            .complete(100, &snap, |_| {
+                panic!("ConfirmUpsertRule must return challenge")
+            })
+            .unwrap();
+        assert!(confirm_reply.challenge().is_some());
+
+        let inactive_reply = registry
+            .begin(
+                staff(&mut access, admin),
+                "coupons.upsert_rule",
+                &json!({
+                    "code": "contra",
+                    "rule_json": candidate.to_string(),
+                    "active": false,
+                    "expected_revision": ""
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .complete(100, &snap, |_| Ok([("ok", Field::Flag(true))].into()))
+            .unwrap();
+        assert_eq!(inactive_reply.result()["structuredContent"]["ok"], true);
+    }
+
+    // Partial overlap leaves at least one eligible product/category/role, so Routine succeeds.
+    let mut partial = base_rule;
+    partial["products"] = json!([10, 20]);
+    partial["excluded_products"] = json!([10]);
+    partial["categories"] = json!([5, 6]);
+    partial["excluded_categories"] = json!([5]);
+    partial["allowed_roles"] = json!(["vip", "retail"]);
+    partial["excluded_roles"] = json!(["vip"]);
+    let ok_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule",
+            &json!({
+                "code": "partial",
+                "rule_json": partial.to_string(),
+                "active": true,
+                "expected_revision": ""
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &snap, |_| Ok([("ok", Field::Flag(true))].into()))
+        .unwrap();
+    assert_eq!(ok_reply.result()["structuredContent"]["ok"], true);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn l4_confirmed_rule_mutations_reject_recreated_instance() {
+    let mut db = connect().await;
+    let store = 741_303;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, _, _) = setup_access(store);
+
+    let mut rule1 =
+        baskrel_coupons::Rule::new(701, *b"CAD", baskrel_coupons::Benefit::Percent(1_000));
+    rule1.usage_limit = Some(1);
+    rule1.expires_at = Some(100);
+    let inst1 = transaction(&mut db, async |tx| {
+        upsert_rule(tx, store, "INST701", &rule1, true, None, 1, 1_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(inst1.revision, 1);
+
+    let snap_inst1 = CouponSnapshot {
+        store,
+        rule: Some(inst1.clone()),
+        tier_schedule: None,
+        server_now_sec: 50,
+        expired_unreferenced: Vec::new(),
+    };
+
+    // Confirm both DeactivateRule and ConfirmUpsertRule targeting (701, inst1, rev1).
+    let deact_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.deactivate_rule",
+            r#"{"coupon_id":701,"expected_revision":"1"}"#,
+        )
+        .unwrap()
+        .complete(100, &snap_inst1, |_| panic!("must require confirm"))
+        .unwrap();
+    let deact_chal = deact_reply.challenge().unwrap();
+    let Outcome::Permit(deact_permit) = access
+        .confirm(
+            admin,
+            100,
+            deact_chal,
+            &deact_chal,
+            Request::Perform(CouponCommand {
+                store,
+                action: CouponAction::DeactivateRule {
+                    coupon_id: 701,
+                    expected_revision: 1,
+                    expected_instance_id: inst1.instance_id,
+                },
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected permit");
+    };
+    let (_, deact_cmd) = deact_permit.into_parts();
+    let CouponAction::DeactivateRule {
+        coupon_id: deact_id,
+        expected_revision: deact_rev,
+        expected_instance_id: deact_inst,
+    } = deact_cmd.action
+    else {
+        panic!("unexpected action");
+    };
+    assert_eq!(deact_inst, inst1.instance_id);
+
+    let mut rule1_updated = rule1.clone();
+    rule1_updated.benefit = baskrel_coupons::Benefit::Percent(9_500);
+    let upsert_json = json!({
+        "id": 701,
+        "currency": [67, 65, 68],
+        "benefit": { "Percent": 9_500 },
+        "minimum": null,
+        "maximum": null,
+        "cap": null,
+        "usage_limit": 1,
+        "per_customer_limit": null,
+        "item_limit": null,
+        "expires_at": 100,
+        "individual_use": false,
+        "exclude_sale_items": false,
+        "recipient_required": false,
+        "first_order_only": false,
+        "allowed_roles": [],
+        "excluded_roles": [],
+        "products": [],
+        "excluded_products": [],
+        "categories": [],
+        "excluded_categories": []
+    })
+    .to_string();
+    let upsert_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_rule_confirmed",
+            &json!({
+                "code": "INST701",
+                "rule_json": upsert_json,
+                "active": true,
+                "expected_revision": "1"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &snap_inst1, |_| panic!("must require confirm"))
+        .unwrap();
+    let upsert_chal = upsert_reply.challenge().unwrap();
+    let Outcome::Permit(upsert_permit) = access
+        .confirm(
+            admin,
+            100,
+            upsert_chal,
+            &upsert_chal,
+            Request::Perform(CouponCommand {
+                store,
+                action: CouponAction::ConfirmUpsertRule {
+                    code: "INST701".into(),
+                    rule: Box::new(rule1_updated.clone()),
+                    active: true,
+                    expected_revision: Some(1),
+                    expected_instance_id: Some(inst1.instance_id),
+                },
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected permit");
+    };
+    let (_, upsert_cmd) = upsert_permit.into_parts();
+    let CouponAction::ConfirmUpsertRule {
+        code: up_code,
+        rule: up_rule,
+        active: up_active,
+        expected_revision: up_rev,
+        expected_instance_id: up_inst,
+    } = upsert_cmd.action
+    else {
+        panic!("unexpected action");
+    };
+    assert_eq!(up_inst, Some(inst1.instance_id));
+
+    // Delete (701, inst1, rev1) and recreate (701, inst2, rev1).
+    sqlx::query("DELETE FROM baskrel_coupons.rules WHERE store = $1 AND coupon_id = 701")
+        .bind(store as i64)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let inst2 = transaction(&mut db, async |tx| {
+        upsert_rule(tx, store, "INST701", &rule1, true, None, 1, 2_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(inst2.revision, 1);
+    assert_ne!(inst2.instance_id, inst1.instance_id);
+
+    // Both confirmed mutations targeting inst1 must fail with Conflict.
+    let deact_err = transaction(&mut db, async |tx| {
+        deactivate_rule_checked(tx, store, deact_id, deact_rev, deact_inst, 1, 3_000).await
+    })
+    .await;
+    assert!(matches!(deact_err, Err(StoreError::Conflict)));
+
+    let upsert_err = transaction(&mut db, async |tx| {
+        upsert_rule_checked(
+            tx, store, &up_code, &up_rule, up_active, up_rev, up_inst, 1, 3_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(upsert_err, Err(StoreError::Conflict)));
+
+    // Replacement rule (701, inst2, rev1) survives untouched and active.
+    let survivor = transaction(&mut db, async |tx| load_rule_by_id(tx, store, 701).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(survivor.instance_id, inst2.instance_id);
+    assert_eq!(survivor.revision, 1);
+    assert!(survivor.active);
+    assert_eq!(
+        survivor.rule.benefit,
+        baskrel_coupons::Benefit::Percent(1_000)
+    );
+
+    // Mismatched expected_revision/expected_instance_id pairs fail Invalid.
+    let invalid_pair = transaction(&mut db, async |tx| {
+        upsert_rule_checked(
+            tx,
+            store,
+            "INST701",
+            &rule1_updated,
+            true,
+            Some(1),
+            None,
+            1,
+            3_100,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(invalid_pair, Err(StoreError::Invalid)));
+
+    // Targeting inst2 succeeds cleanly.
+    let updated = transaction(&mut db, async |tx| {
+        upsert_rule_checked(
+            tx,
+            store,
+            "INST701",
+            &rule1_updated,
+            true,
+            Some(1),
+            Some(inst2.instance_id),
+            1,
+            3_200,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(updated.instance_id, inst2.instance_id);
+    assert_eq!(updated.revision, 2);
+    let deactivated = transaction(&mut db, async |tx| {
+        deactivate_rule_checked(tx, store, 701, 2, inst2.instance_id, 1, 3_300).await
+    })
+    .await
+    .unwrap();
+    assert!(!deactivated.active);
+    assert_eq!(deactivated.revision, 3);
 }

@@ -14,15 +14,23 @@ use std::collections::BTreeSet;
 /// (`Percent` above `9_000` bps, unguarded `FixedCart` or `FixedProduct` rules,
 /// `StoreCredit` rules, `maximum <= 0` on an active rule, missing/non-positive
 /// `server_now_sec` or past/current `expires_at` on an active rule with
-/// `expires_at`, full-rate `10_000` bps or all-zero active tier schedules,
+/// `expires_at`, contradictory inclusion/exclusion eligibility on an active rule,
+/// tier schedules with any tier above `9_000` bps or all-zero active tier schedules,
 /// activating or deactivating an existing rule or schedule, loosening
 /// usage/per-customer limits or expiry, and reassigning an active tier schedule
 /// to another company), directing callers to the corresponding `Confirm` tools
 /// (`ConfirmUpsertRule`, `DeactivateRule`, and `ConfirmUpsertTierSchedule`).
+/// `ConfirmUpsertRule` (on updates) and `DeactivateRule` bind confirmation to the
+/// locked row's `instance_id`, which callers must enforce with
+/// `upsert_rule_checked` / `deactivate_rule_checked`.
 /// Hosts must populate [`CouponSnapshot`] from the locked database row (and
 /// server `clock_timestamp()` plus bounded expired unreferenced candidate
 /// `(coupon_id, instance_id, revision)` triples for cleanup) inside the
 /// enclosing transaction before invoking `complete` or `complete_async`.
+/// For reviewed cleanup confirmation, run `lock_and_verify_cleanup_candidates` ->
+/// `access.confirm(...)` (reconstructing the exact command from the locked verified
+/// set and preserved `cutoff_sec`) -> `cleanup_expired_candidates` inside one single
+/// `READ COMMITTED` transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CouponPermission {
     Lookup,
@@ -64,10 +72,12 @@ pub enum CouponAction {
         rule: Box<Rule<[u8; 3]>>,
         active: bool,
         expected_revision: Option<u64>,
+        expected_instance_id: Option<i64>,
     },
     DeactivateRule {
         coupon_id: u64,
         expected_revision: u64,
+        expected_instance_id: i64,
     },
     UpsertTierSchedule {
         schedule: TierDiscountRule<[u8; 3]>,
@@ -219,6 +229,24 @@ fn is_loosened_opt<T: Ord>(previous: Option<T>, next: Option<T>) -> bool {
     }
 }
 
+fn has_contradictory_eligibility(rule: &Rule<[u8; 3]>) -> bool {
+    (!rule.products.is_empty()
+        && rule
+            .products
+            .iter()
+            .all(|id| rule.excluded_products.contains(id)))
+        || (!rule.categories.is_empty()
+            && rule
+                .categories
+                .iter()
+                .all(|id| rule.excluded_categories.contains(id)))
+        || (!rule.allowed_roles.is_empty()
+            && rule
+                .allowed_roles
+                .iter()
+                .all(|r| rule.excluded_roles.contains(r)))
+}
+
 fn is_high_impact_rule_edit(
     existing: Option<&StoredRule>,
     next: &Rule<[u8; 3]>,
@@ -255,6 +283,9 @@ fn is_high_impact_rule_edit(
     {
         return true;
     }
+    if active && has_contradictory_eligibility(next) {
+        return true;
+    }
     let Some(prev) = existing else {
         return false;
     };
@@ -271,7 +302,7 @@ fn is_high_impact_tier_edit(
     next: &TierDiscountRule<[u8; 3]>,
     active: bool,
 ) -> bool {
-    if next.tiers.iter().any(|t| t.basis_points == 10_000) {
+    if next.tiers.iter().any(|t| t.basis_points > 9_000) {
         return true;
     }
     if active && next.tiers.iter().all(|t| t.basis_points == 0) {
@@ -357,6 +388,11 @@ fn prepare_confirm_upsert_rule(
     args: &Arguments,
 ) -> Result<CouponCommand, McpError> {
     let parsed = parse_upsert_rule(snapshot, args)?;
+    let expected_instance_id = match (parsed.expected_revision, &snapshot.rule) {
+        (None, None) => None,
+        (Some(_), Some(existing)) if existing.instance_id > 0 => Some(existing.instance_id),
+        _ => return Err(McpError::InvalidArguments),
+    };
     Ok(CouponCommand {
         store: parsed.store,
         action: CouponAction::ConfirmUpsertRule {
@@ -364,6 +400,7 @@ fn prepare_confirm_upsert_rule(
             rule: Box::new(parsed.rule),
             active: parsed.active,
             expected_revision: parsed.expected_revision,
+            expected_instance_id,
         },
     })
 }
@@ -384,11 +421,18 @@ fn prepare_deactivate_rule(
             .as_ref()
             .map(|r| (r.store, r.rule.id, r.revision)),
     )?;
+    let expected_instance_id = snapshot
+        .rule
+        .as_ref()
+        .map(|r| r.instance_id)
+        .filter(|&inst| inst > 0)
+        .ok_or(McpError::InvalidArguments)?;
     Ok(CouponCommand {
         store,
         action: CouponAction::DeactivateRule {
             coupon_id,
             expected_revision,
+            expected_instance_id,
         },
     })
 }
@@ -495,15 +539,18 @@ fn prepare_cleanup(snapshot: &CouponSnapshot, args: &Arguments) -> Result<Coupon
 /// for low-impact edits. High-impact rule edits (`Percent` above `9_000` bps,
 /// unguarded `FixedCart` or `FixedProduct`, `StoreCredit`, `maximum <= 0` on
 /// an active rule, missing/non-positive `server_now_sec` or past/current
-/// `expires_at` on an active rule with `expires_at`, deactivation,
+/// `expires_at` on an active rule with `expires_at`, contradictory
+/// inclusion/exclusion eligibility on an active rule, deactivation,
 /// reactivation, limit loosening, or expiry extension) and high-impact tier
-/// edits (`10_000` bps, all-zero active schedule, deactivation, reactivation,
-/// or reassigning an active schedule's company) require
+/// edits (any tier above `9_000` bps, all-zero active schedule, deactivation,
+/// reactivation, or reassigning an active schedule's company) require
 /// `coupons.upsert_rule_confirmed`, `coupons.deactivate_rule`, or
 /// `coupons.upsert_tier_schedule_confirmed` under `Protection::Confirm`.
 /// `coupons.cleanup_expired` binds confirmation to server time and the bounded
 /// sorted candidate `(coupon_id, instance_id, revision)` list from
-/// [`CouponSnapshot`].
+/// [`CouponSnapshot`]; hosts must run `lock_and_verify_cleanup_candidates` ->
+/// `access.confirm(...)` -> `cleanup_expired_candidates` in one single
+/// `READ COMMITTED` transaction.
 pub fn tools() -> Vec<Tool<CouponCommand, CouponSnapshot>> {
     vec![
         Tool {

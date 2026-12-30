@@ -17,7 +17,10 @@ pub use cleanup::{
     CleanupCandidate, CleanupReport, ExpiredCleanupSnapshot, cleanup_expired_candidates,
     cleanup_expired_single_use, load_expired_cleanup_snapshot, lock_and_verify_cleanup_candidates,
 };
-pub use rules::{StoredRule, count_active_usage, load_rule_by_code, load_rule_by_id, upsert_rule};
+pub use rules::{
+    StoredRule, count_active_usage, deactivate_rule_checked, load_rule_by_code, load_rule_by_id,
+    upsert_rule, upsert_rule_checked,
+};
 pub use tier_store::{
     StoredTierSchedule, list_tier_schedules_for_companies, select_buyer_tier_discount,
     upsert_tier_schedule,

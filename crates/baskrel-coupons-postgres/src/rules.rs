@@ -204,13 +204,14 @@ impl RuleRow {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn upsert_rule(
+async fn upsert_rule_inner(
     tx: &mut Tx<'_>,
     store: u64,
     code: &str,
     rule: &Rule<[u8; 3]>,
     active: bool,
     expected_revision: Option<u64>,
+    expected_instance_id: Option<i64>,
     actor: u64,
     now_ms: i64,
 ) -> Result<StoredRule, Error> {
@@ -231,61 +232,21 @@ pub async fn upsert_rule(
     let (expected_i64, next_rev_i64) = next_revision_i64(expected_revision)?;
 
     let row = match expected_i64 {
-        None => sqlx::query_as::<_, RuleRow>(
-            "INSERT INTO baskrel_coupons.rules
-             (store, coupon_id, code, currency, benefit_kind, usage_limit, per_customer_limit,
-              expires_at, single_use, active, revision, rule_json, updated_by, updated_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::jsonb, $13, $14)
-             RETURNING store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
-                       per_customer_limit, expires_at, single_use, active, revision,
-                       rule_json::text, updated_by, updated_at_ms",
-        )
-        .bind(store_i64)
-        .bind(coupon_id_i64)
-        .bind(&normalized)
-        .bind(&rule.currency[..])
-        .bind(kind)
-        .bind(usage_limit_i64)
-        .bind(per_customer_limit_i64)
-        .bind(rule.expires_at)
-        .bind(single_use)
-        .bind(active)
-        .bind(next_rev_i64)
-        .bind(&json)
-        .bind(actor_i64)
-        .bind(now_ms)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|err| {
-            if is_unique_violation(&err) {
-                Error::Conflict
-            } else {
-                Error::Storage(err)
+        None => {
+            if expected_instance_id.is_some() {
+                return Err(Error::Invalid);
             }
-        })?,
-        Some(expected) => {
-            let updated = sqlx::query_as::<_, RuleRow>(
-                "UPDATE baskrel_coupons.rules
-                 SET code = $4,
-                     currency = $5,
-                     benefit_kind = $6,
-                     usage_limit = $7,
-                     per_customer_limit = $8,
-                     expires_at = $9,
-                     single_use = $10,
-                     active = $11,
-                     revision = $12,
-                     rule_json = $13::text::jsonb,
-                     updated_by = $14,
-                     updated_at_ms = $15
-                 WHERE store = $1 AND coupon_id = $2 AND revision = $3
+            sqlx::query_as::<_, RuleRow>(
+                "INSERT INTO baskrel_coupons.rules
+                 (store, coupon_id, code, currency, benefit_kind, usage_limit, per_customer_limit,
+                  expires_at, single_use, active, revision, rule_json, updated_by, updated_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::jsonb, $13, $14)
                  RETURNING store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
                            per_customer_limit, expires_at, single_use, active, revision,
                            rule_json::text, updated_by, updated_at_ms",
             )
             .bind(store_i64)
             .bind(coupon_id_i64)
-            .bind(expected)
             .bind(&normalized)
             .bind(&rule.currency[..])
             .bind(kind)
@@ -298,8 +259,99 @@ pub async fn upsert_rule(
             .bind(&json)
             .bind(actor_i64)
             .bind(now_ms)
-            .fetch_optional(&mut **tx)
+            .fetch_one(&mut **tx)
             .await
+            .map_err(|err| {
+                if is_unique_violation(&err) {
+                    Error::Conflict
+                } else {
+                    Error::Storage(err)
+                }
+            })?
+        }
+        Some(expected) => {
+            let updated = match expected_instance_id {
+                Some(instance_id) => {
+                    if instance_id <= 0 {
+                        return Err(Error::Invalid);
+                    }
+                    sqlx::query_as::<_, RuleRow>(
+                        "UPDATE baskrel_coupons.rules
+                         SET code = $5,
+                             currency = $6,
+                             benefit_kind = $7,
+                             usage_limit = $8,
+                             per_customer_limit = $9,
+                             expires_at = $10,
+                             single_use = $11,
+                             active = $12,
+                             revision = $13,
+                             rule_json = $14::text::jsonb,
+                             updated_by = $15,
+                             updated_at_ms = $16
+                         WHERE store = $1 AND coupon_id = $2 AND revision = $3 AND instance_id = $4
+                         RETURNING store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
+                                   per_customer_limit, expires_at, single_use, active, revision,
+                                   rule_json::text, updated_by, updated_at_ms",
+                    )
+                    .bind(store_i64)
+                    .bind(coupon_id_i64)
+                    .bind(expected)
+                    .bind(instance_id)
+                    .bind(&normalized)
+                    .bind(&rule.currency[..])
+                    .bind(kind)
+                    .bind(usage_limit_i64)
+                    .bind(per_customer_limit_i64)
+                    .bind(rule.expires_at)
+                    .bind(single_use)
+                    .bind(active)
+                    .bind(next_rev_i64)
+                    .bind(&json)
+                    .bind(actor_i64)
+                    .bind(now_ms)
+                    .fetch_optional(&mut **tx)
+                    .await
+                }
+                None => {
+                    sqlx::query_as::<_, RuleRow>(
+                        "UPDATE baskrel_coupons.rules
+                         SET code = $4,
+                             currency = $5,
+                             benefit_kind = $6,
+                             usage_limit = $7,
+                             per_customer_limit = $8,
+                             expires_at = $9,
+                             single_use = $10,
+                             active = $11,
+                             revision = $12,
+                             rule_json = $13::text::jsonb,
+                             updated_by = $14,
+                             updated_at_ms = $15
+                         WHERE store = $1 AND coupon_id = $2 AND revision = $3
+                         RETURNING store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
+                                   per_customer_limit, expires_at, single_use, active, revision,
+                                   rule_json::text, updated_by, updated_at_ms",
+                    )
+                    .bind(store_i64)
+                    .bind(coupon_id_i64)
+                    .bind(expected)
+                    .bind(&normalized)
+                    .bind(&rule.currency[..])
+                    .bind(kind)
+                    .bind(usage_limit_i64)
+                    .bind(per_customer_limit_i64)
+                    .bind(rule.expires_at)
+                    .bind(single_use)
+                    .bind(active)
+                    .bind(next_rev_i64)
+                    .bind(&json)
+                    .bind(actor_i64)
+                    .bind(now_ms)
+                    .fetch_optional(&mut **tx)
+                    .await
+                }
+            }
             .map_err(|err| {
                 if is_unique_violation(&err) {
                     Error::Conflict
@@ -328,6 +380,120 @@ pub async fn upsert_rule(
     };
 
     row.into_stored()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_rule(
+    tx: &mut Tx<'_>,
+    store: u64,
+    code: &str,
+    rule: &Rule<[u8; 3]>,
+    active: bool,
+    expected_revision: Option<u64>,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredRule, Error> {
+    upsert_rule_inner(
+        tx,
+        store,
+        code,
+        rule,
+        active,
+        expected_revision,
+        None,
+        actor,
+        now_ms,
+    )
+    .await
+}
+
+/// Insert a new rule (when both `expected_revision` and `expected_instance_id` are `None`)
+/// or update an existing rule bound to its exact `(store, coupon_id, revision, instance_id)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_rule_checked(
+    tx: &mut Tx<'_>,
+    store: u64,
+    code: &str,
+    rule: &Rule<[u8; 3]>,
+    active: bool,
+    expected_revision: Option<u64>,
+    expected_instance_id: Option<i64>,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredRule, Error> {
+    if expected_revision.is_some() != expected_instance_id.is_some() {
+        return Err(Error::Invalid);
+    }
+    upsert_rule_inner(
+        tx,
+        store,
+        code,
+        rule,
+        active,
+        expected_revision,
+        expected_instance_id,
+        actor,
+        now_ms,
+    )
+    .await
+}
+
+/// Deactivate a rule bound to its exact `(store, coupon_id, revision, instance_id)`.
+pub async fn deactivate_rule_checked(
+    tx: &mut Tx<'_>,
+    store: u64,
+    coupon_id: u64,
+    expected_revision: u64,
+    expected_instance_id: i64,
+    actor: u64,
+    now_ms: i64,
+) -> Result<StoredRule, Error> {
+    require_read_committed(tx).await?;
+    if now_ms <= 0 || expected_instance_id <= 0 {
+        return Err(Error::Invalid);
+    }
+    let store_i64 = to_positive_i64(store)?;
+    let actor_i64 = to_positive_i64(actor)?;
+    let coupon_id_i64 = to_positive_i64(coupon_id)?;
+    let (expected_opt, next_rev_i64) = next_revision_i64(Some(expected_revision))?;
+    let expected_i64 = expected_opt.ok_or(Error::Invalid)?;
+    let updated = sqlx::query_as::<_, RuleRow>(
+        "UPDATE baskrel_coupons.rules
+         SET active = false,
+             revision = $5,
+             updated_by = $6,
+             updated_at_ms = $7
+         WHERE store = $1 AND coupon_id = $2 AND revision = $3 AND instance_id = $4
+         RETURNING store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
+                   per_customer_limit, expires_at, single_use, active, revision,
+                   rule_json::text, updated_by, updated_at_ms",
+    )
+    .bind(store_i64)
+    .bind(coupon_id_i64)
+    .bind(expected_i64)
+    .bind(expected_instance_id)
+    .bind(next_rev_i64)
+    .bind(actor_i64)
+    .bind(now_ms)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match updated {
+        Some(row) => row.into_stored(),
+        None => {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM baskrel_coupons.rules WHERE store = $1 AND coupon_id = $2)",
+            )
+            .bind(store_i64)
+            .bind(coupon_id_i64)
+            .fetch_one(&mut **tx)
+            .await?;
+            Err(if exists {
+                Error::Conflict
+            } else {
+                Error::Missing
+            })
+        }
+    }
 }
 
 pub async fn load_rule_by_code(

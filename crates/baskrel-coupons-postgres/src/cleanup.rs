@@ -227,6 +227,12 @@ async fn lock_and_verify_with_cutoff(
 /// Lock reviewed cleanup candidates (`FOR UPDATE`, never `SKIP LOCKED`) and verify
 /// `cutoff_sec <= db_now_sec`, exact `(coupon_id, instance_id, revision)` equality,
 /// and current expired, single-use, unreferenced eligibility.
+///
+/// Reviewed MCP confirmation MUST run `lock_and_verify_cleanup_candidates(tx, store,
+/// cutoff_sec, &candidates)` -> `access.confirm(...)` (reconstructing the exact command
+/// from the locked verified set and preserved `cutoff_sec`) -> `cleanup_expired_candidates(
+/// tx, store, cutoff_sec, &verified)` inside one single `READ COMMITTED` transaction so
+/// locks remain held across confirmation and deletion.
 pub async fn lock_and_verify_cleanup_candidates(
     tx: &mut Tx<'_>,
     store: u64,
@@ -240,6 +246,12 @@ pub async fn lock_and_verify_cleanup_candidates(
     lock_and_verify_with_cutoff(tx, store_i64, cutoff_sec, &expected_map).await
 }
 
+/// Delete an exact reviewed set of expired single-use unreferenced rule candidates.
+///
+/// Locks candidates with blocking `FOR UPDATE` (never `SKIP LOCKED`), unlike the
+/// background sweeper [`cleanup_expired_single_use`]. For reviewed MCP confirmation,
+/// run inside the same single `READ COMMITTED` transaction immediately after
+/// [`lock_and_verify_cleanup_candidates`] and `access.confirm(...)`.
 pub async fn cleanup_expired_candidates(
     tx: &mut Tx<'_>,
     store: u64,
