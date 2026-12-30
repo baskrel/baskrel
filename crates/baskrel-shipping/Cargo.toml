@@ -10,3 +10,7 @@ repository.workspace = true
 
 [dependencies]
 baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+serde = ["dep:serde", "baskrel-values/serde"]

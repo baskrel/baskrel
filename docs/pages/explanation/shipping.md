@@ -10,7 +10,7 @@ The starter Storefront offers demo pickup only. Delivery needs a custom Core int
 - **Service rates** say what each zone offers and how to price it.
 - **Restrictions** say which baskets or customers may not use an offer.
 
-Core keeps none of these in a database and ships no staff tool to edit them. Your application stores them and passes them in.
+You can supply these rules in memory or [save shipping settings in PostgreSQL](../how-to/selling/shipping-zones.md#save-shipping-settings-in-postgresql). One revision covers the store’s zones, rates, pickup location IDs and classes excluded from free shipping. That keeps a new zone and its prices together. Your application supplies customer restrictions and controls who can edit the settings. Core ships no staff tool for these edits.
 
 ## From an address to a charge
 

@@ -811,6 +811,19 @@ name = "baskrel-shipping"
 version = "0.45.0"
 dependencies = [
  "baskrel-values",
+ "serde",
+]
+
+[[package]]
+name = "baskrel-shipping-postgres"
+version = "0.45.0"
+dependencies = [
+ "baskrel-shipping",
+ "baskrel-values",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]
@@ -968,6 +981,9 @@ dependencies = [
 [[package]]
 name = "baskrel-values"
 version = "0.45.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bitflags"

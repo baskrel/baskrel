@@ -5,7 +5,7 @@ Before moving to a new Core revision, run synthetic stores on both the old and n
 This directory provides two independent tracks:
 
 - **Track 1 (`scripts/check-store.sh`)** — fast `0.43.0`-compatible baseline covering prices, tax, stock, orders, corrections, and sales across compact JSON cases.
-- **Track 2 (`scripts/check-store-full-year.sh`)** — full-year synthetic Boreal Pantry Goods (`borealpantry.example`) capstone replay declaring **54 Core crate dependencies** (out of **62 workspace crates**; `baskrel-emails` and `baskrel-previews` have no direct harness calls, and several adapters are covered via migrations or indirect dependencies). Covers leap-day and `America/Toronto` DST boundaries, web checkout, back-office deferred-transfer orders/documents/12-month digests, POS multi-shift/Z-close reconciliation, fault-injected external effects, and seven cross-cutting invariants.
+- **Track 2 (`scripts/check-store-full-year.sh`)** — full-year synthetic Boreal Pantry Goods (`borealpantry.example`) capstone replay declaring **54 Core crate dependencies**. It supplies shipping rules in memory. Run the [shipping adapter tests](../../crates/baskrel-shipping-postgres/tests/settings.rs) separately for database storage. The harness makes no direct calls to `baskrel-emails` or `baskrel-previews` and covers some adapters through migrations or indirect dependencies. It covers leap-day and `America/Toronto` DST boundaries, web checkout, back-office deferred-transfer orders/documents/12-month digests, POS multi-shift/Z-close reconciliation, fault-injected external effects, and seven cross-cutting invariants.
 
 ## Track 1: Baseline store check
 
