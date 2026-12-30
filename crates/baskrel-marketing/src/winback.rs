@@ -24,6 +24,21 @@ pub enum Weekday {
     Sun,
 }
 
+impl Weekday {
+    /// Stable canonical discriminant tag (`1..=7`) for durable fingerprints.
+    pub const fn canonical_tag(self) -> u8 {
+        match self {
+            Self::Mon => 1,
+            Self::Tue => 2,
+            Self::Wed => 3,
+            Self::Thu => 4,
+            Self::Fri => 5,
+            Self::Sat => 6,
+            Self::Sun => 7,
+        }
+    }
+}
+
 /// Scheduling and cooldown policy for win-back campaign evaluation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WinbackPolicy {

@@ -92,13 +92,17 @@ CREATE TABLE baskrel_marketing.triggers (
         AND btrim(email) = email
         AND email !~ '[[:space:][:cntrl:]]'
     ),
-    status text NOT NULL CHECK (status IN ('enqueued', 'suppressed', 'converted', 'cleaned_up')),
+    status text NOT NULL CHECK (
+        status IN ('enqueued', 'dispatched', 'suppressed', 'failed', 'converted', 'cleaned_up')
+    ),
     request_fingerprint bytea NOT NULL CHECK (octet_length(request_fingerprint) = 32),
     cart_id bigint NULL CHECK (cart_id IS NULL OR cart_id > 0),
     converted_order_id bigint NULL CHECK (converted_order_id IS NULL OR converted_order_id > 0),
     converted_at_ms bigint NULL CHECK (converted_at_ms IS NULL OR converted_at_ms >= 0),
     target_year integer NULL,
     coupon_id bigint NULL CHECK (coupon_id IS NULL OR coupon_id > 0),
+    coupon_instance_id bigint NULL CHECK (coupon_instance_id IS NULL OR coupon_instance_id > 0),
+    coupon_actor bigint NULL CHECK (coupon_actor IS NULL OR coupon_actor > 0),
     coupon_code text NULL CHECK (
         coupon_code IS NULL
         OR (
@@ -109,6 +113,7 @@ CREATE TABLE baskrel_marketing.triggers (
     ),
     coupon_expires_at bigint NULL,
     mail_outbox_id bigint NULL CHECK (mail_outbox_id IS NULL OR mail_outbox_id > 0),
+    dispatched_at_ms bigint NULL CHECK (dispatched_at_ms IS NULL OR dispatched_at_ms > 0),
     sent_at_ms bigint NOT NULL CHECK (sent_at_ms >= 0),
     created_at_ms bigint NOT NULL CHECK (created_at_ms >= 0),
     updated_at_ms bigint NOT NULL CHECK (updated_at_ms >= 0),
@@ -127,7 +132,15 @@ CREATE TABLE baskrel_marketing.triggers (
         OR (kind <> 'anniversary' AND target_year IS NULL)
     ),
     CHECK ((coupon_id IS NULL) = (coupon_code IS NULL)),
-    CHECK ((coupon_id IS NULL) = (coupon_expires_at IS NULL))
+    CHECK ((coupon_id IS NULL) = (coupon_expires_at IS NULL)),
+    CHECK ((coupon_id IS NULL) = (coupon_instance_id IS NULL)),
+    CHECK ((coupon_id IS NULL) = (coupon_actor IS NULL)),
+    CHECK (
+        (status = 'dispatched' AND mail_outbox_id IS NOT NULL AND dispatched_at_ms IS NOT NULL)
+        OR (status = 'converted' AND (mail_outbox_id IS NOT NULL) = (dispatched_at_ms IS NOT NULL))
+        OR (status IN ('enqueued', 'suppressed', 'failed') AND dispatched_at_ms IS NULL)
+        OR (status = 'cleaned_up')
+    )
 );
 
 CREATE INDEX triggers_store_kind_subject_sent_idx

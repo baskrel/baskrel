@@ -19,7 +19,10 @@ pub use integrations::{
     AnniversaryCleanupReport, cleanup_expired_anniversary_coupons, run_anniversary_with_coupon,
 };
 #[cfg(feature = "mail")]
-pub use integrations::{PgConsentLedger, run_abandoned_cart_with_mail, run_winback_with_mail};
+pub use integrations::{
+    PgConsentLedger, reconcile_mail_trigger_status, run_abandoned_cart_with_mail,
+    run_winback_with_mail,
+};
 pub use triggers::{
     TriggerOutcome, TriggerReceipt, TriggerRecord, TriggerStatus,
     attribute_abandoned_cart_conversion, load_trigger, record_anniversary_trigger,

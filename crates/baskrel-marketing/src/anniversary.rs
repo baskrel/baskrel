@@ -25,6 +25,47 @@ pub struct AnniversaryPolicy {
     pub recipient_required: bool,
 }
 
+impl AnniversaryPolicy {
+    /// Stable canonical byte encoding of `coupon_benefit` for durable fingerprints.
+    pub fn canonical_benefit_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        match self.coupon_benefit {
+            Benefit::Percent(bps) => {
+                out.push(1);
+                out.extend_from_slice(&bps.to_be_bytes());
+            }
+            Benefit::FixedCart(money) => {
+                out.push(2);
+                out.extend_from_slice(&money.minor.to_be_bytes());
+                out.extend_from_slice(&money.currency);
+            }
+            Benefit::FixedProduct(money) => {
+                out.push(3);
+                out.extend_from_slice(&money.minor.to_be_bytes());
+                out.extend_from_slice(&money.currency);
+            }
+            Benefit::StoreCredit => {
+                out.push(4);
+            }
+        }
+        out
+    }
+
+    /// Stable canonical byte encoding of `minimum_spend` for durable fingerprints.
+    pub fn canonical_minimum_spend_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        match self.minimum_spend {
+            None => out.push(0),
+            Some(money) => {
+                out.push(1);
+                out.extend_from_slice(&money.minor.to_be_bytes());
+                out.extend_from_slice(&money.currency);
+            }
+        }
+        out
+    }
+}
+
 /// Snapshot of a customer milestone evaluated for an anniversary reward.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnniversaryCandidate {

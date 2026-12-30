@@ -3,11 +3,14 @@
 #[cfg(feature = "coupons")]
 use baskrel_coupons::Rule;
 #[cfg(feature = "coupons")]
-use baskrel_coupons_postgres::{cleanup_expired_single_use, rules::upsert_rule};
+use baskrel_coupons_postgres::{
+    cleanup_expired_single_use_in_set,
+    rules::{StoredRule, load_rule_by_id, upsert_rule},
+};
 #[cfg(feature = "mail")]
 use baskrel_mail::{ConsentChecker, ConsentDecision, ConsentError, MailCategory, OutboundMessage};
 #[cfg(feature = "mail")]
-use baskrel_mail_postgres::{enqueue, load_outbox_item};
+use baskrel_mail_postgres::{OutboxStatus, enqueue, load_outbox_item};
 #[cfg(feature = "mail")]
 use baskrel_marketing::abandoned_cart::{AbandonedCartPolicy, CartActivity};
 #[cfg(feature = "coupons")]
@@ -24,15 +27,23 @@ use sqlx::Acquire;
 use sqlx::PgPool;
 
 #[cfg(feature = "coupons")]
-use crate::triggers::{CouponAttachment, attach_coupon_metadata, prepare_anniversary};
+use crate::positive_u64;
+#[cfg(all(feature = "mail", not(feature = "coupons")))]
+use crate::triggers::TriggerStatus;
+#[cfg(feature = "coupons")]
+use crate::triggers::{
+    CouponAttachment, TriggerStatus, attach_coupon_metadata, prepare_anniversary,
+};
 #[cfg(any(feature = "mail", feature = "coupons"))]
 use crate::triggers::{
     PreparedTrigger, TriggerOutcome, TriggerReceipt, TriggerRecord, insert_trigger_or_load_existing,
 };
 #[cfg(feature = "mail")]
-use crate::triggers::{attach_mail_outbox_id, prepare_abandoned_cart, prepare_winback};
+use crate::triggers::{
+    attach_mail_outbox_id, lock_trigger_for_update, prepare_abandoned_cart, prepare_winback,
+};
 use crate::{Error, Tx, positive_i64};
-#[cfg(feature = "coupons")]
+#[cfg(any(feature = "mail", feature = "coupons"))]
 use crate::{non_negative_timestamp, require_read_committed};
 
 /// Fresh marketing consent checker backed by `baskrel_marketing.consents`.
@@ -125,7 +136,7 @@ pub struct AnniversaryCleanupReport {
 
 /// Evaluate an abandoned-cart trigger and atomically enqueue a marketing email.
 ///
-/// Lock order is strictly `consents FOR SHARE` -> `triggers` -> `baskrel_mail.outbox`.
+/// Lock order is strictly `consents FOR UPDATE` -> `triggers` -> `baskrel_mail.outbox`.
 /// `build_msg` receives the normalized recipient email and must return a validated
 /// `MailCategory::Marketing` message with matching `consent_subject`, matching `to_email`,
 /// and `unsubscribe_url.is_some()`.
@@ -144,7 +155,7 @@ pub async fn run_abandoned_cart_with_mail(
 
 /// Evaluate a win-back trigger and atomically enqueue a marketing email.
 ///
-/// Lock order is strictly `consents FOR SHARE` -> `triggers` -> `baskrel_mail.outbox`.
+/// Lock order is strictly `consents FOR UPDATE` -> `triggers` -> `baskrel_mail.outbox`.
 /// `build_msg` receives the normalized recipient email and must return a validated
 /// `MailCategory::Marketing` message with matching `consent_subject`, matching `to_email`,
 /// and `unsubscribe_url.is_some()`.
@@ -161,10 +172,79 @@ pub async fn run_winback_with_mail(
     finish_with_mail(tx, store, now_ms, prepared, build_msg).await
 }
 
+/// Reconcile a mail-linked trigger's durable lifecycle status from `baskrel_mail.outbox`.
+///
+/// Locks `baskrel_marketing.triggers` first (`triggers -> outbox` lock order) and
+/// performs a read-only lookup of the linked outbox row:
+/// - `OutboxStatus::Sent` -> `TriggerStatus::Dispatched` with `dispatched_at_ms = outbox.updated_at_ms`
+/// - `OutboxStatus::Suppressed` -> `TriggerStatus::Suppressed`
+/// - `OutboxStatus::DeadLetter` -> `TriggerStatus::Failed`
+/// - `OutboxStatus::Pending | OutboxStatus::InFlight` -> unchanged (`Enqueued`)
+#[cfg(feature = "mail")]
+pub async fn reconcile_mail_trigger_status(
+    tx: &mut Tx<'_>,
+    store: u64,
+    trigger_key: &str,
+    now_ms: i64,
+) -> Result<Option<TriggerRecord>, Error> {
+    require_read_committed(tx).await?;
+    let store_id = positive_i64(store)?;
+    let now_ms = non_negative_timestamp(now_ms)?;
+    if trigger_key.is_empty() || trigger_key.len() > 192 {
+        return Err(Error::Invalid);
+    }
+
+    let Some(mut record) = lock_trigger_for_update(tx, store_id, trigger_key).await? else {
+        return Ok(None);
+    };
+    let Some(outbox_id) = record.mail_outbox_id else {
+        return Ok(Some(record));
+    };
+    if record.status != TriggerStatus::Enqueued {
+        return Ok(Some(record));
+    }
+
+    let Some(outbox) = load_outbox_item(tx, store, outbox_id).await? else {
+        return Err(Error::Conflict);
+    };
+    let (next_status, dispatched_at_ms) = match outbox.status {
+        OutboxStatus::Sent => {
+            if outbox.updated_at_ms <= 0 {
+                return Err(Error::Invalid);
+            }
+            (TriggerStatus::Dispatched, Some(outbox.updated_at_ms))
+        }
+        OutboxStatus::Suppressed => (TriggerStatus::Suppressed, None),
+        OutboxStatus::DeadLetter => (TriggerStatus::Failed, None),
+        OutboxStatus::Pending | OutboxStatus::InFlight => return Ok(Some(record)),
+    };
+
+    sqlx::query(
+        "UPDATE baskrel_marketing.triggers
+         SET status = $3,
+             dispatched_at_ms = $4,
+             updated_at_ms = $5
+         WHERE store = $1 AND id = $2",
+    )
+    .bind(store_id)
+    .bind(record.id)
+    .bind(next_status.as_str())
+    .bind(dispatched_at_ms)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await?;
+
+    record.status = next_status;
+    record.dispatched_at_ms = dispatched_at_ms;
+    record.updated_at_ms = now_ms;
+    Ok(Some(record))
+}
+
 /// Evaluate an anniversary trigger and atomically mint a single-use coupon rule.
 ///
-/// Lock order is strictly `consents FOR SHARE` -> `triggers` -> `baskrel_coupons.rules`.
-/// Replaying an identical trigger verifies matching coupon metadata and skips re-minting.
+/// Lock order is strictly `consents FOR UPDATE` -> `triggers` -> `baskrel_coupons.rules`.
+/// Replaying an identical trigger verifies matching coupon ID, code, actor, and (when not
+/// `CleanedUp`) live rule `instance_id`, and never re-mints.
 #[cfg(feature = "coupons")]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_anniversary_with_coupon(
@@ -181,6 +261,7 @@ pub async fn run_anniversary_with_coupon(
     if now_ms <= 0 {
         return Err(Error::Invalid);
     }
+    let _ = positive_i64(actor)?;
     let (raw_code, rule) = build_anniversary_coupon(policy, coupon_id, code_suffix, now_ms / 1000)?;
     let expected_code = raw_code.to_ascii_uppercase();
     let prepared = prepare_anniversary(tx, store, policy, candidate, target_date, now_ms).await?;
@@ -188,7 +269,15 @@ pub async fn run_anniversary_with_coupon(
     let outcome = match prepared {
         PreparedTrigger::Skipped(reason) => TriggerOutcome::Skipped(reason),
         PreparedTrigger::Replay(existing) => {
-            verify_anniversary_coupon_replay(&existing, coupon_id, &expected_code)?;
+            verify_anniversary_coupon_replay(
+                tx,
+                store,
+                &existing,
+                coupon_id,
+                actor,
+                &expected_code,
+            )
+            .await?;
             TriggerOutcome::Enqueued {
                 record: existing,
                 replayed: true,
@@ -201,7 +290,15 @@ pub async fn run_anniversary_with_coupon(
                 let (mut record, replayed) =
                     insert_trigger_or_load_existing(&mut sp, &eligible, now_ms).await?;
                 if replayed {
-                    verify_anniversary_coupon_replay(&record, coupon_id, &expected_code)?;
+                    verify_anniversary_coupon_replay(
+                        &mut sp,
+                        store,
+                        &record,
+                        coupon_id,
+                        actor,
+                        &expected_code,
+                    )
+                    .await?;
                 } else {
                     let stored =
                         mint_coupon_rule(&mut sp, store, &expected_code, &rule, actor, now_ms)
@@ -213,7 +310,9 @@ pub async fn run_anniversary_with_coupon(
                         store_id,
                         CouponAttachment {
                             coupon_id,
-                            coupon_code: stored,
+                            coupon_instance_id: stored.instance_id,
+                            coupon_actor: actor,
+                            coupon_code: stored.code,
                             expires_at,
                             mail_outbox_id: None,
                         },
@@ -241,7 +340,7 @@ pub async fn run_anniversary_with_coupon(
 
 /// Evaluate an anniversary trigger, mint a single-use coupon, and enqueue a marketing email atomically.
 ///
-/// Lock order is strictly `consents FOR SHARE` -> `triggers` -> `baskrel_coupons.rules` -> `baskrel_mail.outbox`.
+/// Lock order is strictly `consents FOR UPDATE` -> `triggers` -> `baskrel_coupons.rules` -> `baskrel_mail.outbox`.
 /// `build_msg` receives `(normalized_email, coupon_code)`.
 #[cfg(all(feature = "mail", feature = "coupons"))]
 #[allow(clippy::too_many_arguments)]
@@ -260,6 +359,7 @@ pub async fn run_anniversary_with_coupon_and_mail(
     if now_ms <= 0 {
         return Err(Error::Invalid);
     }
+    let _ = positive_i64(actor)?;
     let (raw_code, rule) = build_anniversary_coupon(policy, coupon_id, code_suffix, now_ms / 1000)?;
     let expected_code = raw_code.to_ascii_uppercase();
     let prepared = prepare_anniversary(tx, store, policy, candidate, target_date, now_ms).await?;
@@ -267,7 +367,15 @@ pub async fn run_anniversary_with_coupon_and_mail(
     let outcome = match prepared {
         PreparedTrigger::Skipped(reason) => TriggerOutcome::Skipped(reason),
         PreparedTrigger::Replay(existing) => {
-            verify_anniversary_coupon_replay(&existing, coupon_id, &expected_code)?;
+            verify_anniversary_coupon_replay(
+                tx,
+                store,
+                &existing,
+                coupon_id,
+                actor,
+                &expected_code,
+            )
+            .await?;
             if existing.mail_outbox_id.is_none() {
                 return Err(Error::Conflict);
             }
@@ -293,10 +401,18 @@ pub async fn run_anniversary_with_coupon_and_mail(
                 let (mut record, replayed) =
                     insert_trigger_or_load_existing(&mut sp, &eligible, now_ms).await?;
                 if replayed {
-                    verify_anniversary_coupon_replay(&record, coupon_id, &expected_code)?;
+                    verify_anniversary_coupon_replay(
+                        &mut sp,
+                        store,
+                        &record,
+                        coupon_id,
+                        actor,
+                        &expected_code,
+                    )
+                    .await?;
                     verify_mail_replay(&mut sp, store, &msg, &record).await?;
                 } else {
-                    let stored_code =
+                    let stored =
                         mint_coupon_rule(&mut sp, store, &expected_code, &rule, actor, now_ms)
                             .await?;
                     let expires_at = rule.expires_at.ok_or(Error::Invalid)?;
@@ -310,7 +426,9 @@ pub async fn run_anniversary_with_coupon_and_mail(
                         store_id,
                         CouponAttachment {
                             coupon_id,
-                            coupon_code: stored_code,
+                            coupon_instance_id: stored.instance_id,
+                            coupon_actor: actor,
+                            coupon_code: stored.code,
                             expires_at,
                             mail_outbox_id: Some(mail_receipt.outbox_id),
                         },
@@ -338,16 +456,11 @@ pub async fn run_anniversary_with_coupon_and_mail(
 
 /// Delete expired unreferenced single-use anniversary coupons and mark their triggers `cleaned_up`.
 ///
-/// # Lock order
-///
-/// Calling `baskrel_coupons_postgres::cleanup_expired_single_use` locks `baskrel_coupons.rules`
-/// (`FOR UPDATE SKIP LOCKED`) before updating `baskrel_marketing.triggers`, reversing the runner
-/// lock order (`consents FOR SHARE` -> `triggers` -> `baskrel_coupons.rules` -> `baskrel_mail.outbox`).
-/// This cannot deadlock with this crate's runners because runners only insert new trigger rows
-/// (which carry no `coupon_id` yet when calling `upsert_rule`) and skip `upsert_rule` on replay,
-/// while concurrent cleanups lock disjoint rule sets via `SKIP LOCKED`.
-/// External callers must never lock an existing `baskrel_marketing.triggers` row before acquiring
-/// `baskrel_coupons.rules` locks.
+/// Preserves canonical `triggers -> baskrel_coupons.rules` lock order by locking
+/// eligible anniversary trigger rows (`FOR UPDATE SKIP LOCKED` in ascending
+/// `coupon_id` order) before delegating strictly that `(coupon_id, instance_id)`
+/// allowlist to `baskrel_coupons_postgres::cleanup_expired_single_use_in_set`.
+/// Unrelated promotional single-use coupons are never selected or deleted.
 #[cfg(feature = "coupons")]
 pub async fn cleanup_expired_anniversary_coupons(
     tx: &mut Tx<'_>,
@@ -357,10 +470,41 @@ pub async fn cleanup_expired_anniversary_coupons(
     now_ms: i64,
 ) -> Result<AnniversaryCleanupReport, Error> {
     require_read_committed(tx).await?;
+    if limit <= 0 {
+        return Err(Error::Invalid);
+    }
     let store_id = positive_i64(store)?;
     let now_ms = non_negative_timestamp(now_ms)?;
 
-    let report = cleanup_expired_single_use(tx, store, now_sec, limit).await?;
+    let candidate_rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT coupon_id, coupon_instance_id
+         FROM baskrel_marketing.triggers
+         WHERE store = $1
+           AND kind = 'anniversary'
+           AND status IN ('enqueued', 'dispatched')
+           AND coupon_id IS NOT NULL
+           AND coupon_instance_id IS NOT NULL
+           AND coupon_expires_at IS NOT NULL
+           AND coupon_expires_at <= $2
+         ORDER BY coupon_id ASC
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(store_id)
+    .bind(now_sec)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut allowed_map = std::collections::BTreeMap::new();
+    for (coupon_id, instance_id) in candidate_rows {
+        let coupon_id_u64 = positive_u64(coupon_id)?;
+        if instance_id <= 0 {
+            return Err(Error::Invalid);
+        }
+        allowed_map.entry(coupon_id_u64).or_insert(instance_id);
+    }
+    let allowed: Vec<(u64, i64)> = allowed_map.into_iter().collect();
+
+    let report = cleanup_expired_single_use_in_set(tx, store, now_sec, &allowed, limit).await?;
     let marked_triggers = if report.deleted_ids.is_empty() {
         0
     } else {
@@ -374,8 +518,9 @@ pub async fn cleanup_expired_anniversary_coupons(
              SET status = 'cleaned_up',
                  updated_at_ms = $3
              WHERE store = $1
+               AND kind = 'anniversary'
                AND coupon_id = ANY($2)
-               AND status <> 'cleaned_up'",
+               AND status IN ('enqueued', 'dispatched')",
         )
         .bind(store_id)
         .bind(&ids_i64)
@@ -517,15 +662,30 @@ async fn verify_mail_replay(
 }
 
 #[cfg(feature = "coupons")]
-fn verify_anniversary_coupon_replay(
+async fn verify_anniversary_coupon_replay(
+    tx: &mut Tx<'_>,
+    store: u64,
     existing: &TriggerRecord,
     coupon_id: u64,
+    actor: u64,
     expected_code: &str,
 ) -> Result<(), Error> {
+    let Some(expected_instance_id) = existing.coupon_instance_id else {
+        return Err(Error::Conflict);
+    };
     if existing.coupon_id != Some(coupon_id)
         || existing.coupon_code.as_deref() != Some(expected_code)
+        || existing.coupon_actor != Some(actor)
     {
         return Err(Error::Conflict);
+    }
+    if existing.status != TriggerStatus::CleanedUp {
+        let Some(stored) = load_rule_by_id(tx, store, coupon_id).await? else {
+            return Err(Error::Conflict);
+        };
+        if stored.instance_id != expected_instance_id || stored.code != expected_code {
+            return Err(Error::Conflict);
+        }
     }
     Ok(())
 }
@@ -538,12 +698,10 @@ async fn mint_coupon_rule(
     rule: &Rule<[u8; 3]>,
     actor: u64,
     now_ms: i64,
-) -> Result<String, Error> {
-    let stored = match upsert_rule(tx, store, expected_code, rule, true, None, actor, now_ms).await
-    {
-        Ok(stored) => stored,
-        Err(baskrel_coupons_postgres::Error::Conflict) => return Err(Error::Conflict),
-        Err(err) => return Err(Error::Coupons(err)),
-    };
-    Ok(stored.code)
+) -> Result<StoredRule, Error> {
+    match upsert_rule(tx, store, expected_code, rule, true, None, actor, now_ms).await {
+        Ok(stored) => Ok(stored),
+        Err(baskrel_coupons_postgres::Error::Conflict) => Err(Error::Conflict),
+        Err(err) => Err(Error::Coupons(err)),
+    }
 }

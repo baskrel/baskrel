@@ -44,6 +44,11 @@ impl TryFrom<ConsentRow> for ConsentRecord {
 }
 
 /// Record a marketing opt-in and append an `opt_in` ledger event with a strictly monotonic revision.
+///
+/// Rejects stale updates (`now_ms < existing.updated_at_ms`) and equal-timestamp
+/// overwrites of an `unsubscribed` row with `Err(Error::Conflict)`. Repeating an
+/// `opt_in` at the exact same timestamp for the same normalized email returns the
+/// existing row idempotently.
 pub async fn record_opt_in(
     tx: &mut Tx<'_>,
     store: u64,
@@ -59,21 +64,69 @@ pub async fn record_opt_in(
     let normalized = normalize_email(email)?;
     validate_source(source)?;
 
-    let revision: i64 = sqlx::query_scalar(
+    let inserted = sqlx::query_as::<_, ConsentRow>(
         "INSERT INTO baskrel_marketing.consents
             (store, consent_subject, email, status, revision, source, updated_at_ms)
          VALUES ($1, $2, $3, 'opted_in', 1, $4, $5)
-         ON CONFLICT (store, consent_subject) DO UPDATE
-             SET email = EXCLUDED.email,
-                 status = 'opted_in',
-                 revision = baskrel_marketing.consents.revision + 1,
-                 source = EXCLUDED.source,
-                 updated_at_ms = EXCLUDED.updated_at_ms
-         RETURNING revision",
+         ON CONFLICT (store, consent_subject) DO NOTHING
+         RETURNING store, consent_subject, email, status, revision, source, updated_at_ms",
     )
     .bind(store_id)
     .bind(consent_subject)
     .bind(&normalized)
+    .bind(source)
+    .bind(now_ms)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if let Some(row) = inserted {
+        sqlx::query(
+            "INSERT INTO baskrel_marketing.consent_events
+                (store, consent_subject, kind, email, revision, source, occurred_at_ms)
+             VALUES ($1, $2, 'opt_in', $3, $4, $5, $6)",
+        )
+        .bind(store_id)
+        .bind(consent_subject)
+        .bind(&normalized)
+        .bind(row.revision)
+        .bind(source)
+        .bind(now_ms)
+        .execute(&mut **tx)
+        .await?;
+        return ConsentRecord::try_from(row);
+    }
+
+    let existing = lock_consent_for_update(tx, store_id, consent_subject)
+        .await?
+        .ok_or(Error::Conflict)?;
+    if now_ms < existing.updated_at_ms {
+        return Err(Error::Conflict);
+    }
+    if now_ms == existing.updated_at_ms {
+        if existing.status == ConsentStatus::Unsubscribed {
+            return Err(Error::Conflict);
+        }
+        if existing.email == normalized {
+            return Ok(existing);
+        }
+    }
+
+    let next_revision = existing.revision.checked_add(1).ok_or(Error::Invalid)?;
+    let next_revision_i64 = positive_i64(next_revision)?;
+    let row = sqlx::query_as::<_, ConsentRow>(
+        "UPDATE baskrel_marketing.consents
+         SET email = $3,
+             status = 'opted_in',
+             revision = $4,
+             source = $5,
+             updated_at_ms = $6
+         WHERE store = $1 AND consent_subject = $2
+         RETURNING store, consent_subject, email, status, revision, source, updated_at_ms",
+    )
+    .bind(store_id)
+    .bind(consent_subject)
+    .bind(&normalized)
+    .bind(next_revision_i64)
     .bind(source)
     .bind(now_ms)
     .fetch_one(&mut **tx)
@@ -87,27 +140,21 @@ pub async fn record_opt_in(
     .bind(store_id)
     .bind(consent_subject)
     .bind(&normalized)
-    .bind(revision)
+    .bind(next_revision_i64)
     .bind(source)
     .bind(now_ms)
     .execute(&mut **tx)
     .await?;
 
-    Ok(ConsentRecord {
-        store,
-        consent_subject: consent_subject.to_owned(),
-        email: normalized,
-        status: ConsentStatus::OptedIn,
-        revision: positive_u64(revision)?,
-        source: source.to_owned(),
-        updated_at_ms: now_ms,
-    })
+    ConsentRecord::try_from(row)
 }
 
 /// Record a marketing unsubscribe and append an `unsubscribe` ledger event.
 ///
 /// Upserts a fail-closed `unsubscribed` row even if no prior opt-in existed so future
-/// lifecycle sends are blocked until an explicit re-opt-in occurs.
+/// lifecycle sends are blocked until an explicit re-opt-in occurs. Rejects stale
+/// updates (`now_ms < existing.updated_at_ms`) with `Err(Error::Conflict)`, and
+/// preserves an existing `unsubscribed` state idempotently at equal timestamps.
 pub async fn record_unsubscribe(
     tx: &mut Tx<'_>,
     store: u64,
@@ -121,19 +168,60 @@ pub async fn record_unsubscribe(
     validate_consent_subject(consent_subject)?;
     validate_source(source)?;
 
-    let (email, revision): (Option<String>, i64) = sqlx::query_as(
+    let inserted = sqlx::query_as::<_, ConsentRow>(
         "INSERT INTO baskrel_marketing.consents
             (store, consent_subject, email, status, revision, source, updated_at_ms)
          VALUES ($1, $2, NULL, 'unsubscribed', 1, $3, $4)
-         ON CONFLICT (store, consent_subject) DO UPDATE
-             SET status = 'unsubscribed',
-                 revision = baskrel_marketing.consents.revision + 1,
-                 source = EXCLUDED.source,
-                 updated_at_ms = EXCLUDED.updated_at_ms
-         RETURNING email, revision",
+         ON CONFLICT (store, consent_subject) DO NOTHING
+         RETURNING store, consent_subject, email, status, revision, source, updated_at_ms",
     )
     .bind(store_id)
     .bind(consent_subject)
+    .bind(source)
+    .bind(now_ms)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if let Some(row) = inserted {
+        sqlx::query(
+            "INSERT INTO baskrel_marketing.consent_events
+                (store, consent_subject, kind, email, revision, source, occurred_at_ms)
+             VALUES ($1, $2, 'unsubscribe', NULL, $3, $4, $5)",
+        )
+        .bind(store_id)
+        .bind(consent_subject)
+        .bind(row.revision)
+        .bind(source)
+        .bind(now_ms)
+        .execute(&mut **tx)
+        .await?;
+        return ConsentRecord::try_from(row);
+    }
+
+    let existing = lock_consent_for_update(tx, store_id, consent_subject)
+        .await?
+        .ok_or(Error::Conflict)?;
+    if now_ms < existing.updated_at_ms {
+        return Err(Error::Conflict);
+    }
+    if now_ms == existing.updated_at_ms && existing.status == ConsentStatus::Unsubscribed {
+        return Ok(existing);
+    }
+
+    let next_revision = existing.revision.checked_add(1).ok_or(Error::Invalid)?;
+    let next_revision_i64 = positive_i64(next_revision)?;
+    let row = sqlx::query_as::<_, ConsentRow>(
+        "UPDATE baskrel_marketing.consents
+         SET status = 'unsubscribed',
+             revision = $3,
+             source = $4,
+             updated_at_ms = $5
+         WHERE store = $1 AND consent_subject = $2
+         RETURNING store, consent_subject, email, status, revision, source, updated_at_ms",
+    )
+    .bind(store_id)
+    .bind(consent_subject)
+    .bind(next_revision_i64)
     .bind(source)
     .bind(now_ms)
     .fetch_one(&mut **tx)
@@ -146,22 +234,14 @@ pub async fn record_unsubscribe(
     )
     .bind(store_id)
     .bind(consent_subject)
-    .bind(&email)
-    .bind(revision)
+    .bind(&row.email)
+    .bind(next_revision_i64)
     .bind(source)
     .bind(now_ms)
     .execute(&mut **tx)
     .await?;
 
-    Ok(ConsentRecord {
-        store,
-        consent_subject: consent_subject.to_owned(),
-        email: email.unwrap_or_default(),
-        status: ConsentStatus::Unsubscribed,
-        revision: positive_u64(revision)?,
-        source: source.to_owned(),
-        updated_at_ms: now_ms,
-    })
+    ConsentRecord::try_from(row)
 }
 
 /// Load the latest materialized consent record for `(store, consent_subject)`.
@@ -186,9 +266,10 @@ pub async fn load_consent(
     row.map(ConsentRecord::try_from).transpose()
 }
 
-/// Lock the consent row with `FOR SHARE` to preserve canonical lock order with trigger writes
-/// while serializing against concurrent `record_opt_in` / `record_unsubscribe` mutations.
-pub(crate) async fn lock_consent_for_share(
+/// Lock the consent row with `FOR UPDATE` to preserve canonical lock order with trigger writes
+/// and serialize cooldown evaluation and concurrent `record_opt_in` / `record_unsubscribe`
+/// mutations per `(store, consent_subject)`.
+pub(crate) async fn lock_consent_for_update(
     tx: &mut Tx<'_>,
     store_id: i64,
     consent_subject: &str,
@@ -197,7 +278,7 @@ pub(crate) async fn lock_consent_for_share(
         "SELECT store, consent_subject, email, status, revision, source, updated_at_ms
          FROM baskrel_marketing.consents
          WHERE store = $1 AND consent_subject = $2
-         FOR SHARE",
+         FOR UPDATE",
     )
     .bind(store_id)
     .bind(consent_subject)
