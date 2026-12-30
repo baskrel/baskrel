@@ -42,7 +42,7 @@ For truffles sold by weight, use a separate SKU priced per kilogram. If the stoc
 
 ## Match a size to a variant
 
-“Which sizes do we sell for product 41?” To answer this in a custom shop, load the saved choices and check each matching offer. The supplied staff tools cannot read or edit these choices.
+“Which sizes do we sell for product 41?” To answer this in a custom shop, load the saved choices and check each matching offer. When your host enables the [catalogue staff tools](staff-tools.md), `catalog.get_variant_choices` returns the verified definition and reachable combinations. Check stock separately. Replacing the definition with `catalog.replace_variant_choices` requires the `ReplaceVariantChoices` permission and confirmation.
 
 In a separate test shop, use product 41 for a T-shirt with active variants 4101 (small) and 4102 (medium). Run the catalogue migrations first.
 

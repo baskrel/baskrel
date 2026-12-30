@@ -1,5 +1,7 @@
 //! Pure quotes for prices supplied excluding tax. The caller selects the
 //! offers, eligible items, delivery, fees and taxes for this request.
+pub mod selections;
+
 use baskrel_pricing::{PricingError, Schedule, Tier};
 use baskrel_tax::{Assessment, ExactLine, Mode, RoundAt, Treatment, calculate_exact};
 use baskrel_values::{ArithmeticError, ExactAmount, Money, Quantity, Rounding, UnitPrice};

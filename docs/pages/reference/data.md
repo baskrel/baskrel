@@ -63,7 +63,7 @@ Created by `baskrel-carts-postgres`.
 | Table | Columns |
 | --- | --- |
 | `carts` | `id`, `store`, `account`, `customer`, `company`, `membership`, `revision` |
-| `lines` | `cart_id`, `variant`, `thousandths` |
+| `lines` | `cart_id`, `variant`, `thousandths`, `line_id`, `position`, `selection` |
 
 ## baskrel_catalog
 
@@ -235,6 +235,7 @@ Created by `baskrel-orders-postgres`.
 | `substitutions` | `order_id`, `revision`, `request_key`, `stock_revision` |
 | `cancellations` | `order_id`, `revision`, `request_key`, `stock_revision`, `expired` |
 | `increases` | `order_id`, `revision`, `request_key`, `stock_revision` |
+| `line_choices` | `order_id`, `revision`, `line_id`, `purchase` |
 | `line_metadata` | `order_id`, `revision`, `line_id`, `description`, `sku`, `label` |
 | `line_stock_components` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `quantity_thousandths` |
 | `notes` | `order_id`, `note_id`, `visibility`, `actor`, `recorded_ms`, `body` |

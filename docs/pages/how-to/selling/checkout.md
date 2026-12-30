@@ -38,17 +38,19 @@ async fn review(db: &mut sqlx::PgConnection, secret: &[u8; 32]) -> Result<(), Er
 
 Within `baskrel_postgres::transaction`, reauthorize the buyer and call `lock(tx, &key, expected_version)`. Check the saved review against current prices, availability and delivery terms. Require renewed acceptance for material changes.
 
-Build `Order::new(quote, stamp)` and assign a stable order ID. Pass the pristine order to `baskrel_orders_postgres::accept`. Branch on its result before creating any new claims.
+For a new purchase, use the complete values the shopper reviewed. Apply defaults only at initial selection. Call `load_for_sale` in the acceptance transaction and use the current `Prepared` to resolve saved values with `prepared.resolve(&selection.values, false)`. Require the same product and winning variant ID. Ask the buyer to review a missing value or changed winner. If that winner is unavailable, never substitute a wildcard. Recover an already accepted submission from its stored terms even if the catalogue has changed.
+
+Build `Order::new(quote, stamp)` and assign a stable order ID. Pass the pristine order to `baskrel_orders_postgres::accept` for plain merchandise. For configured products, call [`accept_selected`](../../reference/transactions.md#acceptance-and-revisions) with the reviewed choices and display labels. Branch on its result before creating any new claims.
 
 | Result | Next step |
 | --- | --- |
 | `Ok(true)` | Save the original line records below, link the reservation to this order and reserve any [coupon use](coupons.md) and [gift allocation](gift-cards.md) in the transaction. Follow the [order-first locking rules](../../reference/transactions.md). |
-| `Ok(false)` | The identical quote and acceptance stamp already exist. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
+| `Ok(false)` | The same quote, choices and acceptance stamp already exist. Recover the original receipt and verify the application’s buyer and submission identity. Later edits may have changed the balance. |
 | `Err(Error::Conflict)` | The order ID already identifies different terms or a different stamp. Roll back and investigate the identity collision. |
 
 ### Preserve the original sale
 
-Use quote revision `0` at acceptance. Save the display facts with `save_line_metadata` if receipts need the original descriptions, SKUs and labels. Supply one nonblank description per included line and submit the complete set together. A later rename in the catalog should leave this receipt intact.
+Use quote revision `0` at acceptance. Save the display facts with `save_line_metadata` if receipts need the original descriptions, SKUs and labels. Any SKU you supply must match the saved purchase for that line. Supply one nonblank description per included line and submit the complete set together. A later rename in the catalog should leave this receipt intact.
 
 Save the physical allocation with `save_stock_components_classified` before adding payment or other order revisions. For example, order 820 contains two loose mugs on line 11 and one gift set on line 12. The set includes one of the same mugs and two coasters. At location 3, reserve **three mugs and two coasters**. Preserve each line’s contribution separately.
 

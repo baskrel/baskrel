@@ -214,12 +214,16 @@ dependencies = [
  "baskrel-pricing",
  "baskrel-tax",
  "baskrel-values",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "baskrel-carts-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-cart",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
@@ -572,6 +576,8 @@ dependencies = [
  "baskrel-pricing",
  "baskrel-tax",
  "baskrel-values",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]

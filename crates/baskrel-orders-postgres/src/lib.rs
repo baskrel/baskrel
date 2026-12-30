@@ -10,6 +10,8 @@ mod cancellation;
 mod increase;
 #[cfg(feature = "inventory")]
 pub use increase::{IncreaseReceipt, increase};
+mod choices;
+pub use choices::{LineChoices, Purchase, line_history};
 mod metadata;
 pub use metadata::{
     LineMetadata, StockComponent, backfill_standalone_declaration, is_bundle_line,
@@ -99,9 +101,20 @@ pub async fn accept<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     id: i64,
     order: &Order<C, U>,
 ) -> Result<bool, Error> {
+    accept_selected(tx, id, order, &choices::plain(order.original())).await
+}
+
+/// Accept the reviewed merchandise classifications together with the original quote.
+pub async fn accept_selected<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+) -> Result<bool, Error> {
     if !order.history().is_empty() {
         return Err(Error::Invalid);
     }
+    choices::validate(order.original(), lines)?;
     let stamp = order.accepted();
     let currency = order.original().totals.gross.currency;
     let result = sqlx::query(
@@ -119,9 +132,11 @@ pub async fn accept<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
         if previous.original() != order.original() || previous.accepted() != stamp {
             return Err(Error::Conflict);
         }
+        choices::check_replay(tx, id, 0, lines).await?;
         return Ok(false);
     }
     quote::save(tx, id, 0, order.original()).await?;
+    choices::save(tx, id, 0, lines).await?;
     Ok(true)
 }
 
