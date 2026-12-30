@@ -238,6 +238,7 @@ version = "0.45.0"
 dependencies = [
  "baskrel-access",
  "baskrel-catalog",
+ "baskrel-invoices",
  "baskrel-mcp",
  "baskrel-media-store",
  "baskrel-postgres",

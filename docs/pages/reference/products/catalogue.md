@@ -30,6 +30,14 @@ Supply every description and purchase note as a `String` on each upsert. An empt
 
 The adapter’s text checks do not establish URL safety. Applications define canonical slugs, case handling and redirects.
 
+## Weight and dimensions
+
+`StoredProduct.measurements` and `StoredVariant.measurements` hold independent `Measurements` values. Each field is an `Option<i64>`. Use whole grams for `weight_g` and whole millimetres for `length_mm`, `width_mm` and `height_mm`. Zero is valid. New and migrated records start with four `None` values. Variants do not inherit product measurements.
+
+Call `set_measurements(tx, store, target, measurements, expected_revision, actor, now_ms)` in a read-committed transaction with `CatalogTarget::Product(id)` or `CatalogTarget::Variant(id)`. Pass the current revision as a positive `u64`. The write replaces all four values, records the editor and time and returns the next revision of that record. Copy any values you want to keep. Passing `None` for a field clears it. A negative value gives `Invalid`, a stale revision gives `Conflict` and an absent record in this store gives `Missing`.
+
+Ordinary product and variant upserts preserve measurements. The supplied staff tools have no measurement editor or list tool. To answer “Which products have no weight recorded?”, filter `list_products(tx, store, true, true)` for `product.measurements.weight_g.is_none()`. This includes hidden and archived products. Check SKUs separately with `list_variants_for_product`. See [how to record a box weight](../../how-to/products/publish.md#record-the-weight-of-one-box).
+
 ## Barcodes
 
 Use `baskrel_catalog_postgres` to answer “Which product has this barcode?” Pass the exact text, including leading zeros. The adapter checks the [text limits](#text-limits). Your application verifies the format and check digit for a GTIN, UPC, EAN or ISBN.
@@ -96,7 +104,7 @@ These link writes require read-committed isolation. They take no expected revisi
 
 ## Revision and error behaviour
 
-Product, variant and term upserts require a read-committed transaction. `expected_revision = None` inserts revision 1. `Some(n)` updates a matching row to revision `n + 1`. Both `n` and its successor must fit a positive signed 64-bit integer, even though the API accepts `u64`. Stored results expose the revision, editor and timestamp. The upserts accept complete records.
+Product, variant and term upserts require a read-committed transaction. `expected_revision = None` inserts revision 1. `Some(n)` updates a matching row to revision `n + 1`. Both `n` and its successor must fit a positive signed 64-bit integer, even though the API accepts `u64`. Stored results expose the revision, editor and timestamp. The upserts replace all fields in their respective input types.
 
 | Outcome | Meaning for these writes |
 | --- | --- |
