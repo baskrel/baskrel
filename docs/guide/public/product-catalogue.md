@@ -8,6 +8,12 @@ Ask a connected staff assistant for the saved short and long descriptions of pro
 
 A product edit replaces the descriptions and purchase note. Keep the current descriptions and purchase note when changing the title. Sending empty text clears a field.
 
+## Which products are in Chocolate, including its subcategories?
+
+A shop using the PostgreSQL catalogue can list published products in Chocolate and all its subcategories. A box listed under both Chocolate and Dark chocolate appears once. Ask for direct assignments only to check which products belong to Chocolate itself.
+
+The shop can order categories, give each a description and thumbnail, and group brands the same way. Check which products shoppers can see and buy on each channel.
+
 ## Which sizes do we sell for product 41?
 
 Check the saved choices in your shop. For example, a T-shirt might come in small and medium, with small selected by default. If medium comes in blue only, hide the red option when the shopper chooses medium. Check that each matching SKU is active, the product is published and the shop can sell it through this channel.

@@ -75,7 +75,7 @@ Created by `baskrel-catalog-postgres`.
 | `variants` | `store`, `variant_id`, `product_id`, `sku`, `currency`, `regular_price_minor`, `sale_price_minor`, `shipping_class`, `selling_unit`, `step_thousandths`, `pieces_per_unit`, `min_thousandths`, `max_thousandths`, `status`, `revision`, `updated_by`, `updated_at_ms`, `description` |
 | `barcodes` | `store`, `code`, `product_id`, `variant_id` |
 | `variant_choices` | `store`, `product_id`, `attributes`, `variants`, `revision`, `updated_by`, `updated_at_ms` |
-| `taxonomy_terms` | `store`, `term_id`, `taxonomy`, `slug`, `label`, `revision`, `updated_by`, `updated_at_ms` |
+| `taxonomy_terms` | `store`, `term_id`, `taxonomy`, `slug`, `label`, `revision`, `updated_by`, `updated_at_ms`, `parent_id`, `position`, `description`, `thumbnail_id` |
 | `product_terms` | `store`, `product_id`, `term_id` |
 | `product_upsells` | `store`, `product_id`, `target_product_id`, `position` |
 | `product_galleries` | `store`, `product_id`, `revision`, `updated_by`, `updated_at_ms` |

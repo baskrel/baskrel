@@ -40,11 +40,11 @@ for product_id in [41, 42] {
 }
 ```
 
-Store descriptions, logo references and hierarchy in your own schema. The term itself stores the taxonomy, slug and label plus identity and revision metadata.
+Use [the same steps as for a subcategory](../products/categories.md#add-a-subcategory) to save North Mill’s description, approved logo ID, display position and optional parent with `set_term_details`. Choose a parent from the same store’s `brand` terms. Use `list_taxonomy_terms(tx, store)` to find brands even when they have no products.
 
 ## Show a brand to shoppers
 
-Implement the public brand route in the store. For example, `/brands/north-mill` can load product IDs for term 17, apply the same guest visibility policy as the catalogue and show one listing per eligible product. Build a [search facet](../products/search.md) only from the authorized result set. Give the archive its own canonical and [redirect old URLs](redirects.md) after changing a slug.
+Implement the public brand route in the store. For example, `/brands/north-mill` can call `list_term_products(tx, store, 17, false)` for published products assigned directly to North Mill. Pass `true` to include child brands. Apply the catalogue’s guest visibility policy and show one listing per eligible product. Build a [search facet](../products/search.md) only from the authorized result set. Give the archive its own canonical and [redirect old URLs](redirects.md) after changing a slug.
 
 For a product page, set `RichProduct.brand` to the approved public maker label. It accepts a single optional string. If several brand terms apply, establish a primary-maker rule or omit the field pending review. Do not concatenate unrelated terms. Check the JSON-LD Brand node for “North Mill” and verify the visible page agrees.
 
