@@ -392,6 +392,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-media-store"
+version = "0.44.0"
+dependencies = [
+ "hex",
+ "hmac",
+ "http",
+ "serde",
+ "sha2 0.11.3",
+ "url",
+]
+
+[[package]]
 name = "baskrel-oauth"
 version = "0.44.0"
 dependencies = [
