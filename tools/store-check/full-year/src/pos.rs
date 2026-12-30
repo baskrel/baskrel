@@ -4057,9 +4057,10 @@ async fn verify_locked_pos_terms(
             {
                 return Err(invalid);
             }
-            type VarRow = (i64, i64, Option<i64>, Option<String>, i64);
+            type VarRow = (i64, i64, i64, Option<i64>, Option<String>, i64, i64);
             let var_row: Option<VarRow> = sqlx::query_as(
-                "SELECT register_id, session_id, order_id, tender_code, delta_minor
+                "SELECT variance_id, register_id, session_id, order_id, tender_code, delta_minor,
+                        recorded_by
                  FROM baskrel_pos.post_close_variances
                  WHERE store_id = $1 AND variance_id = $2",
             )
@@ -4067,14 +4068,18 @@ async fn verify_locked_pos_terms(
             .bind(VARIANCE_2_ID as i64)
             .fetch_optional(&mut **tx)
             .await?;
-            let Some((v_reg, v_sess, v_ord, v_tender, v_delta)) = var_row else {
+            let Some((v_id, v_reg, v_sess, v_ord, v_tender, v_delta, v_recorded_by)) = var_row
+            else {
                 return Err(baskrel_access_postgres::Error::Missing);
             };
-            if v_reg != register_i64
+            let expected_person = i64::try_from(binding.actor.person).map_err(|_| invalid)?;
+            if v_id != VARIANCE_2_ID as i64
+                || v_reg != register_i64
                 || v_sess != SESSION_2 as i64
                 || v_ord != order_id.map(|id| id as i64)
                 || v_tender.as_deref() != tender_code.as_deref()
                 || v_delta != *delta_minor
+                || v_recorded_by != expected_person
             {
                 return Err(invalid);
             }
@@ -4096,11 +4101,29 @@ async fn verify_locked_pos_terms(
             if currency != &cad_bytes() {
                 return Err(invalid);
             }
-            let (req_key, disp_str) = (
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PersistedReturnAlloc {
+                refund_payment_id: u64,
+                capture_payment_id: u64,
+                tender_code: String,
+                tender_kind: TenderKind,
+                tendered_minor: i64,
+                applied_minor: i64,
+                #[allow(dead_code)]
+                rounding_delta_minor: i64,
+                variance_id: Option<u64>,
+            }
+            let (req_key, expected_refund_ids, disp_str) = (
                 if command_id == CMD_ACCESS_RETURN_SINGLE_3 {
                     "pos-sale-3040006-ret-single"
                 } else {
                     "pos-sale-3040006-ret-bundle"
+                },
+                if command_id == CMD_ACCESS_RETURN_SINGLE_3 {
+                    &[PAY_3_REFUND_SINGLE][..]
+                } else {
+                    &[PAY_3_REFUND_BUNDLE][..]
                 },
                 match disposition {
                     PosReturnDisposition::Restock => "restock",
@@ -4120,11 +4143,12 @@ async fn verify_locked_pos_terms(
                 bool,
                 Option<String>,
                 String,
+                String,
             );
             let row: Option<RetRow> = sqlx::query_as(
                 "SELECT order_id, order_revision, session_id, register_id, line_id::text,
                         quantity_thousandths, disposition, refund_amount_minor, post_close,
-                        variance_reason, refund_allocations_json::text
+                        variance_reason, refund_allocations_json::text, variance_ids_json::text
                  FROM baskrel_pos.return_receipts
                  WHERE store_id = $1 AND request_key = $2",
             )
@@ -4144,12 +4168,14 @@ async fn verify_locked_pos_terms(
                 r_post_close,
                 r_var_reason,
                 allocs_raw,
+                var_ids_raw,
             )) = row
             else {
                 return Err(baskrel_access_postgres::Error::Missing);
             };
-            let allocs: Vec<serde_json::Value> =
+            let allocs: Vec<PersistedReturnAlloc> =
                 serde_json::from_str(&allocs_raw).map_err(|_| invalid)?;
+            let var_ids: Vec<u64> = serde_json::from_str(&var_ids_raw).map_err(|_| invalid)?;
             if r_ord != order_id
                 || r_rev != (expected.expected_revision + 1) as i64
                 || r_sess != expected.session_id as i64
@@ -4160,24 +4186,31 @@ async fn verify_locked_pos_terms(
                 || Some(r_amt) != expected.amount_minor
                 || r_post_close != *post_close
                 || r_var_reason.as_deref() != variance_reason.as_deref()
+                || !var_ids.is_empty()
                 || allocs.len() != refunds.len()
+                || allocs.len() != expected_refund_ids.len()
             {
                 return Err(invalid);
             }
-            for (got, (pay_id, code, applied, rounding_delta)) in allocs.iter().zip(refunds.iter())
+            for ((got, (pay_id, code, applied, expected_physical_cash)), expected_refund_id) in
+                allocs
+                    .iter()
+                    .zip(refunds.iter())
+                    .zip(expected_refund_ids.iter())
             {
-                if got
-                    .get("capture_payment_id")
-                    .and_then(serde_json::Value::as_u64)
-                    != Some(*pay_id)
-                    || got.get("tender_code").and_then(serde_json::Value::as_str)
-                        != Some(code.as_str())
-                    || got.get("applied_minor").and_then(serde_json::Value::as_i64)
-                        != Some(*applied)
-                    || got
-                        .get("rounding_delta_minor")
-                        .and_then(serde_json::Value::as_i64)
-                        != Some(*rounding_delta)
+                // Match Core (`baskrel_pos_postgres::checkout`): tuple element 4 is
+                // physical cash refunded (`tendered_minor` only when `TenderKind::Cash`).
+                let physical_cash_minor = if got.tender_kind == TenderKind::Cash {
+                    got.tendered_minor
+                } else {
+                    0
+                };
+                if got.refund_payment_id != *expected_refund_id
+                    || got.capture_payment_id != *pay_id
+                    || got.tender_code != *code
+                    || got.applied_minor != *applied
+                    || physical_cash_minor != *expected_physical_cash
+                    || got.variance_id.is_some()
                 {
                     return Err(invalid);
                 }
@@ -5950,5 +5983,138 @@ mod tests {
         .unwrap();
         assert_eq!(capture_count, 11);
         assert_eq!(seen_before["pos/total_capture_rows"], 11);
+
+        // Negative PG checks for verify_locked_pos_terms() material fields (rolled back).
+        let ret_binding =
+            load_durable_receipt_binding(&mut db, &scenario, CMD_ACCESS_RETURN_SINGLE_3)
+                .await
+                .unwrap();
+        let ret_cmd = reconstruct_durable_pos_command(&scenario, CMD_ACCESS_RETURN_SINGLE_3)
+            .unwrap()
+            .command;
+        let var_binding = load_durable_receipt_binding(&mut db, &scenario, CMD_ACCESS_VARIANCE_2)
+            .await
+            .unwrap();
+        let var_cmd = reconstruct_durable_pos_command(&scenario, CMD_ACCESS_VARIANCE_2)
+            .unwrap()
+            .command;
+
+        let mut tx = db.begin().await.unwrap();
+        verify_locked_pos_terms(
+            &mut tx,
+            &scenario,
+            &ret_binding,
+            CMD_ACCESS_RETURN_SINGLE_3,
+            &ret_cmd,
+        )
+        .await
+        .expect("baseline return verification must pass");
+        verify_locked_pos_terms(
+            &mut tx,
+            &scenario,
+            &var_binding,
+            CMD_ACCESS_VARIANCE_2,
+            &var_cmd,
+        )
+        .await
+        .expect("baseline variance verification must pass");
+        tx.rollback().await.unwrap();
+
+        // 1. Swap ExternalTerminal -> Cash while keeping tendered_minor > 0 and rounding_delta_minor == 0.
+        let mut tx = db.begin().await.unwrap();
+        let raw_allocs: String = sqlx::query_scalar(
+            "SELECT refund_allocations_json::text FROM baskrel_pos.return_receipts
+             WHERE store_id = $1 AND request_key = 'pos-sale-3040006-ret-single'",
+        )
+        .bind(scenario.store_id as i64)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let mut allocs: Vec<Value> = serde_json::from_str(&raw_allocs).unwrap();
+        assert_eq!(
+            allocs[0]["tender_kind"],
+            serde_json::to_value(TenderKind::ExternalTerminal).unwrap()
+        );
+        assert!(allocs[0]["tendered_minor"].as_i64().unwrap() > 0);
+        assert_eq!(allocs[0]["rounding_delta_minor"].as_i64(), Some(0));
+        allocs[0]["tender_kind"] = serde_json::to_value(TenderKind::Cash).unwrap();
+        sqlx::query(
+            "UPDATE baskrel_pos.return_receipts
+             SET refund_allocations_json = $2::text::jsonb
+             WHERE store_id = $1 AND request_key = 'pos-sale-3040006-ret-single'",
+        )
+        .bind(scenario.store_id as i64)
+        .bind(serde_json::to_string(&allocs).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            verify_locked_pos_terms(
+                &mut tx,
+                &scenario,
+                &ret_binding,
+                CMD_ACCESS_RETURN_SINGLE_3,
+                &ret_cmd,
+            )
+            .await
+            .is_err(),
+            "swapping ExternalTerminal -> Cash must fail verify_locked_pos_terms"
+        );
+        tx.rollback().await.unwrap();
+
+        // 2. Change persisted refund_payment_id.
+        let mut tx = db.begin().await.unwrap();
+        let mut allocs: Vec<Value> = serde_json::from_str(&raw_allocs).unwrap();
+        allocs[0]["refund_payment_id"] = json!(PAY_3_REFUND_SINGLE + 999);
+        sqlx::query(
+            "UPDATE baskrel_pos.return_receipts
+             SET refund_allocations_json = $2::text::jsonb
+             WHERE store_id = $1 AND request_key = 'pos-sale-3040006-ret-single'",
+        )
+        .bind(scenario.store_id as i64)
+        .bind(serde_json::to_string(&allocs).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            verify_locked_pos_terms(
+                &mut tx,
+                &scenario,
+                &ret_binding,
+                CMD_ACCESS_RETURN_SINGLE_3,
+                &ret_cmd,
+            )
+            .await
+            .is_err(),
+            "changing refund_payment_id must fail verify_locked_pos_terms"
+        );
+        tx.rollback().await.unwrap();
+
+        // 3. Change persisted post_close_variances.recorded_by.
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE baskrel_pos.post_close_variances
+             SET recorded_by = $3
+             WHERE store_id = $1 AND variance_id = $2",
+        )
+        .bind(scenario.store_id as i64)
+        .bind(VARIANCE_2_ID as i64)
+        .bind(var_binding.actor.person as i64 + 1)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            verify_locked_pos_terms(
+                &mut tx,
+                &scenario,
+                &var_binding,
+                CMD_ACCESS_VARIANCE_2,
+                &var_cmd,
+            )
+            .await
+            .is_err(),
+            "changing variance recorded_by must fail verify_locked_pos_terms"
+        );
+        tx.rollback().await.unwrap();
     }
 }
