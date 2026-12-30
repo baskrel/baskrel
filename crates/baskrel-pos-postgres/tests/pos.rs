@@ -3,6 +3,7 @@ use baskrel_access::{
     Request, Verifier,
 };
 use baskrel_access_postgres::Confirmation;
+use baskrel_catalog::bundle::DenyAllBundles;
 use baskrel_coupons::State as CardState;
 use baskrel_coupons::allocation::{
     AllocationError, GiftCardAllocationReceipt, GiftCardAllocationRequest,
@@ -11,7 +12,7 @@ use baskrel_coupons::allocation::{
 };
 use baskrel_coupons::usage::{
     CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition, RuleSnapshot,
-    UsageError, UsageState,
+    TierScheduleStore, UsageError, UsageState,
 };
 use baskrel_coupons::{Benefit, Context, Rule};
 use baskrel_evidence_postgres as evidence;
@@ -478,6 +479,18 @@ impl<'t> CouponUsageStore<Transaction<'t, Postgres>> for FakeCouponUsage {
             return Err(UsageError::Conflict);
         }
         Ok(Some(snap))
+    }
+}
+
+impl<'t> TierScheduleStore<Transaction<'t, Postgres>> for FakeCouponUsage {
+    async fn load_active_tier_schedules(
+        &self,
+        _tx: &mut Transaction<'t, Postgres>,
+        _store: u64,
+        _company_id: u64,
+        _currency: [u8; 3],
+    ) -> Result<Vec<baskrel_coupons::tier::TierDiscountRule<[u8; 3]>>, UsageError> {
+        Ok(Vec::new())
     }
 }
 
@@ -1525,7 +1538,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some(cq_42),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &entries,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
@@ -1535,6 +1548,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -1617,7 +1631,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some(cq_42),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &entries,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
@@ -1627,6 +1641,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -1866,7 +1881,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_71, &ctx_71)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -1894,6 +1909,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -2145,7 +2161,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_72, &ctx_72)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -2173,6 +2189,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -2413,7 +2430,7 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
                 }],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -2432,6 +2449,7 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -2841,7 +2859,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_99, &ctx_99)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 450,
@@ -2860,6 +2878,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
             },
             &bad_coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -2922,7 +2941,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -2941,6 +2960,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
             },
             &no_coupons_dur,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -3396,7 +3416,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -3424,6 +3444,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                     },
                     &coup_1,
                     &cards_1,
+                    &DenyAllBundles,
                     NO_PERMIT,
                 )
                 .await
@@ -3453,7 +3474,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -3481,6 +3502,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                     },
                     &coup_2,
                     &cards_2,
+                    &DenyAllBundles,
                     NO_PERMIT,
                 )
                 .await
@@ -3527,7 +3549,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "cash".into(),
@@ -3555,6 +3577,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                     },
                     &coup_3,
                     &cards_3,
+                    &DenyAllBundles,
                     NO_PERMIT,
                 )
                 .await
@@ -3584,7 +3607,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "cash".into(),
@@ -3612,6 +3635,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                     },
                     &coup_4,
                     &cards_4,
+                    &DenyAllBundles,
                     NO_PERMIT,
                 )
                 .await
@@ -3755,7 +3779,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -3774,6 +3798,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -3849,7 +3874,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 }],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -3868,6 +3893,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -3900,7 +3926,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -3928,6 +3954,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -4074,7 +4101,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -4102,6 +4129,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -4224,7 +4252,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_55, &ctx_55)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -4243,6 +4271,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -4277,7 +4306,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_55, &ctx_55)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[],
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -4290,6 +4319,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -4324,7 +4354,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_55, &ctx_55)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -4343,6 +4373,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -4623,7 +4654,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -4642,6 +4673,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -4805,7 +4837,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -4824,6 +4856,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -4851,7 +4884,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: code.into(),
                         amount_minor: amt,
@@ -4870,6 +4903,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await
@@ -4900,7 +4934,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 500,
@@ -4919,6 +4953,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -4978,7 +5013,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 500,
@@ -4997,6 +5032,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -5027,7 +5063,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -5046,6 +5082,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -5166,7 +5203,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5185,6 +5222,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -5211,7 +5249,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5230,6 +5268,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -5277,7 +5316,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5296,6 +5335,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             Some(wrong_target_permit),
         )
         .await
@@ -5334,7 +5374,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 1_000,
@@ -5353,6 +5393,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await
@@ -5382,7 +5423,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: code.into(),
                         amount_minor: 1_000,
@@ -5401,6 +5442,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await
@@ -5433,7 +5475,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 400,
@@ -5452,6 +5494,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -5587,7 +5630,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: tendered,
@@ -5606,6 +5649,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await?;
@@ -5752,7 +5796,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -5771,6 +5815,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -5884,7 +5929,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[],
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -5897,6 +5942,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             Some(ov_permit),
         )
         .await?;
@@ -5993,7 +6039,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -6012,6 +6058,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -6118,7 +6165,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -6137,6 +6184,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -6272,7 +6320,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 1_000,
@@ -6291,6 +6339,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -6438,7 +6487,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 800,
@@ -6457,6 +6506,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -6478,7 +6528,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -6497,6 +6547,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -6951,7 +7002,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -6970,6 +7021,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -7054,7 +7106,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_c, &ctx_c)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7073,6 +7125,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -7144,7 +7197,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_c, &ctx_c)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7163,6 +7216,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -7214,7 +7268,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7233,6 +7287,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -7263,7 +7318,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7282,6 +7337,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -7356,7 +7412,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -7384,6 +7440,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -7488,7 +7545,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -7507,6 +7564,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -7678,7 +7736,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7697,6 +7755,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -7750,7 +7809,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7769,6 +7828,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -7825,7 +7885,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7844,6 +7904,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -7874,7 +7935,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7893,6 +7954,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -8040,7 +8102,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash_exact".into(),
                     amount_minor: 100,
@@ -8059,6 +8121,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -8345,7 +8408,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -8364,6 +8427,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -8385,7 +8449,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -8404,6 +8468,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -8634,7 +8699,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -8653,6 +8718,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -8860,7 +8926,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[
                         TenderSplitEntry {
                             tender_code: "cash".into(),
@@ -8888,6 +8954,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await?;
@@ -8910,7 +8977,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -8929,6 +8996,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -9095,7 +9163,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &[TenderSplitEntry {
                             tender_code: "cash".into(),
                             amount_minor: 600,
@@ -9114,6 +9182,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                     },
                     &coupk1,
                     &gck1,
+                    &DenyAllBundles,
                     NO_PERMIT,
                 )
                 .await
@@ -9338,7 +9407,7 @@ async fn fix_pass_3_regressions() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_a_only, &ctx_ab)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_900,
@@ -9357,6 +9426,7 @@ async fn fix_pass_3_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -9409,7 +9479,7 @@ async fn fix_pass_3_regressions() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_a_only, &ctx_ab)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_900,
@@ -9428,6 +9498,7 @@ async fn fix_pass_3_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -9478,7 +9549,7 @@ async fn fix_pass_3_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -9497,6 +9568,7 @@ async fn fix_pass_3_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -9535,7 +9607,7 @@ async fn fix_pass_3_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 400,
@@ -9554,6 +9626,7 @@ async fn fix_pass_3_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -9634,7 +9707,7 @@ async fn fix_pass_3_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -9662,6 +9735,7 @@ async fn fix_pass_3_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -9766,7 +9840,7 @@ async fn fix_pass_3_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -9785,6 +9859,7 @@ async fn fix_pass_3_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -9816,7 +9891,7 @@ async fn fix_pass_3_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 400,
@@ -9835,6 +9910,7 @@ async fn fix_pass_3_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -11026,7 +11102,7 @@ async fn fix_pass_4_regressions() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_lim, &ctx_lim)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 9_100,
@@ -11045,6 +11121,7 @@ async fn fix_pass_4_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -11099,7 +11176,7 @@ async fn fix_pass_4_regressions() {
                         expected_rule_revision: Some(1),
                     }),
                     coupon_rule: Some((&rule_lim, bad_ctx)),
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 10_090,
@@ -11118,6 +11195,7 @@ async fn fix_pass_4_regressions() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await
@@ -11153,7 +11231,7 @@ async fn fix_pass_4_regressions() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_lim, &ctx_lim)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 10_090,
@@ -11172,6 +11250,7 @@ async fn fix_pass_4_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -11258,7 +11337,7 @@ async fn fix_pass_4_regressions() {
                         expected_rule_revision: Some(1),
                     }),
                     coupon_rule: Some((&rule_role, &bad_ctx)),
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 900,
@@ -11277,6 +11356,7 @@ async fn fix_pass_4_regressions() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await
@@ -11313,7 +11393,7 @@ async fn fix_pass_4_regressions() {
                     expected_rule_revision: Some(1),
                 }),
                 coupon_rule: Some((&rule_role, &ctx_role_ok)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -11332,6 +11412,7 @@ async fn fix_pass_4_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -11416,7 +11497,7 @@ async fn fix_pass_4_regressions() {
                         expected_rule_revision: Some(1),
                     }),
                     coupon_rule: Some((&rule_excl, &bad_ctx)),
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 900,
@@ -11435,6 +11516,7 @@ async fn fix_pass_4_regressions() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await
@@ -11494,7 +11576,7 @@ async fn fix_pass_4_regressions() {
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 500,
@@ -11513,6 +11595,7 @@ async fn fix_pass_4_regressions() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await?;
@@ -11534,7 +11617,7 @@ async fn fix_pass_4_regressions() {
                     shortfall_overrides: &[],
                     coupon: None,
                     coupon_rule: None,
-                    tier_discount: None,
+                    tier_purchase: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 500,
@@ -11553,6 +11636,7 @@ async fn fix_pass_4_regressions() {
                 },
                 &coupons,
                 &gift_cards,
+                &DenyAllBundles,
                 NO_PERMIT,
             )
             .await
@@ -11735,7 +11819,7 @@ async fn fix_pass_4_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -11763,6 +11847,7 @@ async fn fix_pass_4_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -11841,7 +11926,7 @@ async fn fix_pass_4_regressions() {
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -11869,6 +11954,7 @@ async fn fix_pass_4_regressions() {
                     },
                     &coupons,
                     &gift_cards,
+                    &DenyAllBundles,
                     NO_PERMIT,
                 )
                 .await
@@ -11908,7 +11994,7 @@ async fn fix_pass_4_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -11936,6 +12022,7 @@ async fn fix_pass_4_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await
@@ -12018,7 +12105,7 @@ async fn fix_pass_4_regressions() {
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -12046,6 +12133,7 @@ async fn fix_pass_4_regressions() {
                     },
                     &coupons,
                     &gift_cards,
+                    &DenyAllBundles,
                     NO_PERMIT,
                 )
                 .await
@@ -12091,7 +12179,7 @@ async fn fix_pass_4_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -12119,6 +12207,7 @@ async fn fix_pass_4_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await?;
@@ -12143,7 +12232,7 @@ async fn fix_pass_4_regressions() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -12171,6 +12260,7 @@ async fn fix_pass_4_regressions() {
             },
             &coupons,
             &gift_cards,
+            &DenyAllBundles,
             NO_PERMIT,
         )
         .await

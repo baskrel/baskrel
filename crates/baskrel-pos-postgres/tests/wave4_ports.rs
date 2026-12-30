@@ -7,10 +7,11 @@ use baskrel_catalog::options::{
     OptionChoice, OptionGroup, OptionScope, ProductFeeOverride, SelectionMode,
 };
 use baskrel_catalog_postgres::{
-    AttachmentRecord, BoundOptionSelection, CATEGORY_TAXONOMY, ProductInput, ProductStatus,
-    TaxonomyTermInput, VariantInput, VariantStatus, assign_product_term, expand_bundle_from_db,
-    load_order_line_attachments, resolve_and_bind_options, upsert_bundle, upsert_option_group,
-    upsert_product, upsert_product_fee_override, upsert_taxonomy_term, upsert_variant,
+    AttachmentRecord, BoundOptionSelection, CATEGORY_TAXONOMY, PgBundleCatalog, ProductInput,
+    ProductStatus, TaxonomyTermInput, VariantInput, VariantStatus, assign_product_term,
+    expand_bundle_from_db, load_order_line_attachments, resolve_and_bind_options, upsert_bundle,
+    upsert_option_group, upsert_product, upsert_product_fee_override, upsert_taxonomy_term,
+    upsert_variant,
 };
 use baskrel_companies::{
     Agreement, Approval, Buyer, Choice as PurchaseChoice, Company, Directory, Membership, Period,
@@ -50,9 +51,8 @@ use baskrel_pos_postgres::baskets::{
 };
 use baskrel_pos_postgres::checkout::{
     AbortPartialRequest, BundleStockLine, CommitSaleRequest, CompletePartialRequest,
-    CouponCommitSpec, PosReturnRequest, SaleState, StockLine, TierDiscountCommit,
-    abort_partial_sale, commit_sale, complete_partial_sale, return_pos_bundle_line,
-    return_pos_line,
+    CouponCommitSpec, PosReturnRequest, SaleState, StockLine, abort_partial_sale, commit_sale,
+    complete_partial_sale, return_pos_bundle_line, return_pos_line,
 };
 use baskrel_pos_postgres::sessions::{OpenSessionRequest, open_session, register_device};
 use baskrel_pos_postgres::{Error, migrate};
@@ -586,7 +586,7 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
             expected_rule_revision: Some(stored_main.revision),
         }),
         coupon_rule: Some((&cad_main, &ctx_main)),
-        tier_discount: None,
+        tier_purchase: None,
         entries: &full_entries,
         catalog: &catalog,
         rounding: CashRoundingPolicy::Exact,
@@ -596,7 +596,15 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
     };
 
     let receipt = transaction(&mut db, async |tx| {
-        commit_sale(tx, &full_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &full_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -604,7 +612,15 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
     assert_eq!(receipt.coupon_replayed, Some(false));
 
     let replay = transaction(&mut db, async |tx| {
-        commit_sale(tx, &full_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &full_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -680,7 +696,7 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
             expected_rule_revision: Some(stored_main.revision),
         }),
         coupon_rule: Some((&cad_main, &ctx_partial)),
-        tier_discount: None,
+        tier_purchase: None,
         entries: &partial_entries,
         catalog: &catalog,
         rounding: CashRoundingPolicy::Exact,
@@ -690,7 +706,15 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
     };
 
     let held_receipt = transaction(&mut db, async |tx| {
-        commit_sale(tx, &partial_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &partial_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -786,7 +810,15 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
     assert_eq!(released_count, 1);
 
     let replay_aborted_commit = transaction(&mut db, async |tx| {
-        commit_sale(tx, &partial_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &partial_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -902,7 +934,7 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
                             expected_rule_revision: Some(stored_race.revision),
                         }),
                         coupon_rule: Some((&cad_race, &ctx_race)),
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &pay_race_a,
                         catalog: &catalog,
                         rounding: CashRoundingPolicy::Exact,
@@ -912,6 +944,7 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
                     },
                     &coupon_store,
                     &gift_cards,
+                    &PgBundleCatalog,
                     NO_PERMIT,
                 )
                 .await
@@ -943,7 +976,7 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
                             expected_rule_revision: Some(stored_race.revision),
                         }),
                         coupon_rule: Some((&cad_race, &ctx_race)),
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &pay_race_b,
                         catalog: &catalog,
                         rounding: CashRoundingPolicy::Exact,
@@ -953,6 +986,7 @@ async fn pos_checkout_with_persisted_coupon_and_parked_cart() {
                     },
                     &coupon_store,
                     &gift_cards,
+                    &PgBundleCatalog,
                     NO_PERMIT,
                 )
                 .await
@@ -1270,7 +1304,7 @@ async fn pos_checkout_with_multi_card_gift_card_allocator() {
         shortfall_overrides: &[],
         coupon: None,
         coupon_rule: None,
-        tier_discount: None,
+        tier_purchase: None,
         entries: &initial_gc_entries,
         catalog: &catalog,
         rounding: CashRoundingPolicy::Exact,
@@ -1280,7 +1314,15 @@ async fn pos_checkout_with_multi_card_gift_card_allocator() {
     };
 
     let held = transaction(&mut db, async |tx| {
-        commit_sale(tx, &partial_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &partial_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -1288,7 +1330,15 @@ async fn pos_checkout_with_multi_card_gift_card_allocator() {
     assert_eq!(held.gift_card_replayed, Some(false));
 
     let held_replay = transaction(&mut db, async |tx| {
-        commit_sale(tx, &partial_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &partial_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -1571,7 +1621,7 @@ async fn pos_checkout_with_multi_card_gift_card_allocator() {
         shortfall_overrides: &[],
         coupon: None,
         coupon_rule: None,
-        tier_discount: None,
+        tier_purchase: None,
         entries: &abort_gc_entries,
         catalog: &catalog,
         rounding: CashRoundingPolicy::Exact,
@@ -1581,7 +1631,15 @@ async fn pos_checkout_with_multi_card_gift_card_allocator() {
     };
 
     let held2 = transaction(&mut db, async |tx| {
-        commit_sale(tx, &abort_commit_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &abort_commit_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -1629,7 +1687,15 @@ async fn pos_checkout_with_multi_card_gift_card_allocator() {
 
     // Replaying commit_sale on the aborted partial sale expects State::Released + replayed: true.
     let commit_after_abort_replay = transaction(&mut db, async |tx| {
-        commit_sale(tx, &abort_commit_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &abort_commit_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -1915,9 +1981,22 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
     assert_eq!(pos_quote.cart_quote.totals.gross.minor, 1_890);
     let pos_order = Order::new(pos_quote.cart_quote, stamp).unwrap();
     let pos_meta = metadata_from_quote(&pos_quote.line_metadata);
+    let pos_selection = BundleSelection {
+        bundle_quantity_thousandths: 1_000,
+        picks: vec![
+            BundlePick {
+                variant_id: child_b,
+                slots: 1,
+            },
+            BundlePick {
+                variant_id: child_a,
+                slots: 1,
+            },
+        ],
+    };
     let pos_bundle_lines = [BundleStockLine {
         line_id: 1,
-        components: web_stock_demand.clone(),
+        selection: pos_selection,
     }];
     let pos_pay = [TenderSplitEntry {
         tender_code: "card".into(),
@@ -1939,8 +2018,8 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
             bw.wait().await;
             transaction(&mut c_web, async |tx| {
                 orders::accept(tx, 43_101, &web_order).await?;
-                orders::save_stock_components(tx, 43_101, 0, &web_components).await?;
-                orders::mark_bundle_lines(tx, 43_101, 0, &[1]).await?;
+                orders::save_stock_components_classified(tx, 43_101, 0, &web_components, &[1])
+                    .await?;
                 stock::reserve(
                     tx,
                     "w4-web-bnd-1",
@@ -1974,7 +2053,7 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
                         shortfall_overrides: &[],
                         coupon: None,
                         coupon_rule: None,
-                        tier_discount: None,
+                        tier_purchase: None,
                         entries: &pos_pay,
                         catalog: &catalog,
                         rounding: CashRoundingPolicy::Exact,
@@ -1984,6 +2063,7 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
                     },
                     &coupon_store,
                     &gift_cards,
+                    &PgBundleCatalog,
                     NO_PERMIT,
                 )
                 .await
@@ -2141,42 +2221,25 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
     .await
     .unwrap();
 
-    let expanded_ret = transaction(&mut db, async |tx| {
-        expand_bundle_from_db(
-            tx,
-            store,
-            parent_ret,
-            &BundleSelection {
-                bundle_quantity_thousandths: 2_000,
-                picks: vec![
-                    BundlePick {
-                        variant_id: child_c,
-                        slots: 1,
-                    },
-                    BundlePick {
-                        variant_id: child_d,
-                        slots: 1,
-                    },
-                ],
+    let ret_selection = BundleSelection {
+        bundle_quantity_thousandths: 2_000,
+        picks: vec![
+            BundlePick {
+                variant_id: child_c,
+                slots: 1,
             },
-        )
-        .await
+            BundlePick {
+                variant_id: child_d,
+                slots: 1,
+            },
+        ],
+    };
+    let expanded_ret = transaction(&mut db, async |tx| {
+        expand_bundle_from_db(tx, store, parent_ret, &ret_selection).await
     })
     .await
     .unwrap();
-    let ret_demand: Vec<Quantity<StockKey>> = expanded_ret
-        .components
-        .iter()
-        .map(|c| {
-            Quantity::from_thousandths(
-                c.quantity_thousandths,
-                StockKey {
-                    location: c.location_id,
-                    variant: c.variant_id,
-                },
-            )
-        })
-        .collect();
+    assert_eq!(expanded_ret.components.len(), 2);
 
     let mut ret_basket = CounterBasket::new(21, store, reg).unwrap();
     ret_basket
@@ -2215,7 +2278,7 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
     assert_eq!(ret_gross, 4_200);
     let ret_bundle_lines = [BundleStockLine {
         line_id: 1,
-        components: ret_demand,
+        selection: ret_selection,
     }];
     let ret_pay = [TenderSplitEntry {
         tender_code: "card".into(),
@@ -2240,7 +2303,7 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
         shortfall_overrides: &[],
         coupon: None,
         coupon_rule: None,
-        tier_discount: None,
+        tier_purchase: None,
         entries: &ret_pay,
         catalog: &catalog,
         rounding: CashRoundingPolicy::Exact,
@@ -2249,20 +2312,71 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
         request_key: "w4-pos-bnd-ret-sale",
     };
     let sold_bundle = transaction(&mut db, async |tx| {
-        commit_sale(tx, &ret_sale_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &ret_sale_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
     assert_eq!(sold_bundle.state, SaleState::Completed);
 
     let sold_bundle_replay = transaction(&mut db, async |tx| {
-        commit_sale(tx, &ret_sale_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &ret_sale_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
     assert!(sold_bundle_replay.replayed);
 
-    let (marked, pos_bundle_exists) = transaction(&mut db, async |tx| {
+    // Tampered replay picks (swapping child_d for child_a) must fail with Error::Conflict.
+    let tampered_replay = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                bundle_lines: &[BundleStockLine {
+                    line_id: 1,
+                    selection: BundleSelection {
+                        bundle_quantity_thousandths: 2_000,
+                        picks: vec![
+                            BundlePick {
+                                variant_id: child_c,
+                                slots: 1,
+                            },
+                            BundlePick {
+                                variant_id: child_a,
+                                slots: 1,
+                            },
+                        ],
+                    },
+                }],
+                ..ret_sale_req
+            },
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(tampered_replay, Error::Conflict));
+
+    // Confirm atomic line_bundle_declarations row was written (N6 + C1).
+    let (marked, pos_bundle_exists, decl_exists) = transaction(&mut db, async |tx| {
         let m = orders::is_bundle_line(tx, 43_201, 0, 1).await.unwrap();
         let e: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM baskrel_pos.sale_bundles WHERE store_id = $1 AND order_id = 43201 AND line_id = 1)",
@@ -2271,11 +2385,17 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
         .fetch_one(&mut **tx)
         .await
         .unwrap();
-        Ok::<_, sqlx::Error>((m, e))
+        let d: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM baskrel_orders.line_bundle_declarations WHERE order_id = 43201 AND revision = 0)",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        Ok::<_, sqlx::Error>((m, e, d))
     })
     .await
     .unwrap();
-    assert!(marked && pos_bundle_exists);
+    assert!(marked && pos_bundle_exists && decl_exists);
 
     let key_c = StockKey {
         location,
@@ -2486,7 +2606,7 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
         (3_000, 3_000, 4_200)
     );
 
-    // Duplicate line_id across stock_lines and bundle_lines, and empty bundle components, are rejected.
+    // Duplicate line_id across stock_lines and bundle_lines, and empty picks, are rejected.
     let dup_err = transaction(&mut db, async |tx| {
         commit_sale(
             tx,
@@ -2497,12 +2617,13 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
                     stock: Quantity::from_thousandths(2_000, key_c),
                 }],
                 bundle_lines: &ret_bundle_lines,
-                tier_discount: None,
+                tier_purchase: None,
                 request_key: "w4-pos-bnd-dup",
                 ..ret_sale_req
             },
             &coupon_store,
             &gift_cards,
+            &PgBundleCatalog,
             NO_PERMIT,
         )
         .await
@@ -2519,14 +2640,18 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
                 stock_lines: &[],
                 bundle_lines: &[BundleStockLine {
                     line_id: 1,
-                    components: vec![],
+                    selection: BundleSelection {
+                        bundle_quantity_thousandths: 2_000,
+                        picks: vec![],
+                    },
                 }],
-                tier_discount: None,
+                tier_purchase: None,
                 request_key: "w4-pos-bnd-empty",
                 ..ret_sale_req
             },
             &coupon_store,
             &gift_cards,
+            &PgBundleCatalog,
             NO_PERMIT,
         )
         .await
@@ -2534,6 +2659,334 @@ async fn pick_n_bundle_web_and_pos_contention_and_whole_return() {
     .await
     .unwrap_err();
     assert!(matches!(empty_err, Error::Invalid));
+
+    // I1: Standalone catalog line disguised as a bundle line is rejected (no bundle definition).
+    let mut standalone_basket = CounterBasket::new(22, store, reg).unwrap();
+    standalone_basket
+        .add_line(BasketLine {
+            line_id: 1,
+            description: "Standalone Child C".into(),
+            quantity_units: 1,
+            kind: BasketLineKind::Catalog {
+                product_id: 43_011,
+                variant_id: child_c as u64,
+                sku: "CHD-C".into(),
+                label: "Child C".into(),
+                unit_price_minor: 1_000,
+                tax_class: "std".into(),
+                categories: vec![10],
+                on_sale: false,
+                eligible: true,
+                unit_id: 1,
+            },
+        })
+        .unwrap();
+    transaction(&mut db, async |tx| {
+        save_basket(tx, &standalone_basket, None).await
+    })
+    .await
+    .unwrap();
+    let standalone_q = quote_basket::<Cad, i64>(
+        &standalone_basket,
+        Cad,
+        RoundAt::Line,
+        |_| Ok(Treatment::Taxable(&rates_std)),
+        None,
+    )
+    .unwrap();
+    let standalone_ord = Order::new(standalone_q.cart_quote, stamp).unwrap();
+    let standalone_meta = metadata_from_quote(&standalone_q.line_metadata);
+    let standalone_pay = [TenderSplitEntry {
+        tender_code: "card".into(),
+        amount_minor: standalone_ord.totals().gross.minor,
+        external_ref: Some("TERM-STANDALONE-BND".into()),
+        gift_card_digest: None,
+        payment_id: 430_399,
+    }];
+    let disguised_err = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id: reg,
+                session_id: sess,
+                basket_id: Some(22),
+                expected_basket_revision: Some(standalone_basket.revision()),
+                order_id: 43_297,
+                order: &standalone_ord,
+                line_metadata: &standalone_meta,
+                channel: "pos",
+                stock_lines: &[],
+                bundle_lines: &[BundleStockLine {
+                    line_id: 1,
+                    selection: BundleSelection {
+                        bundle_quantity_thousandths: 1_000,
+                        picks: vec![BundlePick {
+                            variant_id: child_d,
+                            slots: 2,
+                        }],
+                    },
+                }],
+                stock_expires_ms,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                tier_purchase: None,
+                entries: &standalone_pay,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 380,
+                stamp,
+                request_key: "w4-pos-bnd-disguised",
+            },
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(disguised_err, Error::Invalid));
+
+    // I1: Tampered bundle price (1_500 instead of DB fixed_price 2_000) is rejected with Conflict.
+    let mut bad_price_basket = CounterBasket::new(23, store, reg).unwrap();
+    bad_price_basket
+        .add_line(BasketLine {
+            line_id: 1,
+            description: "Underpriced Bundle".into(),
+            quantity_units: 2,
+            kind: BasketLineKind::Catalog {
+                product_id: 43_010,
+                variant_id: parent_ret as u64,
+                sku: "BND-RET".into(),
+                label: "Bundle Ret".into(),
+                unit_price_minor: 1_500,
+                tax_class: "reduced".into(),
+                categories: vec![10],
+                on_sale: false,
+                eligible: true,
+                unit_id: 1,
+            },
+        })
+        .unwrap();
+    transaction(&mut db, async |tx| {
+        save_basket(tx, &bad_price_basket, None).await
+    })
+    .await
+    .unwrap();
+    let bad_price_q = quote_basket::<Cad, i64>(
+        &bad_price_basket,
+        Cad,
+        RoundAt::Line,
+        |_| Ok(Treatment::Taxable(&rates_parent)),
+        None,
+    )
+    .unwrap();
+    let bad_price_ord = Order::new(bad_price_q.cart_quote, stamp).unwrap();
+    let bad_price_meta = metadata_from_quote(&bad_price_q.line_metadata);
+    let bad_price_pay = [TenderSplitEntry {
+        tender_code: "card".into(),
+        amount_minor: bad_price_ord.totals().gross.minor,
+        external_ref: Some("TERM-BADPRICE".into()),
+        gift_card_digest: None,
+        payment_id: 430_398,
+    }];
+    let bad_price_err = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id: reg,
+                session_id: sess,
+                basket_id: Some(23),
+                expected_basket_revision: Some(bad_price_basket.revision()),
+                order_id: 43_296,
+                order: &bad_price_ord,
+                line_metadata: &bad_price_meta,
+                channel: "pos",
+                stock_lines: &[],
+                bundle_lines: &ret_bundle_lines,
+                stock_expires_ms,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                tier_purchase: None,
+                entries: &bad_price_pay,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 390,
+                stamp,
+                request_key: "w4-pos-bnd-badprice",
+            },
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(bad_price_err, Error::Conflict));
+
+    // N2: Bundle line IDs [2, 10] sort and replay numerically (never lexically as [10, 2]),
+    // and replay remains safe even after the bundle definition is deactivated.
+    let mut num_basket = CounterBasket::new(24, store, reg).unwrap();
+    for line_id in [10_u64, 2_u64] {
+        num_basket
+            .add_line(BasketLine {
+                line_id,
+                description: format!("Bundle Line {line_id}"),
+                quantity_units: 1,
+                kind: BasketLineKind::Catalog {
+                    product_id: 43_010,
+                    variant_id: parent_ret as u64,
+                    sku: "BND-RET".into(),
+                    label: "Bundle Ret".into(),
+                    unit_price_minor: expanded_ret.fixed_price.minor,
+                    tax_class: expanded_ret.tax_class.clone(),
+                    categories: vec![10],
+                    on_sale: false,
+                    eligible: true,
+                    unit_id: 1,
+                },
+            })
+            .unwrap();
+    }
+    transaction(&mut db, async |tx| save_basket(tx, &num_basket, None).await)
+        .await
+        .unwrap();
+    let num_q = quote_basket::<Cad, i64>(
+        &num_basket,
+        Cad,
+        RoundAt::Line,
+        |_| Ok(Treatment::Taxable(&rates_parent)),
+        None,
+    )
+    .unwrap();
+    let num_ord = Order::new(num_q.cart_quote, stamp).unwrap();
+    let num_meta = metadata_from_quote(&num_q.line_metadata);
+    let num_bundles = [
+        BundleStockLine {
+            line_id: 10,
+            selection: BundleSelection {
+                bundle_quantity_thousandths: 1_000,
+                picks: vec![BundlePick {
+                    variant_id: child_c,
+                    slots: 2,
+                }],
+            },
+        },
+        BundleStockLine {
+            line_id: 2,
+            selection: BundleSelection {
+                bundle_quantity_thousandths: 1_000,
+                picks: vec![BundlePick {
+                    variant_id: child_d,
+                    slots: 2,
+                }],
+            },
+        },
+    ];
+    let num_pay = [TenderSplitEntry {
+        tender_code: "card".into(),
+        amount_minor: num_ord.totals().gross.minor,
+        external_ref: Some("TERM-NUM-ORDER".into()),
+        gift_card_digest: None,
+        payment_id: 430_401,
+    }];
+    let num_req = CommitSaleRequest {
+        store,
+        register_id: reg,
+        session_id: sess,
+        basket_id: Some(24),
+        expected_basket_revision: Some(num_basket.revision()),
+        order_id: 43_295,
+        order: &num_ord,
+        line_metadata: &num_meta,
+        channel: "pos",
+        stock_lines: &[],
+        bundle_lines: &num_bundles,
+        stock_expires_ms,
+        shortfall_overrides: &[],
+        coupon: None,
+        coupon_rule: None,
+        tier_purchase: None,
+        entries: &num_pay,
+        catalog: &catalog,
+        rounding: CashRoundingPolicy::Exact,
+        base_command_id: 400,
+        stamp,
+        request_key: "w4-pos-bnd-numeric-2-10",
+    };
+    let num_sold = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &num_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(num_sold.state, SaleState::Completed);
+
+    // Deactivate the bundle definition; replay of [2, 10] must still succeed cleanly.
+    transaction(&mut db, async |tx| {
+        upsert_bundle(
+            tx,
+            store,
+            &BundleDefinition {
+                parent_variant_id: parent_ret,
+                min_slots: 2,
+                max_slots: 2,
+                fixed_price: Money::from_minor(2_000, *b"CAD"),
+                tax_class: "reduced".into(),
+                allowed_children: vec![
+                    AllowedChild {
+                        variant_id: child_c,
+                        location_id: location,
+                        unit_quantity_thousandths: 1_000,
+                        max_per_bundle: 2,
+                    },
+                    AllowedChild {
+                        variant_id: child_d,
+                        location_id: location,
+                        unit_quantity_thousandths: 1_000,
+                        max_per_bundle: 2,
+                    },
+                ],
+            },
+            false,
+            Some(1),
+            actor,
+            now_ms + 5_000,
+        )
+        .await?;
+        Ok::<_, baskrel_catalog_postgres::Error>(())
+    })
+    .await
+    .unwrap();
+
+    let num_replay = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &num_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(num_replay.replayed);
 }
 
 #[tokio::test]
@@ -2913,7 +3366,7 @@ async fn coupon_rule_verification_rejects_unpinned_stale_and_forged_rules() {
                     expected_rule_revision: None,
                 }),
                 coupon_rule: Some((&forged_50, &ctx)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &forged_pay,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -2923,6 +3376,7 @@ async fn coupon_rule_verification_rejects_unpinned_stale_and_forged_rules() {
             },
             &coupon_store,
             &gift_cards,
+            &PgBundleCatalog,
             NO_PERMIT,
         )
         .await
@@ -2958,7 +3412,7 @@ async fn coupon_rule_verification_rejects_unpinned_stale_and_forged_rules() {
                     expected_rule_revision: Some(stored.revision),
                 }),
                 coupon_rule: Some((&forged_50, &ctx)),
-                tier_discount: None,
+                tier_purchase: None,
                 entries: &forged_pay,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -2968,6 +3422,7 @@ async fn coupon_rule_verification_rejects_unpinned_stale_and_forged_rules() {
             },
             &coupon_store,
             &gift_cards,
+            &PgBundleCatalog,
             NO_PERMIT,
         )
         .await
@@ -3040,7 +3495,7 @@ async fn coupon_rule_verification_rejects_unpinned_stale_and_forged_rules() {
             expected_rule_revision: Some(stored.revision),
         }),
         coupon_rule: Some((&real_cad, &ctx)),
-        tier_discount: None,
+        tier_purchase: None,
         entries: &real_pay,
         catalog: &catalog,
         rounding: CashRoundingPolicy::Exact,
@@ -3049,7 +3504,15 @@ async fn coupon_rule_verification_rejects_unpinned_stale_and_forged_rules() {
         request_key: "w4-i4-ok-pinned",
     };
     let committed = transaction(&mut db, async |tx| {
-        commit_sale(tx, &ok_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &ok_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -3073,7 +3536,15 @@ async fn coupon_rule_verification_rejects_unpinned_stale_and_forged_rules() {
     .unwrap();
 
     let replayed = transaction(&mut db, async |tx| {
-        commit_sale(tx, &ok_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &ok_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -3091,6 +3562,7 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
     let sess = 601;
     let actor = 7;
     let company_id = 711_u64;
+    let other_company_id = 712_u64;
     let variant = 46_001_i64;
     let now_ms = db_now_ms(&mut db).await;
     let now_sec = now_ms.div_euclid(1_000);
@@ -3117,6 +3589,126 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
     )
     .await;
 
+    let validity = Period {
+        from_ms: now_ms - 60_000,
+        until_ms: Some(now_ms + 3_600_000),
+    };
+    let companies = [
+        Company {
+            store,
+            id: company_id,
+            revision: 1,
+            standing: Standing::Active,
+            terms: Some(Agreement {
+                id: 911,
+                revision: 1,
+                validity,
+            }),
+        },
+        Company {
+            store,
+            id: other_company_id,
+            revision: 1,
+            standing: Standing::Active,
+            terms: Some(Agreement {
+                id: 912,
+                revision: 1,
+                validity,
+            }),
+        },
+    ];
+    let other_store_companies = [Company {
+        store: store + 1,
+        id: company_id,
+        revision: 1,
+        standing: Standing::Active,
+        terms: Some(Agreement {
+            id: 913,
+            revision: 1,
+            validity,
+        }),
+    }];
+    let buyer = Buyer { store, person: 88 };
+    let other_store_buyer = Buyer {
+        store: store + 1,
+        person: 88,
+    };
+    let approver = Buyer { store, person: 1 };
+    let other_approver = Buyer {
+        store: store + 1,
+        person: 1,
+    };
+    let buy_perms = [CompanyPermission::Buy];
+    let memberships = [
+        Membership {
+            approval: Approval {
+                actor: approver,
+                manager: 1,
+                evidence: 511,
+                at_ms: now_ms - 1_000,
+            },
+            id: 311,
+            revision: 1,
+            buyer,
+            company: company_id,
+            validity,
+            revoked_at_ms: None,
+            permissions: &buy_perms,
+        },
+        Membership {
+            approval: Approval {
+                actor: approver,
+                manager: 1,
+                evidence: 512,
+                at_ms: now_ms - 1_000,
+            },
+            id: 312,
+            revision: 1,
+            buyer,
+            company: other_company_id,
+            validity,
+            revoked_at_ms: None,
+            permissions: &buy_perms,
+        },
+    ];
+    let other_memberships = [Membership {
+        approval: Approval {
+            actor: other_approver,
+            manager: 1,
+            evidence: 513,
+            at_ms: now_ms - 1_000,
+        },
+        id: 313,
+        revision: 1,
+        buyer: other_store_buyer,
+        company: company_id,
+        validity,
+        revoked_at_ms: None,
+        permissions: &buy_perms,
+    }];
+    let dir = Directory::new(&companies, &memberships, now_ms);
+    let company_purchase = dir
+        .purchase(buyer, PurchaseChoice::Company(company_id))
+        .unwrap();
+    let other_company_purchase = dir
+        .purchase(buyer, PurchaseChoice::Company(other_company_id))
+        .unwrap();
+    let personal_purchase = dir.purchase(buyer, PurchaseChoice::Personal).unwrap();
+    let other_store_purchase = Directory::new(&other_store_companies, &other_memberships, now_ms)
+        .purchase(other_store_buyer, PurchaseChoice::Company(company_id))
+        .unwrap();
+
+    // Seed three schedules: lower-priority active (5 -> 30%), winning active (10 -> 10%/15%),
+    // and higher-priority INACTIVE (20 -> 50%). Only schedule 811 may win via TierScheduleStore.
+    let low_priority_schedule = TierDiscountRule {
+        id: 810,
+        revision: 1,
+        company_id,
+        currency: *b"CAD",
+        priority: 5,
+        tiers: vec![Tier::new(0, 3_000)],
+        exclude_sale_items: false,
+    };
     let schedule_bytes = TierDiscountRule {
         id: 811,
         revision: 1,
@@ -3126,19 +3718,30 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
         tiers: vec![Tier::new(0, 1_000), Tier::new(5_000, 1_500)],
         exclude_sale_items: false,
     };
-    let schedule_cad = TierDiscountRule {
-        id: 811,
+    let inactive_high_priority_schedule = TierDiscountRule {
+        id: 812,
         revision: 1,
         company_id,
-        currency: Cad,
-        priority: 10,
-        tiers: vec![Tier::new(0, 1_000), Tier::new(5_000, 1_500)],
+        currency: *b"CAD",
+        priority: 20,
+        tiers: vec![Tier::new(0, 5_000)],
         exclude_sale_items: false,
     };
     let man10_bytes = Rule::new(461, *b"CAD", Benefit::Percent(1_000));
     let man20_bytes = Rule::new(462, *b"CAD", Benefit::Percent(2_000));
     let (stored_10, stored_20) = transaction(&mut db, async |tx| {
+        upsert_tier_schedule(tx, store, &low_priority_schedule, true, None, actor, now_ms).await?;
         upsert_tier_schedule(tx, store, &schedule_bytes, true, None, actor, now_ms).await?;
+        upsert_tier_schedule(
+            tx,
+            store,
+            &inactive_high_priority_schedule,
+            false,
+            None,
+            actor,
+            now_ms,
+        )
+        .await?;
         let s10 = upsert_rule(tx, store, "MAN10", &man10_bytes, true, None, actor, now_ms).await?;
         let s20 = upsert_rule(tx, store, "MAN20", &man20_bytes, true, None, actor, now_ms).await?;
         Ok::<_, baskrel_coupons_postgres::Error>((s10, s20))
@@ -3161,6 +3764,9 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
     let mut b_tier = CounterBasket::new(60, store, reg).unwrap();
     b_tier
         .add_line(catalog_line(1, variant as u64, 10_000, 1))
+        .unwrap();
+    b_tier
+        .set_customer(Some(buyer.person), Some(vec![]))
         .unwrap();
     b_tier.set_coupon(stored_10.rule.id).unwrap();
     transaction(&mut db, async |tx| save_basket(tx, &b_tier, None).await)
@@ -3200,7 +3806,7 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
         first_order: None,
         spend: spend_10k,
         used: Some(0),
-        used_by_customer: None,
+        used_by_customer: Some(0),
         applied: &[],
     };
     let tier_pay = [TenderSplitEntry {
@@ -3210,11 +3816,197 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
         gift_card_digest: None,
         payment_id: 460_001,
     }];
-    let tier_commit = TierDiscountCommit {
-        rule: schedule_cad.clone(),
-        active_company_ids: vec![company_id],
-        spend: spend_10k,
-    };
+
+    // N1: Guest basket, wrong customer_id, Choice::Personal, mismatched store, and basket-less sale are all rejected.
+    let mut b_guest = CounterBasket::new(64, store, reg).unwrap();
+    b_guest
+        .add_line(catalog_line(1, variant as u64, 10_000, 1))
+        .unwrap();
+    let mut b_wrong_cust = CounterBasket::new(65, store, reg).unwrap();
+    b_wrong_cust
+        .add_line(catalog_line(1, variant as u64, 10_000, 1))
+        .unwrap();
+    b_wrong_cust.set_customer(Some(999), Some(vec![])).unwrap();
+    transaction(&mut db, async |tx| {
+        save_basket(tx, &b_guest, None).await?;
+        save_basket(tx, &b_wrong_cust, None).await
+    })
+    .await
+    .unwrap();
+    for (oid, req_key, bid, brev, purchase) in [
+        (
+            46_191_i64,
+            "w4-n1-guest",
+            Some(64_u64),
+            Some(b_guest.revision()),
+            &company_purchase,
+        ),
+        (
+            46_192_i64,
+            "w4-n1-wrong-cust",
+            Some(65_u64),
+            Some(b_wrong_cust.revision()),
+            &company_purchase,
+        ),
+        (
+            46_193_i64,
+            "w4-n1-personal",
+            Some(60_u64),
+            Some(b_tier.revision()),
+            &personal_purchase,
+        ),
+        (
+            46_194_i64,
+            "w4-n1-other-store",
+            Some(60_u64),
+            Some(b_tier.revision()),
+            &other_store_purchase,
+        ),
+        (46_195_i64, "w4-n1-no-basket", None, None, &company_purchase),
+    ] {
+        let err = transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id: reg,
+                    session_id: sess,
+                    basket_id: bid,
+                    expected_basket_revision: brev,
+                    order_id: oid,
+                    order: &ord_tier,
+                    line_metadata: &meta_tier,
+                    channel: "pos",
+                    stock_lines: &stock_lines,
+                    bundle_lines: &[],
+                    stock_expires_ms,
+                    shortfall_overrides: &[],
+                    coupon: None,
+                    coupon_rule: None,
+                    tier_purchase: Some(purchase),
+                    entries: &tier_pay,
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 90,
+                    stamp,
+                    request_key: req_key,
+                },
+                &coupon_store,
+                &gift_cards,
+                &PgBundleCatalog,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Conflict), "{req_key}: {err:?}");
+    }
+
+    // N4: Stale losing manual coupon (10% claimed while DB holds 20% rev 2, competing against 15% tier)
+    // is rejected with RuleChanged and rolled back instead of silently letting the 15% tier win.
+    let man10_v2 = Rule::new(461, *b"CAD", Benefit::Percent(2_000));
+    transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "MAN10",
+            &man10_v2,
+            true,
+            Some(stored_10.revision),
+            actor,
+            now_ms + 500,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let n4_err = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id: reg,
+                session_id: sess,
+                basket_id: Some(60),
+                expected_basket_revision: Some(b_tier.revision()),
+                order_id: 46_196,
+                order: &ord_tier,
+                line_metadata: &meta_tier,
+                channel: "pos",
+                stock_lines: &stock_lines,
+                bundle_lines: &[],
+                stock_expires_ms,
+                shortfall_overrides: &[],
+                coupon: Some(CouponCommitSpec {
+                    coupon_id: stored_10.rule.id,
+                    customer_id: Some(buyer.person),
+                    expected_rule_revision: Some(stored_10.revision),
+                }),
+                coupon_rule: Some((&man10_cad, &ctx_10k)),
+                tier_purchase: Some(&company_purchase),
+                entries: &tier_pay,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 95,
+                stamp,
+                request_key: "w4-n4-stale-losing-manual",
+            },
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        n4_err,
+        Error::CouponUsage(UsageError::RuleChanged)
+    ));
+    let n4_rolled_back: (i64, i64, i64) = (
+        sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_pos.sales WHERE store_id = $1 AND order_id = 46196",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut db)
+        .await
+        .unwrap(),
+        sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_pos.sale_tiers WHERE store_id = $1 AND order_id = 46196",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut db)
+        .await
+        .unwrap(),
+        sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_inventory.reservations WHERE request_key = 'w4-n4-stale-losing-manual'",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap(),
+    );
+    assert_eq!(n4_rolled_back, (0, 0, 0));
+
+    // Restore MAN10 to 10% (rev 3) for the tier-wins and exact-tie checks below.
+    let stored_10 = transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "MAN10",
+            &man10_bytes,
+            true,
+            Some(stored_10.revision + 1),
+            actor,
+            now_ms + 600,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let man10_cad = to_cad_rule(&stored_10.rule);
+
     let tier_req = CommitSaleRequest {
         store,
         register_id: reg,
@@ -3231,11 +4023,11 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
         shortfall_overrides: &[],
         coupon: Some(CouponCommitSpec {
             coupon_id: stored_10.rule.id,
-            customer_id: None,
+            customer_id: Some(buyer.person),
             expected_rule_revision: Some(stored_10.revision),
         }),
         coupon_rule: Some((&man10_cad, &ctx_10k)),
-        tier_discount: Some(tier_commit),
+        tier_purchase: Some(&company_purchase),
         entries: &tier_pay,
         catalog: &catalog,
         rounding: CashRoundingPolicy::Exact,
@@ -3244,7 +4036,15 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
         request_key: "w4-i5-tier-wins",
     };
     let tier_receipt = transaction(&mut db, async |tx| {
-        commit_sale(tx, &tier_req, &coupon_store, &gift_cards, NO_PERMIT).await
+        commit_sale(
+            tx,
+            &tier_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -3252,34 +4052,48 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
     assert_eq!(tier_receipt.coupon_replayed, None);
 
     let tier_replay = transaction(&mut db, async |tx| {
-        commit_sale(tx, &tier_req, &coupon_store, &gift_cards, NO_PERMIT).await
-    })
-    .await
-    .unwrap();
-    assert!(tier_replay.replayed);
-
-    // Omitting tier_discount on replay must fail with Error::Conflict.
-    let mismatch_replay = transaction(&mut db, async |tx| {
         commit_sale(
             tx,
-            &CommitSaleRequest {
-                tier_discount: None,
-                ..tier_req
-            },
+            &tier_req,
             &coupon_store,
             &gift_cards,
+            &PgBundleCatalog,
             NO_PERMIT,
         )
         .await
     })
     .await
-    .unwrap_err();
-    assert!(matches!(mismatch_replay, Error::Conflict));
+    .unwrap();
+    assert!(tier_replay.replayed);
+
+    // Omitting tier_purchase or passing a different company on replay must fail with Error::Conflict.
+    for bad_tier in [None, Some(&other_company_purchase)] {
+        let mismatch_replay = transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    tier_purchase: bad_tier,
+                    ..tier_req
+                },
+                &coupon_store,
+                &gift_cards,
+                &PgBundleCatalog,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(mismatch_replay, Error::Conflict));
+    }
 
     // Standalone tier-only basket (no manual coupon, no override permit) also settles cleanly.
     let mut b_tier_only = CounterBasket::new(63, store, reg).unwrap();
     b_tier_only
         .add_line(catalog_line(1, variant as u64, 10_000, 1))
+        .unwrap();
+    b_tier_only
+        .set_customer(Some(buyer.person), Some(vec![]))
         .unwrap();
     transaction(&mut db, async |tx| {
         save_basket(tx, &b_tier_only, None).await
@@ -3312,11 +4126,7 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
                 shortfall_overrides: &[],
                 coupon: None,
                 coupon_rule: None,
-                tier_discount: Some(TierDiscountCommit {
-                    rule: schedule_cad.clone(),
-                    active_company_ids: vec![company_id],
-                    spend: spend_10k,
-                }),
+                tier_purchase: Some(&company_purchase),
                 entries: &tier_only_pay,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -3326,6 +4136,7 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
             },
             &coupon_store,
             &gift_cards,
+            &PgBundleCatalog,
             NO_PERMIT,
         )
         .await
@@ -3381,6 +4192,9 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
     b_man
         .add_line(catalog_line(1, variant as u64, 10_000, 1))
         .unwrap();
+    b_man
+        .set_customer(Some(buyer.person), Some(vec![]))
+        .unwrap();
     b_man.set_coupon(stored_20.rule.id).unwrap();
     transaction(&mut db, async |tx| save_basket(tx, &b_man, None).await)
         .await
@@ -3403,43 +4217,41 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
         gift_card_digest: None,
         payment_id: 460_002,
     }];
+    let man_req = CommitSaleRequest {
+        store,
+        register_id: reg,
+        session_id: sess,
+        basket_id: Some(61),
+        expected_basket_revision: Some(b_man.revision()),
+        order_id: 46_102,
+        order: &ord_man,
+        line_metadata: &meta_man,
+        channel: "pos",
+        stock_lines: &stock_lines,
+        bundle_lines: &[],
+        stock_expires_ms,
+        shortfall_overrides: &[],
+        coupon: Some(CouponCommitSpec {
+            coupon_id: stored_20.rule.id,
+            customer_id: Some(buyer.person),
+            expected_rule_revision: Some(stored_20.revision),
+        }),
+        coupon_rule: Some((&man20_cad, &ctx_10k)),
+        tier_purchase: Some(&company_purchase),
+        entries: &man_pay,
+        catalog: &catalog,
+        rounding: CashRoundingPolicy::Exact,
+        base_command_id: 20,
+        stamp,
+        request_key: "w4-i5-manual-wins",
+    };
     let man_receipt = transaction(&mut db, async |tx| {
         commit_sale(
             tx,
-            &CommitSaleRequest {
-                store,
-                register_id: reg,
-                session_id: sess,
-                basket_id: Some(61),
-                expected_basket_revision: Some(b_man.revision()),
-                order_id: 46_102,
-                order: &ord_man,
-                line_metadata: &meta_man,
-                channel: "pos",
-                stock_lines: &stock_lines,
-                bundle_lines: &[],
-                stock_expires_ms,
-                shortfall_overrides: &[],
-                coupon: Some(CouponCommitSpec {
-                    coupon_id: stored_20.rule.id,
-                    customer_id: None,
-                    expected_rule_revision: Some(stored_20.revision),
-                }),
-                coupon_rule: Some((&man20_cad, &ctx_10k)),
-                tier_discount: Some(TierDiscountCommit {
-                    rule: schedule_cad.clone(),
-                    active_company_ids: vec![company_id],
-                    spend: spend_10k,
-                }),
-                entries: &man_pay,
-                catalog: &catalog,
-                rounding: CashRoundingPolicy::Exact,
-                base_command_id: 20,
-                stamp,
-                request_key: "w4-i5-manual-wins",
-            },
+            &man_req,
             &coupon_store,
             &gift_cards,
+            &PgBundleCatalog,
             NO_PERMIT,
         )
         .await
@@ -3470,6 +4282,9 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
     let mut b_tie = CounterBasket::new(62, store, reg).unwrap();
     b_tie
         .add_line(catalog_line(1, variant as u64, 2_000, 1))
+        .unwrap();
+    b_tie
+        .set_customer(Some(buyer.person), Some(vec![]))
         .unwrap();
     b_tie.set_coupon(stored_10.rule.id).unwrap();
     transaction(&mut db, async |tx| save_basket(tx, &b_tie, None).await)
@@ -3517,15 +4332,11 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
                 shortfall_overrides: &[],
                 coupon: Some(CouponCommitSpec {
                     coupon_id: stored_10.rule.id,
-                    customer_id: None,
+                    customer_id: Some(buyer.person),
                     expected_rule_revision: Some(stored_10.revision),
                 }),
                 coupon_rule: Some((&man10_cad, &ctx_2k)),
-                tier_discount: Some(TierDiscountCommit {
-                    rule: schedule_cad,
-                    active_company_ids: vec![company_id],
-                    spend: spend_2k,
-                }),
+                tier_purchase: Some(&company_purchase),
                 entries: &tie_pay,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -3535,6 +4346,7 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
             },
             &coupon_store,
             &gift_cards,
+            &PgBundleCatalog,
             NO_PERMIT,
         )
         .await
@@ -3560,4 +4372,75 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
     );
     assert_eq!(tie_coupon_id, Some(stored_10.rule.id as i64));
     assert!(!tie_tier_exists);
+
+    // Replay of both tier-won (46101) and manual-won (46102) stays valid after admin deactivates
+    // both the tier schedule and the manual coupon rules.
+    transaction(&mut db, async |tx| {
+        upsert_tier_schedule(
+            tx,
+            store,
+            &schedule_bytes,
+            false,
+            Some(1),
+            actor,
+            now_ms + 2_000,
+        )
+        .await?;
+        upsert_rule(
+            tx,
+            store,
+            "MAN10",
+            &man10_bytes,
+            false,
+            Some(stored_10.revision),
+            actor,
+            now_ms + 2_000,
+        )
+        .await?;
+        upsert_rule(
+            tx,
+            store,
+            "MAN20",
+            &man20_bytes,
+            false,
+            Some(stored_20.revision),
+            actor,
+            now_ms + 2_000,
+        )
+        .await?;
+        Ok::<_, baskrel_coupons_postgres::Error>(())
+    })
+    .await
+    .unwrap();
+
+    let tier_replay_after_edit = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &tier_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(tier_replay_after_edit.replayed);
+
+    let man_replay_after_edit = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &man_req,
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(man_replay_after_edit.replayed);
+    assert_eq!(man_replay_after_edit.coupon_replayed, Some(true));
 }

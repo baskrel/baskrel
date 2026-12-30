@@ -17,16 +17,16 @@ use crate::{
     require_read_committed, validate_request_key, validate_tender_code,
 };
 use baskrel_cart::{Applied, Kind as CartKind};
+use baskrel_catalog::bundle::{BundleCatalog, BundleSelection, ExpandedBundle, expand_bundle};
+use baskrel_companies::{Choice as PurchaseChoice, Purchase};
 use baskrel_coupons::State as CardState;
 use baskrel_coupons::allocation::{
     AllocationError, GiftCardAllocationItem, GiftCardAllocationReceipt, GiftCardAllocationRequest,
     GiftCardAllocationTransition, GiftCardAllocator, GiftCardRefundItem, GiftCardRefundRequest,
 };
-use baskrel_coupons::tier::{
-    TierDiscountRule, WinningDiscount, select_best_tier, select_winning_discount,
-};
+use baskrel_coupons::tier::{WinningDiscount, select_best_tier, select_winning_discount};
 use baskrel_coupons::usage::{
-    CouponUsageRequest, CouponUsageStore, CouponUsageTransition, UsageError,
+    CouponUsageRequest, CouponUsageStore, CouponUsageTransition, TierScheduleStore, UsageError,
 };
 use baskrel_inventory::{Action as StockAction, ReturnDisposition, State as StockState};
 use baskrel_inventory_postgres::{self as stock, Key as StockKey};
@@ -202,19 +202,11 @@ pub struct StockLine {
     pub stock: Quantity<StockKey>,
 }
 
-/// Mapping from a Pick-N bundle order line ID to its expanded physical child components.
+/// Mapping from a Pick-N bundle order line ID to its shopper-selected picks and quantity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleStockLine {
     pub line_id: u64,
-    pub components: Vec<Quantity<StockKey>>,
-}
-
-/// Automatic company tier discount evaluated against the locked basket at checkout.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TierDiscountCommit<C> {
-    pub rule: TierDiscountRule<C>,
-    pub active_company_ids: Vec<u64>,
-    pub spend: baskrel_values::ExactAmount<C>,
+    pub selection: BundleSelection,
 }
 
 /// Coupon usage reservation metadata supplied when committing a sale.
@@ -249,12 +241,14 @@ pub struct CommitSaleRequest<'a, C, U> {
     pub shortfall_overrides: &'a [ShortfallOverride],
     pub coupon: Option<CouponCommitSpec>,
     /// Host-loaded coupon rule and context verified against the persisted rule snapshot
-    /// (`CouponUsageStore::load_rule`) on fresh manual-coupon checkouts.
+    /// (`CouponUsageStore::load_rule`) on fresh checkouts whenever a manual coupon is present.
     pub coupon_rule: Option<(
         &'a baskrel_coupons::Rule<C>,
         &'a baskrel_coupons::Context<'a, C>,
     )>,
-    pub tier_discount: Option<TierDiscountCommit<C>>,
+    /// Server-authorized company purchase whose active tier schedules are loaded from
+    /// `TierScheduleStore` on fresh checkouts.
+    pub tier_purchase: Option<&'a Purchase>,
     pub entries: &'a [TenderSplitEntry],
     pub catalog: &'a TenderCatalog,
     pub rounding: CashRoundingPolicy,
@@ -1373,7 +1367,7 @@ async fn load_sale_bundles<'t>(
     order_id: i64,
 ) -> Result<Vec<u64>, Error> {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT line_id::text
+        "SELECT line_id::text AS line_id_text
          FROM baskrel_pos.sale_bundles
          WHERE store_id = $1 AND order_id = $2
          ORDER BY line_id",
@@ -1436,7 +1430,7 @@ fn quote_revision_and_quantity<C: Copy + Eq, U: Copy + Eq>(
     )))
 }
 
-fn validate_stock_lines<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+fn validate_stock_and_bundle_shape<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     order: &Order<C, U>,
     stock_lines: &[StockLine],
     bundle_lines: &[BundleStockLine],
@@ -1452,7 +1446,7 @@ fn validate_stock_lines<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
         }
     }
     let mut seen = BTreeSet::new();
-    let mut comps = Vec::with_capacity(stock_lines.len());
+    let mut non_bundle_comps = Vec::with_capacity(stock_lines.len());
     for s in stock_lines {
         if s.line_id == 0
             || s.stock.unit.location <= 0
@@ -1468,7 +1462,7 @@ fn validate_stock_lines<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
         if s.stock.thousandths != expected_qty {
             return Err(Error::Invalid);
         }
-        comps.push(StockComponent {
+        non_bundle_comps.push(StockComponent {
             line_id: s.line_id,
             location_id: s.stock.unit.location,
             variant_id: s.stock.unit.variant,
@@ -1477,37 +1471,185 @@ fn validate_stock_lines<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     }
     let mut bundle_line_ids = Vec::with_capacity(bundle_lines.len());
     for b in bundle_lines {
+        let Some(&expected_qty) = expected.get(&b.line_id) else {
+            return Err(Error::Invalid);
+        };
         if b.line_id == 0
-            || b.components.is_empty()
+            || b.selection.bundle_quantity_thousandths <= 0
+            || b.selection.bundle_quantity_thousandths % 1_000 != 0
+            || b.selection.bundle_quantity_thousandths != expected_qty
+            || b.selection.picks.is_empty()
             || !seen.insert(b.line_id)
-            || !expected.contains_key(&b.line_id)
         {
             return Err(Error::Invalid);
         }
-        let mut seen_keys = BTreeSet::new();
-        for comp in &b.components {
-            if comp.unit.location <= 0
-                || comp.unit.variant <= 0
-                || comp.thousandths <= 0
-                || !seen_keys.insert(comp.unit)
-            {
+        let mut seen_variants = BTreeSet::new();
+        for pick in &b.selection.picks {
+            if pick.variant_id <= 0 || pick.slots == 0 || !seen_variants.insert(pick.variant_id) {
                 return Err(Error::Invalid);
             }
-            comps.push(StockComponent {
-                line_id: b.line_id,
-                location_id: comp.unit.location,
-                variant_id: comp.unit.variant,
-                quantity_thousandths: comp.thousandths,
-            });
         }
         bundle_line_ids.push(b.line_id);
     }
     if seen.len() != expected.len() {
         return Err(Error::Invalid);
     }
-    comps.sort_by_key(|c| (c.line_id, c.location_id, c.variant_id));
+    non_bundle_comps.sort_by_key(|c| (c.line_id, c.location_id, c.variant_id));
     bundle_line_ids.sort_unstable();
-    Ok((comps, bundle_line_ids))
+    Ok((non_bundle_comps, bundle_line_ids))
+}
+
+fn verify_expanded_bundle_against_basket_line(
+    expanded: &ExpandedBundle<[u8; 3]>,
+    basket_line: &baskrel_pos::basket::BasketLine,
+    currency_bytes: [u8; 3],
+    expected_location_id: i64,
+) -> Result<(), Error> {
+    let BasketLineKind::Catalog {
+        variant_id,
+        unit_price_minor,
+        tax_class,
+        ..
+    } = &basket_line.kind
+    else {
+        return Err(Error::Invalid);
+    };
+    let expected_parent = i64::try_from(*variant_id).map_err(|_| Error::Invalid)?;
+    let expected_qty = i64::from(basket_line.quantity_units)
+        .checked_mul(1_000)
+        .ok_or(Error::Invalid)?;
+    if expanded.parent_variant_id != expected_parent
+        || expanded.bundle_quantity_thousandths != expected_qty
+        || expanded.fixed_price.currency != currency_bytes
+        || expanded.fixed_price.minor != *unit_price_minor
+        || expanded.tax_class != *tax_class
+    {
+        return Err(Error::Conflict);
+    }
+    if expanded.components.is_empty()
+        || expanded.components.iter().any(|c| {
+            c.location_id != expected_location_id
+                || c.variant_id <= 0
+                || c.quantity_thousandths <= 0
+        })
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+async fn expand_and_verify_bundles<'t, Bundles>(
+    tx: &mut Transaction<'t, Postgres>,
+    bundle_catalog: &Bundles,
+    store: u64,
+    currency_bytes: [u8; 3],
+    register_location_id: i64,
+    basket: &CounterBasket,
+    bundle_lines: &[BundleStockLine],
+) -> Result<BTreeMap<u64, ExpandedBundle<[u8; 3]>>, Error>
+where
+    Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
+{
+    let mut out = BTreeMap::new();
+    if bundle_lines.is_empty() {
+        return Ok(out);
+    }
+    let basket_lines: BTreeMap<u64, _> = basket.lines().iter().map(|l| (l.line_id, l)).collect();
+    for b in bundle_lines {
+        let bl = *basket_lines.get(&b.line_id).ok_or(Error::Conflict)?;
+        let BasketLineKind::Catalog { variant_id, .. } = &bl.kind else {
+            return Err(Error::Invalid);
+        };
+        let def = bundle_catalog
+            .load_bundle_definition(tx, store, *variant_id, currency_bytes)
+            .await
+            .map_err(|_| Error::Invalid)?
+            .ok_or(Error::Invalid)?;
+        let expanded = expand_bundle(&def, &b.selection).map_err(|_| Error::Invalid)?;
+        verify_expanded_bundle_against_basket_line(
+            &expanded,
+            bl,
+            currency_bytes,
+            register_location_id,
+        )?;
+        out.insert(b.line_id, expanded);
+    }
+    Ok(out)
+}
+
+fn verify_expanded_bundles_against_basket(
+    expanded_bundles: &BTreeMap<u64, ExpandedBundle<[u8; 3]>>,
+    basket: &CounterBasket,
+    currency_bytes: [u8; 3],
+    register_location_id: i64,
+) -> Result<(), Error> {
+    if expanded_bundles.is_empty() {
+        return Ok(());
+    }
+    let basket_lines: BTreeMap<u64, _> = basket.lines().iter().map(|l| (l.line_id, l)).collect();
+    for (line_id, expanded) in expanded_bundles {
+        let bl = *basket_lines.get(line_id).ok_or(Error::Conflict)?;
+        verify_expanded_bundle_against_basket_line(
+            expanded,
+            bl,
+            currency_bytes,
+            register_location_id,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_replay_bundle_components(
+    bundle_lines: &[BundleStockLine],
+    non_bundle_comps: &[StockComponent],
+    persisted_comps: &[StockComponent],
+    register_location_id: i64,
+) -> Result<(), Error> {
+    let bundle_ids: BTreeSet<u64> = bundle_lines.iter().map(|b| b.line_id).collect();
+    let mut persisted_non_bundle = Vec::new();
+    let mut persisted_by_bundle: BTreeMap<u64, BTreeMap<i64, &StockComponent>> = BTreeMap::new();
+    for comp in persisted_comps {
+        if bundle_ids.contains(&comp.line_id) {
+            if persisted_by_bundle
+                .entry(comp.line_id)
+                .or_default()
+                .insert(comp.variant_id, comp)
+                .is_some()
+            {
+                return Err(Error::Conflict);
+            }
+        } else {
+            persisted_non_bundle.push(*comp);
+        }
+    }
+    if persisted_non_bundle.as_slice() != non_bundle_comps {
+        return Err(Error::Conflict);
+    }
+    for b in bundle_lines {
+        let persisted_map = persisted_by_bundle
+            .remove(&b.line_id)
+            .ok_or(Error::Conflict)?;
+        if persisted_map.len() != b.selection.picks.len() {
+            return Err(Error::Conflict);
+        }
+        let bundle_count = b.selection.bundle_quantity_thousandths / 1_000;
+        for pick in &b.selection.picks {
+            let comp = persisted_map.get(&pick.variant_id).ok_or(Error::Conflict)?;
+            let divisor = i64::from(pick.slots)
+                .checked_mul(bundle_count)
+                .ok_or(Error::Invalid)?;
+            if comp.location_id != register_location_id
+                || comp.quantity_thousandths <= 0
+                || comp.quantity_thousandths % divisor != 0
+            {
+                return Err(Error::Conflict);
+            }
+        }
+    }
+    if !persisted_by_bundle.is_empty() {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }
 
 fn validate_manual_override_promotion<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
@@ -1558,10 +1700,7 @@ fn validate_basket_stock_variants(
         .iter()
         .map(|s| (s.line_id, s.stock.unit))
         .collect();
-    let bundles_by_line: BTreeMap<u64, &[Quantity<StockKey>]> = bundle_lines
-        .iter()
-        .map(|b| (b.line_id, b.components.as_slice()))
-        .collect();
+    let bundle_ids: BTreeSet<u64> = bundle_lines.iter().map(|b| b.line_id).collect();
     for line in basket.lines() {
         if let BasketLineKind::Catalog { variant_id, .. } = line.kind {
             if let Some(&stock_key) = stock_by_line.get(&line.line_id) {
@@ -1571,14 +1710,7 @@ fn validate_basket_stock_variants(
                 {
                     return Err(Error::Invalid);
                 }
-            } else if let Some(&components) = bundles_by_line.get(&line.line_id) {
-                if components
-                    .iter()
-                    .any(|c| c.unit.location != expected_location_id || c.unit.variant <= 0)
-                {
-                    return Err(Error::Invalid);
-                }
-            } else {
+            } else if !bundle_ids.contains(&line.line_id) {
                 return Err(Error::Invalid);
             }
         }
@@ -1586,7 +1718,7 @@ fn validate_basket_stock_variants(
     Ok(())
 }
 
-fn build_coupon_lines<C: Currency>(
+fn build_coupon_lines<C: Copy + Eq>(
     basket: &CounterBasket,
     currency: C,
 ) -> Result<
@@ -1671,32 +1803,98 @@ fn validate_coupon_context<C: Currency>(
     Ok(())
 }
 
-fn verify_per_line_reductions<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+fn validate_tier_purchase(
+    store: u64,
+    basket: &CounterBasket,
+    purchase: &Purchase,
+) -> Result<u64, Error> {
+    let scope = purchase.scope();
+    if scope.buyer.store != store || scope.buyer.person == 0 {
+        return Err(Error::Conflict);
+    }
+    let company_id = match scope.choice {
+        PurchaseChoice::Company(id) if id > 0 => id,
+        PurchaseChoice::Company(_) => return Err(Error::Invalid),
+        PurchaseChoice::Personal => return Err(Error::Conflict),
+    };
+    if basket.customer_id() != Some(scope.buyer.person) {
+        return Err(Error::Conflict);
+    }
+    Ok(company_id)
+}
+
+async fn verify_persisted_coupon_rule<'t, C, Coupon>(
+    tx: &mut Transaction<'t, Postgres>,
+    coupon_usage: &Coupon,
+    store: u64,
+    spec: CouponCommitSpec,
+    rule: &baskrel_coupons::Rule<C>,
+    currency_bytes: [u8; 3],
+) -> Result<(), Error>
+where
+    C: Currency,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>> + ?Sized,
+{
+    let snapshot = coupon_usage
+        .load_rule(tx, store, spec.coupon_id, currency_bytes)
+        .await?;
+    let expected_rule = rule_to_bytes(rule, currency_bytes);
+    let matches_persisted = snapshot.is_some_and(|snap| {
+        snap.active
+            && spec.expected_rule_revision == Some(snap.revision)
+            && snap.rule == expected_rule
+    });
+    if !matches_persisted {
+        return Err(Error::CouponUsage(UsageError::RuleChanged));
+    }
+    Ok(())
+}
+
+fn quote_to_bytes<C: Currency>(
+    quote: baskrel_coupons::Quote<C>,
+    currency: [u8; 3],
+) -> Result<baskrel_coupons::Quote<[u8; 3]>, Error> {
+    let reductions = quote
+        .reductions
+        .into_iter()
+        .map(|r| baskrel_values::ExactAmount::from_scaled(r.scaled(), currency))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Error::Invalid)?;
+    let total = baskrel_values::ExactAmount::from_scaled(quote.total.scaled(), currency)
+        .map_err(|_| Error::Invalid)?;
+    Ok(baskrel_coupons::Quote {
+        applied: quote.applied,
+        reductions,
+        total,
+    })
+}
+
+fn verify_per_line_reductions_bytes<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     order: &Order<C, U>,
+    currency_bytes: [u8; 3],
     coupon_lines: &[baskrel_coupons::Line<'_, C>],
-    expected_total: baskrel_values::ExactAmount<C>,
-    reductions: &[baskrel_values::ExactAmount<C>],
+    expected_total: baskrel_values::ExactAmount<[u8; 3]>,
+    reductions: &[baskrel_values::ExactAmount<[u8; 3]>],
 ) -> Result<(), Error> {
     let orig = order.original();
-    let currency = orig.totals.gross.currency;
-    if expected_total.currency != currency {
+    if expected_total.currency != currency_bytes {
         return Err(Error::Conflict);
     }
     match orig.promotion {
         Applied::PerLine {
             total,
             settled: None,
-        } if total == expected_total => {}
+        } if total.scaled() == expected_total.scaled() => {}
         _ => return Err(Error::Conflict),
     }
-    let reductions_by_line: BTreeMap<u64, baskrel_values::ExactAmount<C>> = coupon_lines
+    let reductions_by_line: BTreeMap<u64, i128> = coupon_lines
         .iter()
         .zip(reductions)
-        .map(|(line, &reduction)| (line.id, reduction))
+        .map(|(line, reduction)| (line.id, reduction.scaled()))
         .collect();
     for ol in &orig.lines {
         if let Some(&expected_red) = reductions_by_line.get(&ol.id) {
-            if ol.reduction != expected_red {
+            if ol.reduction.scaled() != expected_red {
                 return Err(Error::Conflict);
             }
         } else if ol.reduction.scaled() != 0 {
@@ -1706,128 +1904,10 @@ fn verify_per_line_reductions<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>
     Ok(())
 }
 
-/// Recompute coupon and optional auto-apply tier reductions in locked `basket.lines()`
-/// order (matching `baskrel_pos::basket::quote_basket`), pick the winning single
-/// discount via `select_winning_discount`, and match it back to `order.original().lines`
-/// by `line_id`.
-fn resolve_discount_outcome<'a, C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+fn validate_basket_lines_match_order<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     basket: &CounterBasket,
     order: &Order<C, U>,
-    coupon: Option<CouponCommitSpec>,
-    coupon_rule: Option<(
-        &'a baskrel_coupons::Rule<C>,
-        &'a baskrel_coupons::Context<'a, C>,
-    )>,
-    tier_discount: Option<&TierDiscountCommit<C>>,
-    stamp_at_ms: i64,
-) -> Result<DiscountOutcome<'a, C>, Error> {
-    let orig = order.original();
-    let currency = orig.totals.gross.currency;
-    if basket.coupon_id() != coupon.map(|c| c.coupon_id) {
-        return Err(Error::Conflict);
-    }
-    if let Some(spec) = coupon
-        && spec.customer_id != basket.customer_id()
-    {
-        return Err(Error::Conflict);
-    }
-    if let Some(ov) = basket.manual_override() {
-        if coupon.is_some() || coupon_rule.is_some() || tier_discount.is_some() {
-            return Err(Error::Conflict);
-        }
-        validate_manual_override_promotion(order, ov.target, ov.amount_minor)?;
-        return Ok(DiscountOutcome::None);
-    }
-
-    let (coupon_lines, expected_spend) = build_coupon_lines(basket, currency)?;
-    let tier_quote = if let Some(td) = tier_discount {
-        if td.rule.currency != currency
-            || td.spend.currency != currency
-            || td.spend != expected_spend
-            || !td.active_company_ids.contains(&td.rule.company_id)
-        {
-            return Err(Error::Conflict);
-        }
-        if td.active_company_ids.contains(&0) {
-            return Err(Error::Invalid);
-        }
-        td.rule.validate().map_err(|_| Error::Invalid)?;
-        select_best_tier(
-            std::slice::from_ref(&td.rule),
-            &td.active_company_ids,
-            td.spend,
-            &coupon_lines,
-        )
-        .map_err(|_| Error::Conflict)?
-    } else {
-        None
-    };
-
-    let manual_quote = if basket.coupon_id().is_some() {
-        let (Some(spec), Some((rule, ctx))) = (coupon, coupon_rule) else {
-            return Err(Error::Conflict);
-        };
-        validate_coupon_context(
-            basket,
-            currency,
-            expected_spend,
-            spec,
-            rule,
-            ctx,
-            stamp_at_ms,
-        )?;
-        let quote = rule
-            .quote(ctx, &coupon_lines)
-            .map_err(|_| Error::Conflict)?;
-        if quote.applied.id != spec.coupon_id || quote.total.currency != currency {
-            return Err(Error::Conflict);
-        }
-        Some((spec, rule, quote))
-    } else {
-        None
-    };
-
-    let manual_only_quote = manual_quote.as_ref().map(|(_, _, q)| q.clone());
-    match select_winning_discount(tier_quote, manual_only_quote).map_err(|_| Error::Conflict)? {
-        None => {
-            if !matches!(orig.promotion, Applied::None) {
-                return Err(Error::Conflict);
-            }
-            Ok(DiscountOutcome::None)
-        }
-        Some(WinningDiscount::Tier(tq)) => {
-            verify_per_line_reductions(order, &coupon_lines, tq.total, &tq.reductions)?;
-            let persisted = PersistedSaleTier {
-                schedule_id: positive_i64(tq.schedule_id)?,
-                schedule_revision: positive_i64(tq.revision)?,
-                company_id: tq.company_id,
-                priority: tq.priority,
-                total_scaled: tq.total.scaled(),
-            };
-            if persisted.total_scaled < 0 || persisted.total_scaled > MAX_NUMERIC_30 {
-                return Err(Error::Invalid);
-            }
-            Ok(DiscountOutcome::Tier(persisted))
-        }
-        Some(WinningDiscount::Manual(mq)) => {
-            let (spec, rule, _) = manual_quote.ok_or(Error::Conflict)?;
-            verify_per_line_reductions(order, &coupon_lines, mq.total, &mq.reductions)?;
-            Ok(DiscountOutcome::Manual { spec, rule })
-        }
-    }
-}
-
-fn validate_basket_matches_order<'a, C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
-    basket: &CounterBasket,
-    order: &Order<C, U>,
-    coupon: Option<CouponCommitSpec>,
-    coupon_rule: Option<(
-        &'a baskrel_coupons::Rule<C>,
-        &'a baskrel_coupons::Context<'a, C>,
-    )>,
-    tier_discount: Option<&TierDiscountCommit<C>>,
-    stamp_at_ms: i64,
-) -> Result<DiscountOutcome<'a, C>, Error> {
+) -> Result<(), Error> {
     let orig = order.original();
     if basket.lines().len() != orig.lines.len() {
         return Err(Error::Conflict);
@@ -1893,15 +1973,224 @@ fn validate_basket_matches_order<'a, C: Currency, U: Copy + Eq + From<i64> + Int
             _ => return Err(Error::Conflict),
         }
     }
+    Ok(())
+}
 
-    resolve_discount_outcome(
-        basket,
-        order,
-        coupon,
-        coupon_rule,
-        tier_discount,
-        stamp_at_ms,
-    )
+/// Recompute coupon and optional auto-apply tier reductions in locked `basket.lines()`
+/// order (matching `baskrel_pos::basket::quote_basket`), verify persisted coupon rules
+/// for BOTH winning and losing manual coupons on fresh checkout, pick the winning single
+/// discount via `select_winning_discount`, and match it back to `order.original().lines`
+/// by `line_id`. On replay, validate against `persisted_tier` without querying live
+/// schedules or live coupon rules.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_discount_outcome<'t, 'a, C, U, Coupon>(
+    tx: &mut Transaction<'t, Postgres>,
+    coupon_usage: &Coupon,
+    store: u64,
+    basket: &CounterBasket,
+    order: &Order<C, U>,
+    currency_bytes: [u8; 3],
+    coupon: Option<CouponCommitSpec>,
+    coupon_rule: Option<(
+        &'a baskrel_coupons::Rule<C>,
+        &'a baskrel_coupons::Context<'a, C>,
+    )>,
+    tier_purchase: Option<&Purchase>,
+    persisted_tier: Option<PersistedSaleTier>,
+    order_replayed: bool,
+    stamp_at_ms: i64,
+) -> Result<DiscountOutcome<'a, C>, Error>
+where
+    C: Currency,
+    U: Copy + Eq + From<i64> + Into<i64>,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>>
+        + TierScheduleStore<Transaction<'t, Postgres>>
+        + ?Sized,
+{
+    let orig = order.original();
+    let currency = orig.totals.gross.currency;
+    if basket.coupon_id() != coupon.map(|c| c.coupon_id) {
+        return Err(Error::Conflict);
+    }
+    if let Some(spec) = coupon
+        && spec.customer_id != basket.customer_id()
+    {
+        return Err(Error::Conflict);
+    }
+    if let Some(ov) = basket.manual_override() {
+        if coupon.is_some()
+            || coupon_rule.is_some()
+            || tier_purchase.is_some()
+            || persisted_tier.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        validate_manual_override_promotion(order, ov.target, ov.amount_minor)?;
+        return Ok(DiscountOutcome::None);
+    }
+
+    let tier_company_id = tier_purchase
+        .map(|purchase| validate_tier_purchase(store, basket, purchase))
+        .transpose()?;
+    let (coupon_lines, expected_spend) = build_coupon_lines(basket, currency)?;
+
+    if order_replayed {
+        if let Some(pt) = persisted_tier {
+            if tier_company_id != Some(pt.company_id) {
+                return Err(Error::Conflict);
+            }
+            match orig.promotion {
+                Applied::PerLine {
+                    total,
+                    settled: None,
+                } if total.scaled() == pt.total_scaled => {}
+                _ => return Err(Error::Conflict),
+            }
+            if basket.coupon_id().is_some() {
+                let (Some(spec), Some((rule, ctx))) = (coupon, coupon_rule) else {
+                    return Err(Error::Conflict);
+                };
+                validate_coupon_context(
+                    basket,
+                    currency,
+                    expected_spend,
+                    spec,
+                    rule,
+                    ctx,
+                    stamp_at_ms,
+                )?;
+            }
+            return Ok(DiscountOutcome::Tier(pt));
+        }
+
+        if basket.coupon_id().is_some() {
+            let (Some(spec), Some((rule, ctx))) = (coupon, coupon_rule) else {
+                return Err(Error::Conflict);
+            };
+            validate_coupon_context(
+                basket,
+                currency,
+                expected_spend,
+                spec,
+                rule,
+                ctx,
+                stamp_at_ms,
+            )?;
+            let quote = rule
+                .quote(ctx, &coupon_lines)
+                .map_err(|_| Error::Conflict)?;
+            if quote.applied.id != spec.coupon_id || quote.total.currency != currency {
+                return Err(Error::Conflict);
+            }
+            let quote_bytes = quote_to_bytes(quote, currency_bytes)?;
+            verify_per_line_reductions_bytes(
+                order,
+                currency_bytes,
+                &coupon_lines,
+                quote_bytes.total,
+                &quote_bytes.reductions,
+            )?;
+            return Ok(DiscountOutcome::Manual { spec, rule });
+        }
+
+        if !matches!(orig.promotion, Applied::None) {
+            return Err(Error::Conflict);
+        }
+        return Ok(DiscountOutcome::None);
+    }
+
+    if !matches!(
+        orig.promotion,
+        Applied::None | Applied::PerLine { settled: None, .. }
+    ) {
+        return Err(Error::Conflict);
+    }
+
+    let tier_quote = if let Some(company_id) = tier_company_id {
+        let schedules = coupon_usage
+            .load_active_tier_schedules(tx, store, company_id, currency_bytes)
+            .await?;
+        let (coupon_lines_bytes, expected_spend_bytes) =
+            build_coupon_lines(basket, currency_bytes)?;
+        select_best_tier(
+            &schedules,
+            &[company_id],
+            expected_spend_bytes,
+            &coupon_lines_bytes,
+        )
+        .map_err(|_| Error::Conflict)?
+    } else {
+        None
+    };
+
+    let manual_quote = if basket.coupon_id().is_some() {
+        let (Some(spec), Some((rule, ctx))) = (coupon, coupon_rule) else {
+            return Err(Error::Conflict);
+        };
+        validate_coupon_context(
+            basket,
+            currency,
+            expected_spend,
+            spec,
+            rule,
+            ctx,
+            stamp_at_ms,
+        )?;
+        let quote = rule
+            .quote(ctx, &coupon_lines)
+            .map_err(|_| Error::Conflict)?;
+        if quote.applied.id != spec.coupon_id || quote.total.currency != currency {
+            return Err(Error::Conflict);
+        }
+        // N4: Verify the persisted rule snapshot BEFORE select_winning_discount so stale,
+        // inactive, unpinned, or forged losing manual coupons fail closed instead of letting
+        // a tier silently win.
+        verify_persisted_coupon_rule(tx, coupon_usage, store, spec, rule, currency_bytes).await?;
+        Some((spec, rule, quote_to_bytes(quote, currency_bytes)?))
+    } else {
+        None
+    };
+
+    let manual_only_quote = manual_quote.as_ref().map(|(_, _, q)| q.clone());
+    match select_winning_discount(tier_quote, manual_only_quote).map_err(|_| Error::Conflict)? {
+        None => {
+            if !matches!(orig.promotion, Applied::None) {
+                return Err(Error::Conflict);
+            }
+            Ok(DiscountOutcome::None)
+        }
+        Some(WinningDiscount::Tier(tq)) => {
+            verify_per_line_reductions_bytes(
+                order,
+                currency_bytes,
+                &coupon_lines,
+                tq.total,
+                &tq.reductions,
+            )?;
+            let persisted = PersistedSaleTier {
+                schedule_id: positive_i64(tq.schedule_id)?,
+                schedule_revision: positive_i64(tq.revision)?,
+                company_id: tq.company_id,
+                priority: tq.priority,
+                total_scaled: tq.total.scaled(),
+            };
+            if persisted.total_scaled < 0 || persisted.total_scaled > MAX_NUMERIC_30 {
+                return Err(Error::Invalid);
+            }
+            Ok(DiscountOutcome::Tier(persisted))
+        }
+        Some(WinningDiscount::Manual(mq)) => {
+            let (spec, rule, _) = manual_quote.ok_or(Error::Conflict)?;
+            verify_per_line_reductions_bytes(
+                order,
+                currency_bytes,
+                &coupon_lines,
+                mq.total,
+                &mq.reductions,
+            )?;
+            Ok(DiscountOutcome::Manual { spec, rule })
+        }
+    }
 }
 
 fn validate_manual_override_permit<
@@ -1996,10 +2285,11 @@ struct PreparedStock {
 async fn reserve_or_shortfall<'t, C, U>(
     tx: &mut Transaction<'t, Postgres>,
     req: &CommitSaleRequest<'_, C, U>,
+    stock_comps: &[StockComponent],
     is_full_settlement: bool,
     order_replayed: bool,
 ) -> Result<PreparedStock, Error> {
-    if req.stock_lines.is_empty() && req.bundle_lines.is_empty() {
+    if stock_comps.is_empty() {
         if !req.shortfall_overrides.is_empty() {
             return Err(Error::Invalid);
         }
@@ -2013,10 +2303,18 @@ async fn reserve_or_shortfall<'t, C, U>(
     }
 
     if req.shortfall_overrides.is_empty() {
-        let mut qty: Vec<Quantity<StockKey>> = req.stock_lines.iter().map(|l| l.stock).collect();
-        for b in req.bundle_lines {
-            qty.extend_from_slice(&b.components);
-        }
+        let qty: Vec<Quantity<StockKey>> = stock_comps
+            .iter()
+            .map(|c| {
+                Quantity::from_thousandths(
+                    c.quantity_thousandths,
+                    StockKey {
+                        location: c.location_id,
+                        variant: c.variant_id,
+                    },
+                )
+            })
+            .collect();
         let inv =
             stock::reserve(tx, req.request_key, req.channel, req.stock_expires_ms, &qty).await?;
         check_replay_parity(order_replayed, inv.replayed)?;
@@ -2147,20 +2445,9 @@ where
     check_replay_parity(expected_replayed, res.replayed)?;
 
     if !expected_replayed {
-        // Re-read the locked persisted rule snapshot so stale, inactive, unpinned,
-        // or forged host-supplied rules fail closed and roll back the reservation.
-        let snapshot = coupon_usage
-            .load_rule(tx, store, spec.coupon_id, currency_bytes)
-            .await?;
-        let expected_rule = rule_to_bytes(rule, currency_bytes);
-        let matches_persisted = snapshot.is_some_and(|snap| {
-            snap.active
-                && spec.expected_rule_revision == Some(snap.revision)
-                && snap.rule == expected_rule
-        });
-        if !matches_persisted {
-            return Err(Error::CouponUsage(UsageError::RuleChanged));
-        }
+        // Re-read the locked persisted rule snapshot under `rules FOR UPDATE` so a
+        // concurrent edit between initial validation and reservation fails closed.
+        verify_persisted_coupon_rule(tx, coupon_usage, store, spec, rule, currency_bytes).await?;
     }
 
     if full_settlement {
@@ -2246,18 +2533,22 @@ where
 ///
 /// Requires `manual_override_permit` when a manual discount override is present on the
 /// locked basket (or basket-less discounted order without a coupon).
-pub async fn commit_sale<'t, C, U, Coupon, Cards, P>(
+pub async fn commit_sale<'t, C, U, Coupon, Cards, Bundles, P>(
     tx: &mut Transaction<'t, Postgres>,
     req: &CommitSaleRequest<'_, C, U>,
     coupon_usage: &Coupon,
     gift_cards: &Cards,
+    bundle_catalog: &Bundles,
     manual_override_permit: Option<P>,
 ) -> Result<SaleReceipt, Error>
 where
     C: Currency,
     U: Copy + Eq + From<i64> + Into<i64>,
-    Coupon: CouponUsageStore<Transaction<'t, Postgres>> + ?Sized,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>>
+        + TierScheduleStore<Transaction<'t, Postgres>>
+        + ?Sized,
     Cards: GiftCardAllocator<Transaction<'t, Postgres>> + ?Sized,
+    Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
     P: PosPermit,
 {
     require_read_committed(tx).await?;
@@ -2274,7 +2565,9 @@ where
     if req.coupon.is_some() != req.coupon_rule.is_some() {
         return Err(Error::Invalid);
     }
-    if (req.coupon.is_some() || req.tier_discount.is_some()) && req.basket_id.is_none() {
+    if (req.coupon.is_some() || req.tier_purchase.is_some() || !req.bundle_lines.is_empty())
+        && req.basket_id.is_none()
+    {
         return Err(Error::Conflict);
     }
     if req.coupon.is_some_and(|c| c.customer_id == Some(0)) {
@@ -2285,8 +2578,11 @@ where
     {
         return Err(Error::Invalid);
     }
-    let (stock_comps, bundle_line_ids) =
-        validate_stock_lines(req.order, req.stock_lines, req.bundle_lines)?;
+    if !req.shortfall_overrides.is_empty() && !req.bundle_lines.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let (non_bundle_comps, bundle_line_ids) =
+        validate_stock_and_bundle_shape(req.order, req.stock_lines, req.bundle_lines)?;
     let currency = req.order.original().totals.gross.currency;
     let currency_bytes = parse_currency_bytes(currency.code())?;
     let rounding_inc = rounding_increment(req.rounding)?;
@@ -2304,57 +2600,87 @@ where
     // 1. Lock/accept order header first.
     let created = orders::accept(tx, req.order_id, req.order).await?;
     let order_replayed = !created;
-    if created {
-        if !req.line_metadata.is_empty() {
-            orders::save_line_metadata(tx, req.order_id, 0, req.line_metadata).await?;
-        }
-        if !stock_comps.is_empty() {
-            orders::save_stock_components(tx, req.order_id, 0, &stock_comps).await?;
-        }
-        if !bundle_line_ids.is_empty() {
-            orders::mark_bundle_lines(tx, req.order_id, 0, &bundle_line_ids).await?;
-        }
-    } else {
-        if !stock_comps.is_empty() {
-            let persisted_comps = orders::load_stock_components(tx, req.order_id, 0).await?;
-            if persisted_comps != stock_comps {
-                return Err(Error::Conflict);
-            }
-        }
-        let persisted_bundles = orders::load_bundle_lines(tx, req.order_id, 0).await?;
-        if persisted_bundles != bundle_line_ids {
-            return Err(Error::Conflict);
-        }
-    }
 
     // Pre-check register location and basket catalog variants/locations strictly BEFORE
-    // reserving stock (re-verified against the locked basket under FOR UPDATE below).
+    // persisting bundle components or reserving stock (re-verified against locked basket below).
     let register_location_id = load_register_location_id(tx, store_id, register_id).await?;
     if req
         .stock_lines
         .iter()
         .any(|s| s.stock.unit.location != register_location_id)
-        || req.bundle_lines.iter().any(|b| {
-            b.components
-                .iter()
-                .any(|c| c.unit.location != register_location_id)
-        })
     {
         return Err(Error::Invalid);
     }
-    if let Some(bid) = req.basket_id {
-        let preview_basket = baskets::load_basket(tx, req.store, bid).await?;
+    let preview_basket = if let Some(bid) = req.basket_id {
+        let preview = baskets::load_basket(tx, req.store, bid).await?;
         validate_basket_stock_variants(
-            &preview_basket,
+            &preview,
             req.stock_lines,
             req.bundle_lines,
             register_location_id,
         )?;
-    }
+        Some(preview)
+    } else {
+        None
+    };
+
+    let (stock_comps, expanded_bundles) = if created {
+        let expanded_bundles = if let Some(preview) = preview_basket.as_ref() {
+            expand_and_verify_bundles(
+                tx,
+                bundle_catalog,
+                req.store,
+                currency_bytes,
+                register_location_id,
+                preview,
+                req.bundle_lines,
+            )
+            .await?
+        } else {
+            BTreeMap::new()
+        };
+        let mut stock_comps = non_bundle_comps;
+        for (&line_id, expanded) in &expanded_bundles {
+            for comp in &expanded.components {
+                stock_comps.push(StockComponent {
+                    line_id,
+                    location_id: comp.location_id,
+                    variant_id: comp.variant_id,
+                    quantity_thousandths: comp.quantity_thousandths,
+                });
+            }
+        }
+        stock_comps.sort_by_key(|c| (c.line_id, c.location_id, c.variant_id));
+        if !req.line_metadata.is_empty() {
+            orders::save_line_metadata(tx, req.order_id, 0, req.line_metadata).await?;
+        }
+        orders::save_stock_components_classified(
+            tx,
+            req.order_id,
+            0,
+            &stock_comps,
+            &bundle_line_ids,
+        )
+        .await?;
+        (stock_comps, expanded_bundles)
+    } else {
+        let persisted_comps = orders::load_stock_components(tx, req.order_id, 0).await?;
+        let persisted_bundles = orders::load_bundle_lines(tx, req.order_id, 0).await?;
+        if persisted_bundles != bundle_line_ids {
+            return Err(Error::Conflict);
+        }
+        verify_replay_bundle_components(
+            req.bundle_lines,
+            &non_bundle_comps,
+            &persisted_comps,
+            register_location_id,
+        )?;
+        (persisted_comps, BTreeMap::new())
+    };
 
     // 2. Lock inventory reservation & sorted balances (or sorted counter shortfalls).
     let mut prepared_stock =
-        reserve_or_shortfall(tx, req, plan.is_fully_settled, order_replayed).await?;
+        reserve_or_shortfall(tx, req, &stock_comps, plan.is_fully_settled, order_replayed).await?;
 
     // 3. Lock session (and optional basket) in canonical order.
     let session_row = lock_session_row(tx, store_id, session_id).await?;
@@ -2373,6 +2699,11 @@ where
         .map(|v| i64::try_from(v).map_err(|_| Error::Invalid))
         .transpose()?;
     let expected_gc_key = (!gc_items.is_empty()).then(|| format!("{}:gc:reserve", req.request_key));
+    let persisted_tier = if existing_sale.is_some() {
+        load_sale_tier(tx, store_id, req.order_id).await?
+    } else {
+        None
+    };
 
     let mut discount_outcome = DiscountOutcome::None;
     let basket_locked = if let Some(bid) = req.basket_id {
@@ -2395,14 +2726,28 @@ where
             req.bundle_lines,
             register_location_id,
         )?;
-        discount_outcome = validate_basket_matches_order(
+        verify_expanded_bundles_against_basket(
+            &expanded_bundles,
+            &basket,
+            currency_bytes,
+            register_location_id,
+        )?;
+        validate_basket_lines_match_order(&basket, req.order)?;
+        discount_outcome = resolve_discount_outcome(
+            tx,
+            coupon_usage,
+            req.store,
             &basket,
             req.order,
+            currency_bytes,
             req.coupon,
             req.coupon_rule,
-            req.tier_discount.as_ref(),
+            req.tier_purchase,
+            persisted_tier,
+            order_replayed,
             req.stamp.at_ms,
-        )?;
+        )
+        .await?;
         Some((basket_id, db_rev, basket))
     } else {
         None
@@ -2463,7 +2808,6 @@ where
         ) {
             return Err(Error::Conflict);
         }
-        let persisted_tier = load_sale_tier(tx, store_id, req.order_id).await?;
         if persisted_tier.as_ref() != expected_tier {
             return Err(Error::Conflict);
         }

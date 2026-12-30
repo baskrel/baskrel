@@ -12,6 +12,8 @@ repository.workspace = true
 baskrel-access = { path = "../baskrel-access" }
 baskrel-access-postgres = { path = "../baskrel-access-postgres" }
 baskrel-cart = { path = "../baskrel-cart" }
+baskrel-catalog = { path = "../baskrel-catalog" }
+baskrel-companies = { path = "../baskrel-companies" }
 baskrel-coupons = { path = "../baskrel-coupons" }
 baskrel-evidence-postgres = { path = "../baskrel-evidence-postgres" }
 baskrel-inventory = { path = "../baskrel-inventory" }
@@ -30,9 +32,7 @@ sqlx.workspace = true
 
 [dev-dependencies]
 baskrel-access = { path = "../baskrel-access", features = ["persistence"] }
-baskrel-catalog = { path = "../baskrel-catalog" }
 baskrel-catalog-postgres = { path = "../baskrel-catalog-postgres" }
-baskrel-companies = { path = "../baskrel-companies" }
 baskrel-coupons-postgres = { path = "../baskrel-coupons-postgres" }
 baskrel-gift-cards-postgres = { path = "../baskrel-gift-cards-postgres" }
 baskrel-media-store = { path = "../baskrel-media-store" }
