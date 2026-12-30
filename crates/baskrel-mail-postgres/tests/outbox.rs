@@ -2183,7 +2183,7 @@ async fn worker_persists_provider_accepted_at_and_enforces_status_check() {
         }
     }
 
-    let mut db = connection().await;
+    let (_guard, mut db) = isolated_connection().await;
     let store = 99;
     let sent_msg = base_message("r4-sent", Sensitivity::Standard);
     let dead_msg = base_message("r4-dead", Sensitivity::Standard);
