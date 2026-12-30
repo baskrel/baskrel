@@ -8,7 +8,7 @@ Already selling this product? [Change one offer](variants.md#change-a-price-with
 
 ## Ask your assistant
 
-With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can read a product, and save products and variants. No supplied tool reads variants. Product saves are routine writes that don't stop for approval, so ask to see the change first.
+With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can read and save products and variants with the appropriate permissions. Product saves are routine writes that don't stop for approval, so ask to see the change first.
 
 ```text
 Prepare a new hidden product 41 called Dark Truffles, with slug dark-truffles and tax class standard. Use “Dark chocolate ganache” as the short description and “Dark chocolate truffles with a soft ganache centre.” as the long description. Set the purchase note to “Keep the truffles in a cool, dry place.” Show me the draft before saving.

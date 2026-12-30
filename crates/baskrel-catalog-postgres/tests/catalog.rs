@@ -233,6 +233,17 @@ async fn product_variant_crud_pricing_checks_and_filtering() {
         vec![1, 2, 3]
     );
 
+    transaction(&mut db, async |tx| {
+        use baskrel_catalog_postgres::list_products_page;
+        let page = list_products_page(tx, store, true, true, None, 1).await?;
+        assert_eq!(page, all[..1]);
+        let next = list_products_page(tx, store, false, true, Some(page[0].product_id), 1).await?;
+        assert_eq!(next, all[2..]);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
     // Variant CRUD and strictly-less sale pricing.
     let v_sale = transaction(&mut db, async |tx| {
         upsert_variant(

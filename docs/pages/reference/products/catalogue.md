@@ -36,7 +36,7 @@ The adapter’s text checks do not establish URL safety. Applications define can
 
 Call `set_measurements(tx, store, target, measurements, expected_revision, actor, now_ms)` in a read-committed transaction with `CatalogTarget::Product(id)` or `CatalogTarget::Variant(id)`. Pass the current revision as a positive `u64`. The write replaces all four values, records the editor and time and returns the next revision of that record. Copy any values you want to keep. Passing `None` for a field clears it. A negative value gives `Invalid`, a stale revision gives `Conflict` and an absent record in this store gives `Missing`.
 
-Ordinary product and variant upserts preserve measurements. The supplied staff tools have no measurement editor or list tool. To answer “Which products have no weight recorded?”, filter `list_products(tx, store, true, true)` for `product.measurements.weight_g.is_none()`. This includes hidden and archived products. Check SKUs separately with `list_variants_for_product`. See [how to record a box weight](../../how-to/products/publish.md#record-the-weight-of-one-box).
+Ordinary product and variant upserts preserve measurements. The supplied staff tools have no measurement editor. To answer “Which products have no weight recorded?”, filter `list_products(tx, store, true, true)` for `product.measurements.weight_g.is_none()`. This includes hidden and archived products. Check SKUs separately with `list_variants_for_product`. See [how to record a box weight](../../how-to/products/publish.md#record-the-weight-of-one-box).
 
 ## Barcodes
 
@@ -86,7 +86,7 @@ See [value types](../values.md), [a worked box conversion](../../how-to/products
 
 ## Read filters
 
-`list_products` returns published rows in ascending product ID order. `list_variants_for_product` returns active variants in ascending variant ID order. Both accept `include_hidden` and `include_archived` independently. Each flag adds the corresponding status. Variant filtering is independent of parent status.
+`list_products` returns published rows in ascending product ID order. `list_products_page` applies the same visibility flags before limiting results to 1–500 rows. Pass `None` to start and `Some(last_id)` to continue after that product. `list_variants_for_product` returns active variants in ascending variant ID order. Both accept `include_hidden` and `include_archived` independently. Each flag adds the corresponding status. Variant filtering is independent of parent status.
 
 `load_product` and `load_variant` return an optional record regardless of status. `list_product_terms` returns only direct assignments, sorted by taxonomy and slug. An empty term list alone cannot establish whether the product exists.
 
@@ -132,7 +132,7 @@ The error enum is non-exhaustive. Unrecognized failures must stop the write. Aft
 
 ## Staff MCP tools
 
-The adapter’s optional `mcp` feature defines [eleven tools](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs). All tools require a matching permission in the authenticated store. **Confirm** actions require a separate approval. **Routine** permits direct execution by an authorized profile.
+The adapter’s optional `mcp` feature defines [staff tools](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs). All tools require a matching permission in the authenticated store. **Confirm** actions require a separate approval. **Routine** permits direct execution by an authorized profile.
 
 Each write takes an additional `expected_revision` text argument. The empty string requests creation on upserts. Existing records require the current positive decimal revision as text. The [outer argument parser](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-mcp/src/input.rs) accepts integer IDs from 1 through 9,007,199,254,740,991. Each declared argument is required exactly once. Fields ending in `_json` carry JSON encoded as a string.
 
@@ -147,6 +147,10 @@ The decoded fields must also pass their own validation, including the UTF-8 byte
 
 | Tool | Arguments apart from revision | Protection |
 | --- | --- | --- |
+| `catalog.list_products` | `after_product_id` (empty or decimal text), `limit` (1–500) | Routine |
+| `catalog.list_variants` | `product_id` | Routine |
+| `catalog.get_variant` | `variant_id` | Routine |
+| `catalog.list_categories` | none | Routine |
 | `catalog.get_product` | `product_id` | Routine |
 | `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class` | Routine |
 | `catalog.archive_product` | `product_id` | Confirm |

@@ -4,6 +4,8 @@ A shop counts six boxes, but the website offers only three. Use **Core’s inven
 
 ## Ask your assistant
 
+For a Core shop with [staff stock access](staff-tools.md#check-variants-and-stock), ask “How many units of variant 4101 are on hand and available at location 4?” Check which channel the host selected.
+
 For a starter shop, an assistant with the [read-only stock connector](../storefront/stock-agent.md) can report one SKU's counts. It can't read a Core inventory database.
 
 ```text

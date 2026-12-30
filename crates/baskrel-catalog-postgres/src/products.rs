@@ -544,21 +544,66 @@ pub async fn list_products(
     include_hidden: bool,
     include_archived: bool,
 ) -> Result<Vec<StoredProduct>, Error> {
+    product_rows(tx, store, include_hidden, include_archived, 0, None).await
+}
+
+pub(crate) fn product_cursor(after_product_id: Option<i64>, limit: i64) -> Result<i64, Error> {
+    if !(1..=500).contains(&limit) {
+        return Err(Error::Invalid);
+    }
+    Ok(after_product_id
+        .map(require_positive_i64)
+        .transpose()?
+        .unwrap_or(0))
+}
+
+/// List products in ascending ID order with a limit of 1–500. Start with None,
+/// then pass the last product ID of the previous page.
+pub async fn list_products_page(
+    tx: &mut Tx<'_>,
+    store: u64,
+    include_hidden: bool,
+    include_archived: bool,
+    after_product_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<StoredProduct>, Error> {
+    let after = product_cursor(after_product_id, limit)?;
+    product_rows(
+        tx,
+        store,
+        include_hidden,
+        include_archived,
+        after,
+        Some(limit),
+    )
+    .await
+}
+
+async fn product_rows(
+    tx: &mut Tx<'_>,
+    store: u64,
+    include_hidden: bool,
+    include_archived: bool,
+    after: i64,
+    limit: Option<i64>,
+) -> Result<Vec<StoredProduct>, Error> {
     let store_i64 = to_positive_i64(store)?;
     let rows = sqlx::query_as::<_, ProductRow>(
         "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
             description, short_description, purchase_note,
             weight_g, length_mm, width_mm, height_mm
          FROM baskrel_catalog.products
-         WHERE store = $1
+         WHERE store = $1 AND product_id > $4
            AND (status = 'published'
                 OR ($2 AND status = 'hidden')
                 OR ($3 AND status = 'archived'))
-         ORDER BY product_id ASC",
+         ORDER BY product_id ASC LIMIT $5",
     )
     .bind(store_i64)
     .bind(include_hidden)
     .bind(include_archived)
+    .bind(after)
+    .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
     rows.into_iter().map(ProductRow::into_stored).collect()

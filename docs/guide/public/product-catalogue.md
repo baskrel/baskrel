@@ -40,6 +40,10 @@ A case of 24 costs $15. Two cases cost $30 and contain 48 pieces. Keeping the se
 
 For loose goods priced at $12 per kilogram, a 250 g purchase costs $3 before discounts and tax. A store can define the smallest increment it sells. Quantity pricing can choose a different price for a larger order.
 
+## List our products with their variants and current stock
+
+Ask a connected staff assistant to list products, show the variants of product 41 and check each SKU at location 4. Staff with catalogue browsing access can also list categories. Stock requires separate permission. Ask which sales channel the figures cover. A missing balance means the quantity is unknown.
+
 ## Check the right stock
 
 A store can hold an item back from online sale while keeping it available at one location. Reservations protect stock during checkout. If a physical count comes up short, staff can keep missing units out of circulation while they investigate.
