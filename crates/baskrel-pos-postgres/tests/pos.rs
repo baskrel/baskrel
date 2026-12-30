@@ -1845,7 +1845,7 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
                 .await?;
         stock::reserve(
             tx,
-            "web-hold-1",
+            "pos-web-hold-1",
             "web",
             now + 600_000,
             &[Quantity::from_thousandths(1_000, key)],
@@ -2766,7 +2766,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 register_id,
                 session_id: s1.id(),
                 basket_id: None,
-                order_id: 90_001,
+                order_id: 730_001,
                 order: &tiny_order,
                 line_metadata: &tiny_meta,
                 channel: "pos",
@@ -2791,7 +2791,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 1_000,
                 },
-                request_key: "sale-90001-tiny",
+                request_key: "sale-730001-tiny",
             },
             &coupons,
             &gift_cards,
@@ -2811,7 +2811,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
     .unwrap();
     assert_eq!(tiny_row, (0, 2, -2));
     let tiny_persisted = transaction(&mut db, async |tx| {
-        orders::load::<Cad, i64>(tx, 90_001, Cad).await
+        orders::load::<Cad, i64>(tx, 730_001, Cad).await
     })
     .await
     .unwrap();
@@ -2846,7 +2846,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 register_id,
                 session_id: s1.id(),
                 basket_id: None,
-                order_id: 90_002,
+                order_id: 730_002,
                 order: &two_order,
                 line_metadata: &two_meta,
                 channel: "pos",
@@ -2880,7 +2880,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 2_000,
                 },
-                request_key: "sale-90002-two-shortfall",
+                request_key: "sale-730002-two-shortfall",
             },
             &coupons,
             &gift_cards,
@@ -2901,7 +2901,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 register_id,
                 session_id: s1.id(),
                 basket_id: None,
-                order_id: 90_003,
+                order_id: 730_003,
                 order: &mix_order,
                 line_metadata: &mix_meta,
                 channel: "pos",
@@ -2935,7 +2935,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 3_000,
                 },
-                request_key: "sale-90003-mix",
+                request_key: "sale-730003-mix",
             },
             &coupons,
             &gift_cards,
@@ -2951,7 +2951,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             &PosReturnRequest {
                 store,
                 session_id: s1.id(),
-                order_id: 90_003,
+                order_id: 730_003,
                 currency: Cad,
                 line_id: 1,
                 quantity: Quantity::from_thousandths(1_000, 1_i64),
@@ -2967,7 +2967,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 3_500,
                 },
-                request_key: "ret-90003-mix",
+                request_key: "ret-730003-mix",
             },
             &gift_cards,
             |_line_id, _unit| key_a,
@@ -2985,7 +2985,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             &PosReturnRequest {
                 store,
                 session_id: s1.id(),
-                order_id: 90_003,
+                order_id: 730_003,
                 currency: Cad,
                 line_id: 1,
                 quantity: Quantity::from_thousandths(1_000, 1_i64),
@@ -3001,7 +3001,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 3_500,
                 },
-                request_key: "ret-90003-mix",
+                request_key: "ret-730003-mix",
             },
             &gift_cards,
             |_line_id, _unit| key_a,
@@ -3014,7 +3014,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
     assert_eq!(mix_ret_replay.stock_state, None);
     let pairs: Vec<(String, String)> = sqlx::query_as(
         "SELECT payment_id::text, parent_payment_id::text FROM baskrel_pos.sale_tenders
-         WHERE store_id = $1 AND order_id = 90003 AND direction = 'refund' ORDER BY payment_id",
+         WHERE store_id = $1 AND order_id = 730003 AND direction = 'refund' ORDER BY payment_id",
     )
     .bind(store as i64)
     .fetch_all(&mut db)
@@ -3038,7 +3038,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 register_id,
                 session_id: s1.id(),
                 basket_id: None,
-                order_id: 90_004,
+                order_id: 730_004,
                 order: &mgc_order,
                 line_metadata: &mgc_meta,
                 channel: "pos",
@@ -3072,7 +3072,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 4_000,
                 },
-                request_key: "sale-90004-mgc",
+                request_key: "sale-730004-mgc",
             },
             &coupons,
             &gift_cards,
@@ -3088,7 +3088,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             &PosReturnRequest {
                 store,
                 session_id: s1.id(),
-                order_id: 90_004,
+                order_id: 730_004,
                 currency: Cad,
                 line_id: 1,
                 quantity: Quantity::from_thousandths(1_000, 1_i64),
@@ -3104,7 +3104,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 4_500,
                 },
-                request_key: "ret-90004-mgc",
+                request_key: "ret-730004-mgc",
             },
             &gift_cards,
             |_line_id, _unit| key_a,
@@ -3127,7 +3127,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 register_id,
                 session_id: s1.id(),
                 basket_id: None,
-                order_id: 90_005,
+                order_id: 730_005,
                 order: &part_order,
                 line_metadata: &part_meta,
                 channel: "pos",
@@ -3156,7 +3156,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 5_000,
                 },
-                request_key: "sale-90005-part",
+                request_key: "sale-730005-part",
             },
             &coupons,
             &gift_cards,
@@ -3175,7 +3175,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 register_id,
                 session_id: s1.id(),
                 basket_id: None,
-                order_id: 90_005,
+                order_id: 730_005,
                 order: &part_order,
                 line_metadata: &part_meta,
                 channel: "pos",
@@ -3198,7 +3198,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 5_000,
                 },
-                request_key: "sale-90005-part",
+                request_key: "sale-730005-part",
             },
             &coupons,
             &gift_cards,
@@ -3217,7 +3217,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 register_id,
                 session_id: s1.id(),
                 basket_id: None,
-                order_id: 90_005,
+                order_id: 730_005,
                 order: &part_order,
                 line_metadata: &part_meta,
                 channel: "pos",
@@ -3246,7 +3246,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 5_000,
                 },
-                request_key: "sale-90005-part",
+                request_key: "sale-730005-part",
             },
             &coupons,
             &gift_cards,
@@ -3263,7 +3263,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             &CompletePartialRequest {
                 store,
                 session_id: s1.id(),
-                order_id: 90_005,
+                order_id: 730_005,
                 currency: Cad,
                 expected_order_revision: 0,
                 remaining_entries: &[TenderSplitEntry {
@@ -3280,7 +3280,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 5_500,
                 },
-                request_key: "sale-90005-leg2-gc",
+                request_key: "sale-730005-leg2-gc",
                 unit: PhantomData,
             },
             &coupons,
@@ -3299,7 +3299,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             &CompletePartialRequest {
                 store,
                 session_id: s1.id(),
-                order_id: 90_005,
+                order_id: 730_005,
                 currency: Cad,
                 expected_order_revision: 0,
                 remaining_entries: &[TenderSplitEntry {
@@ -3316,7 +3316,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 5_600,
                 },
-                request_key: "sale-90005-leg2-card",
+                request_key: "sale-730005-leg2-card",
                 unit: PhantomData,
             },
             &coupons,
@@ -3332,7 +3332,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             &PosReturnRequest {
                 store,
                 session_id: s1.id(),
-                order_id: 90_005,
+                order_id: 730_005,
                 currency: Cad,
                 line_id: 1,
                 quantity: Quantity::from_thousandths(1_000, 1_i64),
@@ -3348,7 +3348,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 5_700,
                 },
-                request_key: "ret-90005",
+                request_key: "ret-730005",
             },
             &gift_cards,
             |_line_id, _unit| key_a,
@@ -3363,7 +3363,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             &CompletePartialRequest {
                 store,
                 session_id: s1.id(),
-                order_id: 90_005,
+                order_id: 730_005,
                 currency: Cad,
                 expected_order_revision: 0,
                 remaining_entries: &[TenderSplitEntry {
@@ -3380,7 +3380,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 5_600,
                 },
-                request_key: "sale-90005-leg2-card",
+                request_key: "sale-730005-leg2-card",
                 unit: PhantomData,
             },
             &coupons,
@@ -3399,7 +3399,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
             &CompletePartialRequest {
                 store,
                 session_id: 999_999,
-                order_id: 90_005,
+                order_id: 730_005,
                 currency: Cad,
                 expected_order_revision: 0,
                 remaining_entries: &[TenderSplitEntry {
@@ -3416,7 +3416,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 5_600,
                 },
-                request_key: "sale-90005-leg2-card",
+                request_key: "sale-730005-leg2-card",
                 unit: PhantomData,
             },
             &coupons,
@@ -3499,7 +3499,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 register_id,
                 session_id: s2.id(),
                 basket_id: None,
-                order_id: 90_006,
+                order_id: 730_006,
                 order: &tiny2_order,
                 line_metadata: &tiny2_meta,
                 channel: "pos",
@@ -3524,7 +3524,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     actor: 7,
                     at_ms: t0 + 21_000,
                 },
-                request_key: "sale-90006-tiny2",
+                request_key: "sale-730006-tiny2",
             },
             &coupons,
             &gift_cards,
