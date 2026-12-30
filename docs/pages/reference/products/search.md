@@ -55,13 +55,17 @@ Migration [0003_catalogue_index.sql](https://github.com/baskrel/baskrel/blob/mai
 3. For configured products, pass `Some(&prepared)` from all assignments, including hidden ones. Omit hidden offers from `variants`. If a hidden variant owns red XL, a wildcard cannot inherit it. A sold-out public winner stays indexed. Variants with no winning groups drop out.
 4. Call `baskrel_search_postgres::publish(tx, &projection, dictionary, &extensions)` in a short `READ COMMITTED` transaction. Roll back on error. Advance the generation for every contributing change, including stock and prices. Publishing no winning offers withdraws the product. The generation marker prevents older or equal retries from restoring it.
 
-Grant the publisher `USAGE` on `baskrel_search`, `SELECT`, `INSERT` and `UPDATE` on `product_revisions`, `SELECT`, `INSERT` and `DELETE` on `products`, and `INSERT` on `offers` and `offer_groups`. The application supplies the publication job and keeps withdrawals current.
+Grant the publisher `USAGE` on `baskrel_search`, `SELECT`, `INSERT` and `UPDATE` on `product_revisions`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `products`, and `SELECT` and `INSERT` on `offers` and `offer_groups`. The application supplies the publication job and keeps withdrawals current.
+
+Each publication refreshes the product summary from public offers and winning groups in the same transaction. If an earlier publisher left summaries incomplete, stop that publisher and republish the affected products at a higher generation before enabling catalogue reads.
 
 ## Browse the public catalogue
 
 Give the dedicated search reader schema access and `SELECT` on `baskrel_search.search_limits`, `products`, `offers` and `offer_groups`. Pass a trusted context to `baskrel_search::catalogue::CatalogueQuery::storefront(context)`. Set structured filters on `q.query.facets` and call `pool.catalogue(&q, &extensions).await?` under the [same search limits](#store-search-limits). A different store or currency, hidden or archived access and invalid query limits fail validation.
 
 Set `q.query.text` for [text search](#text-matching-and-ranking). The default `TextScope::All` searches shared and variant fields, including SKUs and winning choice values. Set `q.text_scope = TextScope::Shared` to search only the shared document. Both scopes apply all structured filters. Use the same extension configuration when publishing and searching. With extensions, the publisher needs access to `show_trgm(text)` as well as `unaccent` in the extension schema. Republish at a higher generation after changing configuration.
+
+Call `q.uses_summary()` on a validated query to record which path it takes. Product browsing, category and tag filters and shared-only text can use summaries for relevance, title and update order. Variant mode, general text, attributes, availability, explicit currency and any price filter or sort require grouping the matching offers. A context alone keeps unpriced offers eligible.
 
 With fuzzy matching off, choice terms must fit a single selection. A search for `red blue` cannot combine two alternative colours. It can match a shared title containing both words or one multiword value. Searching for `red` with a blue filter misses when only the red choice supplies the word. Only compatible choices contribute to ranking and buckets.
 

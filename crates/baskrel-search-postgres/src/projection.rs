@@ -5,7 +5,7 @@ use crate::{
 use baskrel_catalog::choices::Group;
 use baskrel_search::{
     Dictionary,
-    catalogue::{Offer, Projection},
+    catalogue::{Context, Offer, Projection},
     normalize_text, trigrams,
 };
 use serde::Serialize;
@@ -13,6 +13,9 @@ use sqlx::{AssertSqlSafe, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const LIVE_BUILD: i64 = 1;
+pub(super) const REPRESENTATIVE_ORDER: &str =
+    "CASE availability WHEN 'in_stock' THEN 1 WHEN 'backorder' THEN 2 ELSE 3 END,
+     price_cents NULLS LAST, variant";
 
 /// Replace the complete public product or withdraw it if no offers remain.
 /// Use a READ COMMITTED transaction and roll back on every error.
@@ -167,7 +170,46 @@ pub async fn publish(
         .bind(Json(rows))
         .execute(&mut **tx)
         .await?;
+    refresh_summary(tx, context, LIVE_BUILD, p.product()).await?;
     Ok(outcome)
+}
+
+async fn refresh_summary(
+    tx: &mut Tx<'_>,
+    ctx: &Context,
+    build: i64,
+    product: u64,
+) -> Result<(), Error> {
+    let sql = format!(
+        "WITH offers AS (
+            SELECT variant, sku, price_cents, availability, updated_at_ms, attributes
+            FROM baskrel_search.offers
+            WHERE (store,channel,currency,build,product)=($1,$2,$3,$4,$5)
+         ), buckets AS (
+            SELECT a.key, jsonb_agg(DISTINCT v) AS vals
+            FROM offers o JOIN baskrel_search.offer_groups g USING (variant)
+            CROSS JOIN LATERAL jsonb_each(o.attributes || g.attributes) a
+            CROSS JOIN LATERAL jsonb_array_elements_text(a.value) v
+            WHERE (g.store,g.channel,g.currency,g.build,g.product)=($1,$2,$3,$4,$5)
+            GROUP BY a.key
+         )
+         UPDATE baskrel_search.products SET
+            representative_variant=r.variant, sku=r.sku, price_cents=r.price_cents,
+            availability=r.availability, updated_at_ms=(SELECT max(updated_at_ms) FROM offers),
+            availability_buckets=ARRAY(SELECT DISTINCT availability FROM offers),
+            attributes=coalesce((SELECT jsonb_object_agg(key,vals) FROM buckets),'{{}}')
+         FROM (SELECT * FROM offers ORDER BY {REPRESENTATIVE_ORDER} LIMIT 1) r
+         WHERE (store,channel,currency,build,product)=($1,$2,$3,$4,$5)"
+    );
+    sqlx::query(AssertSqlSafe(sql))
+        .bind(positive_i64(ctx.store)?)
+        .bind(&ctx.channel)
+        .bind(currency_to_string(ctx.currency))
+        .bind(build)
+        .bind(positive_i64(product)?)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 #[derive(Serialize)]

@@ -1839,8 +1839,8 @@ async fn projection_is_atomic_and_scoped() {
         "CREATE ROLE catalogue_publisher;
         GRANT USAGE ON SCHEMA baskrel_search TO catalogue_publisher;
         GRANT SELECT, INSERT, UPDATE ON baskrel_search.product_revisions TO catalogue_publisher;
-        GRANT SELECT, INSERT, DELETE ON baskrel_search.products TO catalogue_publisher;
-        GRANT INSERT ON baskrel_search.offers, baskrel_search.offer_groups TO catalogue_publisher;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON baskrel_search.products TO catalogue_publisher;
+        GRANT SELECT, INSERT ON baskrel_search.offers, baskrel_search.offer_groups TO catalogue_publisher;
         SET LOCAL ROLE catalogue_publisher",
     )
     .execute(&mut *tx)
@@ -1888,7 +1888,8 @@ async fn projection_is_atomic_and_scoped() {
         sqlx::query_scalar::<_, bool>(
             r#"SELECT title='Shirt' AND search_vector @@ to_tsquery('english','shirt')
         AND NOT (search_vector @@ to_tsquery('english','red | cotton'))
-        AND representative_variant IS DISTINCT FROM 4102
+        AND representative_variant IS NOT DISTINCT FROM 4101
+        AND attributes @> '{"fabric":["cotton"]}'
         AND NOT ('out_of_stock'=ANY(availability_buckets))
         AND NOT (attributes @> '{"fabric":["silk"]}')
         FROM baskrel_search.products WHERE channel='web'"#
@@ -2060,6 +2061,117 @@ async fn index_product(db: &mut PgConnection, projection: Projection) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn summary_matches_grouped_results() {
+    let (url, mut db) = connect_isolated("search_summary").await;
+    let (context, shared, mut variants, choices) = shirt();
+    variants[1].updated_at_ms = 10;
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, shared.clone(), variants, Some(&choices))
+            .unwrap(),
+    )
+    .await;
+    let hat = SearchDocument {
+        doc_id: 42,
+        title: "Hat".into(),
+        categories: set(&["clothing", "hats"]),
+        tags: set(&["summer", "new"]),
+        availability: Availability::Backorder,
+        attributes: attrs(&[("colour", &["red", "green"])]),
+        ..shared.clone()
+    };
+    let sold = SearchDocument {
+        doc_id: 4201,
+        availability: Availability::OutOfStock,
+        price_cents: Some(500),
+        currency: Some(context.currency),
+        ..hat.clone()
+    };
+    let backorder = SearchDocument {
+        doc_id: 4202,
+        ..hat.clone()
+    };
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, hat, vec![sold, backorder], None).unwrap(),
+    )
+    .await;
+    let coat = SearchDocument {
+        doc_id: 43,
+        title: "Coat".into(),
+        tags: set(&["winter"]),
+        availability: Availability::OutOfStock,
+        ..shared
+    };
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, coat.clone(), vec![coat], None).unwrap(),
+    )
+    .await;
+
+    // A summary query must not even require permission to read the underlying offers.
+    sqlx::raw_sql(
+        "CREATE ROLE summary_reader;
+        GRANT USAGE ON SCHEMA baskrel_search TO summary_reader;
+        GRANT SELECT ON baskrel_search.search_limits, baskrel_search.products TO summary_reader",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let reader = PgPoolOptions::new()
+        .after_connect(|db, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE summary_reader").execute(db).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    let reader = SearchPool::new(reader);
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let ext = ExtensionConfig::default();
+    let compare = async |q: &CatalogueQuery| {
+        assert!(q.uses_summary());
+        let summary = reader.catalogue(q, &ext).await.unwrap();
+        // Selecting every availability forces grouping without changing the set of offers.
+        let mut reference = q.clone();
+        reference.query.facets.availability = BTreeSet::from([
+            Availability::InStock,
+            Availability::Backorder,
+            Availability::OutOfStock,
+        ]);
+        assert!(!reference.uses_summary());
+        let grouped = pool.catalogue(&reference, &ext).await.unwrap();
+        assert_eq!(summary, grouped);
+        summary
+    };
+    let mut q = CatalogueQuery::storefront(context);
+    let browse = compare(&q).await;
+    assert_eq!(browse.total, 3);
+    assert_eq!(browse.hits[1].variant, 4202);
+    assert_eq!(browse.hits[1].hit.price_cents, None);
+    assert_eq!(browse.hits[2].hit.availability, Availability::OutOfStock);
+    q.query.facets.categories = set(&["clothing"]);
+    q.query.facets.tags = set(&["summer"]);
+    q.query.sort = SortOrder::TitleAsc;
+    assert_eq!(compare(&q).await.hits[0].product, 42);
+    q.query.sort = SortOrder::UpdatedDesc;
+    q.query.limit = 1;
+    assert_eq!(compare(&q).await.hits[0].hit.updated_at_ms, 10);
+    q.query.offset = 2;
+    assert!(compare(&q).await.hits.is_empty());
+    q.query.offset = 0;
+    q.text_scope = TextScope::Shared;
+    q.query.text = Some("shirt".into());
+    assert_eq!(compare(&q).await.total, 1);
+    q.query.text = Some("shirtt".into());
+    q.query.fuzzy_threshold = Some(0.15);
+    assert_eq!(compare(&q).await.total, 1);
 }
 
 #[tokio::test]

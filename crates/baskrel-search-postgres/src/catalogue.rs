@@ -7,7 +7,9 @@ use sqlx::{Postgres, QueryBuilder, Row, types::Json};
 
 use super::{
     Error, ExtensionConfig, Tx, currency_to_string, decode_search_result, jaccard_overlap_sql,
-    order_by_sql, parse_positive_u64, projection::LIVE_BUILD, regconfig_sql, upsert_vector_sql,
+    order_by_sql, parse_positive_u64,
+    projection::{LIVE_BUILD, REPRESENTATIVE_ORDER},
+    regconfig_sql, upsert_vector_sql,
 };
 
 pub(super) async fn search(
@@ -15,6 +17,7 @@ pub(super) async fn search(
     q: &CatalogueQuery,
     ext: &ExtensionConfig,
 ) -> Result<CatalogueResult, Error> {
+    let summary = q.uses_summary();
     let mut sql = QueryBuilder::<Postgres>::new("WITH scope AS NOT MATERIALIZED (SELECT ");
     sql.push_bind(q.context.store as i64)
         .push("::bigint AS store, ")
@@ -27,12 +30,16 @@ pub(super) async fn search(
     sql.push(
         "products AS NOT MATERIALIZED (
             SELECT p.* FROM baskrel_search.products p JOIN scope USING (store,channel,currency,build)
-         ), offers AS NOT MATERIALIZED (
+         ), ",
+    );
+    if !summary {
+        sql.push("offers AS NOT MATERIALIZED (
             SELECT o.* FROM baskrel_search.offers o JOIN scope USING (store,channel,currency,build)
          ), groups AS NOT MATERIALIZED (
             SELECT g.* FROM baskrel_search.offer_groups g JOIN scope USING (store,channel,currency,build)
-         ), filters AS NOT MATERIALIZED (SELECT ",
-    );
+         ), ");
+    }
+    sql.push("filters AS NOT MATERIALIZED (SELECT ");
     let facets = &q.query.facets;
     sql.push_bind(facets.categories.iter().collect::<Vec<_>>())
         .push("::text[] AS categories, ")
@@ -40,9 +47,9 @@ pub(super) async fn search(
         .push("::text[] AS tags, ")
         .push_bind(Json(&facets.attributes))
         .push("::jsonb AS attributes), ");
-    push_choice_text(&mut sql, q, ext)?;
-    push_page(&mut sql, q);
-    push_buckets(&mut sql);
+    push_choice_text(&mut sql, q, ext, summary)?;
+    push_page(&mut sql, q, summary);
+    push_buckets(&mut sql, summary);
     let rows = sql.build().fetch_all(&mut **tx).await?;
     let (hits, total, facets) = decode_search_result(rows, |row, hit| {
         Ok(CatalogueHit {
@@ -58,21 +65,38 @@ pub(super) async fn search(
     })
 }
 
-fn push_candidates(sql: &mut QueryBuilder<Postgres>, q: &CatalogueQuery, fields: &'static str) {
+fn push_candidates(
+    sql: &mut QueryBuilder<Postgres>,
+    q: &CatalogueQuery,
+    summary: bool,
+    fields: &'static str,
+) {
     let facets = &q.query.facets;
     sql.push("candidates AS NOT MATERIALIZED (SELECT ");
-    sql.push(match q.mode {
-        Mode::Product => "o.product",
-        Mode::Variant => "o.variant",
-    });
-    sql.push(
-        " AS doc_id, o.product, o.variant, g.ordinal, o.price_cents, o.availability,
+    if summary {
+        sql.push(
+            "p.product AS doc_id, p.product, p.representative_variant AS variant,
+                NULL::int AS ordinal, p.price_cents, p.availability, p.updated_at_ms, ",
+        )
+        .push(fields)
+        .push(" FROM products p");
+    } else {
+        sql.push(match q.mode {
+            Mode::Product => "o.product",
+            Mode::Variant => "o.variant",
+        });
+        sql.push(
+            " AS doc_id, o.product, o.variant, g.ordinal, o.price_cents, o.availability,
                 o.updated_at_ms, ",
-    );
-    sql.push(fields).push(
-        " FROM offers o JOIN products p USING (product)
-         JOIN groups g USING (product,variant)
-         CROSS JOIN filters f CROSS JOIN params t
+        )
+        .push(fields)
+        .push(
+            " FROM offers o JOIN products p USING (product)
+                JOIN groups g USING (product,variant)",
+        );
+    }
+    sql.push(
+        " CROSS JOIN filters f CROSS JOIN params t
          WHERE (cardinality(f.categories)=0 OR p.categories && f.categories)
            AND (cardinality(f.tags)=0 OR p.tags && f.tags)",
     );
@@ -109,12 +133,18 @@ fn push_choice_text(
     sql: &mut QueryBuilder<Postgres>,
     q: &CatalogueQuery,
     ext: &ExtensionConfig,
+    summary: bool,
 ) -> Result<(), Error> {
     let raw = q.query.text.as_deref().unwrap_or_default();
     let tokens = query_tokens(raw)?;
     if tokens.is_empty() {
         sql.push("params AS (SELECT 1), ");
-        push_candidates(sql, q, "0.0::float8 AS score, NULL::jsonb AS eligible");
+        push_candidates(
+            sql,
+            q,
+            summary,
+            "0.0::float8 AS score, NULL::jsonb AS eligible",
+        );
         sql.push("), matched AS MATERIALIZED (SELECT * FROM candidates");
         if !raw.trim().is_empty() {
             sql.push(" WHERE FALSE");
@@ -144,7 +174,12 @@ fn push_choice_text(
     sql.push("), ");
     let shared = q.text_scope == TextScope::Shared;
     if shared {
-        push_candidates(sql, q, "p.search_vector, p.normalized_text, p.trigrams");
+        push_candidates(
+            sql,
+            q,
+            summary,
+            "p.search_vector, p.normalized_text, p.trigrams",
+        );
         sql.push(" AND (p.search_vector @@ t.tsq");
         if fuzzy.is_some() {
             sql.push(" OR p.trigrams && t.q_tri");
@@ -159,6 +194,7 @@ fn push_choice_text(
         push_candidates(
             sql,
             q,
+            summary,
             "o.ordinary_vector, o.ordinary_text, o.choice_text,
             g.attributes AS choices, f.attributes AS selected,
             (CASE WHEN p.dictionary IN ('simple','english','french','spanish','german')
@@ -289,23 +325,26 @@ fn push_compatible_values(sql: &mut QueryBuilder<Postgres>, schema: Option<&str>
     }
 }
 
-fn push_page(sql: &mut QueryBuilder<Postgres>, q: &CatalogueQuery) {
+fn push_page(sql: &mut QueryBuilder<Postgres>, q: &CatalogueQuery, summary: bool) {
     let order = match q.query.sort {
         SortOrder::Relevance => "score DESC, doc_id ASC",
         SortOrder::TitleAsc => "p.title ASC, doc_id ASC",
         sort => order_by_sql(sort),
     };
-    sql.push(
-        "), cards AS MATERIALIZED (
+    if summary {
+        sql.push("), cards AS NOT MATERIALIZED (SELECT * FROM matched");
+    } else {
+        sql.push(
+            "), cards AS MATERIALIZED (
             SELECT DISTINCT ON (doc_id) doc_id, product, variant, price_cents, availability,
                 max(updated_at_ms) OVER result AS updated_at_ms, max(score) OVER result AS score
             FROM matched
             WINDOW result AS (PARTITION BY doc_id)
-            ORDER BY doc_id, CASE availability WHEN 'in_stock' THEN 1 WHEN 'backorder' THEN 2 ELSE 3 END,
-                     price_cents NULLS LAST, variant
-         ), page AS (
-            SELECT c.*, row_number() OVER (ORDER BY ",
-    );
+            ORDER BY doc_id, ",
+        )
+        .push(REPRESENTATIVE_ORDER);
+    }
+    sql.push("), page AS (SELECT c.*, row_number() OVER (ORDER BY ");
     sql.push(order).push(") AS sort_pos FROM cards c");
     if q.query.sort == SortOrder::TitleAsc {
         sql.push(" JOIN products p USING (product)");
@@ -318,36 +357,55 @@ fn push_page(sql: &mut QueryBuilder<Postgres>, q: &CatalogueQuery) {
         .push_bind(i64::from(q.query.offset))
         .push(
             ")
-            SELECT 'hit' AS row_kind, m.doc_id, m.product, m.variant, o.sku, ",
+            SELECT 'hit' AS row_kind, m.doc_id, m.product, m.variant, ",
         );
+    sql.push(if summary { "p.sku, " } else { "o.sku, " });
     sql.push(match q.mode {
         Mode::Product => "p.title",
         Mode::Variant => "o.title",
     });
     sql.push(
         " AS title, 'public' AS visibility, m.availability, m.price_cents,
-             CASE WHEN m.price_cents IS NOT NULL THEN o.currency END AS currency,
+             CASE WHEN m.price_cents IS NOT NULL THEN p.currency END AS currency,
              m.score, m.updated_at_ms, m.sort_pos,
              NULL::text AS facet_key, NULL::text AS facet_value, NULL::bigint AS facet_count
-         FROM page m JOIN offers o USING (product,variant) JOIN products p USING (product)
-         UNION ALL
+         FROM page m JOIN products p USING (product)",
+    );
+    if !summary {
+        sql.push(" JOIN offers o USING (product,variant)");
+    }
+    sql.push(" UNION ALL
          SELECT 'total', NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,count(*)
          FROM cards",
     );
 }
 
-fn push_buckets(sql: &mut QueryBuilder<Postgres>) {
-    sql.push(
+fn push_buckets(sql: &mut QueryBuilder<Postgres>, summary: bool) {
+    let (count, joins, availability, attributes) = if summary {
+        (
+            "count(*)",
+            "",
+            "unnest(p.availability_buckets)",
+            "p.attributes",
+        )
+    } else {
+        (
+            "count(DISTINCT m.doc_id)",
+            "JOIN offers o USING (product,variant) JOIN groups g USING (product,variant,ordinal)",
+            "m.availability",
+            "o.attributes || coalesce(m.eligible,g.attributes)",
+        )
+    };
+    sql.push(format!(
         " UNION ALL
          SELECT b.kind, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-                b.key, b.value, count(DISTINCT m.doc_id)
+                b.key, b.value, {count}
          FROM matched m
-         JOIN offers o USING (product,variant)
          JOIN products p USING (product)
-         JOIN groups g USING (product,variant,ordinal)
+         {joins}
          CROSS JOIN filters f
          CROSS JOIN LATERAL (
-            SELECT 'availability', NULL::text, m.availability
+            SELECT 'availability', NULL::text, {availability}
             UNION ALL
             SELECT 'category', NULL, v FROM unnest(p.categories) v
             WHERE cardinality(f.categories)=0 OR v=ANY(f.categories)
@@ -355,10 +413,10 @@ fn push_buckets(sql: &mut QueryBuilder<Postgres>) {
             SELECT 'tag', NULL, v FROM unnest(p.tags) v
             WHERE cardinality(f.tags)=0 OR v=ANY(f.tags)
             UNION ALL
-            SELECT 'attribute', a.key, v FROM jsonb_each(o.attributes || coalesce(m.eligible,g.attributes)) a
+            SELECT 'attribute', a.key, v FROM jsonb_each({attributes}) a
             CROSS JOIN LATERAL jsonb_array_elements_text(a.value) v
             WHERE NOT (f.attributes ? a.key) OR (f.attributes -> a.key) ? v
          ) b(kind,key,value)
          GROUP BY b.kind, b.key, b.value",
-    );
+    ));
 }

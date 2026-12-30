@@ -1,8 +1,8 @@
 //! Public product projections, independent of the generic document index.
 
 use crate::{
-    Error, FacetBuckets, SearchDocument, SearchHit, SearchQuery, Visibility, validate_currency,
-    validate_single_line_required,
+    Error, FacetBuckets, SearchDocument, SearchHit, SearchQuery, SortOrder, Visibility,
+    validate_currency, validate_single_line_required,
 };
 use baskrel_catalog::choices::{Group, Prepared};
 use std::collections::BTreeSet;
@@ -164,6 +164,22 @@ pub struct CatalogueQuery {
 }
 
 impl CatalogueQuery {
+    /// Whether this validated request can be served entirely by public product summaries.
+    pub fn uses_summary(&self) -> bool {
+        let q = &self.query;
+        let f = &q.facets;
+        self.mode == Mode::Product
+            && (self.text_scope == TextScope::Shared
+                || q.text.as_deref().is_none_or(|text| text.trim().is_empty()))
+            && f.availability.is_empty()
+            && f.attributes.is_empty()
+            // Explicit currency (also required for ranges and price sorts) removes unpriced offers.
+            && f.currency.is_none()
+            && f.min_price_cents.is_none()
+            && f.max_price_cents.is_none()
+            && matches!(q.sort, SortOrder::Relevance | SortOrder::TitleAsc | SortOrder::UpdatedDesc)
+    }
+
     pub fn storefront(context: Context) -> Self {
         Self {
             query: SearchQuery::storefront_default(context.store),
