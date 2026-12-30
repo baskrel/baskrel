@@ -4,7 +4,7 @@ use baskrel_seo::editorial::{
     apply_editorial_with_options,
 };
 use baskrel_seo::redirects::{RedirectKind, RedirectRule, RedirectStatus};
-use baskrel_seo::schema::{MerchantEntity, MerchantKind};
+use baskrel_seo::schema::{MerchantEntity, MerchantKind, PostalAddress};
 use baskrel_seo::social::{ImageMeta, SocialMeta, TwitterCard};
 use baskrel_seo::{Error, HeadOptions, Page};
 use std::collections::BTreeSet;
@@ -1011,4 +1011,31 @@ fn serp_preview_omits_keywords_and_notes_section_when_empty() {
             .unwrap()
             .contains(heading)
     );
+}
+
+#[test]
+fn merchant_document_block_follows_the_stored_address() {
+    let mut entity = merchant();
+    assert_eq!(entity.document_block(), "Corner & Co");
+
+    entity.address = Some(PostalAddress {
+        street: Some("12 Demo Street".into()),
+        locality: Some("Montréal".into()),
+        region: Some("QC".into()),
+        postal_code: Some("H2X 1Y4".into()),
+        country: "CA".into(),
+    });
+    assert_eq!(
+        entity.document_block(),
+        "Corner & Co\n12 Demo Street\nMontréal QC H2X 1Y4\nCA"
+    );
+
+    entity.address = Some(PostalAddress {
+        street: None,
+        locality: None,
+        region: None,
+        postal_code: None,
+        country: "CA".into(),
+    });
+    assert_eq!(entity.document_block(), "Corner & Co\nCA");
 }

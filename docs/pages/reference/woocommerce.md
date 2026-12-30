@@ -106,6 +106,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | --- | --- | --- |
 | Theme files | [HTML and CSS templates](../how-to/theme.md) | Starter |
 | Content blocks and store notice | [Page blocks and banners](../how-to/operations/templates.md) | Core |
+| Store address, currency and selling countries | [Set each one where it is used](../how-to/operations/store-details.md). Staff can edit the address. Delivery countries and their currency are saved with the shipping settings. | Core |
 | Settings screens | The [`baskrel.toml` file](storefront/project.md) | Starter |
 | WordPress dashboard | None. Staff can use [tools through an assistant](../how-to/operations/staff-mcp.md), or you can build screens. | Core |
 | Action and filter hooks | [A Rust rule in your own shop](../how-to/storefront/custom.md) | Starter, Core |
