@@ -413,6 +413,38 @@ fn redirect_precedence_exact_then_longest_prefix_then_regex_and_loop_guard() {
         );
     }
 
+    // Regex targets must not allow `$` capture substitution in host/authority.
+    for bad_regex_target in [
+        "https://shop.example$1",
+        "https://$1.example/page",
+        "https://shop.example:$1/page",
+    ] {
+        let r = rule(
+            1,
+            r"^/go/(.+)$",
+            RedirectKind::Regex,
+            RedirectStatus::MovedPermanently,
+            Some(bad_regex_target),
+            1,
+            true,
+        );
+        assert_eq!(
+            r.validate(),
+            Err(Error::Redirect),
+            "expected Redirect error for regex target: {bad_regex_target:?}"
+        );
+    }
+    let safe_https_regex = rule(
+        1,
+        r"^/items/([a-z0-9-]+)$",
+        RedirectKind::Regex,
+        RedirectStatus::MovedPermanently,
+        Some("https://shop.example/items/$1"),
+        1,
+        true,
+    );
+    assert!(safe_https_regex.validate().is_ok());
+
     // Gone with target and 301/302 without target rejected.
     assert_eq!(
         rule(

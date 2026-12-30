@@ -11,7 +11,7 @@ use baskrel_seo::editorial::{EditorialOverride, RobotsDirective};
 use baskrel_seo::redirects::{
     CompiledRedirectSet, RedirectKind, RedirectRule, RedirectStatus, ResolvedRedirect,
 };
-use sqlx::{PgConnection, Postgres, Row, Transaction, postgres::PgRow};
+use sqlx::{Acquire, PgConnection, Postgres, Row, Transaction, postgres::PgRow};
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -127,6 +127,9 @@ pub async fn upsert_redirect(
         .await?
     } else {
         let next_i = expected_i.checked_add(1).ok_or(Error::Invalid)?;
+        // Run UPDATE inside a savepoint so a 23505 unique collision on
+        // (store, kind, pattern) leaves the caller's transaction usable.
+        let mut sp = tx.begin().await?;
         let res = sqlx::query(
             "UPDATE baskrel_seo.redirects
              SET pattern = $3,
@@ -152,9 +155,26 @@ pub async fn upsert_redirect(
         .bind(next_i)
         .bind(now_ms)
         .bind(expected_i)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *sp)
         .await;
-        map_unique_conflict(res)?
+        match map_unique_conflict(res) {
+            Ok(Some(row)) => {
+                sp.commit().await?;
+                Some(row)
+            }
+            Ok(None) => {
+                sp.rollback().await?;
+                None
+            }
+            Err(Error::Conflict) => {
+                sp.rollback().await?;
+                return Err(Error::Conflict);
+            }
+            Err(err) => {
+                let _ = sp.rollback().await;
+                return Err(err);
+            }
+        }
     };
 
     let row = row.ok_or(Error::Conflict)?;

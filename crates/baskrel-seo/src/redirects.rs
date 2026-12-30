@@ -2,6 +2,8 @@
 
 use std::cmp::Reverse;
 
+use url::Origin;
+
 use crate::safe_regex::{MAX_INPUT_LEN, SafeRegex};
 use crate::{Error, origin};
 
@@ -79,7 +81,7 @@ fn validate_path(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_target(target: &str) -> Result<(), Error> {
+fn validate_target(target: &str) -> Result<Option<Origin>, Error> {
     if target.is_empty() || target.len() > MAX_INPUT_LEN || has_unsafe_chars(target) {
         return Err(Error::Redirect);
     }
@@ -87,11 +89,21 @@ fn validate_target(target: &str) -> Result<(), Error> {
         if target.starts_with("//") {
             return Err(Error::Redirect);
         }
-        Ok(())
+        Ok(None)
     } else {
-        origin(target).map_err(|_| Error::Redirect)?;
-        Ok(())
+        Ok(Some(origin(target).map_err(|_| Error::Redirect)?))
     }
+}
+
+fn validate_regex_target(target: &str) -> Result<Option<Origin>, Error> {
+    let resolved_origin = validate_target(target)?;
+    if let Some(rest) = target.strip_prefix("https://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if rest[..authority_end].contains('$') {
+            return Err(Error::Redirect);
+        }
+    }
+    Ok(resolved_origin)
 }
 
 impl RedirectRule {
@@ -118,7 +130,7 @@ impl RedirectRule {
             }
             (RedirectStatus::MovedPermanently | RedirectStatus::Found, Some(target)) => {
                 if let Some(regex) = compiled_regex {
-                    validate_target(target)?;
+                    validate_regex_target(target)?;
                     regex.validate_replacement(target)?;
                 } else {
                     validate_target(target)?;
@@ -147,6 +159,7 @@ struct RegexEntry {
     regex: SafeRegex,
     status: RedirectStatus,
     target: Option<String>,
+    expected_origin: Option<Origin>,
     priority: i32,
 }
 
@@ -188,13 +201,20 @@ impl CompiledRedirectSet {
                     target: rule.target.clone(),
                     priority: rule.priority,
                 }),
-                RedirectKind::Regex => regex.push(RegexEntry {
-                    id: rule.id,
-                    regex: SafeRegex::compile(&rule.pattern)?,
-                    status: rule.status,
-                    target: rule.target.clone(),
-                    priority: rule.priority,
-                }),
+                RedirectKind::Regex => {
+                    let expected_origin = match rule.target.as_deref() {
+                        Some(target) => validate_regex_target(target)?,
+                        None => None,
+                    };
+                    regex.push(RegexEntry {
+                        id: rule.id,
+                        regex: SafeRegex::compile(&rule.pattern)?,
+                        status: rule.status,
+                        target: rule.target.clone(),
+                        expected_origin,
+                        priority: rule.priority,
+                    });
+                }
             }
         }
 
@@ -220,6 +240,7 @@ impl CompiledRedirectSet {
                 rule.target.clone(),
                 RedirectKind::Exact,
                 path,
+                None,
             );
         }
 
@@ -230,6 +251,7 @@ impl CompiledRedirectSet {
                 rule.target.clone(),
                 RedirectKind::Prefix,
                 path,
+                None,
             );
         }
 
@@ -253,6 +275,7 @@ impl CompiledRedirectSet {
                             Some(location),
                             RedirectKind::Regex,
                             path,
+                            rule.expected_origin.as_ref(),
                         );
                     }
                 }
@@ -270,6 +293,7 @@ fn finalize(
     location: Option<String>,
     kind: RedirectKind,
     input_path: &str,
+    expected_origin: Option<&Origin>,
 ) -> Result<Option<ResolvedRedirect>, Error> {
     match (status, location) {
         (RedirectStatus::Gone, None) => Ok(Some(ResolvedRedirect {
@@ -279,7 +303,12 @@ fn finalize(
             kind,
         })),
         (RedirectStatus::MovedPermanently | RedirectStatus::Found, Some(loc)) => {
-            validate_target(&loc)?;
+            let resolved_origin = validate_target(&loc)?;
+            if let Some(expected) = expected_origin
+                && resolved_origin.as_ref() != Some(expected)
+            {
+                return Err(Error::Redirect);
+            }
             if loc == input_path {
                 return Err(Error::RedirectLoop);
             }

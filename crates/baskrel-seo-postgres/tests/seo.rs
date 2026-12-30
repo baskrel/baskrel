@@ -230,6 +230,20 @@ async fn redirect_crud_precedence_optimistic_revision_and_hit_count_tracking() {
     assert_eq!(updated.last_hit_ms, Some(5_000));
     assert_eq!(updated.rule.target.as_deref(), Some("/newest/product"));
 
+    // Updating (kind, pattern) to collide with another row returns Conflict without poisoning tx.
+    let mut colliding = updated_rule.clone();
+    colliding.kind = RedirectKind::Prefix;
+    colliding.pattern = "/old/".into();
+    let still_usable = transaction::<_, Error>(&mut db, async |tx| {
+        let res = upsert_redirect(tx, 1, &colliding, 2, 6_500).await;
+        assert!(matches!(res, Err(Error::Conflict)));
+        let rows = load_redirects(tx, 1, true).await?;
+        Ok(rows.len())
+    })
+    .await
+    .unwrap();
+    assert_eq!(still_usable, 5);
+
     // Regex resolve & hit tracking.
     let rx = transaction::<_, Error>(&mut db, async |tx| {
         resolve_and_record_hit(tx, 1, "/legacy/tea-cup", 7_000).await
