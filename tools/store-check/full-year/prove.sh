@@ -174,6 +174,7 @@ REQUIRED_TRUE_OBS = [
 BOOL_TRUE = True
 INSERTED_FALSE = {"inserted": False}
 REPLAYED_TRUE = {"replayed": True}
+MONTHLY_ORDER = {"replayed": True, "inserted": False}
 APPLIED_FALSE = {"applied": False}
 SEQ_REPLAYED = {"created": False, "replayed": True, "formatted": "ORD-000001"}
 GC_ISSUE = {"replayed": True, "order_inserted": False, "balances_checked": True, "issued_count": 2}
@@ -182,14 +183,12 @@ MKT_ENQ = {
     "replayed": True,
     "outcome_kind": "enqueued_replay",
     "outcome_replayed": True,
-    "outcome": "Enqueued { replayed: true }",
 }
 ANN_CLEAN = {
     "replayed": True,
     "deleted": 0,
     "outcome_kind": "enqueued_replay",
     "outcome_replayed": True,
-    "outcome": "Enqueued { replayed: true }",
 }
 PAY_POLL = {
     "candidates": 0,
@@ -228,14 +227,19 @@ REQUIRED_AUTH_AUDIT_STEPS = {
 
 REQUIRED_REPLAY_STEPS = {
     "web/order_accept_guest": INSERTED_FALSE,
+    "web/order_reserve_guest": REPLAYED_TRUE,
     "web/b2b_coupon_and_stock": REPLAYED_TRUE,
     "web/gift_card_issue": GC_ISSUE,
     "web/gift_card_mail_enqueue": REPLAYED_TRUE,
     "web/gift_card_multi_redeem": REPLAYED_TRUE,
     "web/over_capture_settled": REPLAYED_TRUE,
     "web/uncertain_capture_settled": REPLAYED_TRUE,
+    "web/bundle_reserve": REPLAYED_TRUE,
     "web/order_return_bundle": REPLAYED_TRUE,
+    "web/option_addon_reserve": REPLAYED_TRUE,
+    "web/returns_credit_reserve": REPLAYED_TRUE,
     "web/order_returns_and_refund_settled": REPLAYED_TRUE,
+    "web/backorder_deplete_reserve": REPLAYED_TRUE,
     "web/inventory_backorder_record": REPLAYED_TRUE,
     "web/marketing_abandoned_cart": MKT_ENQ,
     "web/marketing_winback": MKT_ENQ,
@@ -253,12 +257,12 @@ REQUIRED_REPLAY_STEPS = {
     "bo/order_payment": REPLAYED_TRUE,
     "bo/order_complete": REPLAYED_TRUE,
     "bo/mail_invoice_enqueue": REPLAYED_TRUE,
-    "bo/monthly_order_04": REPLAYED_TRUE,
-    "bo/monthly_order_05": REPLAYED_TRUE,
-    "bo/monthly_order_07": REPLAYED_TRUE,
-    "bo/monthly_order_08": REPLAYED_TRUE,
-    "bo/monthly_order_09": REPLAYED_TRUE,
-    "bo/monthly_order_10": REPLAYED_TRUE,
+    "bo/monthly_order_04": MONTHLY_ORDER,
+    "bo/monthly_order_05": MONTHLY_ORDER,
+    "bo/monthly_order_07": MONTHLY_ORDER,
+    "bo/monthly_order_08": MONTHLY_ORDER,
+    "bo/monthly_order_09": MONTHLY_ORDER,
+    "bo/monthly_order_10": MONTHLY_ORDER,
     "bo/digest_daily_2024-02-29": REPLAYED_TRUE,
     "bo/digest_weekly_2024-W09": REPLAYED_TRUE,
     "bo/digest_daily_2024-03-10": REPLAYED_TRUE,
@@ -393,14 +397,27 @@ for step, field in [
     )
     check_case(f"mail-{step.replace('/', '-')}-{field}", mail_fail, field)
 
-mkt_contradict = base()
-mkt_contradict["new-data/boreal-pantry/replay_results/web/marketing_abandoned_cart"] = {
+for idx, bad_outcome in enumerate([
+    "Enqueued { replayed: false }",
+    "Enqueued { replayed:false }",
+    "Enqueued { replayed:  false }",
+]):
+    mkt_contradict = base()
+    mkt_contradict["new-data/boreal-pantry/replay_results/web/marketing_abandoned_cart"] = {
+        "replayed": True,
+        "outcome_kind": "enqueued_replay",
+        "outcome_replayed": True,
+        "outcome": bad_outcome,
+    }
+    check_case(f"marketing-debug-outcome-{idx}", mkt_contradict, "unexpected extra field")
+
+extra_sentinel = "SENTINEL-PROVE-EXTRA-8833"
+extra_field = base()
+extra_field["new-data/boreal-pantry/replay_results/bo/order_complete"] = {
     "replayed": True,
-    "outcome_kind": "enqueued_replay",
-    "outcome_replayed": True,
-    "outcome": "Enqueued { replayed: false }",
+    extra_sentinel: True,
 }
-check_case("marketing-contradictory-outcome", mkt_contradict, "Enqueued replay outcome")
+check_case("extra-field-sentinel", extra_field, "unexpected extra field", forbidden=extra_sentinel)
 
 inv_inconsistent = base()
 inv_inconsistent["new-data/boreal-pantry/invariants"] = {

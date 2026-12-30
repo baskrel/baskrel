@@ -295,13 +295,513 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
     let verify_idx = runner
         .find("verify-report \"$work/old.json\" \"$work/new.json\"")
         .expect("verify-report call");
+    let sanitize_idx = runner
+        .find("--write-sanitized \"$work/old.sanitized.json\" \"$work/new.sanitized.json\"")
+        .expect("--write-sanitized flag");
     let compare_idx = runner
         .find("\"$cache_root/compare/debug/baskrel-store-compare\"")
         .expect("compare execution call");
     assert!(
-        verify_idx < compare_idx,
-        "verify-report must execute before baskrel-store-compare"
+        verify_idx < sanitize_idx && sanitize_idx < compare_idx,
+        "verify-report --write-sanitized must execute before baskrel-store-compare"
     );
+    assert!(
+        runner.contains("--old \"$work/old.sanitized.json\"")
+            && runner.contains("--new \"$work/new.sanitized.json\""),
+        "baskrel-store-compare must read sanitized projections only"
+    );
+
+    // (d) End-to-end complete asymmetric reports through verify-report --write-sanitized
+    //     followed by baskrel-store-compare ONLY if verification exits 0.
+    let complete_baseline = || -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        let req_true = [
+            "gift_cards/secret_audit_clean",
+            "gift_cards/audit_preview_redacted",
+            "backoffice/mail/invoice_chronology_valid",
+            "backoffice/digests/mail_chronology_valid",
+            "orders/bundle/return_deltas_verified",
+            "orders/returns_credit/stock_deltas_verified",
+            "pos/shift1/tenders_exact_verified",
+            "pos/shift2/reconcile_non_variance_balanced",
+            "pos/non_variance_all_days_balanced",
+        ];
+        for prefix in [
+            "new-data/boreal-pantry/",
+            "new-data/replayed/boreal-pantry/",
+            "existing-data/boreal-pantry/",
+            "existing-data/replayed/boreal-pantry/",
+        ] {
+            map.insert(
+                format!("{prefix}invariants"),
+                serde_json::json!({ "all_passed": true, "violations": [], "summary": {} }),
+            );
+            for obs in req_true {
+                map.insert(format!("{prefix}{obs}"), serde_json::json!(true));
+            }
+        }
+        let pay_zero = serde_json::json!({
+            "candidates": 0, "approved": 0, "declined": 0, "still_pending": 0,
+            "errors": 0, "escalated": 0, "auth_candidates": 0, "auth_approved": 0,
+            "auth_declined": 0, "auth_still_pending": 0, "auth_errors": 0, "auth_escalated": 0,
+        });
+        let mail_zero = serde_json::json!({
+            "claimed": 0, "sent": 0, "suppressed": 0,
+            "retried": 0, "dead_lettered": 0, "lease_lost": 0,
+        });
+        let mkt_enq = serde_json::json!({
+            "replayed": true, "outcome_kind": "enqueued_replay", "outcome_replayed": true
+        });
+        let ann_clean = serde_json::json!({
+            "replayed": true, "deleted": 0,
+            "outcome_kind": "enqueued_replay", "outcome_replayed": true
+        });
+        let steps: Vec<(&str, Value)> = vec![
+            (
+                "web/order_accept_guest",
+                serde_json::json!({ "inserted": false }),
+            ),
+            (
+                "web/order_reserve_guest",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/b2b_coupon_and_stock",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/gift_card_issue",
+                serde_json::json!({
+                    "replayed": true, "order_inserted": false,
+                    "balances_checked": true, "issued_count": 2
+                }),
+            ),
+            (
+                "web/gift_card_mail_enqueue",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/gift_card_multi_redeem",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/over_capture_settled",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/uncertain_capture_settled",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/bundle_reserve",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/order_return_bundle",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/option_addon_reserve",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/returns_credit_reserve",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/order_returns_and_refund_settled",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/backorder_deplete_reserve",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/inventory_backorder_record",
+                serde_json::json!({ "replayed": true }),
+            ),
+            ("web/marketing_abandoned_cart", mkt_enq.clone()),
+            ("web/marketing_winback", mkt_enq.clone()),
+            ("web/marketing_unsubscribed", mkt_enq),
+            ("web/marketing_anniversary_and_cleanup", ann_clean),
+            ("web/payments_poll_pending", pay_zero),
+            ("web/mail_process_outbox", mail_zero.clone()),
+            (
+                "web/forms_submit_retry",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/sequence_order",
+                serde_json::json!({ "created": false, "replayed": true, "formatted": "ORD-000001" }),
+            ),
+            (
+                "bo/sequence_invoice",
+                serde_json::json!({ "created": false, "replayed": true, "formatted": "INV-000001" }),
+            ),
+            (
+                "bo/sequence_credit_note",
+                serde_json::json!({ "created": false, "replayed": true, "formatted": "CN-000001" }),
+            ),
+            (
+                "bo/order_accept_and_notes",
+                serde_json::json!({ "inserted": false }),
+            ),
+            (
+                "bo/inventory_adjust",
+                serde_json::json!({ "replayed": true }),
+            ),
+            ("bo/order_reduce", serde_json::json!({ "replayed": true })),
+            ("bo/order_payment", serde_json::json!({ "replayed": true })),
+            ("bo/order_complete", serde_json::json!({ "replayed": true })),
+            (
+                "bo/mail_invoice_enqueue",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/monthly_order_04",
+                serde_json::json!({ "replayed": true, "inserted": false }),
+            ),
+            (
+                "bo/monthly_order_05",
+                serde_json::json!({ "replayed": true, "inserted": false }),
+            ),
+            (
+                "bo/monthly_order_07",
+                serde_json::json!({ "replayed": true, "inserted": false }),
+            ),
+            (
+                "bo/monthly_order_08",
+                serde_json::json!({ "replayed": true, "inserted": false }),
+            ),
+            (
+                "bo/monthly_order_09",
+                serde_json::json!({ "replayed": true, "inserted": false }),
+            ),
+            (
+                "bo/monthly_order_10",
+                serde_json::json!({ "replayed": true, "inserted": false }),
+            ),
+            (
+                "bo/digest_daily_2024-02-29",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_weekly_2024-W09",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_daily_2024-03-10",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_daily_2024-11-03",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-01",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-02",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-03",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-04",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-05",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-06",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-07",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-08",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-09",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-10",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-11",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "bo/digest_monthly_2024-12",
+                serde_json::json!({ "replayed": true }),
+            ),
+            ("bo/digest_audit", serde_json::json!({ "replayed": true })),
+            ("bo/mail_process_outbox", mail_zero),
+            ("pos/register_device", serde_json::json!(true)),
+            ("pos/open_session_1", serde_json::json!(true)),
+            ("pos/shift_1_start", serde_json::json!(true)),
+            ("pos/cash_movement_1", serde_json::json!(true)),
+            ("pos/shift1_main_sale", serde_json::json!(true)),
+            ("pos/shift2_shortfall_sale", serde_json::json!(true)),
+            ("pos/shift2_partial_leg1", serde_json::json!(true)),
+            ("pos/shift2_partial_leg2", serde_json::json!(true)),
+            (
+                "pos/auth_replay_abort_2",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "pos/auth_replay_reclass_2",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "pos/auth_replay_variance_2",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "pos/auth_replay_return_single_3",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "pos/auth_replay_return_bundle_3",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "pos/auth_revoked_operator_denied",
+                serde_json::json!({ "expected_rejection": "denied:Permission" }),
+            ),
+            (
+                "pos/direct_replay_abort_2",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "pos/direct_replay_reclass_2",
+                serde_json::json!({ "applied": false }),
+            ),
+            ("pos/evidence_immutability", serde_json::json!(true)),
+            ("pos/archive_z_close_conflict", serde_json::json!(true)),
+            (
+                "inventory_capture_replay",
+                serde_json::json!({ "state": "Captured", "replayed": true }),
+            ),
+        ];
+        let auth_steps = [
+            ("pos/auth_replay_abort_2", "allowed"),
+            ("pos/auth_replay_reclass_2", "allowed"),
+            ("pos/auth_replay_variance_2", "allowed"),
+            ("pos/auth_replay_return_single_3", "allowed"),
+            ("pos/auth_replay_return_bundle_3", "allowed"),
+            ("pos/auth_revoked_operator_denied", "denied:Permission"),
+        ];
+        for base in ["new-data/boreal-pantry/", "existing-data/boreal-pantry/"] {
+            map.insert(
+                format!("{base}effects/replay_clean"),
+                serde_json::json!(true),
+            );
+            for (step, val) in &steps {
+                map.insert(format!("{base}replay_results/{step}"), val.clone());
+            }
+            for (step, outcome) in auth_steps {
+                map.insert(
+                    format!("{base}auth_audit/{step}"),
+                    serde_json::json!({
+                        "audit_rows_appended": 1,
+                        "audit_outcome": outcome,
+                        "authority_clock_exact": true,
+                        "attempts_updated_exact": true,
+                    }),
+                );
+            }
+        }
+        map
+    };
+
+    let run_pipeline = |label: &str,
+                        old_doc: &serde_json::Map<String, Value>,
+                        new_doc: &serde_json::Map<String, Value>| {
+        let old_p = dir.join(format!("{label}-old.json"));
+        let new_p = dir.join(format!("{label}-new.json"));
+        let old_san = dir.join(format!("{label}-old.san.json"));
+        let new_san = dir.join(format!("{label}-new.san.json"));
+        fs::write(&old_p, Value::Object(old_doc.clone()).to_string()).expect("write old");
+        fs::write(&new_p, Value::Object(new_doc.clone()).to_string()).expect("write new");
+        let ver = Command::new(probe)
+            .args([
+                "verify-report",
+                old_p.to_str().expect("old_p"),
+                new_p.to_str().expect("new_p"),
+                "--write-sanitized",
+                old_san.to_str().expect("old_san"),
+                new_san.to_str().expect("new_san"),
+            ])
+            .output()
+            .expect("run verify-report --write-sanitized");
+        if ver.status.code() == Some(0) {
+            let cmp = Command::new("cargo")
+                .current_dir(&root)
+                .args([
+                    "run",
+                    "--quiet",
+                    "--locked",
+                    "-p",
+                    "baskrel-store-check",
+                    "--bin",
+                    "baskrel-store-compare",
+                    "--",
+                    "--old",
+                    old_san.to_str().expect("old_san"),
+                    "--new",
+                    new_san.to_str().expect("new_san"),
+                    "--old-revision",
+                    "HEAD",
+                    "--old-version",
+                    "0.44.0",
+                    "--new-revision",
+                    "HEAD",
+                    "--new-version",
+                    "0.44.0",
+                    "--new-tree",
+                    root.to_str().expect("root"),
+                ])
+                .output()
+                .expect("run comparator on sanitized outputs");
+            (
+                cmp.status.code(),
+                String::from_utf8_lossy(&cmp.stdout).into_owned(),
+                String::from_utf8_lossy(&cmp.stderr).into_owned(),
+                true,
+            )
+        } else {
+            assert!(
+                !old_san.exists() && !new_san.exists(),
+                "{label}: sanitized projections must not be written on semantic failure"
+            );
+            (
+                ver.status.code(),
+                String::from_utf8_lossy(&ver.stdout).into_owned(),
+                String::from_utf8_lossy(&ver.stderr).into_owned(),
+                false,
+            )
+        }
+    };
+
+    let base_ok = complete_baseline();
+    let (clean_code, _, clean_err, clean_compared) = run_pipeline("clean", &base_ok, &base_ok);
+    assert_eq!(clean_code, Some(0), "{clean_err}");
+    assert!(clean_compared);
+
+    type LeakVector<'a> = (
+        &'a str,
+        &'a str,
+        Box<dyn Fn(&mut serde_json::Map<String, Value>)>,
+    );
+    let leak_vectors: Vec<LeakVector<'_>> = vec![
+        (
+            "extra-field-order-complete",
+            "SENTINEL-EXTRA-ORDER-1101",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/replay_results/bo/order_complete".into(),
+                    serde_json::json!({ "replayed": true, "SENTINEL-EXTRA-ORDER-1101": true }),
+                );
+            }),
+        ),
+        (
+            "marketing-debug-outcome",
+            "SENTINEL-MKT-DEBUG-1102",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/replay_results/web/marketing_abandoned_cart".into(),
+                    serde_json::json!({
+                        "replayed": true,
+                        "outcome_kind": "enqueued_replay",
+                        "outcome_replayed": true,
+                        "outcome": "Enqueued { replayed:false, key: SENTINEL-MKT-DEBUG-1102 }"
+                    }),
+                );
+            }),
+        ),
+        (
+            "sequence-formatted-sentinel",
+            "SENTINEL-SEQ-FMT-1103",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/replay_results/bo/sequence_order".into(),
+                    serde_json::json!({
+                        "created": false,
+                        "replayed": true,
+                        "formatted": "ORD-SENTINEL-SEQ-FMT-1103"
+                    }),
+                );
+            }),
+        ),
+        (
+            "raw-provider-map-observation",
+            "SENTINEL-RAW-PROV-1104",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/effects/unexpected_new_effects_summary".into(),
+                    serde_json::json!({
+                        "captures_by_order": { "SENTINEL-RAW-PROV-1104": ["txn-1"] }
+                    }),
+                );
+            }),
+        ),
+        (
+            "unexpected-auth-audit-key",
+            "SENTINEL-AUTH-KEY-1105",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/auth_audit/SENTINEL-AUTH-KEY-1105".into(),
+                    serde_json::json!({
+                        "audit_rows_appended": 1,
+                        "audit_outcome": "allowed",
+                        "authority_clock_exact": true,
+                        "attempts_updated_exact": true,
+                    }),
+                );
+            }),
+        ),
+        (
+            "unexpected-replayed-prefix-key",
+            "SENTINEL-REPLAYED-KEY-1106",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/replayed/boreal-pantry/replay_results/SENTINEL-REPLAYED-KEY-1106"
+                        .into(),
+                    serde_json::json!({ "replayed": true }),
+                );
+            }),
+        ),
+    ];
+
+    for (label, sentinel, mutate) in leak_vectors {
+        let mut mutated = base_ok.clone();
+        mutate(&mut mutated);
+        let (code, stdout, stderr, compared) = run_pipeline(label, &base_ok, &mutated);
+        assert_eq!(code, Some(1), "{label}: expected exit 1");
+        assert!(
+            !compared,
+            "{label}: verifier must reject before comparator runs"
+        );
+        assert!(
+            !stdout.contains(sentinel),
+            "{label}: leaked stdout: {stdout}"
+        );
+        assert!(
+            !stderr.contains(sentinel),
+            "{label}: leaked stderr: {stderr}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
