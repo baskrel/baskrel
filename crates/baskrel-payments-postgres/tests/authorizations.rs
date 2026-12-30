@@ -2616,6 +2616,8 @@ async fn reconcile_pending_authorization_ops_skips_concurrently_resolved_op_with
         calls: Mutex::new(Vec::new()),
     };
 
+    // Return None for the concurrently resolved op2 to verify the worker rechecks
+    // pending status before escalating on a missing ephemeral token.
     let report = reconcile_pending_authorization_ops(
         &mut db,
         &gateway,
@@ -2624,7 +2626,13 @@ async fn reconcile_pending_authorization_ops_skips_concurrently_resolved_op_with
         1,
         300,
         PaymentInquiryPolicy::single_shot(),
-        |id| Some(format!("ot-concurrent-{id}")),
+        |id| {
+            if id == op2 {
+                None
+            } else {
+                Some(format!("ot-concurrent-{id}"))
+            }
+        },
     )
     .await
     .unwrap();
@@ -2645,6 +2653,57 @@ async fn reconcile_pending_authorization_ops_skips_concurrently_resolved_op_with
     .await
     .unwrap();
     assert_eq!(op2_attempts, 0, "resolved op must not burn inquiry budget");
+
+    // A genuinely still-pending Authorize op with a missing token must still escalate
+    // without calling HTTP or burning inquiry budget.
+    let op3 = 58303u64;
+    transaction(&mut db, async |tx| {
+        start_authorize(
+            tx,
+            op3 as i64,
+            op3,
+            account,
+            "CAD",
+            cad(500),
+            cad(500),
+            0,
+            &format!("ord-{op3}"),
+            100,
+            10_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    gateway.calls.lock().unwrap().clear();
+    let missing_report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        310,
+        PaymentInquiryPolicy::single_shot(),
+        |_| None,
+    )
+    .await
+    .unwrap();
+    let op3_attempts: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.authorization_operations
+         WHERE operation_id = $1::text::numeric",
+    )
+    .bind(op3.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(missing_report.approved, 0);
+    assert_eq!(missing_report.declined, 0);
+    assert_eq!(missing_report.still_pending, 0);
+    assert_eq!(missing_report.errors, 1);
+    assert_eq!(missing_report.escalated, vec![op3]);
+    assert!(gateway.calls.lock().unwrap().is_empty());
+    assert_eq!(op3_attempts, 0);
 }
 
 struct QueueAttemptGateway {
@@ -3111,4 +3170,371 @@ async fn poll_pending_attempts_escalates_repeat_identical_amount_refund_after_pr
     assert_eq!(ok_candidates.len(), 1);
     assert_eq!(ok_candidates[0].pending.payment_id, r4);
     assert_eq!(*gateway.calls.lock().unwrap(), vec![r4]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn poll_pending_attempts_preserves_earlier_candidates_on_later_lock_timeout() {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = database().await;
+    let account = "worker-lock-timeout-attempt/shop";
+    let policy = OverCapturePolicy::none();
+
+    create_open_auth(&mut db, 58501, account, 500, 10_000).await;
+    create_open_auth(&mut db, 58503, account, 600, 10_000).await;
+    let id1 = 58502u64;
+    let id2 = 58504u64;
+
+    transaction(&mut db, async |tx| {
+        for (order_id, auth_id, pay_id, amt) in [(58501, 58501, id1, 500), (58503, 58503, id2, 600)]
+        {
+            start_capture_from_authorization(
+                tx,
+                order_id,
+                2,
+                "CAD",
+                auth_id,
+                &Attempt {
+                    id: pay_id,
+                    account: account.into(),
+                    amount: cad(amt),
+                },
+                cad(amt),
+                0,
+                cad(0),
+                policy,
+                200,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let mut locker = PgConnection::connect(&url).await.unwrap();
+    let mut lock_tx = locker.begin().await.unwrap();
+    let locked: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM baskrel_payments.attempts
+         WHERE payment_id = $1::text::numeric
+         FOR UPDATE",
+    )
+    .bind(id2.to_string())
+    .fetch_optional(&mut *lock_tx)
+    .await
+    .unwrap();
+    assert_eq!(locked, Some(1));
+
+    sqlx::query("SET lock_timeout = '100ms'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    let mut responses = HashMap::new();
+    responses.insert(
+        id1,
+        VecDeque::from([Ok(StatusResult::Final(GatewayOutcome::Approved {
+            provider_ref: pref("ord-58501", "cap-58502"),
+            occurred_ms: 250,
+        }))]),
+    );
+    let gateway = QueueAttemptGateway {
+        responses: Mutex::new(responses),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let result = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await;
+
+    sqlx::query("RESET lock_timeout")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    lock_tx.rollback().await.unwrap();
+    locker.close().await.unwrap();
+
+    let (candidates, report) = result.expect("lock_timeout on item 2 must preserve item 1");
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![id1]);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].pending.payment_id, id1);
+    assert_eq!(report.approved, 1);
+    assert_eq!(report.declined, 0);
+    assert_eq!(report.still_pending, 0);
+    assert_eq!(report.errors, 1);
+    assert!(
+        report.escalated.is_empty(),
+        "transient lock_timeout must not escalate"
+    );
+
+    let id2_attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(id2.to_string())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(id2_attempts, Some(0));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn reconcile_pending_authorization_ops_preserves_progress_on_later_lock_timeout() {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = database().await;
+    let account = "worker-lock-timeout-auth/shop";
+    let op1 = 58601u64;
+    let op2 = 58602u64;
+
+    transaction(&mut db, async |tx| {
+        for op_id in [op1, op2] {
+            start_authorize(
+                tx,
+                op_id as i64,
+                op_id,
+                account,
+                "CAD",
+                cad(500),
+                cad(500),
+                0,
+                &format!("ord-{op_id}"),
+                100,
+                10_000,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let mut locker = PgConnection::connect(&url).await.unwrap();
+    let mut lock_tx = locker.begin().await.unwrap();
+    let locked: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM baskrel_payments.authorization_operations
+         WHERE operation_id = $1::text::numeric
+         FOR UPDATE",
+    )
+    .bind(op2.to_string())
+    .fetch_optional(&mut *lock_tx)
+    .await
+    .unwrap();
+    assert_eq!(locked, Some(1));
+
+    sqlx::query("SET lock_timeout = '100ms'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    let mut responses = HashMap::new();
+    responses.insert(
+        op1,
+        VecDeque::from([Ok(StatusResult::Final(GatewayOutcome::Approved {
+            provider_ref: pref("ord-58601", "txn-58601"),
+            occurred_ms: 250,
+        }))]),
+    );
+    let gateway = QueueAttemptGateway {
+        responses: Mutex::new(responses),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let result = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+        |id| Some(format!("ot-timeout-{id}")),
+    )
+    .await;
+
+    sqlx::query("RESET lock_timeout")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    lock_tx.rollback().await.unwrap();
+    locker.close().await.unwrap();
+
+    let report = result.expect("lock_timeout on op 2 must preserve op 1 progress");
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![op1]);
+    assert_eq!(report.approved, 1);
+    assert_eq!(report.declined, 0);
+    assert_eq!(report.still_pending, 0);
+    assert_eq!(report.errors, 1);
+    assert!(
+        report.escalated.is_empty(),
+        "transient lock_timeout must not escalate"
+    );
+
+    let op2_row: (String, i32) = sqlx::query_as(
+        "SELECT status, inquiry_attempts
+         FROM baskrel_payments.authorization_operations
+         WHERE operation_id = $1::text::numeric",
+    )
+    .bind(op2.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(op2_row, ("pending".to_string(), 0));
+}
+
+struct SlowFirstGateway {
+    sleep_on_id: u64,
+    sleep_duration: std::time::Duration,
+    calls: Mutex<Vec<u64>>,
+}
+
+impl PaymentGateway<u8> for SlowFirstGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        self.calls.lock().unwrap().push(request.attempt_id);
+        if request.attempt_id == self.sleep_on_id {
+            tokio::time::sleep(self.sleep_duration).await;
+            return Ok(StatusResult::Final(GatewayOutcome::Approved {
+                provider_ref: pref(&request.provider_order_id, "cap-58702"),
+                occurred_ms: 1_050,
+            }));
+        }
+        Ok(StatusResult::PendingOrUnknown)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn poll_pending_attempts_uses_elapsed_time_after_slow_inquiry() {
+    let mut db = database().await;
+    let account = "worker-elapsed-age/shop";
+    let over_policy = OverCapturePolicy::none();
+
+    create_open_auth(&mut db, 58701, account, 500, 10_000).await;
+    create_open_auth(&mut db, 58703, account, 600, 10_000).await;
+    let id1 = 58702u64;
+    let id2 = 58704u64;
+    let start_now_ms = 1_000i64;
+
+    transaction(&mut db, async |tx| {
+        start_capture_from_authorization(
+            tx,
+            58701,
+            2,
+            "CAD",
+            58701,
+            &Attempt {
+                id: id1,
+                account: account.into(),
+                amount: cad(500),
+            },
+            cad(500),
+            0,
+            cad(0),
+            over_policy,
+            start_now_ms,
+        )
+        .await?;
+        // Item 2 starts at age 50ms when the batch begins (within max_age_ms = 100ms).
+        start_capture_from_authorization(
+            tx,
+            58703,
+            2,
+            "CAD",
+            58703,
+            &Attempt {
+                id: id2,
+                account: account.into(),
+                amount: cad(600),
+            },
+            cad(600),
+            0,
+            cad(0),
+            over_policy,
+            start_now_ms - 50,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let gateway = SlowFirstGateway {
+        sleep_on_id: id1,
+        sleep_duration: std::time::Duration::from_millis(150),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let (candidates, report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        start_now_ms,
+        PaymentInquiryPolicy {
+            max_inquiries: 1,
+            max_age_ms: Some(100),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![id1]);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].pending.payment_id, id1);
+    assert_eq!(report.approved, 1);
+    assert_eq!(report.errors, 1);
+    assert_eq!(report.escalated, vec![id2]);
+
+    let id1_last_inquired: Option<i64> = sqlx::query_scalar(
+        "SELECT last_inquired_ms FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(id1.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert!(
+        id1_last_inquired.is_some_and(|ms| ms >= start_now_ms),
+        "expected last_inquired_ms >= {start_now_ms}, got {id1_last_inquired:?}"
+    );
+
+    let id2_attempts: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(id2.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(id2_attempts, 0);
 }

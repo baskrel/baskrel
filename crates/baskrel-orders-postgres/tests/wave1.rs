@@ -2020,3 +2020,256 @@ async fn request_refund_seeds_attempt_inquiry_requested_ms_and_expires_on_late_p
         )
     );
 }
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn request_authorize_rejects_terminal_orders_and_preserves_existing_conflict() {
+    use baskrel_orders::payments::{Kind as Tender, Payment};
+    use baskrel_orders_postgres::request_authorize;
+    use baskrel_payments_postgres as pay;
+
+    let mut db = connect().await;
+    pay::migrate(&mut db).await.unwrap();
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+
+    let product_quote = |line_id: u64, minor: i64| {
+        quote(
+            &[Line {
+                id: line_id,
+                kind: Kind::Product {
+                    unit_price: cad(minor).per(1),
+                    quantity: qty(1_000),
+                    eligible: false,
+                },
+                treatment: Treatment::ZeroRated,
+            }],
+            Promotion::None,
+            RoundAt::Line,
+        )
+        .unwrap()
+    };
+
+    let assert_no_auth_rows = |id: u64, url: String| async move {
+        let mut check_db = PgConnection::connect(&url).await.unwrap();
+        let has_identity: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM baskrel_payments.identities WHERE payment_id = $1::text::numeric)",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut check_db)
+        .await
+        .unwrap();
+        let has_op: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM baskrel_payments.authorization_operations WHERE operation_id = $1::text::numeric)",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut check_db)
+        .await
+        .unwrap();
+        check_db.close().await.unwrap();
+        assert!(!has_identity, "unexpected identity persisted for {id}");
+        assert!(!has_op, "unexpected operation persisted for {id}");
+    };
+
+    // Fresh request_authorize on a Cancelled order fails with Error::Order(State).
+    let cancelled_order = 94310;
+    let cancelled_op = 9431001u64;
+    let initial = Order::new(product_quote(1, 5_000), stamp(10)).unwrap();
+    transaction(&mut db, async |tx| {
+        accept(tx, cancelled_order, &initial).await?;
+        apply(
+            tx,
+            cancelled_order,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let cancelled_err = transaction(&mut db, async |tx| {
+        request_authorize::<Cad, i64>(
+            tx,
+            cancelled_order,
+            Cad,
+            cancelled_op,
+            "store-a",
+            cad(5_000),
+            "ord-94310",
+            100,
+            10_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        cancelled_err,
+        Err(Error::Order(baskrel_orders::Error::State))
+    ));
+    assert_no_auth_rows(cancelled_op, url.clone()).await;
+
+    // Cancellation-before-lock race: locker cancels and holds the order lock until
+    // request_authorize starts waiting, then commits before request_authorize reads state.
+    let race_order = 94311;
+    let race_op = 9431101u64;
+    transaction(&mut db, async |tx| accept(tx, race_order, &initial).await)
+        .await
+        .unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let locker_url = url.clone();
+    let locker = tokio::spawn(async move {
+        let mut lock_db = PgConnection::connect(&locker_url).await.unwrap();
+        let mut tx = lock_db.begin().await.unwrap();
+        apply(
+            &mut tx,
+            race_order,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = ready_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tx.commit().await.unwrap();
+        lock_db.close().await.unwrap();
+    });
+    ready_rx.await.unwrap();
+    let race_err = transaction(&mut db, async |tx| {
+        request_authorize::<Cad, i64>(
+            tx,
+            race_order,
+            Cad,
+            race_op,
+            "store-a",
+            cad(5_000),
+            "ord-94311",
+            100,
+            10_000,
+        )
+        .await
+    })
+    .await;
+    locker.await.unwrap();
+    assert!(matches!(
+        race_err,
+        Err(Error::Order(baskrel_orders::Error::State))
+    ));
+    assert_no_auth_rows(race_op, url.clone()).await;
+
+    // Fresh request_authorize on a Completed order fails with Error::Order(State).
+    let completed_order = 94312;
+    let completed_op = 9431201u64;
+    let gross = initial.totals().gross;
+    transaction(&mut db, async |tx| {
+        accept(tx, completed_order, &initial).await?;
+        apply(
+            tx,
+            completed_order,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Payment(Payment {
+                    id: 9431299,
+                    kind: Tender::Capture,
+                    amount: gross,
+                }),
+            },
+        )
+        .await?;
+        apply(
+            tx,
+            completed_order,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let completed_err = transaction(&mut db, async |tx| {
+        request_authorize::<Cad, i64>(
+            tx,
+            completed_order,
+            Cad,
+            completed_op,
+            "store-a",
+            cad(5_000),
+            "ord-94312",
+            100,
+            10_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        completed_err,
+        Err(Error::Order(baskrel_orders::Error::State))
+    ));
+    assert_no_auth_rows(completed_op, url.clone()).await;
+
+    // Replaying an already-existing operation_id after cancel preserves Error::Payment(Conflict).
+    let existing_order = 94313;
+    let existing_op = 9431301u64;
+    let replay_err = transaction(&mut db, async |tx| {
+        accept(tx, existing_order, &initial).await?;
+        let inserted = request_authorize::<Cad, i64>(
+            tx,
+            existing_order,
+            Cad,
+            existing_op,
+            "store-a",
+            cad(5_000),
+            "ord-94313",
+            100,
+            10_000,
+        )
+        .await?;
+        assert!(inserted);
+        apply(
+            tx,
+            existing_order,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+        request_authorize::<Cad, i64>(
+            tx,
+            existing_order,
+            Cad,
+            existing_op,
+            "store-a",
+            cad(5_000),
+            "ord-94313",
+            100,
+            10_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        replay_err,
+        Err(Error::Payment(pay::Error::Conflict))
+    ));
+}

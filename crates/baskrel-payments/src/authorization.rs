@@ -214,13 +214,17 @@ impl<C: Copy + Eq> Authorization<C> {
     /// Validate a capture against authorization state, expiry, currencies, policy,
     /// order revision, and order gross.
     ///
-    /// Returns [`Error::Invalid`] if `current_revision < 0`. Capturing above
-    /// `self.authorized` (over-capture) requires both an upward order gross
-    /// revision strictly exceeding `self.authorized_order_gross` and
-    /// `current_revision` strictly exceeding `self.authorized_order_revision`, in
-    /// addition to staying within `policy.max_capturable(self.authorized.minor)`
-    /// and keeping `order_net_captured + amount <= order_gross`; otherwise
-    /// [`Error::OverCaptureLimit`] is returned.
+    /// Returns:
+    /// - [`Error::Invalid`] if `current_revision < 0` or `policy.max_over_capture_minor` is negative.
+    /// - [`Error::InvalidState`] if the authorization is not `Open` or is expired at `now_ms`.
+    /// - [`Error::Currency`] on currency mismatch.
+    /// - [`Error::Amount`] if `amount <= 0`, `order_gross < 0`, or `order_net_captured < 0`.
+    /// - [`Error::OverCaptureLimit`] if `amount > self.authorized` without both
+    ///   `order_gross.minor > self.authorized_order_gross.minor` and
+    ///   `current_revision > self.authorized_order_revision`, or if `amount.minor`
+    ///   exceeds `policy.max_capturable(self.authorized.minor)`.
+    /// - [`Error::Overflow`] if `order_net_captured + amount` (or `max_capturable`) overflows `i64`.
+    /// - [`Error::ExcessCapture`] if projected `order_net_captured + amount > order_gross`.
     pub fn validate_capture(
         &self,
         amount: Money<C>,

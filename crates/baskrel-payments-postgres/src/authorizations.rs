@@ -573,6 +573,27 @@ pub async fn load_authorization<C: Copy + Eq>(
     build_authorization(row, currency)
 }
 
+/// Return whether an authorize or void operation with `operation_id` exists.
+pub async fn has_authorization_operation(
+    tx: &mut Tx<'_>,
+    operation_id: u64,
+) -> Result<bool, Error> {
+    if operation_id == 0 {
+        return Err(Error::Invalid);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM baskrel_payments.authorization_operations
+             WHERE operation_id = $1::text::numeric
+         )",
+    )
+    .bind(operation_id.to_string())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(Into::into)
+}
+
 /// Return the authorization linked to a capture attempt, if any.
 pub async fn authorization_for_payment(
     tx: &mut Tx<'_>,

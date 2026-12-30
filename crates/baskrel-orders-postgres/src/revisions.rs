@@ -521,9 +521,13 @@ async fn reconcile_payment<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
 /// `authorize` operation.
 ///
 /// Returns `Ok(true)` when newly inserted, `Ok(false)` on an identical replay
-/// for `operation_id`, `Err(Error::Invalid)` when the order does not exist, and
+/// for `operation_id`, `Err(Error::Invalid)` when the order does not exist,
+/// `Err(Error::Order(baskrel_orders::Error::State))` for fresh authorizations
+/// on non-`Open` (`Cancelled` or `Completed`) orders without reserving payment
+/// identities or inserting an operation, and
 /// `Err(Error::Payment(baskrel_payments_postgres::Error::Conflict))` on any
-/// mismatch (including when a later order revision changed gross or revision).
+/// mismatch for an existing `operation_id` (including when a later order
+/// revision changed status, gross, or revision).
 #[cfg(feature = "payments")]
 #[allow(clippy::too_many_arguments)]
 pub async fn request_authorize<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
@@ -539,6 +543,17 @@ pub async fn request_authorize<C: Currency, U: Copy + Eq + From<i64> + Into<i64>
 ) -> Result<bool, Error> {
     crate::lock_order(tx, order_id).await?;
     let order: Order<C, U> = load(tx, order_id, currency).await?;
+    if order.status() != baskrel_orders::Status::Open {
+        if operation_id == 0 {
+            return Err(Error::Payment(baskrel_payments_postgres::Error::Invalid));
+        }
+        if !baskrel_payments_postgres::has_authorization_operation(tx, operation_id)
+            .await
+            .map_err(Error::Payment)?
+        {
+            return Err(Error::Order(baskrel_orders::Error::State));
+        }
+    }
     let order_gross = order.totals().gross;
     let order_revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
     baskrel_payments_postgres::start_authorize(

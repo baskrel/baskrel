@@ -1,6 +1,7 @@
 //! Reconciliation helpers that execute all gateway status inquiries outside DB transactions.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use baskrel_orders::payments::Kind;
 use baskrel_payments::ProviderReference;
@@ -70,11 +71,13 @@ pub struct ReconcileCandidate<C> {
 ///
 /// Transient failures (`PendingOrUnknown`, `Uncertain`, gateway transport errors,
 /// and database errors) remain retryable without appearing in `escalated`.
-/// Permanent failures (missing ephemeral authorization tokens, exhausted inquiry
-/// budgets, expired inquiry windows, corrupt parent references, duplicate provider
-/// references, invalid/mismatched gateway evidence, conflicts, and non-transport
-/// gateway errors) are counted in `errors` and recorded in `escalated` for
-/// operator investigation.
+/// Permanent failures (missing ephemeral authorization tokens on still-pending
+/// `Authorize` operations, exhausted inquiry budgets, expired inquiry windows,
+/// corrupt parent references, repeat identical-amount refunds after a prior
+/// declined refund on the same capture, duplicate provider references,
+/// invalid/mismatched gateway evidence, conflicts, and non-transport gateway
+/// errors) are counted in `errors` and recorded in `escalated` for operator
+/// investigation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
     pub approved: usize,
@@ -97,6 +100,28 @@ enum ClaimOutcome {
     Claimed,
     Resolved,
     Escalated,
+}
+
+enum DbErrorAction {
+    Continue,
+    Break,
+}
+
+fn effective_now_ms(start_now_ms: i64, elapsed: Duration) -> i64 {
+    let delta_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+    start_now_ms.saturating_add(delta_ms)
+}
+
+fn record_worker_error(report: &mut ReconcileReport, id: u64, err: &Error) -> DbErrorAction {
+    report.errors += 1;
+    match err {
+        Error::Database(sqlx::Error::Database(_)) => DbErrorAction::Continue,
+        Error::Database(_) => DbErrorAction::Break,
+        _ => {
+            report.escalated.push(id);
+            DbErrorAction::Continue
+        }
+    }
 }
 
 #[derive(FromRow)]
@@ -208,6 +233,7 @@ fn classify_attempt_ref(
 
 async fn has_prior_declined_same_amount_refund(
     tx: &mut Transaction<'_, Postgres>,
+    order_id: i64,
     payment_id_str: &str,
     account: &str,
     currency: &str,
@@ -223,6 +249,7 @@ async fn has_prior_declined_same_amount_refund(
                AND prev.capture_id = $3::text::numeric
                AND prev.amount_minor = $4
                AND prev.payment_id <> $5::text::numeric
+               AND prev.order_id = $6
                AND prev.resolved_revision IS NOT NULL
                AND prev.provider_reference IS NULL
          )",
@@ -232,6 +259,7 @@ async fn has_prior_declined_same_amount_refund(
     .bind(capture_id_str)
     .bind(amount_minor)
     .bind(payment_id_str)
+    .bind(order_id)
     .fetch_one(&mut **tx)
     .await
     .map_err(Into::into)
@@ -240,13 +268,15 @@ async fn has_prior_declined_same_amount_refund(
 async fn claim_attempt(
     db: &mut PgConnection,
     payment_id: u64,
-    now_ms: i64,
+    start_now_ms: i64,
+    batch_start: Instant,
     policy: PaymentInquiryPolicy,
 ) -> Result<ClaimOutcome, Error> {
     let payment_id_str = payment_id.to_string();
     transaction(db, async |tx| {
-        let row: Option<(bool, String, String, Option<String>, i64)> = sqlx::query_as(
+        let row: Option<(bool, i64, String, String, Option<String>, i64)> = sqlx::query_as(
             "SELECT resolved_revision IS NULL,
+                    order_id,
                     account,
                     currency,
                     capture_id::text,
@@ -258,7 +288,7 @@ async fn claim_attempt(
         .bind(&payment_id_str)
         .fetch_optional(&mut **tx)
         .await?;
-        let Some((true, account, currency, capture_id, amount_minor)) = row else {
+        let Some((true, order_id, account, currency, capture_id, amount_minor)) = row else {
             return Ok::<_, Error>(ClaimOutcome::Resolved);
         };
 
@@ -269,6 +299,7 @@ async fn claim_attempt(
         if let Some(capture_id) = capture_id
             && has_prior_declined_same_amount_refund(
                 tx,
+                order_id,
                 &payment_id_str,
                 &account,
                 &currency,
@@ -280,16 +311,19 @@ async fn claim_attempt(
             return Ok(ClaimOutcome::Escalated);
         }
 
-        sqlx::query(
+        let mut item_now_ms = effective_now_ms(start_now_ms, batch_start.elapsed());
+        let inserted = sqlx::query(
             "INSERT INTO baskrel_payments.attempt_inquiries
              (payment_id, requested_ms, inquiry_attempts, last_inquired_ms)
              VALUES ($1::text::numeric, $2, 0, NULL)
              ON CONFLICT (payment_id) DO NOTHING",
         )
         .bind(&payment_id_str)
-        .bind(now_ms)
+        .bind(item_now_ms)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected()
+            == 1;
 
         let (requested_ms, inquiry_attempts): (i64, i32) = sqlx::query_as(
             "SELECT requested_ms, inquiry_attempts
@@ -300,8 +334,11 @@ async fn claim_attempt(
         .bind(&payment_id_str)
         .fetch_one(&mut **tx)
         .await?;
+        if !inserted {
+            item_now_ms = effective_now_ms(start_now_ms, batch_start.elapsed());
+        }
 
-        if !inquiry_allowed(requested_ms, inquiry_attempts, now_ms, policy) {
+        if !inquiry_allowed(requested_ms, inquiry_attempts, item_now_ms, policy) {
             return Ok(ClaimOutcome::Escalated);
         }
 
@@ -312,7 +349,7 @@ async fn claim_attempt(
              WHERE payment_id = $1::text::numeric",
         )
         .bind(&payment_id_str)
-        .bind(now_ms)
+        .bind(item_now_ms)
         .execute(&mut **tx)
         .await?;
 
@@ -324,7 +361,8 @@ async fn claim_attempt(
 async fn claim_authorization_op(
     db: &mut PgConnection,
     operation_id: u64,
-    now_ms: i64,
+    start_now_ms: i64,
+    batch_start: Instant,
     policy: PaymentInquiryPolicy,
 ) -> Result<ClaimOutcome, Error> {
     let op_id_str = operation_id.to_string();
@@ -345,7 +383,8 @@ async fn claim_authorization_op(
         if status != "pending" {
             return Ok(ClaimOutcome::Resolved);
         }
-        if !inquiry_allowed(requested_ms, inquiry_attempts, now_ms, policy) {
+        let item_now_ms = effective_now_ms(start_now_ms, batch_start.elapsed());
+        if !inquiry_allowed(requested_ms, inquiry_attempts, item_now_ms, policy) {
             return Ok(ClaimOutcome::Escalated);
         }
 
@@ -356,7 +395,7 @@ async fn claim_authorization_op(
              WHERE operation_id = $1::text::numeric",
         )
         .bind(&op_id_str)
-        .bind(now_ms)
+        .bind(item_now_ms)
         .execute(&mut **tx)
         .await?;
 
@@ -370,14 +409,22 @@ async fn claim_authorization_op(
 /// Rejects callers with an active transaction on `db`, reads unresolved
 /// candidates without holding locks, durably claims each eligible attempt in
 /// its own short transaction according to `policy` immediately before
-/// dispatching its network I/O (skipping attempts resolved concurrently and
-/// failing closed on repeat identical-amount refunds after a prior decline on
-/// the same capture, because providers without a wire-level refund attempt-ID
-/// field cannot distinguish the retry from the declined attempt), executes
-/// every `gateway.inquire_status` call outside any database transaction,
-/// validates every approved outcome (rejecting echoed parent transaction
-/// numbers and duplicate provider references), and returns only verified final
-/// candidates.
+/// dispatching its network I/O (evaluating age against `now_ms` plus monotonic
+/// elapsed time after acquiring the row lock, skipping attempts resolved
+/// concurrently, and failing closed on repeat identical-amount refunds after a
+/// prior decline on the same capture because providers without a wire-level
+/// refund attempt-ID field cannot distinguish the retry from the declined
+/// attempt), executes every `gateway.inquire_status` call outside any database
+/// transaction, validates every approved outcome (rejecting echoed parent
+/// transaction numbers and duplicate provider references), and returns only
+/// verified final candidates.
+///
+/// Subsequent database errors during per-item claim or duplicate-reference
+/// checks preserve already-accumulated candidates and report counts (continuing
+/// past SQLSTATE errors such as `lock_timeout`, and stopping early on
+/// connection/IO/protocol errors). Because verified candidates are buffered in
+/// memory until the pass returns, callers should keep batch sizes bounded and
+/// avoid panicking inside `PaymentGateway::inquire_status`.
 pub async fn poll_pending_attempts<C, G>(
     db: &mut PgConnection,
     gateway: &G,
@@ -392,6 +439,7 @@ where
     G: PaymentGateway<C> + Sync,
 {
     validate_call(db, account, currency_code, now_ms, policy)?;
+    let batch_start = Instant::now();
 
     // Phase A: read unresolved candidates with zero writes and zero row locks.
     let rows = sqlx::query_as::<_, PendingAttemptRow>(
@@ -473,14 +521,18 @@ where
     let mut candidates = Vec::new();
     let mut seen_approved_refs = HashSet::new();
     for (pending, provider_order_id, parent_txn_number) in ready {
-        match claim_attempt(&mut *db, pending.payment_id, now_ms, policy).await? {
-            ClaimOutcome::Resolved => continue,
-            ClaimOutcome::Escalated => {
+        match claim_attempt(&mut *db, pending.payment_id, now_ms, batch_start, policy).await {
+            Ok(ClaimOutcome::Resolved) => continue,
+            Ok(ClaimOutcome::Escalated) => {
                 report.errors += 1;
                 report.escalated.push(pending.payment_id);
                 continue;
             }
-            ClaimOutcome::Claimed => {}
+            Ok(ClaimOutcome::Claimed) => {}
+            Err(err) => match record_worker_error(&mut report, pending.payment_id, &err) {
+                DbErrorAction::Continue => continue,
+                DbErrorAction::Break => break,
+            },
         }
 
         let operation = match pending.kind {
@@ -517,7 +569,7 @@ where
                     continue;
                 };
                 let encoded = pref.encode();
-                let duplicate_in_db: bool = sqlx::query_scalar(
+                let duplicate_in_db: bool = match sqlx::query_scalar(
                     "SELECT EXISTS(
                          SELECT 1 FROM baskrel_payments.attempts
                          WHERE account = $1
@@ -529,7 +581,16 @@ where
                 .bind(&encoded)
                 .bind(pending.payment_id.to_string())
                 .fetch_one(&mut *db)
-                .await?;
+                .await
+                {
+                    Ok(exists) => exists,
+                    Err(err) => {
+                        match record_worker_error(&mut report, pending.payment_id, &err.into()) {
+                            DbErrorAction::Continue => continue,
+                            DbErrorAction::Break => break,
+                        }
+                    }
+                };
                 if duplicate_in_db || !seen_approved_refs.insert(encoded) {
                     report.errors += 1;
                     report.escalated.push(pending.payment_id);
@@ -566,13 +627,17 @@ where
 /// Rejects callers with an active transaction on `db`, reads pending
 /// operations without holding locks, looks up ephemeral single-use tokens for
 /// pending `Authorize` operations via caller-owned `token_for_operation`
-/// (escalating operations whose token is unavailable without claiming or
-/// dispatching them), durably claims each eligible operation in its own short
-/// transaction according to `policy` immediately before dispatching its HTTP
-/// call (skipping operations no longer pending), executes every
+/// (rechecking pending status when a token is unavailable so concurrently
+/// resolved operations are skipped cleanly, and escalating still-pending
+/// operations without claiming or dispatching them), durably claims each
+/// eligible operation in its own short transaction according to `policy`
+/// immediately before dispatching its HTTP call (evaluating age against
+/// `now_ms` plus monotonic elapsed time after acquiring the row lock and
+/// skipping operations no longer pending), executes every
 /// `gateway.inquire_status` call outside any database transaction, and commits
 /// each verified final outcome immediately in its own
-/// [`baskrel_postgres::transaction`].
+/// [`baskrel_postgres::transaction`]. Subsequent database errors during status
+/// rechecks or per-item claims preserve accumulated report counts.
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_pending_authorization_ops<C, G, F>(
     db: &mut PgConnection,
@@ -590,6 +655,7 @@ where
     F: FnMut(u64) -> Option<String>,
 {
     validate_call(db, account, currency_code, now_ms, policy)?;
+    let batch_start = Instant::now();
 
     // Phase A: read pending operations with zero writes and zero row locks.
     let rows = sqlx::query_as::<_, PendingOpRow>(
@@ -654,8 +720,27 @@ where
         let token = match op.kind {
             AuthorizationOpKind::Authorize => {
                 let Some(tok) = token_for_operation(op.operation_id) else {
-                    report.errors += 1;
-                    report.escalated.push(op.operation_id);
+                    let status: Option<String> = match sqlx::query_scalar(
+                        "SELECT status
+                         FROM baskrel_payments.authorization_operations
+                         WHERE operation_id = $1::text::numeric",
+                    )
+                    .bind(op.operation_id.to_string())
+                    .fetch_optional(&mut *db)
+                    .await
+                    {
+                        Ok(status) => status,
+                        Err(err) => {
+                            match record_worker_error(&mut report, op.operation_id, &err.into()) {
+                                DbErrorAction::Continue => continue,
+                                DbErrorAction::Break => break,
+                            }
+                        }
+                    };
+                    if status.as_deref() == Some("pending") {
+                        report.errors += 1;
+                        report.escalated.push(op.operation_id);
+                    }
                     continue;
                 };
                 Some(tok)
@@ -663,14 +748,18 @@ where
             AuthorizationOpKind::Void => None,
         };
 
-        match claim_authorization_op(&mut *db, op.operation_id, now_ms, policy).await? {
-            ClaimOutcome::Resolved => continue,
-            ClaimOutcome::Escalated => {
+        match claim_authorization_op(&mut *db, op.operation_id, now_ms, batch_start, policy).await {
+            Ok(ClaimOutcome::Resolved) => continue,
+            Ok(ClaimOutcome::Escalated) => {
                 report.errors += 1;
                 report.escalated.push(op.operation_id);
                 continue;
             }
-            ClaimOutcome::Claimed => {}
+            Ok(ClaimOutcome::Claimed) => {}
+            Err(err) => match record_worker_error(&mut report, op.operation_id, &err) {
+                DbErrorAction::Continue => continue,
+                DbErrorAction::Break => break,
+            },
         }
 
         let operation = match op.kind {

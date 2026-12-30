@@ -10,9 +10,9 @@ mod recovery;
 pub mod worker;
 pub use authorizations::{
     AuthorizationOpKind, AuthorizationOperation, authorization_for_payment,
-    expiring_authorizations, load_authorization, mark_expired_authorizations, resolve_authorize,
-    resolve_void_authorization, start_authorize, start_capture_from_authorization,
-    start_void_authorization,
+    expiring_authorizations, has_authorization_operation, load_authorization,
+    mark_expired_authorizations, resolve_authorize, resolve_void_authorization, start_authorize,
+    start_capture_from_authorization, start_void_authorization,
 };
 pub use recovery::{
     load_attempt, load_payment_attempt, load_payment_resolution, load_resolution, resolve,
