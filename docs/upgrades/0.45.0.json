@@ -1,0 +1,135 @@
+{
+  "schema": 1,
+  "version": "0.45.0",
+  "from": "0.44.0",
+  "status": "unreleased",
+  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres.",
+  "api": {
+    "added": [
+      "baskrel-seo: Error::Schema (#[non_exhaustive])",
+      "baskrel-seo: Error::Social (#[non_exhaustive])",
+      "baskrel-seo: Error::Settings (#[non_exhaustive])",
+      "baskrel-seo: HeadOptions",
+      "baskrel-seo: Page::head_with_options",
+      "baskrel-seo: validate_https_origin",
+      "baskrel-seo: validate_same_origin",
+      "baskrel-seo: social::TwitterCard (with as_str and parse)",
+      "baskrel-seo: social::ImageMeta (with validate)",
+      "baskrel-seo: social::SocialMeta (with validate)",
+      "baskrel-seo: schema::AvailabilityStatus (with schema_url)",
+      "baskrel-seo: schema::ItemCondition (with schema_url)",
+      "baskrel-seo: schema::ShippingRate",
+      "baskrel-seo: schema::DeliveryTime",
+      "baskrel-seo: schema::ShippingDetail",
+      "baskrel-seo: schema::ReturnPolicy",
+      "baskrel-seo: schema::RichOffer",
+      "baskrel-seo: schema::AggregateRating",
+      "baskrel-seo: schema::ProductVariant",
+      "baskrel-seo: schema::RichProduct",
+      "baskrel-seo: schema::MerchantKind (with as_str)",
+      "baskrel-seo: schema::PostalAddress",
+      "baskrel-seo: schema::DayOfWeek (with schema_name)",
+      "baskrel-seo: schema::OpeningHours",
+      "baskrel-seo: schema::MerchantEntity (with validate)",
+      "baskrel-seo: schema::CollectionItem",
+      "baskrel-seo: schema::Collection",
+      "baskrel-seo: schema::FaqItem",
+      "baskrel-seo: crawl::STAGING_X_ROBOTS_TAG",
+      "baskrel-seo: crawl::PaginationLinks",
+      "baskrel-seo: crawl::RobotsRule",
+      "baskrel-seo: crawl::RobotsTxt (with disallow_all, validate, and render)",
+      "baskrel-seo: sitemap::SitemapImage (re-exported as SitemapImage)",
+      "baskrel-seo: sitemap::SitemapAlternate (re-exported as SitemapAlternate)",
+      "baskrel-seo: sitemap::RichSitemapEntry (re-exported as RichSitemapEntry)",
+      "baskrel-seo: sitemap::rich_sitemap_index (re-exported as rich_sitemap_index)",
+      "baskrel-seo: editorial::MAX_SECONDARY_KEYWORDS",
+      "baskrel-seo: editorial::MaxImagePreview (with as_str and parse)",
+      "baskrel-seo: editorial::RobotsDirective::{index_follow, noindex_nofollow, validate, as_x_robots_tag} and Default impl",
+      "baskrel-seo: editorial::EditorialOverride::{for_path, is_empty_overrides} and Default impl",
+      "baskrel-seo: editorial::SiteSeoSettings (with validate and format_title)",
+      "baskrel-seo: editorial::apply_editorial_with_options",
+      "baskrel-seo: audit::AuditedRoute",
+      "baskrel-seo: audit::LengthIssueKind",
+      "baskrel-seo: audit::LengthIssue",
+      "baskrel-seo: audit::DuplicateGroup",
+      "baskrel-seo: audit::RouteAuditReport",
+      "baskrel-seo: audit::RedirectConflictKind",
+      "baskrel-seo: audit::RedirectConflict",
+      "baskrel-seo: audit::RedirectAuditReport",
+      "baskrel-seo: audit::audit_routes",
+      "baskrel-seo: audit::audit_redirects",
+      "baskrel-seo: preview::PreviewMeta",
+      "baskrel-seo: preview::render_serp_preview",
+      "baskrel-seo-postgres: StoredSiteSettings",
+      "baskrel-seo-postgres: load_redirect",
+      "baskrel-seo-postgres: find_editorial_by_focus_keyword",
+      "baskrel-seo-postgres: load_site_settings",
+      "baskrel-seo-postgres: upsert_site_settings",
+      "baskrel-seo-postgres: mcp::SeoPermission (exhaustive, not #[non_exhaustive], feature mcp)",
+      "baskrel-seo-postgres: mcp::EditorialPatch (with apply_to, feature mcp)",
+      "baskrel-seo-postgres: mcp::SeoAction (#[non_exhaustive], feature mcp)",
+      "baskrel-seo-postgres: mcp::SeoCommand (feature mcp)",
+      "baskrel-seo-postgres: mcp::SeoSnapshot (feature mcp)",
+      "baskrel-seo-postgres: mcp::SeoResult (feature mcp)",
+      "baskrel-seo-postgres: mcp::seo_tools (feature mcp)",
+      "baskrel-seo-postgres: mcp::render_preview (feature mcp)",
+      "baskrel-seo-postgres: mcp::execute (feature mcp)"
+    ],
+    "changed": [
+      {
+        "crate": "baskrel-seo",
+        "item": "editorial::RobotsDirective",
+        "replacement": "Added noimageindex, max_snippet, max_image_preview, and max_video_preview fields; construct via RobotsDirective::index_follow() or ..RobotsDirective::default()"
+      },
+      {
+        "crate": "baskrel-seo",
+        "item": "editorial::EditorialOverride",
+        "replacement": "Added focus_keyword, secondary_keywords, meta_keywords_override, og_title_override, og_description_override, og_image_alt_override, twitter_card_override, twitter_title_override, twitter_description_override, twitter_image_override, sitemap_exclude, and notes; construct via ..EditorialOverride::for_path(path)"
+      }
+    ],
+    "removed": []
+  },
+  "behavior": {
+    "prices": {
+      "changed": false,
+      "review": "Only baskrel-seo and baskrel-seo-postgres changed; pricing crates were untouched. Structured data offer prices and shipping rates accept caller-supplied exact integer minor units (i64) with uppercase ISO currency codes."
+    },
+    "tax": {
+      "changed": false,
+      "review": "Only baskrel-seo and baskrel-seo-postgres changed; tax calculation and tax persistence crates were untouched."
+    },
+    "stock": {
+      "changed": false,
+      "review": "Only baskrel-seo and baskrel-seo-postgres changed; inventory and availability crates were untouched. AvailabilityStatus maps caller-supplied status values to Schema.org URLs without changing stock logic."
+    },
+    "orders": {
+      "changed": false,
+      "review": "Only baskrel-seo and baskrel-seo-postgres changed; cart, checkout, payment, and order crates were untouched."
+    },
+    "reports": {
+      "changed": false,
+      "review": "Only baskrel-seo and baskrel-seo-postgres changed; reporting crates and views were untouched. No report database views were added or modified."
+    }
+  },
+  "config": "Adds serde (with derive) to baskrel-seo so SEO types, RobotsDirective, EditorialOverride, and SiteSeoSettings support JSON serialization. Adds serde (with derive) and serde_json to baskrel-seo-postgres, plus opt-in feature mcp (off by default, preserving --no-default-features) wiring workspace crates baskrel-access, baskrel-mcp, baskrel-previews, and optional sha2 0.11. Zero new external crates are added to Cargo.lock.",
+  "migrations": [
+    {
+      "crate": "baskrel-seo-postgres",
+      "file": "0002_seo_specialist_fields.sql",
+      "effect": "Adds specialist editorial override columns and CHECK constraints on baskrel_seo.editorial_overrides, indexes normalized focus_keyword per store, and creates baskrel_seo.site_settings. Apply after 0001_seo.sql; no cross-crate migration ordering required."
+    }
+  ],
+  "rollback": {
+    "safe_after_migration": false,
+    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back."
+  },
+  "actions": [
+    "Back up the database before applying migrations and rehearse the upgrade on a disposable copy.",
+    "Update all baskrel dependencies to the same 0.45.0 commit, refresh Cargo.lock, and commit both.",
+    "Update any exhaustive struct literals for baskrel_seo::editorial::RobotsDirective (use RobotsDirective::index_follow() or ..RobotsDirective::default()) and EditorialOverride (use ..EditorialOverride::for_path(path)), and add fallback arms for new baskrel_seo::Error variants (Schema, Social, Settings) if matched explicitly.",
+    "If using baskrel-seo-postgres, run baskrel_seo_postgres::migrate() to apply additive migration 0002_seo_specialist_fields.sql after 0001_seo.sql (existing 0001 rows backfill robots_noimageindex = false when robots_index IS NOT NULL and default new specialist columns to NULL or empty arrays).",
+    "Optionally adopt Page::head_with_options, RobotsTxt, rich_sitemap_index, audit_routes, audit_redirects, render_serp_preview, and SiteSeoSettings where your storefront renders public metadata and sitemaps.",
+    "If enabling optional feature mcp on baskrel-seo-postgres, register seo_tools() behind authorized staff profiles, grant SeoPermission::Read separately from Confirm-protected mutations (EditEditorial, ResetEditorial, ManageRedirects, EditSiteSettings), populate SeoSnapshot from locked store data (including live_paths and audited_routes), and treat all returned Field::Untrusted JSON payloads as untrusted text.",
+    "Run scripts/check-store.sh against your previous revision and verify prices, tax, stock, orders, and reports remain unchanged."
+  ]
+}

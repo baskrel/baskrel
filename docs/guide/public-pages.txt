@@ -6,3 +6,4 @@ staff-and-shopping-agents
 invoices-and-email
 stable-interfaces
 update-baskrel
+seo
