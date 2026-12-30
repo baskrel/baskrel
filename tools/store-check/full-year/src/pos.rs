@@ -1286,7 +1286,7 @@ async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     let closed_at = utc_ms(2024, 2, 29, 23, 0, 0);
     let bounds = local_day_bounds_toronto(2024, 2, 29);
 
-    let (stored_coupon, mut resumed, parked_coupon_used) = transaction(db, async |tx| {
+    let (parked_coupon_used, stored_coupon_id) = transaction(db, async |tx| {
         let sess = open_session(
             tx,
             &OpenSessionRequest {
@@ -1350,23 +1350,30 @@ async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
         let (used, _) = count_active_usage(tx, store, POS_COUPON_ID, None)
             .await
             .map_err(text)?;
-        resume_basket(tx, store, BASKET_1_PARKED).await.map_err(text)?;
-        let loaded = load_basket(tx, store, BASKET_1_PARKED).await.map_err(text)?;
-        let stored_coupon = load_rule_by_id(tx, store, POS_COUPON_ID)
-            .await
-            .map_err(text)?
-            .ok_or_else(|| "POS10 coupon missing".to_owned())?;
-        Ok::<_, TxErr>((stored_coupon, loaded, used))
+        Ok::<_, TxErr>((used, POS_COUPON_ID))
     })
     .await
     .map_err(text)?;
 
+    // Check inventory availability while BASKET_1_PARKED is still committed in 'parked' status.
     let truffle_avail = stock_availability(db, POS_CHANNEL, &[stock_key(loc, POS_VAR_TRUFFLE)])
         .await
         .map_err(text)?;
     let parked_reserved =
         truffle_avail[&stock_key(loc, POS_VAR_TRUFFLE)].on_hand.thousandths
             - truffle_avail[&stock_key(loc, POS_VAR_TRUFFLE)].available.thousandths;
+
+    let (stored_coupon, mut resumed) = transaction(db, async |tx| {
+        resume_basket(tx, store, BASKET_1_PARKED).await.map_err(text)?;
+        let loaded = load_basket(tx, store, BASKET_1_PARKED).await.map_err(text)?;
+        let stored_coupon = load_rule_by_id(tx, store, stored_coupon_id)
+            .await
+            .map_err(text)?
+            .ok_or_else(|| "POS10 coupon missing".to_owned())?;
+        Ok::<_, TxErr>((stored_coupon, loaded))
+    })
+    .await
+    .map_err(text)?;
 
     let prev_rev = resumed.revision();
     finish_shift1_main_basket(&mut resumed)?;
@@ -3180,8 +3187,6 @@ pub async fn observe(
 ) -> Outcome<()> {
     let store = scenario.store_id;
     let loc = state.location_id;
-    let rates = on_hst_rates(scenario)?;
-    let (rounding_delta, gross_main, _, _) = shift1_expected_numbers(scenario, &rates)?;
     let dailies = expected_daily_summaries(scenario)?;
 
     let (spring_start, spring_end) = local_day_bounds_toronto(2024, 3, 10);
@@ -3209,12 +3214,23 @@ pub async fn observe(
     record(seen, "pos/shift3/overdue_detected".into(), json!(overdue3))?;
     record(seen, "pos/shift4/overdue_detected".into(), json!(overdue4))?;
 
-    let parked_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM baskrel_pos.baskets
-         WHERE store_id = $1 AND basket_id = $2 AND status = 'parked'",
+    let parked_still_parked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM baskrel_pos.baskets
+             WHERE store_id = $1 AND basket_id = $2 AND status = 'parked'
+         )",
     )
     .bind(store as i64)
     .bind(state.parked_basket_id as i64)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let parked_inventory_holds: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_inventory.reservations
+         WHERE request_key LIKE $1 OR (channel = $2 AND state = 'held')",
+    )
+    .bind(format!("%{}%", state.parked_basket_id))
+    .bind(POS_CHANNEL)
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
@@ -3225,14 +3241,40 @@ pub async fn observe(
     })
     .await
     .map_err(text)?;
-    record(seen, "pos/shift1/parked_reserved_thousandths".into(), json!(parked_count))?;
-    // Parked basket itself committed 0 reservations; only ORDER_1_MAIN used POS10 (count == 1).
-    record(
-        seen,
-        "pos/shift1/parked_coupon_used".into(),
-        json!(active_coupon_used.saturating_sub(1)),
-    )?;
+    record(seen, "pos/shift1/parked_basket_still_parked".into(), json!(parked_still_parked))?;
+    record(seen, "pos/shift1/parked_inventory_holds".into(), json!(parked_inventory_holds))?;
+    record(seen, "pos/shift1/active_coupon_used".into(), json!(active_coupon_used))?;
 
+    let (db_gross_main, db_rounding_delta): (i64, i64) = sqlx::query_as(
+        "SELECT order_gross_minor, cash_rounding_delta_minor
+         FROM baskrel_pos.sales
+         WHERE store_id = $1 AND order_id = $2",
+    )
+    .bind(store as i64)
+    .bind(ORDER_1_MAIN)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let shift1_tenders: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT tender_code, rounding_delta_minor
+         FROM baskrel_pos.sale_tenders
+         WHERE store_id = $1 AND order_id = $2 AND direction = 'capture'
+         ORDER BY payment_id",
+    )
+    .bind(store as i64)
+    .bind(ORDER_1_MAIN)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(text)?;
+    let mut cash_tender_rounding: Option<i64> = None;
+    let mut non_cash_rounding_zero = !shift1_tenders.is_empty();
+    for (code, delta) in &shift1_tenders {
+        if code == "cash" {
+            cash_tender_rounding = Some(*delta);
+        } else if *delta != 0 {
+            non_cash_rounding_zero = false;
+        }
+    }
     let tier_written: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM baskrel_pos.sale_tiers
          WHERE store_id = $1 AND order_id = $2 AND schedule_id = $3)",
@@ -3243,8 +3285,10 @@ pub async fn observe(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    record(seen, "pos/shift1/cash_rounding_delta_minor".into(), json!(rounding_delta))?;
-    record(seen, "pos/shift1/sale_gross_minor".into(), json!(gross_main))?;
+    record(seen, "pos/shift1/cash_rounding_delta_minor".into(), json!(db_rounding_delta))?;
+    record(seen, "pos/shift1/cash_tender_rounding_delta_minor".into(), json!(cash_tender_rounding))?;
+    record(seen, "pos/shift1/non_cash_rounding_zero".into(), json!(non_cash_rounding_zero))?;
+    record(seen, "pos/shift1/sale_gross_minor".into(), json!(db_gross_main))?;
     record(seen, "pos/shift1/tier_sale_written".into(), json!(tier_written))?;
 
     let partial_ok_state: String = sqlx::query_scalar(
@@ -3284,12 +3328,56 @@ pub async fn observe(
     record(seen, "pos/shift2/shortfall_web_reserved".into(), json!(web_reserved))?;
     record(seen, "pos/shift2/shortfall_web_available".into(), json!(honey.available.thousandths))?;
 
-    let orig_tender: String = sqlx::query_scalar(
-        "SELECT tender_code FROM baskrel_pos.sale_tenders
-         WHERE store_id = $1 AND order_id = $2 AND payment_id = $3::text::numeric",
+    let (orig_tender, orig_applied, orig_direction, orig_status): (String, i64, String, String) =
+        sqlx::query_as(
+            "SELECT tender_code, applied_minor, direction, status
+             FROM baskrel_pos.sale_tenders
+             WHERE store_id = $1 AND order_id = $2 AND payment_id = $3::text::numeric",
+        )
+        .bind(store as i64)
+        .bind(ORDER_2_SHORTFALL)
+        .bind(PAY_2_SHORTFALL_CASH.to_string())
+        .fetch_one(&mut *db)
+        .await
+        .map_err(text)?;
+    let (rc_order_id, rc_payment_id, rc_from, rc_to, rc_amount, rc_post_close): (
+        i64,
+        String,
+        String,
+        String,
+        i64,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT order_id, payment_id::text, from_tender_code, to_tender_code,
+                amount_minor, post_close
+         FROM baskrel_pos.tender_reclassifications
+         WHERE store_id = $1 AND reclassification_id = $2",
     )
     .bind(store as i64)
-    .bind(ORDER_2_SHORTFALL)
+    .bind(RECLASS_2_ID as i64)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let reclass_audit_verified = rc_order_id == ORDER_2_SHORTFALL
+        && rc_payment_id == PAY_2_SHORTFALL_CASH.to_string()
+        && rc_from == "cash"
+        && rc_to == "card"
+        && rc_amount == PRICE_HONEY
+        && !rc_post_close;
+    let (pay_amount, pay_refunded): (i64, i64) = sqlx::query_as(
+        "SELECT amount_minor, refunded_minor
+         FROM baskrel_payments.events
+         WHERE payment_id = $1::text::numeric AND capture_id IS NULL",
+    )
+    .bind(PAY_2_SHORTFALL_CASH.to_string())
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let pay_child_refunds: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(amount_minor), 0)::bigint
+         FROM baskrel_payments.events
+         WHERE capture_id = $1::text::numeric",
+    )
     .bind(PAY_2_SHORTFALL_CASH.to_string())
     .fetch_one(&mut *db)
     .await
@@ -3301,7 +3389,7 @@ pub async fn observe(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    let cashier_denied: bool = sqlx::query_scalar(
+    let gc_reclass_absent: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM baskrel_pos.tender_reclassifications
          WHERE store_id = $1 AND reclassification_id = $2)",
     )
@@ -3311,8 +3399,22 @@ pub async fn observe(
     .await
     .map_err(text)?;
     record(seen, "pos/shift2/reclass_original_tender".into(), json!(orig_tender))?;
+    record(seen, "pos/shift2/reclass_original_applied_minor".into(), json!(orig_applied))?;
+    record(seen, "pos/shift2/reclass_original_direction".into(), json!(orig_direction))?;
+    record(seen, "pos/shift2/reclass_original_status".into(), json!(orig_status))?;
     record(seen, "pos/shift2/reclass_audit_count".into(), json!(reclass_count))?;
-    record(seen, "pos/shift2/reclass_gift_card_rejected".into(), json!(cashier_denied))?;
+    record(seen, "pos/shift2/reclass_audit_verified".into(), json!(reclass_audit_verified))?;
+    record(
+        seen,
+        "pos/shift2/reclass_refundable_capacity_minor".into(),
+        json!(pay_amount - pay_refunded),
+    )?;
+    record(
+        seen,
+        "pos/shift2/reclass_payment_capture_intact".into(),
+        json!(pay_amount == PRICE_HONEY && pay_refunded == 0 && pay_child_refunds == 0),
+    )?;
+    record(seen, "pos/shift2/reclass_gift_card_rejected".into(), json!(gc_reclass_absent))?;
     let denied_access_exists: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM baskrel_access.receipts
          WHERE store = $1 AND command = $2::text::numeric)",
@@ -3725,8 +3827,181 @@ pub async fn replay(
     };
     checks.push(("pos/replay/shift2_shortfall_sale".to_owned(), json!(shortfall_replayed)));
 
-    // 4. Reject duplicate Z-close overwrite and duplicate variance evidence overwrite.
-    let (dup_close_rejected, dup_var_rejected) = transaction(db, async |tx| {
+    // 4. Replay Shift 2 partial completion and partial abort idempotency.
+    let partial_ok_replayed = {
+        let leg2 = [TenderSplitEntry {
+            tender_code: "card".to_owned(),
+            amount_minor: 1_000,
+            external_ref: Some("TERM-BP-3040003".to_owned()),
+            gift_card_digest: None,
+            payment_id: PAY_2_OK_CARD,
+        }];
+        transaction(db, async |tx| {
+            let receipt = complete_partial_sale::<Cad, i64, _, _>(
+                tx,
+                &CompletePartialRequest {
+                    store,
+                    session_id: SESSION_2,
+                    order_id: ORDER_2_PARTIAL_OK,
+                    currency: Cad,
+                    expected_order_revision: 0,
+                    remaining_entries: &leg2,
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 10,
+                    stamp: Stamp {
+                        actor: cashier,
+                        at_ms: utc_ms(2024, 3, 10, 7, 40, 0) + 30_000,
+                    },
+                    request_key: "pos-sale-3040003-leg2",
+                    unit: PhantomData,
+                },
+                &PgCouponUsageStore,
+                &PgGiftCardAllocator,
+            )
+            .await
+            .map_err(|e| TxErr(text(e)))?;
+            Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+        })
+        .await
+        .map_err(|e| format!("replay/shift2_partial_complete: {e}"))?
+    };
+    checks.push((
+        "pos/replay/shift2_partial_complete".to_owned(),
+        json!(partial_ok_replayed),
+    ));
+
+    let partial_abort_replayed = {
+        let abort_at = utc_ms(2024, 3, 10, 7, 50, 0) + 30_000;
+        let pre_abort_rev: i64 = sqlx::query_scalar(
+            "SELECT count(*) - 2 FROM baskrel_orders.revisions WHERE order_id = $1",
+        )
+        .bind(ORDER_2_PARTIAL_ABORT)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(text)?;
+        let abort_cmd = PosCommand {
+            permission: PosPermission::ProcessReturn,
+            store,
+            register_id: cfg.register_id,
+            session_id: SESSION_2,
+            expected_revision: pre_abort_rev as u64,
+            order_id: Some(ORDER_2_PARTIAL_ABORT as u64),
+            amount_minor: Some(500),
+            effect: Some(PosCommandEffect::AbortPaid {
+                order_id: ORDER_2_PARTIAL_ABORT as u64,
+                session_id: SESSION_2,
+                currency: cad_bytes(),
+                post_close: false,
+                variance_reason: None,
+                refunds: vec![(PAY_2_ABORT_CASH, "cash".to_owned(), 500, 500)],
+            }),
+        };
+        let permit = mint_replay_permit(store, manager, abort_cmd, abort_at)?;
+        let refund_ids = [CapturedRefundId {
+            capture_payment_id: PAY_2_ABORT_CASH,
+            refund_payment_id: PAY_2_ABORT_REFUND,
+        }];
+        transaction(db, async |tx| {
+            let receipt = abort_partial_sale::<Cad, i64, _, _, _>(
+                tx,
+                &AbortPartialRequest {
+                    store,
+                    session_id: SESSION_2,
+                    order_id: ORDER_2_PARTIAL_ABORT,
+                    currency: Cad,
+                    expected_order_revision: pre_abort_rev as usize,
+                    expected_stock_revision: 0,
+                    reason: Reason::CustomerRequest,
+                    refund_ids: &refund_ids,
+                    variance_ids: &[],
+                    variance_reason: None,
+                    base_command_id: 20,
+                    stamp: Stamp {
+                        actor: manager,
+                        at_ms: abort_at,
+                    },
+                    request_key: "pos-sale-3040004-abort",
+                    unit: PhantomData,
+                },
+                &PgCouponUsageStore,
+                &PgGiftCardAllocator,
+                Some(permit),
+            )
+            .await
+            .map_err(|e| TxErr(text(e)))?;
+            Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Aborted)
+        })
+        .await
+        .map_err(|e| format!("replay/shift2_partial_abort: {e}"))?
+    };
+    checks.push((
+        "pos/replay/shift2_partial_abort".to_owned(),
+        json!(partial_abort_replayed),
+    ));
+
+    // 5. Replay append-only tender reclassification (asserts Ok(false), zero new rows).
+    let reclass_replayed = {
+        let reclass_at = utc_ms(2024, 3, 10, 8, 10, 0) + 10_000;
+        let order_rev: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_orders.revisions WHERE order_id = $1",
+        )
+        .bind(ORDER_2_SHORTFALL)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(text)?;
+        let cmd = PosCommand {
+            permission: PosPermission::TenderReclassify,
+            store,
+            register_id: cfg.register_id,
+            session_id: SESSION_2,
+            expected_revision: order_rev as u64,
+            order_id: Some(ORDER_2_SHORTFALL as u64),
+            amount_minor: Some(PRICE_HONEY),
+            effect: Some(PosCommandEffect::Reclassify {
+                original_payment_id: PAY_2_SHORTFALL_CASH,
+                from_tender_code: "cash".to_owned(),
+                to_tender_code: "card".to_owned(),
+                amount_minor: PRICE_HONEY,
+                currency: cad_bytes(),
+                post_close: false,
+            }),
+        };
+        let permit = mint_replay_permit(store, manager, cmd, reclass_at)?;
+        transaction(db, async |tx| {
+            let created = reclassify_tender(
+                tx,
+                &ReclassifyRequest {
+                    store,
+                    order_id: ORDER_2_SHORTFALL,
+                    reclassification: &TenderReclassification {
+                        id: RECLASS_2_ID,
+                        payment_id: PAY_2_SHORTFALL_CASH,
+                        from_tender_code: "cash".to_owned(),
+                        to_tender_code: "card".to_owned(),
+                        amount_minor: PRICE_HONEY,
+                        reason: "Operator selected wrong tender key at counter".to_owned(),
+                        actor: manager,
+                        at_ms: reclass_at,
+                    },
+                    catalog: &catalog,
+                    request_key: "pos-reclass-3060001",
+                },
+                permit,
+            )
+            .await
+            .map_err(|e| TxErr(text(e)))?;
+            Ok::<_, TxErr>(!created)
+        })
+        .await
+        .map_err(|e| format!("replay/reclassify_tender: {e}"))?
+    };
+    checks.push(("pos/replay/reclassify_tender".to_owned(), json!(reclass_replayed)));
+
+    // 6. Reject duplicate archive_z_close, raw Z-close overwrite, and variance overwrite.
+    let s2_bounds = local_day_bounds_toronto(2024, 3, 10);
+    let s2_doc = z_close_doc(SESSION_2, "2024-03-10");
+    let (dup_close_rejected, dup_var_rejected, archive_fp_unchanged) = transaction(db, async |tx| {
         let close_rec = evidence::load(
             tx,
             evidence::Key::RegisterClose {
@@ -3739,6 +4014,10 @@ pub async fn replay(
         .await
         .map_err(text)?
         .ok_or_else(|| "missing shift 2 z-close on replay".to_owned())?;
+        let before_fp = baskrel_reports::close::Review::evidence_fingerprint(
+            &close_rec.facts,
+            &close_rec.document,
+        );
         let close_dup = evidence::insert(
             tx,
             evidence::Key::RegisterClose {
@@ -3776,14 +4055,99 @@ pub async fn replay(
         Ok::<_, TxErr>((
             matches!(close_dup, Err(evidence::Error::Conflict)),
             matches!(var_dup, Err(evidence::Error::Conflict)),
+            before_fp,
         ))
     })
     .await
     .map_err(text)?;
+    let archive_dup_rejected = matches!(
+        pg_transaction(db, async |tx| {
+            archive_z_close(
+                tx,
+                &ArchiveZCloseRequest {
+                    store,
+                    register_id: state.register_id,
+                    session_id: SESSION_2,
+                    report: &state.z_close_report,
+                    zone: TORONTO_ZONE,
+                    period_start_ms: Some(s2_bounds.0),
+                    period_end_ms: Some(s2_bounds.1),
+                    actor: manager,
+                    now_ms: utc_ms(2024, 3, 11, 4, 0, 0),
+                    document: s2_doc,
+                    expected_fingerprint: archive_fp_unchanged,
+                },
+            )
+            .await
+        })
+        .await,
+        Err(baskrel_pos_postgres::Error::Conflict)
+    );
+    let after_fp = transaction(db, async |tx| {
+        let close_rec = evidence::load(
+            tx,
+            evidence::Key::RegisterClose {
+                store,
+                register: state.register_id,
+                report: &state.z_close_report,
+                session: SESSION_2,
+            },
+        )
+        .await
+        .map_err(text)?
+        .ok_or_else(|| "missing shift 2 z-close after archive conflict".to_owned())?;
+        Ok::<_, TxErr>(baskrel_reports::close::Review::evidence_fingerprint(
+            &close_rec.facts,
+            &close_rec.document,
+        ))
+    })
+    .await
+    .map_err(text)?;
+    checks.push((
+        "pos/replay/archive_z_close_conflict".to_owned(),
+        json!(archive_dup_rejected && after_fp == archive_fp_unchanged),
+    ));
     checks.push(("pos/replay/z_close_immutable".to_owned(), json!(dup_close_rejected)));
     checks.push(("pos/replay/variance_immutable".to_owned(), json!(dup_var_rejected)));
 
     Ok(checks)
+}
+
+fn mint_replay_permit(
+    store: u64,
+    person: u64,
+    command: PosCommand,
+    at_ms: i64,
+) -> Outcome<Authorized<PosCommand>> {
+    let mut access = Access::<PosCommand, ReplayVerifier>::bootstrap(
+        store,
+        person,
+        [command.permission],
+        store as u128,
+        ReplayVerifier,
+    );
+    let session = access
+        .sign_in(
+            Actor {
+                store,
+                client: 1,
+                person,
+                profile: Profile::Admin,
+            },
+            at_ms,
+            at_ms + 60_000,
+        )
+        .map_err(text)?;
+    let ch = access
+        .propose(session, at_ms + 1, at_ms + 30_000, Request::Perform(command.clone()))
+        .map_err(text)?;
+    match access
+        .confirm(session, at_ms + 2, ch, &ch, Request::Perform(command))
+        .map_err(text)?
+    {
+        baskrel_access::Outcome::Permit(permit) => Ok(permit),
+        _ => Err("unexpected access outcome while minting replay permit".to_owned()),
+    }
 }
 
 fn fake_unused_session(store: u64, person: u64) -> Session {
@@ -3891,12 +4255,15 @@ mod tests {
         assert_eq!(seen_before["pos/dst/spring_day_hours"], 23);
         assert_eq!(seen_before["pos/dst/fall_day_hours"], 25);
 
-        // Parked basket leaves zero inventory reservation and zero coupon usage.
-        assert_eq!(seen_before["pos/shift1/parked_reserved_thousandths"], 0);
-        assert_eq!(seen_before["pos/shift1/parked_coupon_used"], 0);
+        // Parked basket leaves zero inventory reservation and only ORDER_1_MAIN consumes POS10.
+        assert_eq!(seen_before["pos/shift1/parked_basket_still_parked"], false);
+        assert_eq!(seen_before["pos/shift1/parked_inventory_holds"], 0);
+        assert_eq!(seen_before["pos/shift1/active_coupon_used"], 1);
 
-        // Split tender + 5¢ cash rounding leaves exact gross pennies.
+        // Split tender + 5¢ cash rounding leaves exact gross pennies; rounding hits cash only.
         assert_eq!(seen_before["pos/shift1/cash_rounding_delta_minor"], -1);
+        assert_eq!(seen_before["pos/shift1/cash_tender_rounding_delta_minor"], -1);
+        assert_eq!(seen_before["pos/shift1/non_cash_rounding_zero"], true);
         assert_eq!(seen_before["pos/shift1/sale_gross_minor"], 4666);
         assert_eq!(seen_before["pos/shift1/tier_sale_written"], true);
 
@@ -3909,9 +4276,15 @@ mod tests {
         assert_eq!(seen_before["pos/shift2/shortfall_web_reserved"], 1000);
         assert_eq!(seen_before["pos/shift2/shortfall_web_available"], 0);
 
-        // Append-only reclassification preserves original capture identity.
+        // Append-only reclassification preserves original capture identity and refund capacity.
         assert_eq!(seen_before["pos/shift2/reclass_original_tender"], "cash");
+        assert_eq!(seen_before["pos/shift2/reclass_original_applied_minor"], PRICE_HONEY);
+        assert_eq!(seen_before["pos/shift2/reclass_original_direction"], "capture");
+        assert_eq!(seen_before["pos/shift2/reclass_original_status"], "captured");
         assert_eq!(seen_before["pos/shift2/reclass_audit_count"], 1);
+        assert_eq!(seen_before["pos/shift2/reclass_audit_verified"], true);
+        assert_eq!(seen_before["pos/shift2/reclass_refundable_capacity_minor"], PRICE_HONEY);
+        assert_eq!(seen_before["pos/shift2/reclass_payment_capture_intact"], true);
         assert_eq!(seen_before["pos/shift2/reclass_gift_card_rejected"], true);
         assert_eq!(seen_before["pos/shift2/cashier_reclass_denied"], true);
 
