@@ -324,6 +324,14 @@ Created by `baskrel-search-postgres`.
 | `documents` | `store`, `doc_id`, `revision`, `sku`, `title`, `body`, `visibility`, `availability`, `price_cents`, `currency`, `categories`, `tags`, `normalized_text`, `trigrams`, `dictionary`, `search_vector`, `updated_at_ms` |
 | `document_attributes` | `store`, `doc_id`, `attr_key`, `attr_value` |
 | `document_revisions` | `store`, `doc_id`, `revision`, `deleted`, `updated_at_ms` |
+| `search_limits` | `singleton`, `max_concurrent`, `statement_timeout_ms`, `revision` |
+| `product_revisions` | `store`, `channel`, `currency`, `build`, `product`, `generation`, `deleted` |
+| `products` | `store`, `channel`, `currency`, `build`, `product`, `generation`, `title`, `representative_variant`, `sku`, `price_cents`, `availability`, `availability_buckets`, `attributes`, `categories`, `tags`, `updated_at_ms`, `dictionary`, `normalized_text`, `trigrams`, `search_vector` |
+| `offers` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `sku`, `title`, `price_cents`, `availability`, `updated_at_ms`, `attributes`, `choice_text`, `ordinary_text`, `ordinary_vector`, `normalized_text`, `trigrams`, `search_vector` |
+| `offer_groups` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `ordinal`, `attributes` |
+| `refresh_work` | `id`, `store`, `channel`, `currency`, `product`, `withdrawal`, `variant`, `created_at_ms` |
+| `search_builds` | `store`, `channel`, `currency`, `live`, `staging`, `scan_complete` |
+| `product_generations` | `store`, `channel`, `currency`, `product`, `generation`, `withdrawn` |
 
 ## baskrel_seo
 

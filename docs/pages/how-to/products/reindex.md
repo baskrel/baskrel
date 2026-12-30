@@ -1,5 +1,7 @@
 # Rebuild search during catalogue edits
 
+This procedure covers generic documents read with `search` or `SearchPool::documents`. For `SearchPool::catalogue`, follow the [staged catalogue rebuild](../../reference/products/search.md#rebuild-during-catalogue-traffic). Generic `upsert` and `delete` leave that index unchanged. Shops serving both indexes need both procedures.
+
 Use this procedure when a **Core PostgreSQL** shop needs to regenerate product search documents while editors keep changing prices and withdrawing offers. The goal is to keep a late copy of yesterday’s catalogue from undoing today’s edits. The starter [Storefront catalogue](search.md#try-the-starter-catalogue) has no separate search index to rebuild.
 
 ## Choose what shoppers can see
