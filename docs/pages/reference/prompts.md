@@ -144,6 +144,14 @@ A tier schedule belongs to one company and takes a percentage off once qualifyin
 Look up coupon SPRING10 and tell me its terms, whether it is active and its revision.
 ```
 
+### `coupons.list`
+
+`List`, routine.
+
+```text
+Which coupons expire this month? Check every page and show the code, discount, usage and expiry for each one.
+```
+
 ### `coupons.upsert_rule`
 
 `UpsertRule`, routine.
