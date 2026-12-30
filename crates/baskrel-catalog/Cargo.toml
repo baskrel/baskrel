@@ -11,3 +11,4 @@ repository.workspace = true
 [dependencies]
 baskrel-pricing = { path = "../baskrel-pricing" }
 baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }

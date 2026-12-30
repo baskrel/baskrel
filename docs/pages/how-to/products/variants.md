@@ -52,7 +52,7 @@ In a separate test shop, use product 41 for a T-shirt with active variants 4101 
 4. Call `load_variant_choices(tx, store, 41)`. With the returned record, try `stored.choices.resolve(&selection)` using a `BTreeMap<String, String>` containing `size` → `M`. Expect `Ok(Some(4102))`. An empty map picks 4101 by default.
 5. Before offering either size, check the product is published, the selected variant is active and the channel can [sell it](availability.md).
 
-If you add a colour, put a specific match such as medium blue before a medium variant that accepts any colour. [The first matching row wins](../../reference/products/catalogue.md#variant-choices).
+If you add a colour, medium blue takes priority over medium in any colour, regardless of row order. [The most specific match wins](../../reference/products/catalogue.md#variant-choices).
 
 ## Change a price without changing the product
 

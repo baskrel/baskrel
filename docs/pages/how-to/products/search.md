@@ -18,9 +18,11 @@ On a dedicated migration connection, run `baskrel_search_postgres::migrate`. Use
 
 ## Choose what one result means
 
-Decide whether a result opens a product page or a particular SKU. Give each result one stable `doc_id` within the store. Two indexed sizes count as two results even when both have the same parent. For a single product card, project the publicly eligible variants into one document and make the price and availability labels reflect that choice. If only the small size comes in red, combining both sizes and both colours in one document can match a large red item you don't sell. Index each valid combination separately when those filters must hold together.
+Decide whether a result opens a product page or a particular SKU. Give each result one stable `doc_id` within the store. Two indexed sizes count as two results even when both have the same parent. For a single product card, project the publicly eligible variants into one document and make the price and availability labels reflect that choice. If only the small size comes in red, combining both sizes and both colours in one document can match a large red item you don't sell.
 
-For [saved variant choices](variants.md#match-a-size-to-a-variant), start with `stored.choices.attributes_for(variant_id)?` to build `SearchDocument.attributes`. A row that accepts any colour includes every declared colour. If an earlier row claims medium blue, check `resolve` for each combination and index medium blue only under the winning variant. Recheck visibility and availability, then refresh the index when choices or their order change.
+For [saved variant choices](variants.md#match-a-size-to-a-variant), prepare the complete definition once per revision with [`Prepared::new`](../../reference/products/catalogue.md#variant-choices). Use `prepared.groups(variant_id)` to find combinations that belong to each variant. If one variant claims red XL, a second variant that accepts all choices might have two groups, blue in every size and red in S or M. Keep these groups separate even if red XL is sold out or hidden. Skip variants with no groups. Check publication and availability separately and refresh the index when choices change.
+
+The generic search API counts documents. If you need all filters to hold together, give each public group a stable document ID and copy that group into `SearchDocument.attributes`. Two matching groups of one variant then count twice. For a single SKU count, your application must match all filters in one group and count distinct variants before paginating. Combining the groups or indexing raw `attributes_for` values can put red XL back on the wrong SKU.
 
 ## Build the searchable record
 

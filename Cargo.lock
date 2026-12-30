@@ -230,6 +230,7 @@ version = "0.45.0"
 dependencies = [
  "baskrel-pricing",
  "baskrel-values",
+ "serde",
 ]
 
 [[package]]

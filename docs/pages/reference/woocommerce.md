@@ -30,7 +30,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Subscriptions | None. WooCommerce sells this as an extension. | Not included |
 | Cost of goods sold | None. [Tracked](https://github.com/baskrel/baskrel/issues/16) | Not included |
 | Product descriptions and purchase notes | The starter reads a short description from its CSV. Core [saves short and long product descriptions, a purchase note and a description per variant](../how-to/products/publish.md#save-a-draft). | Starter, Core |
-| Attributes and variation choices | [Match a size or colour to a variant](../how-to/products/variants.md#match-a-size-to-a-variant) using shared or product-specific values, defaults and ordered matches. | Core |
+| Attributes and variation choices | [Match a size or colour to a variant](../how-to/products/variants.md#match-a-size-to-a-variant) using shared or product-specific values, defaults and the most specific match. | Core |
 | Weight and dimensions | [Record product and variant measurements](products/catalogue.md#weight-and-dimensions) and [print a weight](../how-to/products/publish.md#record-the-weight-of-one-box) | Core |
 | GTIN and barcode | [Store and look up product and variant codes](products/catalogue.md#barcodes) | Core |
 | Scheduled sale prices | None. [Tracked](https://github.com/baskrel/baskrel/issues/28) | Not included |

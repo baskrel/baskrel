@@ -78,11 +78,21 @@ See [value types](../values.md), [a worked box conversion](../../how-to/products
 | --- | --- |
 | `attributes` | Up to 64 ordered attributes with unique keys matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Each has 1–128 distinct, nonempty values in display order. Each value allows up to 128 UTF-8 bytes without controls or surrounding whitespace. An optional default must be a listed value. |
 | `Attribute.global` | When true, each key and value must match a taxonomy and slug in the same store at save time. The definition keeps a snapshot. Save it again with the new names after renaming terms. When false, the product defines its own values. |
-| `variants` | Each row maps a variant of this product in this store to a set of attribute values. An omitted key accepts any listed value. A repeated variant ID or identical combination gives `Conflict`. Overlapping rows are allowed and the first match wins. |
+| `variants` | Each row maps a variant of this product in this store to a set of attribute values. An omitted key accepts any listed value. The matching row with the most specified keys wins. A repeated variant ID or two overlapping rows with the same number of specified keys give `Conflict`, even when a more specific row covers the tie. |
 
-`stored.choices.resolve(&selection)` accepts a `BTreeMap<String, String>`. It fills omitted keys from defaults. Unknown keys, unlisted values and missing selections without defaults give `Invalid`. A valid selection returns `Ok(Some(variant_id))` or `Ok(None)` if no row matches. Check publication, variant status and availability separately.
+For repeated lookups without SQL, call `baskrel_catalog::choices::Prepared::new(product_id, &attributes, &variants)` once per revision. For overlapping rows of equal specificity, it returns `ChoiceError::Ambiguous { first, second, witness }`. The first two fields identify the variants. The witness is a complete selection that matches both.
 
-`stored.choices.attributes_for(variant_id)` returns a `BTreeMap<String, BTreeSet<String>>` on success. It expands omitted keys to all their values, even those matched by earlier rows. See [search filters](../../how-to/products/search.md#choose-what-one-result-means).
+Preparation accepts at most 4,096 assignments per product. It allows 1,000,000 pair checks, 16,384 live groups and 4 MiB of compact JSON group data, including intermediate groups. Exact assignments use a keyed duplicate check. If `Prepared::new` returns `ChoiceError::TooComplex`, simplify the assignments or reduce wildcard exceptions. The PostgreSQL adapter returns `Invalid` for an over-limit definition on load, save, resolution or raw facet lookup. A failed replacement leaves the saved revision unchanged.
+
+`prepared.product_id()` identifies the product. Each `Group` in `prepared.groups(variant_id)` maps keys to sets of values. Every combination within one group belongs to this variant. Unknown variants and variants completely covered by stronger rows have no groups. A single unqualified offer with no attributes has one empty group.
+
+`prepared.preview(&partial)` returns reachable values by variant for the supplied keys without applying defaults. It returns an empty map for a valid selection with no matches and `ChoiceError::Invalid` for unknown keys or values. For example, if 4102 claims red XL and 4101 accepts everything else, a red preview returns S and M for 4101 and XL for 4102. An unrestricted preview combines values across groups, so use the groups themselves for joint filters. Neither operation checks stock or visibility.
+
+Call `prepared.resolve(&selection, true)` for a new selection. It fills missing defaults and returns the winning variant ID and complete selection together. Use `false` to recheck a stored selection without applying today's defaults. `ChoiceError::MissingKeys` lists the keys still needed. `NoMatch` means a valid, complete selection has no matching row. Unknown keys and unlisted values give `Invalid`.
+
+`stored.choices.resolve(&selection)` accepts a `BTreeMap<String, String>`. It fills omitted keys from defaults. Unknown keys, unlisted values and missing selections without defaults give `Invalid`. A valid selection returns `Ok(Some(variant_id))` or `Ok(None)` if no row matches. Check publication, variant status and availability separately. If the winner is unavailable, keep that selection unavailable.
+
+`stored.choices.attributes_for(variant_id)` returns a `BTreeMap<String, BTreeSet<String>>` on success. It expands omitted keys to all their values, even those claimed by more specific rows. See [search filters](../../how-to/products/search.md#choose-what-one-result-means).
 
 ## Read filters
 
