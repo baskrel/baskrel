@@ -16,11 +16,13 @@ The shop can order categories, give each a description and thumbnail, and group 
 
 ## Which sizes do we sell for product 41?
 
-Ask a connected staff assistant which sizes the shop offers in red for product 41. A staff member with read access can check the saved choices and matching variant IDs. Replacing the full definition needs separate permission and human confirmation. Check stock separately. For example, a T-shirt might come in small and medium, with small selected by default. If medium comes in blue only, hide the red option when the shopper chooses medium. Check that each matching SKU is active, the product is published and the shop can sell it through this channel.
+In this example, product 41 comes in S, M and XL. Choose red or blue. Size defaults to S. The shared SKU SHIRT (4101) covers every combination except red XL. That exact choice belongs to SHIRT-RED-XL (4102), which is sold out. Red S, red M and blue XL are still available. Stock on 4101 cannot fill a red XL order.
+
+Ask staff to check your shop’s actual assignments and stock separately. A store using Core can connect the staff tools below. The starter Storefront’s read-only get_stock tool returns stock and price for one SKU. It cannot inspect or edit variant assignments.
 
 ## Why does product 41 appear for red but disappear for red XL in stock?
 
-In a shop using Core catalogue search, a red shirt might have small and medium in stock while a separate SKU owns red XL and has sold out. Filtering for red shows one product or two variants. Adding XL shows only the sold-out variant. Requiring stock removes it, even if blue XL is available. Check the selected SKU before promising stock.
+Core catalogue search can show one red product or two matching variants. Choose XL as well and only 4102 matches. Require stock and neither qualifies. If the store hides 4102, red XL disappears from public results and stays assigned to 4102.
 
 ## Show the exact format
 
@@ -51,3 +53,11 @@ Ask a connected staff assistant to list products, show the variants of product 4
 ## Check the right stock
 
 A store can hold an item back from online sale while keeping it available at one location. Reservations protect stock during checkout. If a physical count comes up short, staff can keep missing units out of circulation while they investigate.
+
+## Prompts for managing variations with a staff assistant
+
+- “Use catalog.get_variant_choices for product 41. List the sizes in red and blue, the defaults and the winning variant IDs. Check prices with catalog.get_variant and stock separately with inventory.get_stock at location 4. Tell me which channel the figures cover. Make no changes.”
+- “Read product 41’s latest choice revision. Change only the default size from S to M. Preserve all values and assignments. Show me the differences and ask before proposing the full replacement with catalog.replace_variant_choices. After staff confirmation, read back the saved defaults and revision.”
+- “Prepare a hidden variant for red XL on product 41. Ask me for any missing SKU, price, unit or other required details. Show me the complete record and wait for my approval before using catalog.upsert_variant. Read it back. Leave stock and assignments alone.”
+
+For more examples, see “Manage product variations” in the Core assistant prompts. Choice replacements require separate human confirmation. An authorized variant edit can take effect immediately.

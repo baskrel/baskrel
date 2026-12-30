@@ -30,7 +30,13 @@ Stores can save a customer’s selections and check current prices when the cust
 
 ## Will changing the default size change a saved cart?
 
-A shop using Core’s cart review keeps the complete selection. If a shopper saved a small red shirt, a new default of medium leaves that shirt small. If small disappears or now points to another variant, ask the shopper to choose again. Review also checks the combined order limit when two sizes share a variant.
+For product 41, the shopper saves red S and red M on separate lines. Changing the default to M leaves both sizes intact. Adding another red S increases only the small line. Both quantities count towards the same variant’s order limit. If a size disappears or moves to another variant, ask the shopper to choose again. Older carts may need a size before checkout.
+
+## Can I return just the medium shirt?
+
+Yes. In a Core checkout that saves choices, one red S and one red M can share one hold for two shirts. If only one remains, the whole sale fails under strict stock rules. A shop that allows backorders can ask the buyer to agree which size will arrive later.
+
+After a lost response, the store can check the original submission and recover its receipt without taking stock twice. The receipt still shows both sizes after a rename. Staff should verify delivery, then return the medium by its original line. The small stays on the order. If an older receipt has no recorded size, check the original sales documents.
 
 ## Can a parked basket keep two sizes of one shirt?
 

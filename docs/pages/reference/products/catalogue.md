@@ -74,6 +74,8 @@ See [value types](../values.md), [a worked box conversion](../../how-to/products
 
 `baskrel_catalog_postgres::upsert_variant_choices(tx, store, &choices, expected_revision, actor, now_ms)` replaces a product’s complete `VariantChoices` in a read-committed transaction. It returns `StoredVariantChoices` with a revision independent of the product and variant revisions. Use `None` to create and `Some(current_revision)` to edit. `load_variant_choices(tx, store, product_id)` returns `Ok(None)` when that store has no saved definition for the product.
 
+A saved definition restricts the product to its assigned variants. An empty assignment list leaves no selectable offer. With zero attributes, at most one variant can own the empty selection. Reject duplicate keys before converting external input into maps.
+
 | Part | Contract |
 | --- | --- |
 | `attributes` | Up to 64 ordered attributes with unique keys matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Each has 1–128 distinct, nonempty values in display order. Each value allows up to 128 UTF-8 bytes without controls or surrounding whitespace. An optional default must be a listed value. |
@@ -197,6 +199,8 @@ The decoded fields must also pass their own validation, including the UTF-8 byte
 | `catalog.upsert_option_group` | `group_json`, `active` | Routine |
 | `catalog.deactivate_option_group` | `group_id` | Confirm |
 | `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor` | Routine |
+
+The `Read` grant permits `catalog.get_variant_choices` for an authorized product and all its assigned variants and fields. It returns `product_id`, `revision` and two untrusted strings. `choices_json` holds the definition and `groups_json` holds winning groups by variant ID. Each allows **32,768 characters**. A missing, unverified, restricted or oversized result gives `Unavailable` with no partial data. Route larger definitions through authorized Rust access. See [staff prompts](../prompts.md#manage-product-variations).
 
 [Choice replacement](../../how-to/products/staff-tools.md#review-a-choice-change) uses the revision of the [variant choices](#variant-choices). Supply an empty revision only for the first definition. The entire JSON object contains two arrays, `attributes` and `variants`. Duplicate keys, unknown fields and ambiguous assignments fail before approval.
 

@@ -20,6 +20,12 @@ Confirm support for the [staff HTTP contract](../../reference/operations/mcp.md)
 
 For the exact browser and token routes, [configure staff OAuth](staff-oauth.md). For templates, accounts and coupons, check the [bundled staff tools](../../reference/operations/staff-tools.md) before defining a new command.
 
+## Let staff manage variations
+
+Enable `mcp` on `baskrel-catalog-postgres` and register its [catalogue tools](../products/staff-tools.md). Grant `Read` for product and choice lookup, `Browse` for variant details and `UpsertVariant` separately for routine writes. Grant `ReplaceVariantChoices` only to staff allowed to propose a full replacement. Check the actor’s access to the product, fields and all current and proposed assignments. Bind the full definition and choice revision to the [approval](../products/staff-tools.md#review-a-choice-change). Recheck under lock before execution.
+
+Register inventory separately for `inventory.get_stock` with `ReadStock`. Verify location scope and derive the channel on the server. Try the [variation prompts](../../reference/prompts.md#manage-product-variations) with a read-only profile first. A direct call to an ungranted tool should return `UnknownTool`.
+
 ## Register two store tools
 
 Start with the [order fixture](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-mcp/tests/tools.rs). These names are examples the store registers.

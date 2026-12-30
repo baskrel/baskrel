@@ -33,6 +33,13 @@ ORDER BY open_for DESC NULLS LAST;
 | Tables keep growing | Cleanup jobs are not running. | [Run them](scheduled-work.md). |
 | Search is slow | The query reads too many rows. | Explain the query on a copy. The [optional extensions](../products/search.md#enable-postgresql-extensions) improve matching. They do not make search faster. |
 
+## Protect checkout from search traffic
+
+1. Reserve separate checkout, search and maintenance connections. For example, three workers with eight checkout and two search connections each, plus one two-connection maintenance pool, can use 32 connections. Include other clients and leave room for database administration. Bound memory and parallel workers for the search role.
+2. Wrap each dedicated search pool once with `SearchPool::new` and share clones. The [live store policy](../../reference/products/search.md#store-search-limits) starts at two concurrent searches across all processes, with 250 ms per statement. Managed calls have 300 ms total including acquisition. A smaller pool or the last observed cap can refuse a request before it reaches PostgreSQL.
+3. Record attempts, admissions, `Busy`, `Timeout`, other failures and successful latency by query path. Compare `pool.active()` locally with database slots, [refresh lag](../products/freshness.md#refresh-the-card-and-the-search-result), checkout completions and p95/p99. Keep shopper data out of metrics. Offer a manual retry on overload. Never queue retries or borrow a checkout connection.
+4. [Benchmark the workload](../../reference/products/search.md#measure-search-alongside-checkout) before rollout. If checkout slows, pause bulk rebuilds and investigate plans on a copy. Have an authorized administrator change the database policy using the reviewed revision. A reduction waits for active searches to drain. On timeout roll back and inspect long transactions.
+
 ## Before you change anything
 
 Keep the timing you measured, change one thing and measure again on a [restored copy](../backup.md). Do not add your own columns or indexes to a `baskrel_` schema. [Core may change those tables](https://github.com/baskrel/baskrel/blob/main/docs/guide/public/stable-interfaces.md). If a query needs an index, report it to the Baskrel project.

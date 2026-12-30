@@ -21,6 +21,12 @@ A product is what you show. A variant is what you sell. A balance is what you ca
 
 The product description can explain what’s inside a truffle. The variant description can say how many come in a box. Your application chooses which text goes on the listing and where buyers see the purchase note after checkout. Saving the note alone sends no message.
 
+## Why one SKU can need two receipt lines
+
+For [product 41](../how-to/products/variants.md#match-a-size-to-a-variant), red S and red M share a stock balance. A picker needs the sizes even though inventory only needs the combined count. The cart keeps two lines and checkout can place one hold. The receipt keeps the original sizes so a [return](../how-to/selling/returns.md#return-the-medium-shirt) can credit just the medium.
+
+Red XL belongs to a separate SKU. Its exact assignment takes precedence over the shared SKU, even with none left. That’s why [search](../how-to/products/search.md#choose-what-one-result-means) can list XL as an offered size while excluding it from an in-stock search for red.
+
 ## Where stock comes in
 
 The catalogue and the inventory are separate libraries. The inventory knows a location number and a variant number. It never reads a product title or a price.

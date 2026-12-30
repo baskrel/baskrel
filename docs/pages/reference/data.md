@@ -224,7 +224,7 @@ Created by `baskrel-oauth-postgres`.
 
 ## baskrel_orders
 
-Created by `baskrel-orders-postgres`.
+Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actions.md#recorded-choices), left join `line_choices` to `quote_lines` on `(order_id, revision, line_id)` using the quote’s creation revision. Keep plain and older lines with no match. Each `purchase` holds the selection and ordered display labels. Expanding the labels or joining multiple stock components can multiply report totals. Aggregate back to one record per line before summing money or quantities. `line_promises` records the original revision 0 split. Actual fulfilment needs separate evidence.
 
 | Table | Columns |
 | --- | --- |
@@ -317,7 +317,7 @@ Created by `baskrel-reports-postgres`.
 
 ## baskrel_search
 
-Created by `baskrel-search-postgres`.
+Created by `baskrel-search-postgres`. Generic documents and catalogue builds share the [database limits](products/search.md#store-search-limits). For the catalogue, `offers.attributes` combines reachable values across groups. Only `offer_groups` preserves the winning combinations. [Catalogue reads](products/search.md#browse-the-public-catalogue) apply the live build and pending withdrawals to both cards and counts.
 
 | Table | Columns |
 | --- | --- |

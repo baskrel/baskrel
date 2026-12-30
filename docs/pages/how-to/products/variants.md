@@ -1,16 +1,10 @@
-# Sell variants by the box or by the piece
+# Sell products with variants and shared stock
 
 Use **Core** when one product needs several independently priced SKUs. For example, a chocolatier offers single truffles at the counter and boxes of twelve online. Both formats share the product title and categories. Each has its own sales rules.
 
 The starter **Storefront** accepts simple products with regular prices in a [custom CSV](../import.md). Its bundled sample converts variations to individual offers. A custom import cannot use that conversion to create Core variants.
 
-## Ask your assistant
-
-With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can add a variant. With the [Browse grant](staff-tools.md#check-variants-and-stock), it can also read one. Before an edit, check that it has the current revision and every required field. Ask to see the values before it saves.
-
-```text
-Prepare a new hidden variant 4102 for product 41. Use SKU TRUFFLE-1, description “One loose truffle.”, currency TST, price 175 minor units, no sale, shipping class parcel, sold by the piece, 1 piece per unit, step 1, minimum 1, no maximum. Show it to me before saving.
-```
+For a shirt with several sizes on one SKU, [match a size to a variant](#match-a-size-to-a-variant) or [copy a staff prompt](#manage-product-variations).
 
 ## Choose the stock unit first
 
@@ -42,23 +36,26 @@ For truffles sold by weight, use a separate SKU priced per kilogram. If the stoc
 
 ## Match a size to a variant
 
-“Which sizes do we sell for product 41?” To answer this in a custom shop, load the saved choices and check each matching offer. When your host enables the [catalogue staff tools](staff-tools.md), `catalog.get_variant_choices` returns the verified definition and reachable combinations. Check stock separately. Replacing the definition with `catalog.replace_variant_choices` requires the `ReplaceVariantChoices` permission and confirmation.
+**Which sizes do we sell for product 41?** In a separate test shop, use the shirt from the [checkout example](../selling/checkout.md#try-two-sizes-on-one-stock-balance). Red and blue both come in S, M and XL. Only red XL is sold out.
 
-In a separate test shop, use product 41 for a T-shirt with active variants 4101 (small) and 4102 (medium). Run the catalogue migrations first.
+| Variant | SKU | Assignment | What the shopper can buy now |
+| --- | --- | --- | --- |
+| 4101 | SHIRT | `{}` accepts all listed values | Red S or M, blue S, M or XL |
+| 4102 | SHIRT-RED-XL | `{"colour":"red","size":"XL"}` | Nothing until this SKU is available |
 
-1. Build a `VariantChoices` for product 41. In `attributes`, add an `Attribute` with key `size`, values `S` and `M` in display order, default `Some("S".into())` and `global: false`.
-2. In `variants`, add a `VariantChoice` for each ID. Set the `values` map to `size` → `S` for 4101 and `size` → `M` for 4102.
-3. In a read-committed transaction, call `upsert_variant_choices(tx, store, &choices, None, actor, now_ms)`. Expect revision 1. On later edits, submit the entire definition with its own expected revision. Giving both variants the same combination returns `Conflict`.
-4. Call `load_variant_choices(tx, store, 41)`. With the returned record, try `stored.choices.resolve(&selection)` using a `BTreeMap<String, String>` containing `size` → `M`. Expect `Ok(Some(4102))`. An empty map picks 4101 by default.
-5. Before offering either size, check the product is published, the selected variant is active and the channel can [sell it](availability.md).
-
-If you add a colour, medium blue takes priority over medium in any colour, regardless of row order. [The most specific match wins](../../reference/products/catalogue.md#variant-choices).
+1. Save product 41 as published and both variants as active. In `VariantChoices` for 41, add two ordered `Attribute` values. Give `size` the exact values `S`, `M`, `XL` and default `Some("S".into())`. Give `colour` the values `red`, `blue` and default `None`. Use `global: false` for local values. To share colours, first save both slugs under the store’s `colour` taxonomy and set that attribute’s `global` to `true`. Rename a term later and you must update the saved definition too.
+2. Put the two assignments above in `VariantChoice.values` for the corresponding IDs. Omit a key to accept any of its values. For a preview, build [`Prepared::new`](../../reference/products/catalogue.md#variant-choices). The matching row with the most specified keys wins in any row order. Try assigning only red to 4101 and only XL to 4102. They tie at red XL. Resolve the overlap before saving.
+3. In a read-committed transaction, call `upsert_variant_choices(tx, store, &choices, None, actor, now_ms)` for creation. Expect revision 1. On edits use the full definition with its latest **choice revision**. Roll back a conflict and review again.
+4. Read `load_variant_choices(tx, store, 41)` and prepare the verified definition. On `ReviewRequired`, [inspect the old rows](../../reference/products/catalogue.md#review-existing-definitions) before selling. Call `prepared.preview(&partial)` with just `colour` → `red`. Expect S and M for 4101 and XL for 4102.
+5. For a new purchase call `prepared.resolve(&partial, true)`. Red alone resolves to 4101 with red S. Size alone still needs a colour. Check the winner’s active status, publication, channel, price and [availability](availability.md). Hiding 4102 removes red XL from sale. 4101 still cannot fill it.
 
 ### Will changing the default size change a saved cart?
 
-For a new selection, [prepare the definition](../../reference/products/catalogue.md#variant-choices) and call `prepared.resolve(&BTreeMap::new(), true)` with an empty map. Expect variant 4101 and a complete map containing `size` → `S`. Save both, along with the product ID and choice revision. If the shop later makes M the default, [review the cart](../../reference/products/catalogue.md#read-offers-for-a-sale) with `review_items`. The saved S stays S if 4101 still wins. If S disappears or moves to another variant, ask the shopper to choose again. A previously plain line also needs a choice once the product has a definition.
+Save the complete values, product, winner and revision on each [cart line](../selling/carts.md#keep-two-sizes-of-one-sku-separate). After changing the default to M, call [`review_items`](../../reference/products/catalogue.md#read-offers-for-a-sale). Red S stays red S. Ask for a fresh selection if S disappears, another variant wins or a plain line now requires choices.
 
 ## Change a price without changing the product
+
+Return to the box of truffles for this example.
 
 1. Read `load_variant(tx, store, 4101)`. Check the product ID, SKU, currency and revision.
 2. Construct a full `VariantInput` retaining its existing fields. Set `sale_price_minor` to `Some(1500)`.
@@ -107,3 +104,27 @@ Run the quantity boundary tests from the Core root.
 ```sh
 cargo +stable test --locked -p baskrel-catalog --test pricing_units
 ```
+
+## Upgrade a shop with saved choices
+
+Rehearse on a disposable copy and follow every applicable [upgrade note](https://github.com/baskrel/baskrel/blob/main/docs/upgrades/0.45.0.json). Back up the store, obtain approval before migrating real data and stop older readers, writers and workers. Run each selected adapter’s migrations in order with dedicated migration access.
+
+- Catalogue 0008 leaves earlier definitions unchecked. [Inspect and verify](../../reference/products/catalogue.md#review-existing-definitions) each revision or repair it explicitly. Keep unresolved products out of sales and public search.
+- Carts 0002 preserves existing lines as plain. POS 0003 leaves older baskets without choices. Require a new selection when needed. Orders 0013 and 0014 preserve earlier sales without inventing choices or promises. Keep old checkout payloads readable and request a fresh review for missing terms.
+- Search 0002 through 0005 adds limits, the catalogue index, pending work and rebuilds. Review grants, deploy compatible code together and [rebuild from source](reindex.md#rebuild-product-and-variant-results). Verify both result modes, cart and receipt history, totals and [capacity](../../reference/products/search.md#measure-search-alongside-checkout) before enabling traffic.
+
+Older migrators reject newer ledgers and older clients can lose choices. Prefer a compatible forward fix. To restore, preserve later writes, recover the matching backup with its code and lockfile, and reconcile orders, holds, obligations, carts and withdrawals before reopening.
+
+## Manage product variations
+
+Copy these prompts into an authorized [staff MCP](staff-tools.md#review-a-choice-change) session. Replace the example IDs first. A routine variant save can run immediately. A full choice replacement needs human confirmation on the store’s approval page.
+
+```text
+Which sizes do we sell for product 41? Use catalog.get_variant_choices to list options, defaults and the winning ID for each colour and size. Check current SKUs, status and prices with catalog.get_variant. Separately use inventory.get_stock at location 4 for the mapped stock keys and tell me the channel. Flag unknowns and make no changes.
+```
+
+```text
+For product 41, read the latest choice revision. Keep every unrelated field and assignment. Make 4101 the wildcard and 4102 the exact red XL override, even when sold out. Show me the affected combinations, prices and availability. If anything is unclear, ask. Wait for my go-ahead to propose the complete definition with catalog.replace_variant_choices. After staff confirmation, read it back and verify red XL still resolves only to 4102.
+```
+
+[Copy prompts to create a variant, change a default or edit a price](../../reference/prompts.md#manage-product-variations).

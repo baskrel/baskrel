@@ -6,9 +6,11 @@ The [Rust API directory](crates.md) is built with every feature enabled. In an a
 
 | Package | Feature | What it connects |
 | --- | --- | --- |
-| `orders-postgres` | `inventory` | Stock-aware order edits, cancellation and returns through inventory adapters. |
+| `orders-postgres` | `inventory` | [Reviewed reservations](../how-to/selling/checkout.md#try-two-sizes-on-one-stock-balance) with `reserve_reviewed` and `load_promises`, stock-aware edits, cancellation and returns. |
 | `orders-postgres` | `payments` | Authorization, capture and reconciliation through the payment ledger. Keep this enabled for orders that carry payment history. |
 | `customer-accounts-postgres` | `customer` | Customer delegation integration for account changes. |
+
+`accept_selected`, `apply_selected` and `line_history` need neither orders feature. The host supplies trusted catalogue selections. [Catalogue search](products/search.md#browse-the-public-catalogue) uses the search crates without a Cargo feature switch.
 
 Both orders features are optional and independent. Enabling a feature does not install database tables. Run the relevant adapters’ migrations on a dedicated connection before enabling the workflow.
 

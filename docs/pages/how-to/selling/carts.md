@@ -70,7 +70,16 @@ Before upgrading, back up the database and stop older readers and writers. Run t
 
 Validate restored items with `Items::from_lines`. It rejects duplicate IDs and duplicate merchandise. Recheck stale choices against the catalogue before combining lines. Keep distinct prices or other selling terms on separate quote lines.
 
-For example, give red S line 7 and red M line 8. Pass a fresh ID to `put` for another red S. Even if S came from a default, the quantity on line 7 increases. To edit line 8, call `put` with ID 8 and the new total quantity in thousandths. If the shopper changes M to S, resolve the new choice first. The quantities combine on line 7, `put` returns 7 and `remove(8)` now fails. Use the returned ID for further edits.
+For [product 41](../products/variants.md#match-a-size-to-a-variant), start with these two lines at choice revision 1. Save and reload the cart. Expect both rows in order.
+
+| Line ID | Variant | Complete values | Thousandths |
+| --- | --- | --- | ---: |
+| 10 | 4101 | red, S | 1,000 |
+| 11 | 4101 | red, M | 1,000 |
+
+Before merging, pass the full proposed basket to [`review_items`](../../reference/products/catalogue.md#read-offers-for-a-sale). Give an addition a fresh ID. Each line must pass the selling increment. Both sizes together must meet the minimum and maximum for 4101. If you set a maximum of two, a third shirt exceeds it even when every line passes individually.
+
+With the example’s original unrestricted maximum, try adding another red S with `put`. The quantity on line 10 increases, even if S came from the default. To edit line 11, pass ID 11 and its new total. If the shopper switches M to S, resolve it first. The quantities combine on line 10, `put` returns 10 and `remove(11)` now fails. Use the returned ID. Start again with the original two lines for the [checkout example](checkout.md#try-two-sizes-on-one-stock-balance).
 
 ## Rebuild the quote
 

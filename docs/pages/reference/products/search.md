@@ -18,11 +18,19 @@ Give workers and the dedicated administrator role `USAGE` on `baskrel_search` an
 
 Read `search_limits(tx).await?` to show the administrator both values and the current revision. After authorizing the edit in the host, call `set_search_limits(tx, expected, max_concurrent, statement_timeout_ms).await?` using the revision the administrator saw. Each limit must be between 1 and 2,147,483,647. Commit the transaction to save both values at the returned revision. A missing row on read returns `Error::InvalidState`.
 
+For example, on a disposable database with an authorized administrator and a separate transaction, test a cap above four. Use the `SearchLimits` value `reviewed` from the administrator’s earlier review. A worker restart must leave the committed setting intact.
+
+```rust
+let changed = baskrel_search_postgres::set_search_limits(tx, reviewed.revision, 8, 250).await?;
+```
+
+Eight is a test value. Check [measured limits](#measure-search-alongside-checkout) before selecting a cap. A stale edit returns `Conflict`. Roll back, reload and review again.
+
 For shopper requests, reserve a dedicated SQLx `PgPool` for search and a separate pool for checkout. Limit the search role’s connections, `work_mem` and `max_parallel_workers_per_gather`. Budget connections across all processes. Grant search readers `SELECT` on `baskrel_search.documents` and `baskrel_search.document_attributes` as well as the limits table.
 
-Create `let pool = SearchPool::new(search_pg_pool);` once and share clones. With Tokio timers enabled, `pool.documents(&query, &extensions).await?` runs in a read-only `READ COMMITTED` transaction. Its 300 ms deadline includes connection acquisition, admission, SQL and transaction completion. Each search statement also respects the remaining budget. Cancellation discards a connection whose transaction outcome is uncertain. `pool.active()` counts local requests holding a permit, including those acquiring a connection.
+Create `let pool = SearchPool::new(search_pg_pool);` once and share clones. With Tokio timers enabled, each call to `pool.documents(&query, &extensions).await?` or `pool.catalogue(&q, &extensions).await?` runs in a read-only `READ COMMITTED` transaction. Its 300 ms deadline includes connection acquisition, admission, SQL and transaction completion. Each search statement also respects the remaining budget. Cancellation discards a connection whose transaction outcome is uncertain. `pool.active()` counts local requests holding a permit, including those acquiring a connection.
 
-Before the first policy read, the pool limits local work to its maximum connection count. Each policy read updates a ceiling shared by all clones for both document and catalogue searches. When local requests reach the smaller of that ceiling and the pool size, new requests return `Error::Busy` before acquiring a connection. A worker learns about an increase on its next policy read. PostgreSQL checks the current policy and grants a slot for every admitted search, even when a worker still remembers a higher limit.
+Before the first policy read, the pool limits local work to its maximum connection count. Each policy read updates a ceiling shared by all clones for both document and catalogue searches. When local requests reach the smaller of that ceiling and the pool size, new requests return `Error::Busy` before acquiring a connection. A worker may still refuse requests after an increase until its next policy read. PostgreSQL checks the current policy and grants a slot for every admitted search, even when a worker still remembers a higher limit.
 
 For borrowed `search`, use a short `READ COMMITTED` transaction separate from checkout and business writes. Staff and storefront queries share the same slots across all workers. Repeated searches reuse one slot until commit, rollback or disconnect. Reserve PostgreSQL two-key advisory locks with first key `1112755020` for this adapter. Key zero protects policy changes and positive keys identify slots.
 
@@ -79,6 +87,8 @@ Run a separate bounded maintenance pool. In one short `READ COMMITTED` transacti
 
 Commit the whole batch or roll it back on any error. On a later attempt, claim and reread again. Discard previous work and projections. Event IDs can commit out of order. Never use the last processed ID as a cursor. Keep generic search documents current separately.
 
+On a draft database predating migration 0005, the migration treats all deleted markers as withdrawals. If an offer event marked an unpublished entry deleted before its first publication, enqueue `Rebuild` and finish a current source read for any such product now public. Preserve genuine withdrawals.
+
 ## Rebuild during catalogue traffic
 
 How can I switch to a new index while checkout keeps recording changes? Use the bounded maintenance pool and short `READ COMMITTED` transactions. Pause bulk work under checkout pressure. Give the authorized rebuild host the maintenance grants plus `INSERT` and `UPDATE` on `search_builds` and `DELETE` on `product_revisions`. Keep those extra grants away from ordinary workers.
@@ -88,6 +98,8 @@ How can I switch to a new index while checkout keeps recording changes? Use the 
 3. Check every source page and [compare the staging results](#check-a-staging-build) with authoritative data. Only then commit `complete_scan(tx, &context, build)`. This records the host’s verification and closes the scan. Core cannot check the source on the host’s behalf.
 4. Keep draining changes. `freshness(tx, &context)` returns the pending count and oldest event time in Unix milliseconds. An empty queue gives `Ok((0, None))`. Commit `activate(tx, &context, expected_live, build)` when caught up. The switch checks the live and staging IDs, verification marker and absence of committed work together. Each query reads the live ID and pending withdrawals in the same snapshot as its results.
 5. Call `retire(tx, &context, old_build, limit)` in small transactions. It removes up to that many old product revisions including their offers and groups, skipping locked rows. Check again after other cleanup workers finish. Product generations survive retirement, including withdrawals omitted by the scan.
+
+**First publication during a scan.** Staging a new product at generation 1 records that generation for the whole context and product, even while the live build lacks it. A direct `publish` at 1 then returns `AlreadyCurrent` and leaves live unchanged. To publish it live before activation, reread the source and use a strictly newer generation or enqueue `Change::Rebuild` and drain the event.
 
 ### Check a staging build
 
@@ -171,7 +183,7 @@ The [short dessert fixture](https://github.com/baskrel/baskrel/blob/main/crates/
 
 ## Results and ordering
 
-`SearchResult.hits` is the requested page. `total` and the category, tag, availability and attribute counts describe the full filtered matches from the same statement snapshot. Documents can contribute to multiple buckets. Each bucket lists values by decreasing count, then ascending value. An item tagged both `classic` and `sweet` can contribute to both counts even when filtering on `classic`. The counts include every active filter.
+For generic documents, `SearchResult.hits` is the requested page. `total` and the category, tag, availability and attribute counts describe the full filtered matches from the same statement snapshot. Documents can contribute to multiple buckets. Each bucket lists values by decreasing count, then ascending value. An item tagged both `classic` and `sweet` can contribute to both counts even when filtering on `classic`. The counts include every active filter.
 
 Each `SearchHit` carries the document ID, optional SKU, title, visibility, availability, optional price and currency, score and update time. It omits the document revision and source inventory observation. Use [fresh inventory evidence](../../how-to/products/freshness.md) before promising stock.
 
@@ -236,3 +248,19 @@ Choose `smoke` for one-second checks with 1,000 products and cap 2. Choose `shor
 Steady traffic schedules 400 checkouts and 200 searches per second. Saturation uses four continuous checkout clients and four or sixteen continuous search clients. On both paths each saturated search client records every `Busy` response, including local refusals, then waits 1 ms before sending a new request. This turnaround time falls outside request latency. Steady traffic keeps its fixed schedule. A checkout-only control accompanies both read paths. The grouped override exists only in the test. The summary run follows normal routing. Separate windows exercise stock changes, rebuilds, policy changes, overload and connection loss.
 
 Read `target/variant-search/report.md`, `pairs.csv`, `runs.csv`, `samples.csv` and `plans.json`. A later run moves the previous output under `target/variant-search-previous.*`. Count refusals, timeouts and missed arrivals against the search budget. Check each class and the paired checkout control before interpreting successful latency. A stalled control makes the comparison inconclusive. Keep rollout gated until a dedicated full run meets the checkout and search targets at all scales.
+
+- **Steady load** requires both checkout passes to complete all 400 scheduled checkouts/s without failures. Checkout p95 and p99 may increase at most 10% and 20% against the paired control. Each search class must complete at least 95% within 300 ms.
+- **Saturation** requires at least 95% of control checkout throughput with no additional failures. Each class must complete at least one search within 300 ms. Successful searches and commits after the window do not count.
+- Compare every pair at caps 1, 2 and 4. Inspect `rates.csv` by class, `updates.csv` for lag and `metrics.csv` for CPU, database I/O, WAL, spills and index size. Cold client statements may still see warm database caches. Short windows can miss statistics updates.
+
+### Diagnostic results on shared hardware
+
+A [`short` run with recorded passes, plans and settings](https://github.com/baskrel/baskrel/tree/main/docs/superpowers/benchmarks/2026-12-30-variant-search) on a shared Apple M4 Pro with 48 GiB RAM and PostgreSQL 18.1 used one two-second window per condition. At the default cap of two, normal routing completed all 800 scheduled checkouts in each steady window. Search traffic was 40% category, 20% shared text, 25% filtered products and 15% variants.
+
+| Products | Variants | Searches within 300 ms | Checkout p95 in ms, alone → mixed | Checkout p99 in ms, alone → mixed |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 10,000 | 400 / 400 | 2.984 → 2.571 | 9.021 → 12.576 |
+| 10,000 | 100,000 | 399 / 400 | 2.378 → 2.765 | 13.388 → 13.522 |
+| 100,000 | 1,000,000 | 59 / 400 | 2.525 → 3.148 | 14.564 → 21.253 |
+
+At one million variants the other 341 requests returned `Busy`. Four and sixteen continuously busy search clients retained 78.2% and 89.1% of paired checkout throughput respectively. Single plans outside the timed windows showed a category query taking 341.50 ms grouped and 16.53 ms with summaries. Faster individual queries still left most scheduled searches unserved. **No cap met the targets across scales.** These short synthetic runs cannot establish a production setting.
