@@ -7,7 +7,7 @@ use baskrel_coupons_postgres::{cleanup_expired_single_use, rules::upsert_rule};
 #[cfg(feature = "mail")]
 use baskrel_mail::{ConsentChecker, ConsentDecision, ConsentError, MailCategory, OutboundMessage};
 #[cfg(feature = "mail")]
-use baskrel_mail_postgres::enqueue;
+use baskrel_mail_postgres::{enqueue, load_outbox_item};
 #[cfg(feature = "mail")]
 use baskrel_marketing::abandoned_cart::{AbandonedCartPolicy, CartActivity};
 #[cfg(feature = "coupons")]
@@ -18,6 +18,8 @@ use baskrel_marketing::anniversary::{
 use baskrel_marketing::winback::{BuyerActivity, WinbackPolicy};
 #[cfg(feature = "mail")]
 use baskrel_marketing::{normalize_email, validate_consent_subject};
+#[cfg(any(feature = "mail", feature = "coupons"))]
+use sqlx::Acquire;
 #[cfg(feature = "mail")]
 use sqlx::PgPool;
 
@@ -194,29 +196,44 @@ pub async fn run_anniversary_with_coupon(
         }
         PreparedTrigger::Eligible(eligible) => {
             let store_id = eligible.store_id;
-            let (mut record, replayed) =
-                insert_trigger_or_load_existing(tx, &eligible, now_ms).await?;
-            if replayed {
-                verify_anniversary_coupon_replay(&record, coupon_id, &expected_code)?;
-            } else {
-                let stored =
-                    mint_coupon_rule(tx, store, &expected_code, &rule, actor, now_ms).await?;
-                let expires_at = rule.expires_at.ok_or(Error::Invalid)?;
-                attach_coupon_metadata(
-                    tx,
-                    &mut record,
-                    store_id,
-                    CouponAttachment {
-                        coupon_id,
-                        coupon_code: stored,
-                        expires_at,
-                        mail_outbox_id: None,
-                    },
-                    now_ms,
-                )
-                .await?;
+            let mut sp = tx.begin().await?;
+            let result = async {
+                let (mut record, replayed) =
+                    insert_trigger_or_load_existing(&mut sp, &eligible, now_ms).await?;
+                if replayed {
+                    verify_anniversary_coupon_replay(&record, coupon_id, &expected_code)?;
+                } else {
+                    let stored =
+                        mint_coupon_rule(&mut sp, store, &expected_code, &rule, actor, now_ms)
+                            .await?;
+                    let expires_at = rule.expires_at.ok_or(Error::Invalid)?;
+                    attach_coupon_metadata(
+                        &mut sp,
+                        &mut record,
+                        store_id,
+                        CouponAttachment {
+                            coupon_id,
+                            coupon_code: stored,
+                            expires_at,
+                            mail_outbox_id: None,
+                        },
+                        now_ms,
+                    )
+                    .await?;
+                }
+                Ok::<_, Error>(TriggerOutcome::Enqueued { record, replayed })
             }
-            TriggerOutcome::Enqueued { record, replayed }
+            .await;
+            match result {
+                Ok(outcome) => {
+                    sp.commit().await?;
+                    outcome
+                }
+                Err(err) => {
+                    sp.rollback().await?;
+                    return Err(err);
+                }
+            }
         }
     };
     Ok(TriggerReceipt { outcome })
@@ -256,7 +273,7 @@ pub async fn run_anniversary_with_coupon_and_mail(
             }
             let msg = build_msg(&existing.email, &expected_code);
             validate_marketing_message(&msg, &existing.consent_subject, &existing.email)?;
-            verify_mail_replay(tx, store, now_ms, &msg, &existing).await?;
+            verify_mail_replay(tx, store, &msg, &existing).await?;
             TriggerOutcome::Enqueued {
                 record: existing,
                 replayed: true,
@@ -271,40 +288,66 @@ pub async fn run_anniversary_with_coupon_and_mail(
             )?;
 
             let store_id = eligible.store_id;
-            let (mut record, replayed) =
-                insert_trigger_or_load_existing(tx, &eligible, now_ms).await?;
-            if replayed {
-                verify_anniversary_coupon_replay(&record, coupon_id, &expected_code)?;
-                verify_mail_replay(tx, store, now_ms, &msg, &record).await?;
-            } else {
-                let stored_code =
-                    mint_coupon_rule(tx, store, &expected_code, &rule, actor, now_ms).await?;
-                let expires_at = rule.expires_at.ok_or(Error::Invalid)?;
-                let mail_receipt = enqueue_checked(tx, store, now_ms, &msg).await?;
-                if mail_receipt.replayed {
-                    return Err(Error::Conflict);
+            let mut sp = tx.begin().await?;
+            let result = async {
+                let (mut record, replayed) =
+                    insert_trigger_or_load_existing(&mut sp, &eligible, now_ms).await?;
+                if replayed {
+                    verify_anniversary_coupon_replay(&record, coupon_id, &expected_code)?;
+                    verify_mail_replay(&mut sp, store, &msg, &record).await?;
+                } else {
+                    let stored_code =
+                        mint_coupon_rule(&mut sp, store, &expected_code, &rule, actor, now_ms)
+                            .await?;
+                    let expires_at = rule.expires_at.ok_or(Error::Invalid)?;
+                    let mail_receipt = enqueue_checked(&mut sp, store, now_ms, &msg).await?;
+                    if mail_receipt.replayed {
+                        return Err(Error::Conflict);
+                    }
+                    attach_coupon_metadata(
+                        &mut sp,
+                        &mut record,
+                        store_id,
+                        CouponAttachment {
+                            coupon_id,
+                            coupon_code: stored_code,
+                            expires_at,
+                            mail_outbox_id: Some(mail_receipt.outbox_id),
+                        },
+                        now_ms,
+                    )
+                    .await?;
                 }
-                attach_coupon_metadata(
-                    tx,
-                    &mut record,
-                    store_id,
-                    CouponAttachment {
-                        coupon_id,
-                        coupon_code: stored_code,
-                        expires_at,
-                        mail_outbox_id: Some(mail_receipt.outbox_id),
-                    },
-                    now_ms,
-                )
-                .await?;
+                Ok::<_, Error>(TriggerOutcome::Enqueued { record, replayed })
             }
-            TriggerOutcome::Enqueued { record, replayed }
+            .await;
+            match result {
+                Ok(outcome) => {
+                    sp.commit().await?;
+                    outcome
+                }
+                Err(err) => {
+                    sp.rollback().await?;
+                    return Err(err);
+                }
+            }
         }
     };
     Ok(TriggerReceipt { outcome })
 }
 
 /// Delete expired unreferenced single-use anniversary coupons and mark their triggers `cleaned_up`.
+///
+/// # Lock order
+///
+/// Calling `baskrel_coupons_postgres::cleanup_expired_single_use` locks `baskrel_coupons.rules`
+/// (`FOR UPDATE SKIP LOCKED`) before updating `baskrel_marketing.triggers`, reversing the runner
+/// lock order (`consents FOR SHARE` -> `triggers` -> `baskrel_coupons.rules` -> `baskrel_mail.outbox`).
+/// This cannot deadlock with this crate's runners because runners only insert new trigger rows
+/// (which carry no `coupon_id` yet when calling `upsert_rule`) and skip `upsert_rule` on replay,
+/// while concurrent cleanups lock disjoint rule sets via `SKIP LOCKED`.
+/// External callers must never lock an existing `baskrel_marketing.triggers` row before acquiring
+/// `baskrel_coupons.rules` locks.
 #[cfg(feature = "coupons")]
 pub async fn cleanup_expired_anniversary_coupons(
     tx: &mut Tx<'_>,
@@ -365,7 +408,7 @@ async fn finish_with_mail(
             }
             let msg = build_msg(&existing.email);
             validate_marketing_message(&msg, &existing.consent_subject, &existing.email)?;
-            verify_mail_replay(tx, store, now_ms, &msg, &existing).await?;
+            verify_mail_replay(tx, store, &msg, &existing).await?;
             TriggerOutcome::Enqueued {
                 record: existing,
                 replayed: true,
@@ -380,19 +423,39 @@ async fn finish_with_mail(
             )?;
 
             let store_id = eligible.store_id;
-            let (mut record, replayed) =
-                insert_trigger_or_load_existing(tx, &eligible, now_ms).await?;
-            if replayed {
-                verify_mail_replay(tx, store, now_ms, &msg, &record).await?;
-            } else {
-                let mail_receipt = enqueue_checked(tx, store, now_ms, &msg).await?;
-                if mail_receipt.replayed {
-                    return Err(Error::Conflict);
-                }
-                attach_mail_outbox_id(tx, &mut record, store_id, mail_receipt.outbox_id, now_ms)
+            let mut sp = tx.begin().await?;
+            let result = async {
+                let (mut record, replayed) =
+                    insert_trigger_or_load_existing(&mut sp, &eligible, now_ms).await?;
+                if replayed {
+                    verify_mail_replay(&mut sp, store, &msg, &record).await?;
+                } else {
+                    let mail_receipt = enqueue_checked(&mut sp, store, now_ms, &msg).await?;
+                    if mail_receipt.replayed {
+                        return Err(Error::Conflict);
+                    }
+                    attach_mail_outbox_id(
+                        &mut sp,
+                        &mut record,
+                        store_id,
+                        mail_receipt.outbox_id,
+                        now_ms,
+                    )
                     .await?;
+                }
+                Ok::<_, Error>(TriggerOutcome::Enqueued { record, replayed })
             }
-            TriggerOutcome::Enqueued { record, replayed }
+            .await;
+            match result {
+                Ok(outcome) => {
+                    sp.commit().await?;
+                    outcome
+                }
+                Err(err) => {
+                    sp.rollback().await?;
+                    return Err(err);
+                }
+            }
         }
     };
     Ok(TriggerReceipt { outcome })
@@ -436,15 +499,18 @@ async fn enqueue_checked(
 async fn verify_mail_replay(
     tx: &mut Tx<'_>,
     store: u64,
-    now_ms: i64,
     msg: &OutboundMessage,
     existing: &TriggerRecord,
 ) -> Result<(), Error> {
     let Some(expected_outbox_id) = existing.mail_outbox_id else {
         return Err(Error::Conflict);
     };
-    let mail_receipt = enqueue_checked(tx, store, now_ms, msg).await?;
-    if !mail_receipt.replayed || mail_receipt.outbox_id != expected_outbox_id {
+    let Some(outbox) = load_outbox_item(tx, store, expected_outbox_id).await? else {
+        return Err(Error::Conflict);
+    };
+    if outbox.idempotency_key != msg.idempotency_key
+        || outbox.payload_fingerprint != msg.payload_fingerprint()
+    {
         return Err(Error::Conflict);
     }
     Ok(())

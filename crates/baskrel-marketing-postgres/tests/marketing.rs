@@ -1243,6 +1243,100 @@ mod mail_tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn mail_conflict_paths_leave_no_stray_rows_when_outer_tx_commits() {
+        let (_guard, pool) = mail_pool().await;
+        let store = 504;
+        let subject = "cust:mail-conflict-sp";
+        let mut conn = pool.acquire().await.unwrap();
+
+        let cart1 = CartActivity {
+            cart_id: 71,
+            consent_subject: subject.to_owned(),
+            email: "buyer@example.com".to_owned(),
+            last_activity_ms: MONDAY_MS - 2 * HOUR_MS,
+            converted_order_id: None,
+            opted_in: true,
+        };
+        let cart2 = CartActivity {
+            cart_id: 72,
+            last_activity_ms: MONDAY_MS + 5 * HOUR_MS,
+            ..cart1.clone()
+        };
+
+        transaction::<_, Error>(&mut conn, async |tx| {
+            record_opt_in(
+                tx,
+                store,
+                subject,
+                "buyer@example.com",
+                "checkout",
+                MONDAY_MS - DAY_MS,
+            )
+            .await?;
+            run_abandoned_cart_with_mail(
+                tx,
+                store,
+                &abandoned_policy(),
+                &cart1,
+                MONDAY_MS,
+                |email| marketing_msg("mkt:sp:1", email, subject),
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Catch replay conflict (different idempotency_key) and commit outer tx.
+        let mut tx = conn.begin().await.unwrap();
+        assert!(matches!(
+            run_abandoned_cart_with_mail(
+                &mut tx,
+                store,
+                &abandoned_policy(),
+                &cart1,
+                MONDAY_MS + 1000,
+                |email| marketing_msg("mkt:sp:1-alt", email, subject),
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        tx.commit().await.unwrap();
+
+        // Catch colliding-key eligible conflict and commit outer tx.
+        let mut tx = conn.begin().await.unwrap();
+        assert!(matches!(
+            run_abandoned_cart_with_mail(
+                &mut tx,
+                store,
+                &abandoned_policy(),
+                &cart2,
+                MONDAY_MS + 8 * HOUR_MS,
+                |email| marketing_msg("mkt:sp:1", email, subject),
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        tx.commit().await.unwrap();
+
+        let outbox_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM baskrel_mail.outbox WHERE store = $1")
+                .bind(store as i64)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        let trigger_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM baskrel_marketing.triggers WHERE store = $1")
+                .bind(store as i64)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(outbox_count, 1);
+        assert_eq!(trigger_count, 1);
+    }
 }
 
 #[cfg(feature = "coupons")]
@@ -1483,6 +1577,94 @@ mod coupon_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn coupon_conflict_rolls_back_savepoint_when_outer_tx_commits() {
+        let mut db = connect_coupons().await;
+        let store = 602;
+        let policy = anniversary_policy("SP-");
+        let s1 = "cust:coupon-sp-1";
+        let s2 = "cust:coupon-sp-2";
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            record_opt_in(
+                tx,
+                store,
+                s1,
+                "one@example.com",
+                "signup",
+                MONDAY_MS - DAY_MS,
+            )
+            .await?;
+            record_opt_in(
+                tx,
+                store,
+                s2,
+                "two@example.com",
+                "signup",
+                MONDAY_MS - DAY_MS,
+            )
+            .await?;
+            let c1 = AnniversaryCandidate {
+                consent_subject: s1.to_owned(),
+                email: "one@example.com".to_owned(),
+                milestone_year: 2024,
+                milestone_month: 3,
+                milestone_day: 2,
+                opted_in: true,
+            };
+            run_anniversary_with_coupon(
+                tx,
+                store,
+                &policy,
+                &c1,
+                (2026, 3, 2),
+                7100,
+                "2026-ONE",
+                1,
+                MONDAY_MS,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let c2 = AnniversaryCandidate {
+            consent_subject: s2.to_owned(),
+            email: "two@example.com".to_owned(),
+            milestone_year: 2024,
+            milestone_month: 3,
+            milestone_day: 2,
+            opted_in: true,
+        };
+        let mut tx = db.begin().await.unwrap();
+        assert!(matches!(
+            run_anniversary_with_coupon(
+                &mut tx,
+                store,
+                &policy,
+                &c2,
+                (2026, 3, 2),
+                7100,
+                "2026-TWO",
+                1,
+                MONDAY_MS,
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        tx.commit().await.unwrap();
+
+        let trigger_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM baskrel_marketing.triggers WHERE store = $1")
+                .bind(store as i64)
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(trigger_count, 1);
     }
 }
 
@@ -1755,5 +1937,143 @@ mod mail_and_coupon_tests {
         assert_eq!(report.suppressed, 1);
         assert_eq!(report.sent, 0);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn anniversary_with_coupon_and_mail_conflict_rolls_back_savepoint() {
+        let _guard = super::mail_tests::MAIL_TEST_LOCK.lock().await;
+        let url =
+            std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+        let mut conn = PgConnection::connect(&url).await.unwrap();
+        migrate(&mut conn).await.unwrap();
+        migrate_coupons(&mut conn).await.unwrap();
+        migrate_mail(&mut conn).await.unwrap();
+        sqlx::query(
+            "TRUNCATE baskrel_mail.delivery_audit, baskrel_mail.attachments, baskrel_mail.outbox, baskrel_mail.triggers RESTART IDENTITY",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        let store = 702;
+        let policy = anniversary_policy("ANNIVSP-");
+        let s1 = "cust:anniv-sp-1";
+        let s2 = "cust:anniv-sp-2";
+        let c1 = AnniversaryCandidate {
+            consent_subject: s1.to_owned(),
+            email: "first@example.com".to_owned(),
+            milestone_year: 2024,
+            milestone_month: 3,
+            milestone_day: 2,
+            opted_in: true,
+        };
+        let c2 = AnniversaryCandidate {
+            consent_subject: s2.to_owned(),
+            email: "second@example.com".to_owned(),
+            milestone_year: 2024,
+            milestone_month: 3,
+            milestone_day: 2,
+            opted_in: true,
+        };
+
+        transaction::<_, Error>(&mut conn, async |tx| {
+            record_opt_in(
+                tx,
+                store,
+                s1,
+                "first@example.com",
+                "signup",
+                MONDAY_MS - DAY_MS,
+            )
+            .await?;
+            record_opt_in(
+                tx,
+                store,
+                s2,
+                "second@example.com",
+                "signup",
+                MONDAY_MS - DAY_MS,
+            )
+            .await?;
+            run_anniversary_with_coupon_and_mail(
+                tx,
+                store,
+                &policy,
+                &c1,
+                (2026, 3, 2),
+                8101,
+                "2026-ONE",
+                1,
+                MONDAY_MS,
+                |email, code| anniversary_msg("mkt:anniv-sp:1", email, s1, code),
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Catch replay with different idempotency_key and commit outer tx.
+        let mut tx = conn.begin().await.unwrap();
+        assert!(matches!(
+            run_anniversary_with_coupon_and_mail(
+                &mut tx,
+                store,
+                &policy,
+                &c1,
+                (2026, 3, 2),
+                8101,
+                "2026-ONE",
+                1,
+                MONDAY_MS + 1000,
+                |email, code| anniversary_msg("mkt:anniv-sp:1-alt", email, s1, code),
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        tx.commit().await.unwrap();
+
+        // Catch eligible run where mail enqueue collides after coupon mint and commit outer tx.
+        let mut tx = conn.begin().await.unwrap();
+        assert!(matches!(
+            run_anniversary_with_coupon_and_mail(
+                &mut tx,
+                store,
+                &policy,
+                &c2,
+                (2026, 3, 2),
+                8102,
+                "2026-TWO",
+                1,
+                MONDAY_MS,
+                |email, code| anniversary_msg("mkt:anniv-sp:1", email, s2, code),
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        tx.commit().await.unwrap();
+
+        let trigger_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM baskrel_marketing.triggers WHERE store = $1")
+                .bind(store as i64)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        let rule_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM baskrel_coupons.rules WHERE store = $1")
+                .bind(store as i64)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        let outbox_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM baskrel_mail.outbox WHERE store = $1")
+                .bind(store as i64)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(trigger_count, 1);
+        assert_eq!(rule_count, 1);
+        assert_eq!(outbox_count, 1);
     }
 }
