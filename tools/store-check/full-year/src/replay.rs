@@ -187,6 +187,7 @@ fn is_expected_audit_append(
         Some(c) => json_as_i64(obj.get("challenge")) == i64::try_from(c).ok(),
         None => obj.get("challenge").is_none_or(Value::is_null),
     };
+    let at_ms_ok = json_as_i64(obj.get("at_ms")) == Some(expected.expected_ms);
     let outcome_ok = obj.get("outcome").and_then(Value::as_str) == Some(expected.outcome.as_str());
     store_ok
         && person_ok
@@ -197,6 +198,7 @@ fn is_expected_audit_append(
         && target_ok
         && target_profile_ok
         && challenge_ok
+        && at_ms_ok
         && outcome_ok
 }
 
@@ -624,6 +626,7 @@ enum ReplayShape {
     BoolTrue,
     InsertedFalse,
     ReplayedTrue,
+    MonthlyOrder,
     AppliedFalse,
     SequenceReplayed,
     GiftCardIssue,
@@ -639,17 +642,22 @@ enum ReplayShape {
 const REQUIRED_REPLAY_STEPS: &[(&str, ReplayShape)] = &[
     // Web workflows
     ("web/order_accept_guest", ReplayShape::InsertedFalse),
+    ("web/order_reserve_guest", ReplayShape::ReplayedTrue),
     ("web/b2b_coupon_and_stock", ReplayShape::ReplayedTrue),
     ("web/gift_card_issue", ReplayShape::GiftCardIssue),
     ("web/gift_card_mail_enqueue", ReplayShape::ReplayedTrue),
     ("web/gift_card_multi_redeem", ReplayShape::ReplayedTrue),
     ("web/over_capture_settled", ReplayShape::ReplayedTrue),
     ("web/uncertain_capture_settled", ReplayShape::ReplayedTrue),
+    ("web/bundle_reserve", ReplayShape::ReplayedTrue),
     ("web/order_return_bundle", ReplayShape::ReplayedTrue),
+    ("web/option_addon_reserve", ReplayShape::ReplayedTrue),
+    ("web/returns_credit_reserve", ReplayShape::ReplayedTrue),
     (
         "web/order_returns_and_refund_settled",
         ReplayShape::ReplayedTrue,
     ),
+    ("web/backorder_deplete_reserve", ReplayShape::ReplayedTrue),
     ("web/inventory_backorder_record", ReplayShape::ReplayedTrue),
     (
         "web/marketing_abandoned_cart",
@@ -680,12 +688,12 @@ const REQUIRED_REPLAY_STEPS: &[(&str, ReplayShape)] = &[
     ("bo/order_payment", ReplayShape::ReplayedTrue),
     ("bo/order_complete", ReplayShape::ReplayedTrue),
     ("bo/mail_invoice_enqueue", ReplayShape::ReplayedTrue),
-    ("bo/monthly_order_04", ReplayShape::ReplayedTrue),
-    ("bo/monthly_order_05", ReplayShape::ReplayedTrue),
-    ("bo/monthly_order_07", ReplayShape::ReplayedTrue),
-    ("bo/monthly_order_08", ReplayShape::ReplayedTrue),
-    ("bo/monthly_order_09", ReplayShape::ReplayedTrue),
-    ("bo/monthly_order_10", ReplayShape::ReplayedTrue),
+    ("bo/monthly_order_04", ReplayShape::MonthlyOrder),
+    ("bo/monthly_order_05", ReplayShape::MonthlyOrder),
+    ("bo/monthly_order_07", ReplayShape::MonthlyOrder),
+    ("bo/monthly_order_08", ReplayShape::MonthlyOrder),
+    ("bo/monthly_order_09", ReplayShape::MonthlyOrder),
+    ("bo/monthly_order_10", ReplayShape::MonthlyOrder),
     ("bo/digest_daily_2024-02-29", ReplayShape::ReplayedTrue),
     ("bo/digest_weekly_2024-W09", ReplayShape::ReplayedTrue),
     ("bo/digest_daily_2024-03-10", ReplayShape::ReplayedTrue),
@@ -791,34 +799,267 @@ fn require_u64(
     }
 }
 
-fn require_nonempty_str(
+const ALLOWED_DATA_NAMESPACES: &[&str] = &[
+    "analytics/",
+    "b2b/",
+    "backoffice/",
+    "cms/",
+    "customer/",
+    "feeds/",
+    "forms/",
+    "gift_cards/",
+    "inventory/",
+    "mail/",
+    "marketing/",
+    "orders/",
+    "payments/",
+    "pos/",
+    "rate_limit/",
+    "returns/",
+    "search/",
+    "seo/",
+];
+
+const FORBIDDEN_RAW_FIELDS: &[&str] = &[
+    "captures_by_order",
+    "voids_by_order",
+    "refunds_by_order",
+    "delivered_idempotency_keys",
+    "recorded_secret_substrings",
+    "analytics_events",
+];
+
+const EFFECTS_SUMMARY_INT_FIELDS: &[&str] = &[
+    "moneris_http_calls",
+    "moneris_unique_charges",
+    "moneris_inquiries",
+    "moneris_capture_count",
+    "moneris_void_count",
+    "moneris_refund_count",
+    "mail_transport_attempts",
+    "mail_unique_deliveries",
+    "mail_delivered_key_count",
+    "analytics_event_count",
+];
+
+const EFFECTS_SUMMARY_SHA_FIELDS: &[&str] = &[
+    "moneris_captures_sha256",
+    "moneris_voids_sha256",
+    "moneris_refunds_sha256",
+    "mail_delivered_keys_sha256",
+    "analytics_events_sha256",
+];
+
+const AUTH_AUDIT_FIELDS: &[&str] = &[
+    "audit_rows_appended",
+    "audit_outcome",
+    "authority_clock_exact",
+    "attempts_updated_exact",
+];
+
+const TABLE_DIFF_FIELDS: &[&str] = &[
+    "table",
+    "before_count",
+    "after_count",
+    "before_sha256",
+    "after_sha256",
+    "symmetric_diff_rows",
+];
+
+const PAYMENT_POLL_FIELDS: &[&str] = &[
+    "candidates",
+    "approved",
+    "declined",
+    "still_pending",
+    "errors",
+    "escalated",
+    "auth_candidates",
+    "auth_approved",
+    "auth_declined",
+    "auth_still_pending",
+    "auth_errors",
+    "auth_escalated",
+];
+
+const MAIL_DRAIN_FIELDS: &[&str] = &[
+    "claimed",
+    "sent",
+    "suppressed",
+    "retried",
+    "dead_lettered",
+    "lease_lost",
+];
+
+fn short_digest(raw: &str) -> String {
+    let digest = sha256_hex_raw(&Sha256::digest(raw.as_bytes()));
+    digest[..12].to_owned()
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_sequence_number(s: &str) -> bool {
+    let Some(digits) = s
+        .strip_prefix("ORD-")
+        .or_else(|| s.strip_prefix("INV-"))
+        .or_else(|| s.strip_prefix("CN-"))
+    else {
+        return false;
+    };
+    digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn require_closed_keys(
     map: &serde_json::Map<String, Value>,
     key: &str,
-    field: &str,
+    allowed: &[&str],
     violations: &mut Vec<String>,
 ) {
-    if !map
-        .get(field)
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
-        violations.push(format!("{key}.{field}: expected non-empty string"));
+    for field in map.keys() {
+        if !allowed.contains(&field.as_str()) {
+            violations.push(format!(
+                "{key}: unexpected extra field (count=1, sha256={})",
+                short_digest(field)
+            ));
+        }
     }
 }
 
-/// Strictly validate one replay-result value without ever echoing untrusted value contents.
+fn validate_effects_summary(key: &str, value: &Value, violations: &mut Vec<String>) {
+    let Some(map) = value.as_object() else {
+        violations.push(format!("{key}: expected effects summary object"));
+        return;
+    };
+    let mut allowed =
+        Vec::with_capacity(EFFECTS_SUMMARY_INT_FIELDS.len() + EFFECTS_SUMMARY_SHA_FIELDS.len());
+    allowed.extend_from_slice(EFFECTS_SUMMARY_INT_FIELDS);
+    allowed.extend_from_slice(EFFECTS_SUMMARY_SHA_FIELDS);
+    require_closed_keys(map, key, &allowed, violations);
+    for field in EFFECTS_SUMMARY_INT_FIELDS {
+        require_u64(map, key, field, None, violations);
+    }
+    for field in EFFECTS_SUMMARY_SHA_FIELDS {
+        if !map
+            .get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256_hex)
+        {
+            violations.push(format!("{key}.{field}: expected 64-hex sha256 digest"));
+        }
+    }
+}
+
+fn validate_state_diff_value(key: &str, value: &Value, violations: &mut Vec<String>) {
+    let Some(map) = value.as_object() else {
+        violations.push(format!("{key}: expected state diff object"));
+        return;
+    };
+    if map.is_empty() {
+        violations.push(format!("{key}: expected non-empty state diff object"));
+        return;
+    }
+    require_closed_keys(map, key, &["db", "effects"], violations);
+    if let Some(db_val) = map.get("db") {
+        let Some(arr) = db_val.as_array() else {
+            violations.push(format!("{key}.db: expected array of table diff summaries"));
+            return;
+        };
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                violations.push(format!("{key}.db: expected table diff summary object"));
+                continue;
+            };
+            require_closed_keys(obj, &format!("{key}.db"), TABLE_DIFF_FIELDS, violations);
+            if !obj
+                .get("table")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("baskrel_") && !t.contains(char::is_whitespace))
+            {
+                violations.push(format!(
+                    "{key}.db.table: expected baskrel_* table identifier"
+                ));
+            }
+            for field in ["before_count", "after_count", "symmetric_diff_rows"] {
+                require_u64(obj, &format!("{key}.db"), field, None, violations);
+            }
+            for field in ["before_sha256", "after_sha256"] {
+                if !obj
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(is_sha256_hex)
+                {
+                    violations.push(format!("{key}.db.{field}: expected 64-hex sha256 digest"));
+                }
+            }
+        }
+    }
+    if let Some(effects_val) = map.get("effects") {
+        validate_effects_summary(&format!("{key}.effects"), effects_val, violations);
+    }
+}
+
+fn check_no_forbidden_raw_fields(key: &str, value: &Value, violations: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (field, nested) in map {
+                if FORBIDDEN_RAW_FIELDS.contains(&field.as_str()) {
+                    violations.push(format!(
+                        "{key}: forbidden raw provider-map field (sha256={})",
+                        short_digest(field)
+                    ));
+                    continue;
+                }
+                check_no_forbidden_raw_fields(key, nested, violations);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_no_forbidden_raw_fields(key, item, violations);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn required_fields_for(shape: ReplayShape) -> &'static [&'static str] {
+    match shape {
+        ReplayShape::BoolTrue => &[],
+        ReplayShape::InsertedFalse => &["inserted"],
+        ReplayShape::ReplayedTrue => &["replayed"],
+        ReplayShape::MonthlyOrder => &["replayed", "inserted"],
+        ReplayShape::AppliedFalse => &["applied"],
+        ReplayShape::SequenceReplayed => &["created", "replayed", "formatted"],
+        ReplayShape::GiftCardIssue => &[
+            "replayed",
+            "order_inserted",
+            "balances_checked",
+            "issued_count",
+        ],
+        ReplayShape::ExpectedRejection => &["expected_rejection"],
+        ReplayShape::MarketingEnqueuedReplay => &["replayed", "outcome_kind", "outcome_replayed"],
+        ReplayShape::AnniversaryCleanup => {
+            &["replayed", "deleted", "outcome_kind", "outcome_replayed"]
+        }
+        ReplayShape::PaymentPoll => PAYMENT_POLL_FIELDS,
+        ReplayShape::WebMailDrain | ReplayShape::BoMailDrain => MAIL_DRAIN_FIELDS,
+        ReplayShape::CapturedReplayed => &["state", "replayed"],
+    }
+}
+
+/// Strictly validate one replay-result value with exact closed key sets and without
+/// ever echoing untrusted key names or value contents.
 fn check_replay_value(
     key: &str,
     value: &Value,
-    expected_shape: Option<ReplayShape>,
+    expected_shape: ReplayShape,
     violations: &mut Vec<String>,
 ) {
-    // Reject nulls, bare strings, arrays, numbers, and empty objects unconditionally.
     match value {
         Value::Bool(flag) => {
-            if let Some(shape) = expected_shape
-                && shape != ReplayShape::BoolTrue
-            {
+            if expected_shape != ReplayShape::BoolTrue {
                 violations.push(format!("{key}: expected object matching required shape"));
                 return;
             }
@@ -827,9 +1068,14 @@ fn check_replay_value(
             }
         }
         Value::Object(map) if !map.is_empty() => {
+            if expected_shape == ReplayShape::BoolTrue {
+                violations.push(format!("{key}: expected boolean true"));
+                return;
+            }
             if map.contains_key("refused") {
                 violations.push(format!("{key}: unexpected replay refusal"));
             }
+            require_closed_keys(map, key, required_fields_for(expected_shape), violations);
             for (field, val) in map {
                 if NONZERO_ERROR_FIELDS.contains(&field.as_str()) && val.as_u64() != Some(0) {
                     violations.push(format!("{key}.{field}: expected integer 0"));
@@ -847,30 +1093,40 @@ fn check_replay_value(
                 }
             }
             match expected_shape {
-                Some(ReplayShape::BoolTrue) => {
-                    violations.push(format!("{key}: expected boolean true"));
-                }
-                Some(ReplayShape::InsertedFalse) => {
+                ReplayShape::BoolTrue => {}
+                ReplayShape::InsertedFalse => {
                     require_bool(map, key, "inserted", false, violations);
                 }
-                Some(ReplayShape::ReplayedTrue) => {
+                ReplayShape::ReplayedTrue => {
                     require_bool(map, key, "replayed", true, violations);
                 }
-                Some(ReplayShape::AppliedFalse) => {
+                ReplayShape::MonthlyOrder => {
+                    require_bool(map, key, "replayed", true, violations);
+                    require_bool(map, key, "inserted", false, violations);
+                }
+                ReplayShape::AppliedFalse => {
                     require_bool(map, key, "applied", false, violations);
                 }
-                Some(ReplayShape::SequenceReplayed) => {
+                ReplayShape::SequenceReplayed => {
                     require_bool(map, key, "created", false, violations);
                     require_bool(map, key, "replayed", true, violations);
-                    require_nonempty_str(map, key, "formatted", violations);
+                    if !map
+                        .get("formatted")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_valid_sequence_number)
+                    {
+                        violations.push(format!(
+                            "{key}.formatted: expected sequence matching (ORD|INV|CN)-[0-9]{{6}}"
+                        ));
+                    }
                 }
-                Some(ReplayShape::GiftCardIssue) => {
+                ReplayShape::GiftCardIssue => {
                     require_bool(map, key, "replayed", true, violations);
                     require_bool(map, key, "order_inserted", false, violations);
                     require_bool(map, key, "balances_checked", true, violations);
                     require_u64(map, key, "issued_count", Some(2), violations);
                 }
-                Some(ReplayShape::ExpectedRejection) => {
+                ReplayShape::ExpectedRejection => {
                     if map.get("expected_rejection").and_then(Value::as_str)
                         != Some("denied:Permission")
                     {
@@ -879,7 +1135,7 @@ fn check_replay_value(
                         ));
                     }
                 }
-                Some(ReplayShape::MarketingEnqueuedReplay) => {
+                ReplayShape::MarketingEnqueuedReplay => {
                     require_bool(map, key, "replayed", true, violations);
                     require_bool(map, key, "outcome_replayed", true, violations);
                     if map.get("outcome_kind").and_then(Value::as_str) != Some("enqueued_replay") {
@@ -887,15 +1143,8 @@ fn check_replay_value(
                             "{key}.outcome_kind: expected string enqueued_replay"
                         ));
                     }
-                    if let Some(outcome) = map.get("outcome")
-                        && !outcome.as_str().is_some_and(|s| {
-                            s.starts_with("Enqueued") && !s.contains("replayed: false")
-                        })
-                    {
-                        violations.push(format!("{key}.outcome: expected Enqueued replay outcome"));
-                    }
                 }
-                Some(ReplayShape::AnniversaryCleanup) => {
+                ReplayShape::AnniversaryCleanup => {
                     require_bool(map, key, "replayed", true, violations);
                     require_bool(map, key, "outcome_replayed", true, violations);
                     require_u64(map, key, "deleted", Some(0), violations);
@@ -904,60 +1153,21 @@ fn check_replay_value(
                             "{key}.outcome_kind: expected string enqueued_replay"
                         ));
                     }
-                    if let Some(outcome) = map.get("outcome")
-                        && !outcome.as_str().is_some_and(|s| {
-                            s.starts_with("Enqueued") && !s.contains("replayed: false")
-                        })
-                    {
-                        violations.push(format!("{key}.outcome: expected Enqueued replay outcome"));
-                    }
                 }
-                Some(ReplayShape::PaymentPoll) => {
-                    for field in [
-                        "candidates",
-                        "approved",
-                        "declined",
-                        "still_pending",
-                        "errors",
-                        "escalated",
-                        "auth_candidates",
-                        "auth_approved",
-                        "auth_declined",
-                        "auth_still_pending",
-                        "auth_errors",
-                        "auth_escalated",
-                    ] {
+                ReplayShape::PaymentPoll => {
+                    for field in PAYMENT_POLL_FIELDS {
                         require_u64(map, key, field, Some(0), violations);
                     }
                 }
-                Some(ReplayShape::WebMailDrain) | Some(ReplayShape::BoMailDrain) => {
-                    for field in [
-                        "claimed",
-                        "sent",
-                        "suppressed",
-                        "retried",
-                        "dead_lettered",
-                        "lease_lost",
-                    ] {
+                ReplayShape::WebMailDrain | ReplayShape::BoMailDrain => {
+                    for field in MAIL_DRAIN_FIELDS {
                         require_u64(map, key, field, Some(0), violations);
                     }
                 }
-                Some(ReplayShape::CapturedReplayed) => {
+                ReplayShape::CapturedReplayed => {
                     require_bool(map, key, "replayed", true, violations);
                     if map.get("state").and_then(Value::as_str) != Some("Captured") {
                         violations.push(format!("{key}.state: expected string Captured"));
-                    }
-                }
-                None => {
-                    let recognized = map.contains_key("replayed")
-                        || map.contains_key("ok")
-                        || map.contains_key("inserted")
-                        || map.contains_key("created")
-                        || map.contains_key("applied")
-                        || map.contains_key("expected_rejection")
-                        || map.contains_key("refused");
-                    if !recognized {
-                        violations.push(format!("{key}: unrecognized replay result shape"));
                     }
                 }
             }
@@ -971,6 +1181,133 @@ fn check_replay_value(
 }
 
 fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
+    let base_prefixes = [
+        format!("new-data/{SHOP_PREFIX}"),
+        format!("existing-data/{SHOP_PREFIX}"),
+    ];
+    let replayed_prefixes = [
+        format!("new-data/replayed/{SHOP_PREFIX}"),
+        format!("existing-data/replayed/{SHOP_PREFIX}"),
+    ];
+    let required_map: BTreeMap<&str, ReplayShape> = REQUIRED_REPLAY_STEPS.iter().copied().collect();
+    let auth_map: BTreeMap<&str, &str> = REQUIRED_AUTH_AUDIT_STEPS.iter().copied().collect();
+
+    for (key, value) in seen {
+        if let Some(prefix) = base_prefixes.iter().find(|p| key.starts_with(p.as_str())) {
+            let rest = &key[prefix.len()..];
+            if rest == "invariants" {
+                continue;
+            }
+            if let Some(step) = rest.strip_prefix("replay_results/") {
+                if !required_map.contains_key(step) {
+                    violations.push(format!(
+                        "{side}: unexpected replay_results key (count=1, sha256={})",
+                        short_digest(step)
+                    ));
+                }
+                continue;
+            }
+            if let Some(step) = rest.strip_prefix("auth_audit/") {
+                if !auth_map.contains_key(step) {
+                    violations.push(format!(
+                        "{side}: unexpected auth_audit key (count=1, sha256={})",
+                        short_digest(step)
+                    ));
+                }
+                continue;
+            }
+            if let Some(eff_key) = rest.strip_prefix("effects/") {
+                match eff_key {
+                    "replay_clean" | "unexpected_new_effects" | "replay_violation" => {}
+                    "unexpected_new_effects_summary" => {
+                        validate_effects_summary(key, value, violations);
+                    }
+                    _ => violations.push(format!(
+                        "{side}: unexpected effects key (count=1, sha256={})",
+                        short_digest(eff_key)
+                    )),
+                }
+                continue;
+            }
+            if let Some(step) = rest.strip_suffix("_state")
+                && required_map.contains_key(step)
+            {
+                validate_state_diff_value(key, value, violations);
+                continue;
+            }
+            if ALLOWED_DATA_NAMESPACES
+                .iter()
+                .any(|ns| rest.starts_with(ns))
+            {
+                check_no_forbidden_raw_fields(
+                    &format!("{side}: data_obs(sha256={})", short_digest(key)),
+                    value,
+                    violations,
+                );
+                continue;
+            }
+            violations.push(format!(
+                "{side}: unexpected observation namespace (sha256={})",
+                short_digest(key)
+            ));
+        } else if let Some(prefix) = replayed_prefixes
+            .iter()
+            .find(|p| key.starts_with(p.as_str()))
+        {
+            let rest = &key[prefix.len()..];
+            if rest == "invariants" {
+                continue;
+            }
+            if rest.starts_with("replay_results/") {
+                violations.push(format!(
+                    "{side}: unexpected replay_results key under replayed prefix (sha256={})",
+                    short_digest(key)
+                ));
+                continue;
+            }
+            if rest.starts_with("auth_audit/") {
+                violations.push(format!(
+                    "{side}: unexpected auth_audit key under replayed prefix (sha256={})",
+                    short_digest(key)
+                ));
+                continue;
+            }
+            if rest.starts_with("effects/") {
+                violations.push(format!(
+                    "{side}: unexpected effects key under replayed prefix (sha256={})",
+                    short_digest(key)
+                ));
+                continue;
+            }
+            if let Some(step) = rest.strip_suffix("_state")
+                && required_map.contains_key(step)
+            {
+                validate_state_diff_value(key, value, violations);
+                continue;
+            }
+            if ALLOWED_DATA_NAMESPACES
+                .iter()
+                .any(|ns| rest.starts_with(ns))
+            {
+                check_no_forbidden_raw_fields(
+                    &format!("{side}: data_obs(sha256={})", short_digest(key)),
+                    value,
+                    violations,
+                );
+                continue;
+            }
+            violations.push(format!(
+                "{side}: unexpected observation namespace under replayed prefix (sha256={})",
+                short_digest(key)
+            ));
+        } else {
+            violations.push(format!(
+                "{side}: unexpected top-level observation prefix (sha256={})",
+                short_digest(key)
+            ));
+        }
+    }
+
     for prefix in [
         format!("new-data/{SHOP_PREFIX}"),
         format!("new-data/replayed/{SHOP_PREFIX}"),
@@ -980,6 +1317,14 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
         let inv_key = format!("{prefix}invariants");
         match seen.get(&inv_key) {
             Some(inv) => {
+                if let Some(obj) = inv.as_object() {
+                    require_closed_keys(
+                        obj,
+                        &format!("{side}: {inv_key}"),
+                        &["all_passed", "violations", "summary"],
+                        violations,
+                    );
+                }
                 let all_passed = inv.get("all_passed") == Some(&Value::Bool(true));
                 let violations_empty = inv
                     .get("violations")
@@ -1005,12 +1350,7 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
         }
     }
 
-    let required_map: BTreeMap<&str, ReplayShape> = REQUIRED_REPLAY_STEPS.iter().copied().collect();
-
-    for base in [
-        format!("new-data/{SHOP_PREFIX}"),
-        format!("existing-data/{SHOP_PREFIX}"),
-    ] {
+    for base in &base_prefixes {
         let clean_key = format!("{base}effects/replay_clean");
         if seen.get(&clean_key) != Some(&Value::Bool(true)) {
             violations.push(format!("{side}: {clean_key}: expected boolean true"));
@@ -1034,23 +1374,11 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
             let key = format!("{results_prefix}{step}");
             match seen.get(&key) {
                 Some(value) => {
-                    check_replay_value(&format!("{side}: {key}"), value, Some(*shape), violations);
+                    check_replay_value(&format!("{side}: {key}"), value, *shape, violations);
                 }
                 None => {
                     violations.push(format!("{side}: missing required replay result {key}"));
                 }
-            }
-        }
-        for (key, _value) in seen {
-            if let Some(step) = key.strip_prefix(&results_prefix)
-                && !required_map.contains_key(step)
-            {
-                // Never echo arbitrary unknown replay-result key names into JSON or stderr.
-                let digest = sha256_hex_raw(&Sha256::digest(step.as_bytes()));
-                violations.push(format!(
-                    "{side}: unexpected replay_results key (count=1, sha256={})",
-                    &digest[..12]
-                ));
             }
         }
 
@@ -1059,6 +1387,12 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
             let key = format!("{auth_prefix}{step}");
             match seen.get(&key).and_then(Value::as_object) {
                 Some(obj) => {
+                    require_closed_keys(
+                        obj,
+                        &format!("{side}: {key}"),
+                        AUTH_AUDIT_FIELDS,
+                        violations,
+                    );
                     require_u64(
                         obj,
                         &format!("{side}: {key}"),
@@ -1092,6 +1426,155 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
             }
         }
     }
+}
+
+fn project_closed_object(map: &serde_json::Map<String, Value>, allowed: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    for field in allowed {
+        if let Some(val) = map.get(*field) {
+            out.insert((*field).to_owned(), val.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Build a sanitized comparison projection strictly containing validated namespaces
+/// and closed-set replay/audit/effect fields so raw unvalidated values can never reach
+/// the immutable Track 1 comparator.
+pub fn project_sanitized_observations(seen: &Seen) -> Seen {
+    let base_prefixes = [
+        format!("new-data/{SHOP_PREFIX}"),
+        format!("existing-data/{SHOP_PREFIX}"),
+    ];
+    let replayed_prefixes = [
+        format!("new-data/replayed/{SHOP_PREFIX}"),
+        format!("existing-data/replayed/{SHOP_PREFIX}"),
+    ];
+    let required_map: BTreeMap<&str, ReplayShape> = REQUIRED_REPLAY_STEPS.iter().copied().collect();
+    let auth_map: BTreeMap<&str, &str> = REQUIRED_AUTH_AUDIT_STEPS.iter().copied().collect();
+    let mut out = Seen::new();
+
+    for (key, value) in seen {
+        if let Some(prefix) = base_prefixes.iter().find(|p| key.starts_with(p.as_str())) {
+            let rest = &key[prefix.len()..];
+            if rest == "invariants" {
+                if let Some(obj) = value.as_object() {
+                    let mut inv = serde_json::Map::new();
+                    inv.insert("all_passed".into(), json!(true));
+                    inv.insert("violations".into(), json!([]));
+                    if let Some(summary) = obj.get("summary") {
+                        inv.insert("summary".into(), summary.clone());
+                    }
+                    out.insert(key.clone(), Value::Object(inv));
+                }
+                continue;
+            }
+            if let Some(step) = rest.strip_prefix("replay_results/")
+                && let Some(&shape) = required_map.get(step)
+            {
+                let projected = match (shape, value) {
+                    (ReplayShape::BoolTrue, Value::Bool(true)) => Value::Bool(true),
+                    (_, Value::Object(obj)) => {
+                        project_closed_object(obj, required_fields_for(shape))
+                    }
+                    _ => continue,
+                };
+                out.insert(key.clone(), projected);
+                continue;
+            }
+            if let Some(step) = rest.strip_prefix("auth_audit/")
+                && auth_map.contains_key(step)
+                && let Some(obj) = value.as_object()
+            {
+                out.insert(key.clone(), project_closed_object(obj, AUTH_AUDIT_FIELDS));
+                continue;
+            }
+            if let Some(eff_key) = rest.strip_prefix("effects/") {
+                match eff_key {
+                    "replay_clean" | "unexpected_new_effects" if value.is_boolean() => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                    "unexpected_new_effects_summary" => {
+                        if let Some(obj) = value.as_object() {
+                            let mut fields = Vec::with_capacity(
+                                EFFECTS_SUMMARY_INT_FIELDS.len() + EFFECTS_SUMMARY_SHA_FIELDS.len(),
+                            );
+                            fields.extend_from_slice(EFFECTS_SUMMARY_INT_FIELDS);
+                            fields.extend_from_slice(EFFECTS_SUMMARY_SHA_FIELDS);
+                            out.insert(key.clone(), project_closed_object(obj, &fields));
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(step) = rest.strip_suffix("_state")
+                && required_map.contains_key(step)
+            {
+                out.insert(key.clone(), project_state_diff_value(value));
+                continue;
+            }
+            if ALLOWED_DATA_NAMESPACES
+                .iter()
+                .any(|ns| rest.starts_with(ns))
+            {
+                out.insert(key.clone(), value.clone());
+            }
+        } else if let Some(prefix) = replayed_prefixes
+            .iter()
+            .find(|p| key.starts_with(p.as_str()))
+        {
+            let rest = &key[prefix.len()..];
+            if rest == "invariants" {
+                if let Some(obj) = value.as_object() {
+                    let mut inv = serde_json::Map::new();
+                    inv.insert("all_passed".into(), json!(true));
+                    inv.insert("violations".into(), json!([]));
+                    if let Some(summary) = obj.get("summary") {
+                        inv.insert("summary".into(), summary.clone());
+                    }
+                    out.insert(key.clone(), Value::Object(inv));
+                }
+                continue;
+            }
+            if let Some(step) = rest.strip_suffix("_state")
+                && required_map.contains_key(step)
+            {
+                out.insert(key.clone(), project_state_diff_value(value));
+                continue;
+            }
+            if ALLOWED_DATA_NAMESPACES
+                .iter()
+                .any(|ns| rest.starts_with(ns))
+            {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    out
+}
+
+fn project_state_diff_value(value: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    let Some(obj) = value.as_object() else {
+        return Value::Object(out);
+    };
+    if let Some(arr) = obj.get("db").and_then(Value::as_array) {
+        let rows: Vec<Value> = arr
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|row| project_closed_object(row, TABLE_DIFF_FIELDS))
+            .collect();
+        out.insert("db".into(), Value::Array(rows));
+    }
+    if let Some(eff) = obj.get("effects").and_then(Value::as_object) {
+        let mut fields =
+            Vec::with_capacity(EFFECTS_SUMMARY_INT_FIELDS.len() + EFFECTS_SUMMARY_SHA_FIELDS.len());
+        fields.extend_from_slice(EFFECTS_SUMMARY_INT_FIELDS);
+        fields.extend_from_slice(EFFECTS_SUMMARY_SHA_FIELDS);
+        out.insert("effects".into(), project_closed_object(eff, &fields));
+    }
+    Value::Object(out)
 }
 
 /// Semantically verify BOTH `old` and `new` probe observation maps so identical
@@ -1155,13 +1638,28 @@ pub enum ProbeExit {
     Error(String),
 }
 
+fn write_observations(path: &str, seen: &Seen) -> Outcome<()> {
+    let bytes = serde_json::to_vec(&Value::Object(seen.clone())).map_err(text)?;
+    std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))
+}
+
 /// Entrypoint for `baskrel-store-full-year-probe`:
 /// - `old|new DUMP SCENARIO_FILE`
-/// - `verify-report OLD_JSON NEW_JSON`
+/// - `verify-report OLD_JSON NEW_JSON [--write-sanitized OLD_OUT NEW_OUT]`
 pub async fn run_probe_cli(args: &[String]) -> ProbeExit {
-    if let [cmd, old_path, new_path] = args
-        && cmd == "verify-report"
-    {
+    if args.first().map(String::as_str) == Some("verify-report") {
+        let (old_path, new_path, sanitize_out) = match args {
+            [_, old_p, new_p] => (old_p, new_p, None),
+            [_, old_p, new_p, flag, old_out, new_out] if flag == "--write-sanitized" => {
+                (old_p, new_p, Some((old_out, new_out)))
+            }
+            _ => {
+                return ProbeExit::Error(
+                    "usage: baskrel-store-full-year-probe verify-report OLD_JSON NEW_JSON [--write-sanitized OLD_OUT NEW_OUT]"
+                        .into(),
+                );
+            }
+        };
         let old = match read_observations(old_path) {
             Ok(map) => map,
             Err(err) => return ProbeExit::Error(err),
@@ -1171,7 +1669,19 @@ pub async fn run_probe_cli(args: &[String]) -> ProbeExit {
             Err(err) => return ProbeExit::Error(err),
         };
         return match verify_report(&old, &new) {
-            Ok(()) => ProbeExit::Ok(json!({ "ok": true, "violations": [] })),
+            Ok(()) => {
+                if let Some((old_out, new_out)) = sanitize_out {
+                    let old_san = project_sanitized_observations(&old);
+                    let new_san = project_sanitized_observations(&new);
+                    if let Err(err) = write_observations(old_out, &old_san) {
+                        return ProbeExit::Error(err);
+                    }
+                    if let Err(err) = write_observations(new_out, &new_san) {
+                        return ProbeExit::Error(err);
+                    }
+                }
+                ProbeExit::Ok(json!({ "ok": true, "violations": [] }))
+            }
             Err(violations) => ProbeExit::SemanticFailure(
                 json!({ "ok": false, "violations": violations }),
                 violations,
@@ -1187,7 +1697,7 @@ pub async fn run_probe_cli(args: &[String]) -> ProbeExit {
 
 /// Entrypoint for `baskrel-store-full-year-probe old|new DUMP SCENARIO_FILE`.
 pub async fn run_probe(args: &[String]) -> Outcome<Seen> {
-    let usage = "usage: baskrel-store-full-year-probe (old|new DUMP SCENARIO_FILE | verify-report OLD_JSON NEW_JSON)";
+    let usage = "usage: baskrel-store-full-year-probe (old|new DUMP SCENARIO_FILE | verify-report OLD_JSON NEW_JSON [--write-sanitized OLD_OUT NEW_OUT])";
     let [mode, dump, scenario_file] = args else {
         return Err(usage.into());
     };
@@ -1247,6 +1757,7 @@ mod tests {
             ReplayShape::BoolTrue => json!(true),
             ReplayShape::InsertedFalse => json!({ "inserted": false }),
             ReplayShape::ReplayedTrue => json!({ "replayed": true }),
+            ReplayShape::MonthlyOrder => json!({ "replayed": true, "inserted": false }),
             ReplayShape::AppliedFalse => json!({ "applied": false }),
             ReplayShape::SequenceReplayed => {
                 json!({ "created": false, "replayed": true, "formatted": "ORD-000001" })
@@ -1262,14 +1773,12 @@ mod tests {
                 "replayed": true,
                 "outcome_kind": "enqueued_replay",
                 "outcome_replayed": true,
-                "outcome": "Enqueued { replayed: true }",
             }),
             ReplayShape::AnniversaryCleanup => json!({
                 "replayed": true,
                 "deleted": 0,
                 "outcome_kind": "enqueued_replay",
                 "outcome_replayed": true,
-                "outcome": "Enqueued { replayed: true }",
             }),
             ReplayShape::PaymentPoll => json!({
                 "candidates": 0,
@@ -1476,17 +1985,86 @@ mod tests {
             assert!(errs.iter().any(|e| e.contains(field)), "{errs:?}");
         }
 
-        let mut mkt_contradict = clean.clone();
-        mkt_contradict.insert(
-            "new-data/boreal-pantry/replay_results/web/marketing_abandoned_cart".into(),
+        for bad_outcome in [
+            "Enqueued { replayed: false }",
+            "Enqueued { replayed:false }",
+            "Enqueued { replayed:  false }",
+            "Enqueued { replayed: true }",
+        ] {
+            let mut mkt_contradict = clean.clone();
+            mkt_contradict.insert(
+                "new-data/boreal-pantry/replay_results/web/marketing_abandoned_cart".into(),
+                json!({
+                    "replayed": true,
+                    "outcome_kind": "enqueued_replay",
+                    "outcome_replayed": true,
+                    "outcome": bad_outcome,
+                }),
+            );
+            let errs = verify_report(&mkt_contradict, &mkt_contradict).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("unexpected extra field")),
+                "debug outcome {bad_outcome:?} must be rejected: {errs:?}"
+            );
+        }
+
+        let extra_sentinel = "SENTINEL-EXTRA-FIELD-4411";
+        let mut extra_field = clean.clone();
+        extra_field.insert(
+            "new-data/boreal-pantry/replay_results/bo/order_complete".into(),
+            json!({ "replayed": true, extra_sentinel: true }),
+        );
+        let errs = verify_report(&extra_field, &extra_field).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("unexpected extra field")));
+        assert!(errs.iter().all(|e| !e.contains(extra_sentinel)));
+
+        let seq_sentinel = "SENTINEL-SEQ-9921";
+        let mut bad_seq = clean.clone();
+        bad_seq.insert(
+            "new-data/boreal-pantry/replay_results/bo/sequence_order".into(),
+            json!({ "created": false, "replayed": true, "formatted": seq_sentinel }),
+        );
+        let errs = verify_report(&bad_seq, &bad_seq).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("formatted")));
+        assert!(errs.iter().all(|e| !e.contains(seq_sentinel)));
+
+        let auth_sentinel = "SENTINEL-AUTH-AUDIT-KEY-8812";
+        let mut bad_auth_key = clean.clone();
+        bad_auth_key.insert(
+            format!("new-data/boreal-pantry/auth_audit/{auth_sentinel}"),
             json!({
-                "replayed": true,
-                "outcome_kind": "enqueued_replay",
-                "outcome_replayed": true,
-                "outcome": "Enqueued { replayed: false }",
+                "audit_rows_appended": 1,
+                "audit_outcome": "allowed",
+                "authority_clock_exact": true,
+                "attempts_updated_exact": true,
             }),
         );
-        assert!(verify_report(&mkt_contradict, &mkt_contradict).is_err());
+        let errs = verify_report(&bad_auth_key, &bad_auth_key).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("unexpected auth_audit key")));
+        assert!(errs.iter().all(|e| !e.contains(auth_sentinel)));
+
+        let replayed_key_sentinel = "SENTINEL-REPLAYED-KEY-3310";
+        let mut bad_replayed_key = clean.clone();
+        bad_replayed_key.insert(
+            format!("new-data/replayed/boreal-pantry/replay_results/{replayed_key_sentinel}"),
+            json!({ "replayed": true }),
+        );
+        let errs = verify_report(&bad_replayed_key, &bad_replayed_key).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("unexpected replay_results key under replayed prefix"))
+        );
+        assert!(errs.iter().all(|e| !e.contains(replayed_key_sentinel)));
+
+        let raw_map_sentinel = "SENTINEL-RAW-MAP-5519";
+        let mut bad_raw_map = clean.clone();
+        bad_raw_map.insert(
+            "new-data/boreal-pantry/effects/unexpected_new_effects_summary".into(),
+            json!({ "captures_by_order": { raw_map_sentinel: ["txn"] } }),
+        );
+        let errs = verify_report(&bad_raw_map, &bad_raw_map).unwrap_err();
+        assert!(!errs.is_empty());
+        assert!(errs.iter().all(|e| !e.contains(raw_map_sentinel)));
 
         let mut inv_inconsistent = clean.clone();
         inv_inconsistent.insert(
@@ -1608,13 +2186,29 @@ mod tests {
         let row_ok = json!({
             "store": 4201, "person": 4, "profile": 2, "client": 3,
             "stage": "direct", "operation": "operation:10",
-            "target": 3_040_005, "target_profile": null, "challenge": 42, "outcome": "allowed"
+            "target": 3_040_005, "target_profile": null, "challenge": 42,
+            "at_ms": 200, "outcome": "allowed"
         })
         .to_string();
         let row_wrong_target = json!({
             "store": 4201, "person": 4, "profile": 2, "client": 3,
             "stage": "direct", "operation": "operation:10",
-            "target": 999, "target_profile": null, "challenge": 42, "outcome": "allowed"
+            "target": 999, "target_profile": null, "challenge": 42,
+            "at_ms": 200, "outcome": "allowed"
+        })
+        .to_string();
+        let row_wrong_at_ms = json!({
+            "store": 4201, "person": 4, "profile": 2, "client": 3,
+            "stage": "direct", "operation": "operation:10",
+            "target": 3_040_005, "target_profile": null, "challenge": 42,
+            "at_ms": 201, "outcome": "allowed"
+        })
+        .to_string();
+        let row_missing_at_ms = json!({
+            "store": 4201, "person": 4, "profile": 2, "client": 3,
+            "stage": "direct", "operation": "operation:10",
+            "target": 3_040_005, "target_profile": null, "challenge": 42,
+            "outcome": "allowed"
         })
         .to_string();
         let prior = r#"{"event":1}"#.to_owned();
@@ -1626,6 +2220,16 @@ mod tests {
         assert!(!is_expected_audit_append(
             std::slice::from_ref(&prior),
             &[prior.clone(), row_wrong_target],
+            &expected
+        ));
+        assert!(!is_expected_audit_append(
+            std::slice::from_ref(&prior),
+            &[prior.clone(), row_wrong_at_ms],
+            &expected
+        ));
+        assert!(!is_expected_audit_append(
+            std::slice::from_ref(&prior),
+            &[prior.clone(), row_missing_at_ms],
             &expected
         ));
         assert!(!is_expected_audit_append(

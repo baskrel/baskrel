@@ -126,11 +126,14 @@ probe() { # side mode
 probe 0 old
 probe 1 new
 
-# Verify semantic integrity and confidentiality BEFORE invoking the Track 1 comparator
-# so asymmetric malformed fields or unknown keys never leak through raw comparator diffs.
+# Verify semantic integrity and confidentiality AND project sanitized comparison
+# copies BEFORE invoking the immutable Track 1 comparator so asymmetric malformed
+# fields, dynamic values, or unknown keys never leak through raw comparator diffs.
 semantic_status=0
 /usr/bin/env -i PATH="$PATH" HOME="$work" LC_ALL=C \
-    "${probes[1]}" verify-report "$work/old.json" "$work/new.json" >"$work/semantic.json" || semantic_status=$?
+    "${probes[1]}" verify-report "$work/old.json" "$work/new.json" \
+    --write-sanitized "$work/old.sanitized.json" "$work/new.sanitized.json" \
+    >"$work/semantic.json" || semantic_status=$?
 if [[ $semantic_status != 0 && $semantic_status != 1 ]]; then
     fail "the full-year semantic report verifier failed"
 fi
@@ -152,8 +155,8 @@ fi
 
 compare_status=0
 "$cache_root/compare/debug/baskrel-store-compare" \
-    --old "$work/old.json" \
-    --new "$work/new.json" \
+    --old "$work/old.sanitized.json" \
+    --new "$work/new.sanitized.json" \
     --old-revision "${shas[0]}" --old-version "${versions[0]}" \
     --new-revision "${shas[1]}" --new-version "${versions[1]}" \
     --new-tree "$work/1" >"$work/compare.json" || compare_status=$?
