@@ -368,15 +368,57 @@ async fn multi_card_reserve_capture_release_and_load_sorted_by_digest() {
             .all(|a| a.replayed && a.state == State::Released)
     );
 
-    // Capture and reserve after release both fail with Conflict.
+    // Capture after release still fails with Conflict.
     assert_eq!(
         alloc.capture_allocations(&mut tx, &rel11).await,
         Err(AllocationError::Conflict)
     );
-    assert_eq!(
-        alloc.reserve_allocations(&mut tx, &req11).await,
-        Err(AllocationError::Conflict)
+
+    // Exact reserve replay after release returns Released + replayed: true (matching GiftCard::reserve).
+    let res11_after_rel = alloc.reserve_allocations(&mut tx, &req11).await.unwrap();
+    assert!(res11_after_rel.replayed);
+    assert!(
+        res11_after_rel
+            .allocations
+            .iter()
+            .all(|a| a.replayed && a.state == State::Released)
     );
+    assert_eq!(res11_after_rel.allocations[0].digest, [0x11; 32]);
+    assert_eq!(res11_after_rel.allocations[1].digest, [0x22; 32]);
+
+    // Mismatched request_key, amount, or subset on reserve replay after release fails with Conflict.
+    for bad in [
+        reserve_req(
+            store,
+            11,
+            *b"CAD",
+            "res-11-wrong-key",
+            vec![alloc_item(0x22, 250), alloc_item(0x11, 150)],
+            1_002_600,
+        ),
+        reserve_req(
+            store,
+            11,
+            *b"CAD",
+            "res-11",
+            vec![alloc_item(0x22, 250), alloc_item(0x11, 151)],
+            1_002_600,
+        ),
+        reserve_req(
+            store,
+            11,
+            *b"CAD",
+            "res-11",
+            vec![alloc_item(0x11, 150)],
+            1_002_600,
+        ),
+    ] {
+        assert_eq!(
+            alloc.reserve_allocations(&mut tx, &bad).await,
+            Err(AllocationError::Conflict),
+            "expected Conflict for {bad:?}"
+        );
+    }
     tx.commit().await.unwrap();
 }
 
@@ -648,6 +690,25 @@ async fn expiry_allows_settle_and_refund_retry_but_blocks_new_reserve_and_new_re
     );
     let released = alloc.release_allocations(&mut tx, &rel41).await.unwrap();
     assert_eq!(released.allocations[0].state, State::Released);
+
+    // Exact reserve retry after release and expiry still returns Released + replayed: true.
+    let res41_retry = alloc
+        .reserve_allocations(
+            &mut tx,
+            &reserve_req(
+                store,
+                41,
+                *b"CAD",
+                "res-41",
+                vec![alloc_item(0x52, 400)],
+                1_500_000,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(res41_retry.replayed);
+    assert_eq!(res41_retry.allocations[0].state, State::Released);
+    assert!(res41_retry.allocations[0].replayed);
 
     // New reserve after expiry fails with Expired.
     assert_eq!(

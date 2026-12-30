@@ -270,7 +270,7 @@ async fn reserve_in_savepoint(
         let Some(existing_state) = uniform_state(&existing) else {
             return Err(AllocationError::Conflict);
         };
-        if !matched || !matches!(existing_state, State::Held | State::Captured) {
+        if !matched {
             return Err(AllocationError::Conflict);
         }
         return replay_existing_receipts(sp, store, currency, items, existing_state).await;
