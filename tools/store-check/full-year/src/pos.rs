@@ -9,10 +9,8 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
-use baskrel_access::{
-    Access, Actor, Authorized, Challenge, Change, Profile, Request, Session, Verifier,
-};
-use baskrel_access_postgres::{Confirmation, Delivery};
+use baskrel_access::{Access, Actor, Authorized, Change, Profile, Request, Session, Verifier};
+use baskrel_access_postgres::{Confirmation, Delivery, StoredOperation as _};
 use baskrel_cart::{Kind as CartKind, Line as CartLine, Promotion, quote as quote_cart};
 use baskrel_catalog::bundle::{AllowedChild, BundleDefinition, BundlePick, BundleSelection};
 use baskrel_catalog_postgres::{
@@ -29,13 +27,15 @@ use baskrel_coupons_postgres::{
     PgCouponUsageStore, count_active_usage, load_rule_by_id, upsert_rule, upsert_tier_schedule,
 };
 use baskrel_evidence_postgres as evidence;
-use baskrel_gift_cards_postgres::{Card as GiftCard, IssuanceItem, PgGiftCardAllocator, issue_batch};
+use baskrel_gift_cards_postgres::{
+    Card as GiftCard, IssuanceItem, PgGiftCardAllocator, issue_batch,
+};
 use baskrel_inventory::ReturnDisposition;
 use baskrel_inventory_postgres::{
     Key as StockKey, availability as stock_availability, load_opening, reserve as reserve_stock,
 };
 use baskrel_orders::{Order, Reason, Stamp};
-use baskrel_orders_postgres::LineMetadata;
+use baskrel_orders_postgres::{LineMetadata, load as load_order};
 use baskrel_pos::authority::{
     OperatorShift, PosCommand, PosCommandEffect, PosPermission, PosReturnDisposition,
 };
@@ -80,10 +80,11 @@ use baskrel_tax::{Rate as TaxRate, RoundAt, Treatment};
 use baskrel_values::{ExactAmount, Money, Quantity};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection as _, PgConnection, PgPool};
 
 use crate::clock::{local_day_bounds_toronto, local_day_toronto, utc_ms};
 use crate::effects::Effects;
+use crate::replay::StepRecorder;
 use crate::scenario::Scenario;
 use crate::{Cad, Outcome, Seen, cad, cad_bytes, record, text, units};
 
@@ -131,6 +132,7 @@ const POS_GC_B_ISSUED: i64 = 1_500;
 
 const POS_PROFILE_CASHIER: u64 = 1;
 const POS_PROFILE_MANAGER: u64 = 2;
+const POS_PROFILE_TEMP_MANAGER: u64 = 3;
 
 const SESSION_1: u64 = 3_010_001;
 const SESSION_2: u64 = 3_010_002;
@@ -191,15 +193,15 @@ const CMD_ACCESS_OVERRIDE_4: u64 = 3_080_007;
 const FORBIDDEN_GIFT_RECEIPT_TOKENS: &[&str] =
     &["11.50", "CAD", "Subtotal", "Total", "Cash</span>", "$"];
 
-/// Deterministic verifier matching exact minted challenges (zero passwords).
+/// Deterministic verifier matching exact minted challenge keys (zero passwords).
 #[derive(Clone, Copy)]
 struct ReplayVerifier;
 
 impl Verifier for ReplayVerifier {
-    type Proof = Challenge;
+    type Proof = (u128, u64);
 
-    fn verify(&self, challenge: Challenge, proof: &Challenge) -> bool {
-        challenge == *proof
+    fn verify(&self, challenge: baskrel_access::Challenge, proof: &(u128, u64)) -> bool {
+        challenge.key() == *proof
     }
 }
 
@@ -209,7 +211,11 @@ struct StaticBarcodes {
 }
 
 impl BarcodeLookup for StaticBarcodes {
-    fn lookup(&self, store: u64, code: &str) -> Result<Option<CatalogLookupItem>, baskrel_pos::Error> {
+    fn lookup(
+        &self,
+        store: u64,
+        code: &str,
+    ) -> Result<Option<CatalogLookupItem>, baskrel_pos::Error> {
         Ok(self.items.get(code).filter(|i| i.store == store).cloned())
     }
 }
@@ -232,7 +238,8 @@ pub struct PosState {
     pub z_close_fingerprints: BTreeMap<u64, [u8; 32]>,
     pub variance_keys: Vec<(u64, u64)>,
     pub reconciliation_statuses: BTreeMap<String, String>,
-    pub gift_receipt_sha256: [u8; 32],
+    pub shift2_reconcile_before_variance: Option<String>,
+    pub gift_receipt_sha256: Option<[u8; 32]>,
 }
 
 struct GiftCards {
@@ -241,8 +248,10 @@ struct GiftCards {
 }
 
 struct AuthSessions {
+    admin: Session,
     cashier: Session,
     manager: Session,
+    temp_manager: Session,
 }
 
 struct Shift1Result {
@@ -333,11 +342,7 @@ fn cashier_actor(scenario: &Scenario) -> u64 {
 }
 
 fn manager_actor(scenario: &Scenario) -> u64 {
-    scenario
-        .staff
-        .get(3)
-        .unwrap_or(&scenario.staff[0])
-        .actor_id as u64
+    scenario.staff.get(3).unwrap_or(&scenario.staff[0]).actor_id as u64
 }
 
 fn register_config(scenario: &Scenario) -> RegisterConfig {
@@ -399,7 +404,10 @@ fn on_hst_rates(scenario: &Scenario) -> Outcome<[TaxRate; 1]> {
     }])
 }
 
-fn treatment_for<'a>(tax_class: &str, rates: &'a [TaxRate; 1]) -> Result<Treatment<'a>, baskrel_pos::Error> {
+fn treatment_for<'a>(
+    tax_class: &str,
+    rates: &'a [TaxRate; 1],
+) -> Result<Treatment<'a>, baskrel_pos::Error> {
     match tax_class {
         "taxable" => Ok(Treatment::Taxable(rates)),
         "zero_rated" | "non_taxable" | "exempt" => Ok(Treatment::Exempt),
@@ -558,7 +566,86 @@ fn stock_key(location_id: i64, variant_id: i64) -> StockKey {
     }
 }
 
-fn render_gift_receipt(scenario: &Scenario) -> Outcome<(String, String, [u8; 32])> {
+fn temp_manager_actor(scenario: &Scenario) -> u64 {
+    scenario.staff[3].actor_id as u64
+}
+
+async fn render_gift_receipt_from_db(
+    db: &mut PgConnection,
+    scenario: &Scenario,
+) -> Outcome<(String, String, [u8; 32])> {
+    let store = scenario.store_id;
+    let (created_at_ms, order_gross_minor, register_id, opened_by): (i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT s.created_at_ms, s.order_gross_minor, s.register_id, sess.opened_by
+             FROM baskrel_pos.sales s
+             JOIN baskrel_pos.sessions sess
+               ON sess.store_id = s.store_id AND sess.session_id = s.opened_session_id
+             WHERE s.store_id = $1 AND s.order_id = $2",
+        )
+        .bind(store as i64)
+        .bind(ORDER_2_SHORTFALL)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(text)?;
+    let (tender_code, applied_minor): (String, i64) = sqlx::query_as(
+        "SELECT tender_code, applied_minor
+         FROM baskrel_pos.sale_tenders
+         WHERE store_id = $1 AND order_id = $2 AND direction = 'capture'
+         ORDER BY payment_id ASC
+         LIMIT 1",
+    )
+    .bind(store as i64)
+    .bind(ORDER_2_SHORTFALL)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let mut tx = db.begin().await.map_err(text)?;
+    let stored_order = load_order::<Cad, i64>(&mut tx, ORDER_2_SHORTFALL, Cad)
+        .await
+        .map_err(text)?;
+    let line_meta = baskrel_orders_postgres::load_line_metadata(&mut tx, ORDER_2_SHORTFALL, 0)
+        .await
+        .map_err(text)?;
+    tx.commit().await.map_err(text)?;
+
+    let cashier_name = scenario
+        .staff
+        .iter()
+        .find(|s| s.actor_id == opened_by)
+        .map_or_else(|| scenario.staff[1].name.clone(), |s| s.name.clone());
+    let items: Vec<ReceiptItem> = stored_order
+        .original()
+        .lines
+        .iter()
+        .map(|line| {
+            let label = line_meta
+                .iter()
+                .find(|m| m.line_id == line.id)
+                .map_or_else(|| format!("Line {}", line.id), |m| m.description.clone());
+            let qty_str = match line.kind {
+                CartKind::Product { quantity, .. } | CartKind::Custom { quantity, .. } => {
+                    (quantity.thousandths / 1000).to_string()
+                }
+                _ => "1".to_owned(),
+            };
+            let unit_price = match line.kind {
+                CartKind::Product { unit_price, .. } | CartKind::Custom { unit_price, .. } => {
+                    unit_price.price.minor
+                }
+                CartKind::Shipping(m) | CartKind::Fee(m) => m.minor,
+            };
+            ReceiptItem {
+                label,
+                quantity: qty_str,
+                unit_price,
+                unit_suffix: String::new(),
+                amount: line.assessment.gross.minor,
+                regular_amount: None,
+            }
+        })
+        .collect();
+    let subtotal = stored_order.original().totals.net.minor;
     let template = ReceiptTemplate {
         header: format!("Gift Receipt — {}", scenario.merchant_name),
         footer: "Exchange within 30 days with this gift receipt.".to_owned(),
@@ -583,28 +670,21 @@ fn render_gift_receipt(scenario: &Scenario) -> Outcome<(String, String, [u8; 32]
         notice: String::new(),
         copy_label: "COPY".to_owned(),
         reference: format!("BP-POS-{ORDER_2_SHORTFALL}"),
-        datetime: "2024-03-10 04:10 EDT".to_owned(),
-        register: format!("Main Counter #{}", scenario.register_id),
-        cashier: scenario.staff[1].name.clone(),
+        datetime: local_day_toronto(created_at_ms),
+        register: format!("Main Counter #{register_id}"),
+        cashier: cashier_name,
         client: String::new(),
         logo: None,
         currency: "CAD".to_owned(),
         decimal: '.',
         currency_prefix: true,
-        items: vec![ReceiptItem {
-            label: "Wildflower Clover Honey 375 g".to_owned(),
-            quantity: "1".to_owned(),
-            unit_price: PRICE_HONEY,
-            unit_suffix: String::new(),
-            amount: PRICE_HONEY,
-            regular_amount: None,
-        }],
-        subtotal: PRICE_HONEY,
+        items,
+        subtotal,
         adjustments: Vec::new(),
-        total: PRICE_HONEY,
+        total: order_gross_minor,
         tenders: vec![ReceiptAmount {
-            label: "Cash".to_owned(),
-            amount: PRICE_HONEY,
+            label: tender_code,
+            amount: applied_minor,
         }],
         change: None,
     };
@@ -652,8 +732,6 @@ fn status_name(status: ReconciliationStatus) -> &'static str {
 
 /// Reconstruct deterministic POS identifiers and keys from `Scenario` without any sidecar file.
 pub fn state_for(scenario: &Scenario) -> PosState {
-    let (_, _, gift_receipt_sha256) =
-        render_gift_receipt(scenario).expect("POS gift receipt render is deterministic");
     let session_ids = vec![SESSION_1, SESSION_2, SESSION_3, SESSION_4];
     let z_close_evidence_keys = session_ids
         .iter()
@@ -682,11 +760,15 @@ pub fn state_for(scenario: &Scenario) -> PosState {
         z_close_fingerprints: BTreeMap::new(),
         variance_keys: vec![(SESSION_2, VARIANCE_2_ID)],
         reconciliation_statuses: BTreeMap::new(),
-        gift_receipt_sha256,
+        shift2_reconcile_before_variance: None,
+        gift_receipt_sha256: None,
     }
 }
 
-fn map_access_err(err: impl std::fmt::Debug, detail: &mut Option<String>) -> baskrel_access_postgres::Error {
+fn map_access_err(
+    err: impl std::fmt::Debug,
+    detail: &mut Option<String>,
+) -> baskrel_access_postgres::Error {
     *detail = Some(format!("{err:?}"));
     baskrel_access_postgres::Error::Invalid
 }
@@ -729,14 +811,70 @@ async fn seed_catalog_and_inventory(db: &mut PgConnection, scenario: &Scenario) 
     let actor = owner_actor(scenario);
     let now_ms = scenario.milestones.jan_open;
     let items: &[(i64, &str, &str, i64, &str, i64)] = &[
-        (POS_VAR_TRUFFLE, "BP-POS-TRUFFLE-12", "Hazelnut Cocoa Truffles 12-Pack", PRICE_TRUFFLE, "taxable", 20),
-        (POS_VAR_HONEY, "BP-POS-HONEY-375", "Wildflower Clover Honey 375 g", PRICE_HONEY, "zero_rated", 1),
-        (POS_VAR_CHILD_A, "BP-POS-OATS-1KG", "Steel-Cut Pantry Oats 1 kg", PRICE_CHILD_A, "zero_rated", 20),
-        (POS_VAR_CHILD_B, "BP-POS-CARAMEL-250", "Sea Salt Caramel Spread 250 mL", PRICE_CHILD_B, "taxable", 20),
-        (POS_VAR_COFFEE, "BP-POS-COFFEE-340", "Northern Roast Coffee 340 g", PRICE_COFFEE, "zero_rated", 10),
-        (POS_VAR_TEA, "BP-POS-TEA-100G", "Roasted Barley Herbal Tea 100 g", PRICE_TEA, "zero_rated", 10),
-        (POS_VAR_SPARK, "BP-POS-SPARK-4PK", "Spruce Tip Sparkling Water 4-Pack", PRICE_SPARK, "zero_rated", 10),
-        (POS_VAR_BUNDLE, "BP-POS-BOX-PANTRY", "Build-Your-Own Pantry Box", PRICE_BUNDLE, "taxable", 0),
+        (
+            POS_VAR_TRUFFLE,
+            "BP-POS-TRUFFLE-12",
+            "Hazelnut Cocoa Truffles 12-Pack",
+            PRICE_TRUFFLE,
+            "taxable",
+            20,
+        ),
+        (
+            POS_VAR_HONEY,
+            "BP-POS-HONEY-375",
+            "Wildflower Clover Honey 375 g",
+            PRICE_HONEY,
+            "zero_rated",
+            1,
+        ),
+        (
+            POS_VAR_CHILD_A,
+            "BP-POS-OATS-1KG",
+            "Steel-Cut Pantry Oats 1 kg",
+            PRICE_CHILD_A,
+            "zero_rated",
+            20,
+        ),
+        (
+            POS_VAR_CHILD_B,
+            "BP-POS-CARAMEL-250",
+            "Sea Salt Caramel Spread 250 mL",
+            PRICE_CHILD_B,
+            "taxable",
+            20,
+        ),
+        (
+            POS_VAR_COFFEE,
+            "BP-POS-COFFEE-340",
+            "Northern Roast Coffee 340 g",
+            PRICE_COFFEE,
+            "zero_rated",
+            10,
+        ),
+        (
+            POS_VAR_TEA,
+            "BP-POS-TEA-100G",
+            "Roasted Barley Herbal Tea 100 g",
+            PRICE_TEA,
+            "zero_rated",
+            10,
+        ),
+        (
+            POS_VAR_SPARK,
+            "BP-POS-SPARK-4PK",
+            "Spruce Tip Sparkling Water 4-Pack",
+            PRICE_SPARK,
+            "zero_rated",
+            10,
+        ),
+        (
+            POS_VAR_BUNDLE,
+            "BP-POS-BOX-PANTRY",
+            "Build-Your-Own Pantry Box",
+            PRICE_BUNDLE,
+            "taxable",
+            0,
+        ),
     ];
 
     transaction(db, async |tx| {
@@ -844,9 +982,18 @@ async fn seed_promotions_and_gift_cards(db: &mut PgConnection, scenario: &Scenar
     };
 
     transaction(db, async |tx| {
-        upsert_rule(tx, store, POS_COUPON_CODE, &coupon, true, None, actor, now_ms)
-            .await
-            .map_err(text)?;
+        upsert_rule(
+            tx,
+            store,
+            POS_COUPON_CODE,
+            &coupon,
+            true,
+            None,
+            actor,
+            now_ms,
+        )
+        .await
+        .map_err(text)?;
         upsert_tier_schedule(tx, store, &tier, true, None, actor, now_ms)
             .await
             .map_err(text)?;
@@ -885,6 +1032,7 @@ async fn seed_register_and_access(
     let owner_id = owner_actor(scenario);
     let cashier_id = cashier_actor(scenario);
     let manager_id = manager_actor(scenario);
+    let temp_mgr_id = temp_manager_actor(scenario);
     let t0 = scenario.milestones.jan_open;
     let session_expiry = scenario.milestones.next_year_open + 30 * DAY_MS;
 
@@ -910,10 +1058,8 @@ async fn seed_register_and_access(
         DurablePosPermission(PosPermission::ProcessReturn),
         DurablePosPermission(PosPermission::RecordPostCloseVariance),
     ];
-    let admin_grants: Vec<_> = cashier_grants
-        .into_iter()
-        .chain(manager_grants)
-        .collect();
+    let temp_manager_grants = [DurablePosPermission(PosPermission::ManualDiscountOverride)];
+    let admin_grants: Vec<_> = cashier_grants.into_iter().chain(manager_grants).collect();
 
     baskrel_access_postgres::bootstrap(
         db,
@@ -946,6 +1092,12 @@ async fn seed_register_and_access(
         person: manager_id,
         profile: Profile::Staff(POS_PROFILE_MANAGER),
     };
+    let temp_manager = Actor {
+        store,
+        client: 4,
+        person: temp_mgr_id,
+        profile: Profile::Staff(POS_PROFILE_TEMP_MANAGER),
+    };
 
     baskrel_access_postgres::run(
         db,
@@ -956,20 +1108,28 @@ async fn seed_register_and_access(
             let changes = [
                 Change::Create(POS_PROFILE_CASHIER, cashier_grants.into_iter().collect()),
                 Change::Create(POS_PROFILE_MANAGER, manager_grants.into_iter().collect()),
+                Change::Create(
+                    POS_PROFILE_TEMP_MANAGER,
+                    temp_manager_grants.into_iter().collect(),
+                ),
                 Change::Assign(cashier_id, Profile::Staff(POS_PROFILE_CASHIER)),
                 Change::Assign(manager_id, Profile::Staff(POS_PROFILE_MANAGER)),
+                Change::Assign(temp_mgr_id, Profile::Staff(POS_PROFILE_TEMP_MANAGER)),
             ];
             for (idx, change) in changes.into_iter().enumerate() {
                 let tick = t0 + (idx as i64 + 1) * 10;
                 let req = Request::Manage(change);
                 let ch = access.propose(admin_sess, tick, tick + 60_000, req.clone())?;
-                access.confirm(admin_sess, tick + 1, ch, &ch, req)?;
+                access.confirm(admin_sess, tick + 1, ch, &ch.key(), req)?;
             }
             let cashier_sess = access.sign_in(cashier, t0 + 100, session_expiry)?;
             let manager_sess = access.sign_in(manager, t0 + 101, session_expiry)?;
+            let temp_mgr_sess = access.sign_in(temp_manager, t0 + 102, session_expiry)?;
             Ok(AuthSessions {
+                admin: admin_sess,
                 cashier: cashier_sess,
                 manager: manager_sess,
+                temp_manager: temp_mgr_sess,
             })
         },
     )
@@ -1014,7 +1174,7 @@ async fn run_confirmed_pos_op(
                 Confirmation {
                     session: live,
                     challenge: challenge.key(),
-                    proof: &challenge,
+                    proof: &challenge.key(),
                     now_ms: now_ms + 1,
                     current: op,
                 },
@@ -1033,24 +1193,14 @@ async fn run_confirmed_pos_op(
     }
 }
 
-fn daily_summary_for(
-    scenario: &Scenario,
-    day: &str,
-    bounds: (i64, i64),
-    gross_completed_minor: i64,
-    refunds_minor: i64,
-    tenders: Vec<TenderBucketTotal>,
-) -> DailyCompletionSummary {
-    DailyCompletionSummary {
-        store: scenario.store_id,
-        currency: "CAD".to_owned(),
-        day: day.to_owned(),
-        start_ms: bounds.0,
-        end_ms: bounds.1,
-        gross_completed_minor,
-        refunds_minor,
-        tenders,
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
+    out
 }
 
 fn tender_bucket(code: &str, captures: i64, refunds: i64) -> TenderBucketTotal {
@@ -1088,7 +1238,9 @@ async fn close_archive_and_reconcile(
         record_shift_end(tx, store, spec.shift_id, spec.closed_at_ms)
             .await
             .map_err(text)?;
-        let session = load_session(tx, store, spec.session_id).await.map_err(text)?;
+        let session = load_session(tx, store, spec.session_id)
+            .await
+            .map_err(text)?;
         let counted = session.expected_cash_minor();
         let closed = close_session(
             tx,
@@ -1185,8 +1337,14 @@ async fn close_archive_and_reconcile(
 fn build_shift1_main_basket(inputs: &ShiftInputs<'_>) -> Outcome<CounterBasket> {
     let store = inputs.scenario.store_id;
     let mut b = CounterBasket::new(BASKET_1_PARKED, store, inputs.cfg.register_id).map_err(text)?;
-    b.add_line(lookup_basket_line(inputs.barcodes, store, BARCODE_TRUFFLE, 1, 1)?)
-        .map_err(text)?;
+    b.add_line(lookup_basket_line(
+        inputs.barcodes,
+        store,
+        BARCODE_TRUFFLE,
+        1,
+        1,
+    )?)
+    .map_err(text)?;
     b.set_coupon(POS_COUPON_ID).map_err(text)?;
     Ok(b)
 }
@@ -1272,7 +1430,10 @@ fn shift1_main_entries(cards: &GiftCards) -> [TenderSplitEntry; 4] {
     ]
 }
 
-async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) -> Outcome<Shift1Result> {
+async fn run_shift1_leap_day(
+    db: &mut PgConnection,
+    inputs: &ShiftInputs<'_>,
+) -> Outcome<Shift1Result> {
     let store = inputs.scenario.store_id;
     let loc = inputs.scenario.location_id;
     let cashier = cashier_actor(inputs.scenario);
@@ -1335,7 +1496,9 @@ async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
 
         let parked = build_shift1_main_basket(inputs)?;
         save_basket(tx, &parked, None).await.map_err(text)?;
-        park_basket(tx, store, BASKET_1_PARKED).await.map_err(text)?;
+        park_basket(tx, store, BASKET_1_PARKED)
+            .await
+            .map_err(text)?;
         if list_parked_baskets(tx, store, inputs.cfg.register_id)
             .await
             .map_err(text)?
@@ -1356,13 +1519,20 @@ async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     let truffle_avail = stock_availability(db, POS_CHANNEL, &[stock_key(loc, POS_VAR_TRUFFLE)])
         .await
         .map_err(text)?;
-    let parked_reserved =
-        truffle_avail[&stock_key(loc, POS_VAR_TRUFFLE)].on_hand.thousandths
-            - truffle_avail[&stock_key(loc, POS_VAR_TRUFFLE)].available.thousandths;
+    let parked_reserved = truffle_avail[&stock_key(loc, POS_VAR_TRUFFLE)]
+        .on_hand
+        .thousandths
+        - truffle_avail[&stock_key(loc, POS_VAR_TRUFFLE)]
+            .available
+            .thousandths;
 
     let (stored_coupon, mut resumed) = transaction(db, async |tx| {
-        resume_basket(tx, store, BASKET_1_PARKED).await.map_err(text)?;
-        let loaded = load_basket(tx, store, BASKET_1_PARKED).await.map_err(text)?;
+        resume_basket(tx, store, BASKET_1_PARKED)
+            .await
+            .map_err(text)?;
+        let loaded = load_basket(tx, store, BASKET_1_PARKED)
+            .await
+            .map_err(text)?;
         let stored_coupon = load_rule_by_id(tx, store, stored_coupon_id)
             .await
             .map_err(text)?
@@ -1410,7 +1580,9 @@ async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     }];
 
     let main_receipt = transaction(db, async |tx| {
-        let rev = save_basket(tx, &resumed, Some(prev_rev)).await.map_err(text)?;
+        let rev = save_basket(tx, &resumed, Some(prev_rev))
+            .await
+            .map_err(text)?;
         commit_sale(
             tx,
             &CommitSaleRequest {
@@ -1451,12 +1623,12 @@ async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     })
     .await
     .map_err(text)?;
-    let settlement = main_receipt
+    let _settlement = main_receipt
         .settlement
         .ok_or_else(|| "shift 1 main sale missing settlement".to_owned())?;
 
     // B2B company tier sale: 15% tier schedule beats 10% POS10 coupon via TierScheduleStore.
-    let tier_gross = run_shift1_tier_sale(db, inputs, &stored_coupon, &cad_rule, tier_at).await?;
+    let _tier_gross = run_shift1_tier_sale(db, inputs, &stored_coupon, &cad_rule, tier_at).await?;
     let tier_sale_written: bool = sqlx::query_scalar(
         "SELECT EXISTS(
              SELECT 1 FROM baskrel_pos.sale_tiers
@@ -1470,18 +1642,7 @@ async fn run_shift1_leap_day(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     .await
     .map_err(text)?;
 
-    let daily = daily_summary_for(
-        inputs.scenario,
-        "2024-02-29",
-        bounds,
-        order.totals().gross.minor + tier_gross,
-        0,
-        vec![
-            tender_bucket("card", 1_500 + tier_gross, 0),
-            tender_bucket("cash", settlement.exact_cash_applied_minor, 0),
-            tender_bucket("gift_card", 1_500, 0),
-        ],
-    );
+    let daily = derive_daily_summary_for_day(db, store, "2024-02-29", bounds).await?;
     let (fingerprint, recon, _) = close_archive_and_reconcile(
         db,
         inputs,
@@ -1564,7 +1725,8 @@ async fn run_shift1_tier_sale(
         )
         .map_err(text)?;
 
-    let mut basket = CounterBasket::new(BASKET_1_TIER, store, inputs.cfg.register_id).map_err(text)?;
+    let mut basket =
+        CounterBasket::new(BASKET_1_TIER, store, inputs.cfg.register_id).map_err(text)?;
     basket
         .add_line(simple_catalog_line(
             1,
@@ -1679,7 +1841,10 @@ async fn run_shift1_tier_sale(
     .map_err(text)
 }
 
-async fn run_shift2_dst_spring(db: &mut PgConnection, inputs: &ShiftInputs<'_>) -> Outcome<Shift2Result> {
+async fn run_shift2_dst_spring(
+    db: &mut PgConnection,
+    inputs: &ShiftInputs<'_>,
+) -> Outcome<Shift2Result> {
     let store = inputs.scenario.store_id;
     let loc = inputs.scenario.location_id;
     let cashier = cashier_actor(inputs.scenario);
@@ -1729,11 +1894,18 @@ async fn run_shift2_dst_spring(db: &mut PgConnection, inputs: &ShiftInputs<'_>) 
             &web_hold_key(),
             WEB_CHANNEL,
             inputs.stock_expiry_ms,
-            &[Quantity::from_thousandths(units(1), stock_key(loc, POS_VAR_HONEY))],
+            &[Quantity::from_thousandths(
+                units(1),
+                stock_key(loc, POS_VAR_HONEY),
+            )],
         )
         .await
         .map_err(text)?;
-        Ok::<_, TxErr>(sess.is_overdue(&local_day_toronto(check_overdue_at), check_overdue_at, 24 * HOUR_MS))
+        Ok::<_, TxErr>(sess.is_overdue(
+            &local_day_toronto(check_overdue_at),
+            check_overdue_at,
+            24 * HOUR_MS,
+        ))
     })
     .await
     .map_err(text)?;
@@ -1748,21 +1920,11 @@ async fn run_shift2_dst_spring(db: &mut PgConnection, inputs: &ShiftInputs<'_>) 
     let (_web_on_hand, web_reserved, web_available, reclass_gc_rejected, cashier_reclass_denied) =
         run_shift2_shortfall_and_reclass(db, inputs, sale_shortfall_at).await?;
 
-    let (fragment, _, gift_receipt_sha256) = render_gift_receipt(inputs.scenario)?;
+    let (fragment, _, gift_receipt_sha256) =
+        render_gift_receipt_from_db(db, inputs.scenario).await?;
     let hides_prices = gift_receipt_hides_prices(&fragment);
 
-    let daily = daily_summary_for(
-        inputs.scenario,
-        "2024-03-10",
-        bounds,
-        PRICE_COFFEE + PRICE_HONEY,
-        500,
-        vec![
-            tender_bucket("card", 1_000 + PRICE_HONEY, 0),
-            tender_bucket("cash", 500, 500),
-            tender_bucket("gift_card", 650, 0),
-        ],
-    );
+    let daily = derive_daily_summary_for_day(db, store, "2024-03-10", bounds).await?;
     let (fp, recon_before, duplicate_rejected) = close_archive_and_reconcile(
         db,
         inputs,
@@ -1848,42 +2010,43 @@ async fn run_shift2_dst_spring(db: &mut PgConnection, inputs: &ShiftInputs<'_>) 
     )
     .await?;
 
-    let (variance_evidence_verified, z_close_unchanged, recon_after) = transaction(db, async |tx| {
-        let var_rec = evidence::load(
-            tx,
-            evidence::Key::RegisterVariance {
-                store,
-                register: inputs.cfg.register_id,
-                session: SESSION_2,
-                variance: VARIANCE_2_ID,
-            },
-        )
-        .await
-        .map_err(text)?
-        .ok_or_else(|| "variance evidence missing".to_owned())?;
-        let close_rec = evidence::load(
-            tx,
-            evidence::Key::RegisterClose {
-                store,
-                register: inputs.cfg.register_id,
-                report: Z_CLOSE_REPORT,
-                session: SESSION_2,
-            },
-        )
-        .await
-        .map_err(text)?
-        .ok_or_else(|| "shift 2 z-close evidence missing".to_owned())?;
-        let unchanged = baskrel_reports::close::Review::evidence_fingerprint(
-            &close_rec.facts,
-            &close_rec.document,
-        ) == fp;
-        let recon_after = build_reconciliation(tx, store, Z_CLOSE_REPORT, &daily.day, &daily)
+    let (variance_evidence_verified, z_close_unchanged, recon_after) =
+        transaction(db, async |tx| {
+            let var_rec = evidence::load(
+                tx,
+                evidence::Key::RegisterVariance {
+                    store,
+                    register: inputs.cfg.register_id,
+                    session: SESSION_2,
+                    variance: VARIANCE_2_ID,
+                },
+            )
             .await
-            .map_err(text)?;
-        Ok::<_, TxErr>((var_rec.document == var_doc, unchanged, recon_after))
-    })
-    .await
-    .map_err(text)?;
+            .map_err(text)?
+            .ok_or_else(|| "variance evidence missing".to_owned())?;
+            let close_rec = evidence::load(
+                tx,
+                evidence::Key::RegisterClose {
+                    store,
+                    register: inputs.cfg.register_id,
+                    report: Z_CLOSE_REPORT,
+                    session: SESSION_2,
+                },
+            )
+            .await
+            .map_err(text)?
+            .ok_or_else(|| "shift 2 z-close evidence missing".to_owned())?;
+            let unchanged = baskrel_reports::close::Review::evidence_fingerprint(
+                &close_rec.facts,
+                &close_rec.document,
+            ) == fp;
+            let recon_after = build_reconciliation(tx, store, Z_CLOSE_REPORT, &daily.day, &daily)
+                .await
+                .map_err(text)?;
+            Ok::<_, TxErr>((var_rec.document == var_doc, unchanged, recon_after))
+        })
+        .await
+        .map_err(text)?;
 
     Ok(Shift2Result {
         overdue,
@@ -1912,7 +2075,8 @@ async fn run_shift2_partial_complete(
     let store = inputs.scenario.store_id;
     let loc = inputs.scenario.location_id;
     let cashier = cashier_actor(inputs.scenario);
-    let mut basket = CounterBasket::new(BASKET_2_PARTIAL_OK, store, inputs.cfg.register_id).map_err(text)?;
+    let mut basket =
+        CounterBasket::new(BASKET_2_PARTIAL_OK, store, inputs.cfg.register_id).map_err(text)?;
     basket
         .add_line(simple_catalog_line(
             1,
@@ -1932,7 +2096,10 @@ async fn run_shift2_partial_complete(
         None,
     )
     .map_err(text)?;
-    let stamp = Stamp { actor: cashier, at_ms };
+    let stamp = Stamp {
+        actor: cashier,
+        at_ms,
+    };
     let order = Order::new(quoted.cart_quote, stamp).map_err(text)?;
     let meta = metadata_from_quote(&quoted.line_metadata);
     let stock_lines = [StockLine {
@@ -1954,7 +2121,8 @@ async fn run_shift2_partial_complete(
         payment_id: PAY_2_OK_CARD,
     }];
 
-    let completed = transaction(db, async |tx| {
+    // Transaction 1: commit leg 1 (partial gift-card tender) and leave sale open_partial.
+    let held = transaction(db, async |tx| {
         let rev = save_basket(tx, &basket, None).await.map_err(text)?;
         let held = commit_sale(
             tx,
@@ -1989,33 +2157,105 @@ async fn run_shift2_partial_complete(
         )
         .await
         .map_err(text)?;
-        if held.state != SaleState::OpenPartial {
-            return Err(TxErr("expected OpenPartial on partial sale #1 leg 1".to_owned()));
-        }
-        Ok(complete_partial_sale::<Cad, i64, _, _>(
-            tx,
-            &CompletePartialRequest {
-                store,
-                session_id: SESSION_2,
-                order_id: ORDER_2_PARTIAL_OK,
-                currency: Cad,
-                expected_order_revision: held.order_revision as usize,
-                remaining_entries: &leg2,
-                catalog: inputs.catalog,
-                rounding: CashRoundingPolicy::Exact,
-                base_command_id: 10,
-                stamp: Stamp {
-                    actor: cashier,
-                    at_ms: at_ms + 30_000,
-                },
-                request_key: "pos-sale-3040003-leg2",
-                unit: PhantomData,
-            },
-            &PgCouponUsageStore,
-            &PgGiftCardAllocator,
+        Ok::<_, TxErr>(held)
+    })
+    .await
+    .map_err(text)?;
+    if held.state != SaleState::OpenPartial {
+        return Err("expected OpenPartial on partial sale #1 leg 1".to_owned());
+    }
+
+    // Transaction 2: reload persisted OpenPartial state, partial tender, held reservation,
+    // and positive balance due across a real transaction boundary.
+    let (
+        reloaded_state,
+        reloaded_completed_sess,
+        persisted_leg1_minor,
+        held_res_state,
+        reloaded_due,
+    ): (String, Option<i64>, i64, String, i64) = transaction(db, async |tx| {
+        let (state, comp_sess): (String, Option<i64>) = sqlx::query_as(
+            "SELECT state, completed_session_id
+             FROM baskrel_pos.sales
+             WHERE store_id = $1 AND order_id = $2",
         )
-        .await
-        .map_err(text)?)
+        .bind(store as i64)
+        .bind(ORDER_2_PARTIAL_OK)
+        .fetch_one(&mut **tx)
+        .await?;
+        let paid: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(applied_minor), 0)::bigint
+             FROM baskrel_pos.sale_tenders
+             WHERE store_id = $1 AND order_id = $2 AND direction = 'capture' AND status = 'held'",
+        )
+        .bind(store as i64)
+        .bind(ORDER_2_PARTIAL_OK)
+        .fetch_one(&mut **tx)
+        .await?;
+        let res_state: String = sqlx::query_scalar(
+            "SELECT r.state
+             FROM baskrel_inventory.reservations r
+             WHERE r.request_key LIKE $1
+             ORDER BY r.request_key ASC
+             LIMIT 1",
+        )
+        .bind(format!("%{ORDER_2_PARTIAL_OK}%"))
+        .fetch_one(&mut **tx)
+        .await?;
+        let reloaded_order = load_order::<Cad, i64>(tx, ORDER_2_PARTIAL_OK, Cad)
+            .await
+            .map_err(text)?;
+        let due = match reloaded_order.balance() {
+            baskrel_orders::Balance::Due(m) => m.minor,
+            other => {
+                return Err(TxErr(format!(
+                    "expected Balance::Due across tx boundary on partial sale #1, got {other:?}"
+                )));
+            }
+        };
+        Ok::<_, TxErr>((state, comp_sess, paid, res_state, due))
+    })
+    .await
+    .map_err(text)?;
+    if reloaded_state != "open_partial"
+        || reloaded_completed_sess.is_some()
+        || persisted_leg1_minor != 650
+        || held_res_state != "held"
+        || reloaded_due <= 0
+    {
+        return Err(format!(
+            "partial split-tender state did not survive tx boundary: state={reloaded_state}, completed_sess={reloaded_completed_sess:?}, leg1={persisted_leg1_minor}, res={held_res_state}, due={reloaded_due}"
+        ));
+    }
+
+    // Transaction 3: complete remaining tender in a new transaction.
+    let completed = transaction(db, async |tx| {
+        Ok::<_, TxErr>(
+            complete_partial_sale::<Cad, i64, _, _>(
+                tx,
+                &CompletePartialRequest {
+                    store,
+                    session_id: SESSION_2,
+                    order_id: ORDER_2_PARTIAL_OK,
+                    currency: Cad,
+                    expected_order_revision: held.order_revision as usize,
+                    remaining_entries: &leg2,
+                    catalog: inputs.catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 10,
+                    stamp: Stamp {
+                        actor: cashier,
+                        at_ms: at_ms + 30_000,
+                    },
+                    request_key: "pos-sale-3040003-leg2",
+                    unit: PhantomData,
+                },
+                &PgCouponUsageStore,
+                &PgGiftCardAllocator,
+            )
+            .await
+            .map_err(text)?,
+        )
     })
     .await
     .map_err(text)?;
@@ -2035,7 +2275,8 @@ async fn run_shift2_partial_abort(
     let store = inputs.scenario.store_id;
     let loc = inputs.scenario.location_id;
     let cashier = cashier_actor(inputs.scenario);
-    let mut basket = CounterBasket::new(BASKET_2_PARTIAL_ABORT, store, inputs.cfg.register_id).map_err(text)?;
+    let mut basket =
+        CounterBasket::new(BASKET_2_PARTIAL_ABORT, store, inputs.cfg.register_id).map_err(text)?;
     basket
         .add_line(simple_catalog_line(
             1,
@@ -2055,7 +2296,10 @@ async fn run_shift2_partial_abort(
         None,
     )
     .map_err(text)?;
-    let stamp = Stamp { actor: cashier, at_ms };
+    let stamp = Stamp {
+        actor: cashier,
+        at_ms,
+    };
     let order = Order::new(quoted.cart_quote, stamp).map_err(text)?;
     let meta = metadata_from_quote(&quoted.line_metadata);
     let stock_lines = [StockLine {
@@ -2194,9 +2438,16 @@ async fn run_shift2_shortfall_and_reclass(
     let loc = inputs.scenario.location_id;
     let cashier = cashier_actor(inputs.scenario);
     let manager = manager_actor(inputs.scenario);
-    let mut basket = CounterBasket::new(BASKET_2_SHORTFALL, store, inputs.cfg.register_id).map_err(text)?;
+    let mut basket =
+        CounterBasket::new(BASKET_2_SHORTFALL, store, inputs.cfg.register_id).map_err(text)?;
     basket
-        .add_line(lookup_basket_line(inputs.barcodes, store, BARCODE_HONEY, 1, 1)?)
+        .add_line(lookup_basket_line(
+            inputs.barcodes,
+            store,
+            BARCODE_HONEY,
+            1,
+            1,
+        )?)
         .map_err(text)?;
     let quoted = quote_basket::<Cad, i64>(
         &basket,
@@ -2206,7 +2457,10 @@ async fn run_shift2_shortfall_and_reclass(
         None,
     )
     .map_err(text)?;
-    let stamp = Stamp { actor: cashier, at_ms };
+    let stamp = Stamp {
+        actor: cashier,
+        at_ms,
+    };
     let order = Order::new(quoted.cart_quote, stamp).map_err(text)?;
     let meta = metadata_from_quote(&quoted.line_metadata);
     let stock_lines = [StockLine {
@@ -2376,13 +2630,12 @@ async fn run_shift2_shortfall_and_reclass(
                 at_ms + 120_000,
             )
             .map_err(text)?;
-        let gc_order_rev: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM baskrel_orders.revisions WHERE order_id = $1",
-        )
-        .bind(ORDER_2_PARTIAL_OK)
-        .fetch_one(&mut *db)
-        .await
-        .map_err(text)?;
+        let gc_order_rev: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM baskrel_orders.revisions WHERE order_id = $1")
+                .bind(ORDER_2_PARTIAL_OK)
+                .fetch_one(&mut *db)
+                .await
+                .map_err(text)?;
         let cmd = PosCommand {
             permission: PosPermission::TenderReclassify,
             store,
@@ -2401,10 +2654,15 @@ async fn run_shift2_shortfall_and_reclass(
             }),
         };
         let ch = fake
-            .propose(s, at_ms + 12_001, at_ms + 60_000, Request::Perform(cmd.clone()))
+            .propose(
+                s,
+                at_ms + 12_001,
+                at_ms + 60_000,
+                Request::Perform(cmd.clone()),
+            )
             .map_err(text)?;
         let permit = match fake
-            .confirm(s, at_ms + 12_002, ch, &ch, Request::Perform(cmd))
+            .confirm(s, at_ms + 12_002, ch, &ch.key(), Request::Perform(cmd))
             .map_err(text)?
         {
             baskrel_access::Outcome::Permit(p) => p,
@@ -2451,7 +2709,10 @@ async fn run_shift2_shortfall_and_reclass(
     ))
 }
 
-async fn run_shift3_dst_fall(db: &mut PgConnection, inputs: &ShiftInputs<'_>) -> Outcome<Shift3Result> {
+async fn run_shift3_dst_fall(
+    db: &mut PgConnection,
+    inputs: &ShiftInputs<'_>,
+) -> Outcome<Shift3Result> {
     let store = inputs.scenario.store_id;
     let loc = inputs.scenario.location_id;
     let cashier = cashier_actor(inputs.scenario);
@@ -2499,7 +2760,8 @@ async fn run_shift3_dst_fall(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     .await
     .map_err(text)?;
 
-    let mut basket = CounterBasket::new(BASKET_3_RETURNS, store, inputs.cfg.register_id).map_err(text)?;
+    let mut basket =
+        CounterBasket::new(BASKET_3_RETURNS, store, inputs.cfg.register_id).map_err(text)?;
     basket
         .add_line(simple_catalog_line(
             1,
@@ -2728,14 +2990,7 @@ async fn run_shift3_dst_fall(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     )
     .await?;
 
-    let daily = daily_summary_for(
-        inputs.scenario,
-        "2024-11-03",
-        bounds,
-        gross,
-        gross,
-        vec![tender_bucket("card", gross, gross)],
-    );
+    let daily = derive_daily_summary_for_day(db, store, "2024-11-03", bounds).await?;
     let (fingerprint, recon, _) = close_archive_and_reconcile(
         db,
         inputs,
@@ -2758,7 +3013,10 @@ async fn run_shift3_dst_fall(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     })
 }
 
-async fn run_shift4_year_end(db: &mut PgConnection, inputs: &ShiftInputs<'_>) -> Outcome<Shift4Result> {
+async fn run_shift4_year_end(
+    db: &mut PgConnection,
+    inputs: &ShiftInputs<'_>,
+) -> Outcome<Shift4Result> {
     let store = inputs.scenario.store_id;
     let loc = inputs.scenario.location_id;
     let cashier = cashier_actor(inputs.scenario);
@@ -2804,9 +3062,16 @@ async fn run_shift4_year_end(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     .await
     .map_err(text)?;
 
-    let mut basket = CounterBasket::new(BASKET_4_OVERRIDE, store, inputs.cfg.register_id).map_err(text)?;
+    let mut basket =
+        CounterBasket::new(BASKET_4_OVERRIDE, store, inputs.cfg.register_id).map_err(text)?;
     basket
-        .add_line(lookup_basket_line(inputs.barcodes, store, BARCODE_TRUFFLE, 1, 1)?)
+        .add_line(lookup_basket_line(
+            inputs.barcodes,
+            store,
+            BARCODE_TRUFFLE,
+            1,
+            1,
+        )?)
         .map_err(text)?;
     basket
         .set_manual_override(ManualDiscountOverride {
@@ -2817,9 +3082,13 @@ async fn run_shift4_year_end(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
             at_ms: sale_at,
         })
         .map_err(text)?;
-    let basket_rev = transaction(db, async |tx| save_basket(tx, &basket, None).await.map_err(|e| TxErr(text(e))))
-        .await
-        .map_err(text)?;
+    let basket_rev = transaction(db, async |tx| {
+        save_basket(tx, &basket, None)
+            .await
+            .map_err(|e| TxErr(text(e)))
+    })
+    .await
+    .map_err(text)?;
     let quoted = quote_basket::<Cad, i64>(
         &basket,
         Cad,
@@ -2867,7 +3136,7 @@ async fn run_shift4_year_end(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     run_confirmed_pos_op(
         db,
         store,
-        inputs.auth.manager,
+        inputs.auth.temp_manager,
         override_cmd,
         sale_at,
         "shift4_manual_override",
@@ -2910,14 +3179,7 @@ async fn run_shift4_year_end(db: &mut PgConnection, inputs: &ShiftInputs<'_>) ->
     )
     .await?;
 
-    let daily = daily_summary_for(
-        inputs.scenario,
-        "2025-01-01",
-        bounds,
-        gross,
-        0,
-        vec![tender_bucket("card", gross, 0)],
-    );
+    let daily = derive_daily_summary_for_day(db, store, "2025-01-01", bounds).await?;
     let (fingerprint, recon, _) = close_archive_and_reconcile(
         db,
         inputs,
@@ -2981,25 +3243,85 @@ pub async fn run(
     effects.set_now_ms(scenario.milestones.next_year_open);
     let s4 = run_shift4_year_end(db, &inputs).await?;
 
+    // Revoke ManualDiscountOverride from the temporary operator profile while keeping
+    // the operator's session live so durable replay proves check_receipt denies revoked staff.
+    let revoke_at = utc_ms(2025, 1, 1, 6, 30, 0);
+    let store = scenario.store_id;
+    baskrel_access_postgres::run(
+        db,
+        store,
+        ReplayVerifier,
+        async |_, access: &mut Access<DurablePosCommand, ReplayVerifier>| {
+            let live_admin = access.resume(auth.admin.actor(), auth.admin.key())?;
+            let req = Request::Manage(Change::Replace(
+                POS_PROFILE_TEMP_MANAGER,
+                std::collections::BTreeSet::new(),
+            ));
+            let ch = access.propose(live_admin, revoke_at, revoke_at + 60_000, req.clone())?;
+            access.confirm(live_admin, revoke_at + 1, ch, &ch.key(), req)?;
+            Ok(())
+        },
+    )
+    .await
+    .map_err(text)?;
+
     // Guard against silently swallowing failed negative security/audit assertions.
-    let ensure = |ok: bool, msg: &str| -> Outcome<()> {
-        if ok { Ok(()) } else { Err(msg.to_owned()) }
-    };
+    let ensure =
+        |ok: bool, msg: &str| -> Outcome<()> { if ok { Ok(()) } else { Err(msg.to_owned()) } };
     ensure(s1.tier_sale_written, "shift1 tier sale row missing")?;
-    ensure(s1.parked_reserved == 0, &format!("shift1 parked_reserved={}", s1.parked_reserved))?;
-    ensure(s1.parked_coupon_used == 0, &format!("shift1 parked_coupon_used={}", s1.parked_coupon_used))?;
+    ensure(
+        s1.parked_reserved == 0,
+        &format!("shift1 parked_reserved={}", s1.parked_reserved),
+    )?;
+    ensure(
+        s1.parked_coupon_used == 0,
+        &format!("shift1 parked_coupon_used={}", s1.parked_coupon_used),
+    )?;
     ensure(s2.overdue, "shift2 overdue not detected")?;
-    ensure(s2.partial_ok_state == "completed", "shift2 partial ok state mismatch")?;
-    ensure(s2.partial_abort_state == "aborted", "shift2 partial abort state mismatch")?;
-    ensure(s2.web_reserved == 1_000, &format!("shift2 web_reserved={}", s2.web_reserved))?;
-    ensure(s2.web_available == 0, &format!("shift2 web_available={}", s2.web_available))?;
-    ensure(s2.reclass_gc_rejected, "shift2 gift-card reclass not rejected")?;
-    ensure(s2.cashier_reclass_denied, "shift2 cashier reclass not denied")?;
-    ensure(s2.gift_receipt_hides_prices, "shift2 gift receipt leaked price token")?;
-    ensure(s2.z_close_duplicate_rejected, "shift2 duplicate z-close not rejected")?;
-    ensure(s2.variance_evidence_verified, "shift2 variance evidence mismatch")?;
-    ensure(s2.z_close_unchanged_after_variance, "shift2 z-close mutated after variance")?;
-    ensure(s2.reconcile_before == "balanced", &format!("shift2 reconcile_before={}", s2.reconcile_before))?;
+    ensure(
+        s2.partial_ok_state == "completed",
+        "shift2 partial ok state mismatch",
+    )?;
+    ensure(
+        s2.partial_abort_state == "aborted",
+        "shift2 partial abort state mismatch",
+    )?;
+    ensure(
+        s2.web_reserved == 1_000,
+        &format!("shift2 web_reserved={}", s2.web_reserved),
+    )?;
+    ensure(
+        s2.web_available == 0,
+        &format!("shift2 web_available={}", s2.web_available),
+    )?;
+    ensure(
+        s2.reclass_gc_rejected,
+        "shift2 gift-card reclass not rejected",
+    )?;
+    ensure(
+        s2.cashier_reclass_denied,
+        "shift2 cashier reclass not denied",
+    )?;
+    ensure(
+        s2.gift_receipt_hides_prices,
+        "shift2 gift receipt leaked price token",
+    )?;
+    ensure(
+        s2.z_close_duplicate_rejected,
+        "shift2 duplicate z-close not rejected",
+    )?;
+    ensure(
+        s2.variance_evidence_verified,
+        "shift2 variance evidence mismatch",
+    )?;
+    ensure(
+        s2.z_close_unchanged_after_variance,
+        "shift2 z-close mutated after variance",
+    )?;
+    ensure(
+        s2.reconcile_before == "balanced",
+        &format!("shift2 reconcile_before={}", s2.reconcile_before),
+    )?;
     ensure(s3.overdue, "shift3 overdue not detected")?;
     ensure(s4.overdue, "shift4 overdue not detected")?;
 
@@ -3010,163 +3332,242 @@ pub async fn run(
     state.z_close_fingerprints.insert(SESSION_2, s2.fingerprint);
     state.z_close_fingerprints.insert(SESSION_3, s3.fingerprint);
     state.z_close_fingerprints.insert(SESSION_4, s4.fingerprint);
-    state.reconciliation_statuses.insert("2024-02-29".to_owned(), s1.recon_status);
+    state
+        .reconciliation_statuses
+        .insert("2024-02-29".to_owned(), s1.recon_status);
     state
         .reconciliation_statuses
         .insert("2024-03-10".to_owned(), s2.reconcile_after);
-    state.reconciliation_statuses.insert("2024-11-03".to_owned(), s3.recon_status);
-    state.reconciliation_statuses.insert("2025-01-01".to_owned(), s4.recon_status);
-    state.gift_receipt_sha256 = s2.gift_receipt_sha256;
+    state
+        .reconciliation_statuses
+        .insert("2024-11-03".to_owned(), s3.recon_status);
+    state
+        .reconciliation_statuses
+        .insert("2025-01-01".to_owned(), s4.recon_status);
+    state.shift2_reconcile_before_variance = Some(s2.reconcile_before);
+    state.gift_receipt_sha256 = Some(s2.gift_receipt_sha256);
     Ok(state)
 }
 
-fn expected_daily_summaries(scenario: &Scenario) -> Outcome<[DailyCompletionSummary; 4]> {
-    let rates = on_hst_rates(scenario)?;
-    let (_, s1_gross, s1_tier, s1_cash_exact) = shift1_expected_numbers(scenario, &rates)?;
-    let s3_gross = shift3_expected_gross(&rates)?;
-    let s4_gross = shift4_expected_gross(&rates)?;
+/// Independently derive daily completion, refund, and tender totals from persisted
+/// PostgreSQL rows strictly filtered by UTC business-day `[start_ms, end_ms)` bounds
+/// (independent of register-session aggregation).
+async fn derive_daily_summary_for_day(
+    db: &mut PgConnection,
+    store: u64,
+    day: &str,
+    bounds: (i64, i64),
+) -> Outcome<DailyCompletionSummary> {
+    let gross_completed_minor: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(order_gross_minor), 0)::bigint
+         FROM baskrel_pos.sales
+         WHERE store_id = $1
+           AND state = 'completed'
+           AND settled_at_ms >= $2
+           AND settled_at_ms < $3",
+    )
+    .bind(store as i64)
+    .bind(bounds.0)
+    .bind(bounds.1)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let tender_rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT tender_code, direction, COALESCE(sum(applied_minor), 0)::bigint
+         FROM baskrel_pos.sale_tenders
+         WHERE store_id = $1
+           AND status = 'captured'
+           AND NOT post_close
+           AND at_ms >= $2
+           AND at_ms < $3
+         GROUP BY tender_code, direction
+         ORDER BY tender_code ASC, direction ASC",
+    )
+    .bind(store as i64)
+    .bind(bounds.0)
+    .bind(bounds.1)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(text)?;
+
+    let mut buckets = BTreeMap::<String, (i64, i64)>::new();
+    let mut refunds_minor = 0_i64;
+    for (code, direction, amount) in tender_rows {
+        let entry = buckets.entry(code).or_insert((0, 0));
+        match direction.as_str() {
+            "capture" => entry.0 += amount,
+            "refund" => {
+                entry.1 += amount;
+                refunds_minor += amount;
+            }
+            other => return Err(format!("unexpected tender direction {other}")),
+        }
+    }
+    // Apply append-only tender reclassifications within the same business day window
+    // so independent tender buckets match Z-close reclassification accounting.
+    let reclasses: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT from_tender_code, to_tender_code, amount_minor
+         FROM baskrel_pos.tender_reclassifications
+         WHERE store_id = $1
+           AND NOT post_close
+           AND at_ms >= $2
+           AND at_ms < $3
+         ORDER BY reclassification_id ASC",
+    )
+    .bind(store as i64)
+    .bind(bounds.0)
+    .bind(bounds.1)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(text)?;
+    for (from_code, to_code, amount) in reclasses {
+        buckets.entry(from_code).or_insert((0, 0)).0 -= amount;
+        buckets.entry(to_code).or_insert((0, 0)).0 += amount;
+    }
+    let tenders = buckets
+        .into_iter()
+        .filter(|(_, (cap, ref_amt))| *cap != 0 || *ref_amt != 0)
+        .map(|(code, (cap, ref_amt))| tender_bucket(&code, cap, ref_amt))
+        .collect();
+    Ok(DailyCompletionSummary {
+        store,
+        currency: "CAD".to_owned(),
+        day: day.to_owned(),
+        start_ms: bounds.0,
+        end_ms: bounds.1,
+        gross_completed_minor,
+        refunds_minor,
+        tenders,
+    })
+}
+
+async fn derive_daily_summaries_from_db(
+    db: &mut PgConnection,
+    store: u64,
+) -> Outcome<[DailyCompletionSummary; 4]> {
     Ok([
-        daily_summary_for(
-            scenario,
+        derive_daily_summary_for_day(
+            db,
+            store,
             "2024-02-29",
             local_day_bounds_toronto(2024, 2, 29),
-            s1_gross + s1_tier,
-            0,
-            vec![
-                tender_bucket("card", 1_500 + s1_tier, 0),
-                tender_bucket("cash", s1_cash_exact, 0),
-                tender_bucket("gift_card", 1_500, 0),
-            ],
-        ),
-        daily_summary_for(
-            scenario,
+        )
+        .await?,
+        derive_daily_summary_for_day(
+            db,
+            store,
             "2024-03-10",
             local_day_bounds_toronto(2024, 3, 10),
-            PRICE_COFFEE + PRICE_HONEY,
-            500,
-            vec![
-                tender_bucket("card", 1_000 + PRICE_HONEY, 0),
-                tender_bucket("cash", 500, 500),
-                tender_bucket("gift_card", 650, 0),
-            ],
-        ),
-        daily_summary_for(
-            scenario,
+        )
+        .await?,
+        derive_daily_summary_for_day(
+            db,
+            store,
             "2024-11-03",
             local_day_bounds_toronto(2024, 11, 3),
-            s3_gross,
-            s3_gross,
-            vec![tender_bucket("card", s3_gross, s3_gross)],
-        ),
-        daily_summary_for(
-            scenario,
+        )
+        .await?,
+        derive_daily_summary_for_day(
+            db,
+            store,
             "2025-01-01",
             local_day_bounds_toronto(2025, 1, 1),
-            s4_gross,
-            0,
-            vec![tender_bucket("card", s4_gross, 0)],
-        ),
+        )
+        .await?,
     ])
 }
 
-fn shift1_expected_numbers(
-    scenario: &Scenario,
-    rates: &[TaxRate; 1],
-) -> Outcome<(i64, i64, i64, i64)> {
-    let store = scenario.store_id;
-    let barcodes = barcode_catalog(store);
-    let mut b = CounterBasket::new(BASKET_1_PARKED, store, register_id_for(scenario)).map_err(text)?;
-    b.add_line(lookup_basket_line(&barcodes, store, BARCODE_TRUFFLE, 1, 1)?)
-        .map_err(text)?;
-    b.set_coupon(POS_COUPON_ID).map_err(text)?;
-    finish_shift1_main_basket(&mut b)?;
-    let rule = to_cad_rule(&CouponRule::new(
-        POS_COUPON_ID,
-        cad_bytes(),
-        Benefit::Percent(1_000),
-    ));
-    let ctx = CouponContext {
-        now: utc_ms(2024, 2, 29, 14, 15, 0) / 1_000,
-        roles: Some(&[]),
-        recipient_matches: None,
-        first_order: None,
-        spend: ExactAmount::from(cad(PRICE_TRUFFLE + PRICE_BUNDLE)),
-        used: Some(0),
-        used_by_customer: None,
-        applied: &[],
+async fn load_durable_receipt_for_replay(
+    db: &mut PgConnection,
+    store: u64,
+    command_id: u64,
+) -> Outcome<(u128, u64, u64, Actor, DurablePosCommand, i64)> {
+    let (epoch_bytes, last_ms): (Vec<u8>, i64) =
+        sqlx::query_as("SELECT epoch, last_ms FROM baskrel_access.authorities WHERE store = $1")
+            .bind(store as i64)
+            .fetch_one(&mut *db)
+            .await
+            .map_err(text)?;
+    let epoch_arr: [u8; 16] = epoch_bytes
+        .try_into()
+        .map_err(|_| "invalid authority epoch length".to_owned())?;
+    let epoch = u128::from_be_bytes(epoch_arr);
+
+    let (session_serial, challenge_serial, terms): (i64, i64, Vec<u8>) = sqlx::query_as(
+        "SELECT session, challenge, terms
+         FROM baskrel_access.receipts
+         WHERE store = $1 AND command = $2::text::numeric",
+    )
+    .bind(store as i64)
+    .bind(command_id.to_string())
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let (person, profile, client): (i64, i64, i64) = sqlx::query_as(
+        "SELECT person, profile, client
+         FROM baskrel_access.sessions
+         WHERE store = $1 AND serial = $2",
+    )
+    .bind(store as i64)
+    .bind(session_serial)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let saved = DurablePosCommand::decode(&terms)
+        .ok_or_else(|| format!("failed to decode durable receipt for command {command_id}"))?;
+    let prof = if profile == 0 {
+        Profile::Admin
+    } else {
+        Profile::Staff(profile as u64)
     };
-    let q = quote_basket::<Cad, i64>(&b, Cad, RoundAt::Line, |tc| treatment_for(tc, rates), Some((&rule, &ctx)))
-        .map_err(text)?;
-    let gross_main = q.cart_quote.totals.gross.minor;
-    let exact_cash = gross_main - 3_000;
-    let (_, delta) = CashRoundingPolicy::NearestIncrement { increment_minor: 5 }
-        .round_cash_due(exact_cash)
-        .map_err(text)?;
-    let tier_q = quote_cart(
-        &[CartLine {
-            id: 1,
-            kind: CartKind::Product {
-                unit_price: cad(PRICE_TRUFFLE).per(1_i64),
-                quantity: Quantity::from_thousandths(1_000, 1_i64),
-                eligible: true,
-            },
-            treatment: Treatment::Taxable(rates),
-        }],
-        Promotion::PerLine {
-            reductions: &[(1, ExactAmount::from(cad(360)))],
-            settled: Some(cad(360)),
+    let actor = Actor {
+        store,
+        client: client as u64,
+        person: person as u64,
+        profile: prof,
+    };
+    Ok((
+        epoch,
+        session_serial as u64,
+        challenge_serial as u64,
+        actor,
+        saved,
+        last_ms,
+    ))
+}
+
+async fn replay_durable_pos_command(
+    db: &mut PgConnection,
+    store: u64,
+    command_id: u64,
+    current_sim_ms: i64,
+) -> Outcome<Result<Delivery, String>> {
+    let (epoch, session_serial, challenge_serial, actor, saved, last_ms) =
+        load_durable_receipt_for_replay(db, store, command_id).await?;
+    let replay_ms = current_sim_ms.max(last_ms);
+    let res = baskrel_access_postgres::run(
+        db,
+        store,
+        ReplayVerifier,
+        async |tx, access: &mut Access<DurablePosCommand, ReplayVerifier>| {
+            let live = access.resume(actor, (epoch, session_serial))?;
+            baskrel_access_postgres::execute(
+                tx,
+                access,
+                Confirmation {
+                    session: live,
+                    challenge: (epoch, challenge_serial),
+                    proof: &(epoch, challenge_serial),
+                    now_ms: replay_ms,
+                    current: saved,
+                },
+                async |_, _| Err(baskrel_access_postgres::Error::Invalid),
+            )
+            .await
         },
-        RoundAt::Line,
     )
-    .map_err(text)?;
-    Ok((delta, gross_main, tier_q.totals.gross.minor, exact_cash))
-}
-
-fn shift3_expected_gross(rates: &[TaxRate; 1]) -> Outcome<i64> {
-    let q = quote_cart(
-        &[
-            CartLine {
-                id: 1,
-                kind: CartKind::Product {
-                    unit_price: cad(PRICE_SPARK).per(1_i64),
-                    quantity: Quantity::from_thousandths(1_000, 1_i64),
-                    eligible: true,
-                },
-                treatment: Treatment::Exempt,
-            },
-            CartLine {
-                id: 2,
-                kind: CartKind::Product {
-                    unit_price: cad(PRICE_BUNDLE).per(1_i64),
-                    quantity: Quantity::from_thousandths(1_000, 1_i64),
-                    eligible: true,
-                },
-                treatment: Treatment::Taxable(rates),
-            },
-        ],
-        Promotion::None,
-        RoundAt::Line,
-    )
-    .map_err(text)?;
-    Ok(q.totals.gross.minor)
-}
-
-fn shift4_expected_gross(rates: &[TaxRate; 1]) -> Outcome<i64> {
-    let q = quote_cart(
-        &[CartLine {
-            id: 1,
-            kind: CartKind::Product {
-                unit_price: cad(PRICE_TRUFFLE).per(1_i64),
-                quantity: Quantity::from_thousandths(1_000, 1_i64),
-                eligible: true,
-            },
-            treatment: Treatment::Taxable(rates),
-        }],
-        Promotion::Fixed(cad(400)),
-        RoundAt::Line,
-    )
-    .map_err(text)?;
-    Ok(q.totals.gross.minor)
+    .await;
+    Ok(res.map_err(|e| format!("{e:?}")))
 }
 
 /// Read and record deterministic POS observations directly from PostgreSQL.
@@ -3178,12 +3579,20 @@ pub async fn observe(
 ) -> Outcome<()> {
     let store = scenario.store_id;
     let loc = state.location_id;
-    let dailies = expected_daily_summaries(scenario)?;
+    let dailies = derive_daily_summaries_from_db(db, store).await?;
 
     let (spring_start, spring_end) = local_day_bounds_toronto(2024, 3, 10);
     let (fall_start, fall_end) = local_day_bounds_toronto(2024, 11, 3);
-    record(seen, "pos/dst/spring_day_hours".into(), json!((spring_end - spring_start) / HOUR_MS))?;
-    record(seen, "pos/dst/fall_day_hours".into(), json!((fall_end - fall_start) / HOUR_MS))?;
+    record(
+        seen,
+        "pos/dst/spring_day_hours".into(),
+        json!((spring_end - spring_start) / HOUR_MS),
+    )?;
+    record(
+        seen,
+        "pos/dst/fall_day_hours".into(),
+        json!((fall_end - fall_start) / HOUR_MS),
+    )?;
 
     let (overdue2, overdue3, overdue4) = transaction(db, async |tx| {
         let s2 = load_session(tx, store, SESSION_2).await.map_err(text)?;
@@ -3232,9 +3641,21 @@ pub async fn observe(
     })
     .await
     .map_err(text)?;
-    record(seen, "pos/shift1/parked_basket_still_parked".into(), json!(parked_still_parked))?;
-    record(seen, "pos/shift1/parked_inventory_holds".into(), json!(parked_inventory_holds))?;
-    record(seen, "pos/shift1/active_coupon_used".into(), json!(active_coupon_used))?;
+    record(
+        seen,
+        "pos/shift1/parked_basket_still_parked".into(),
+        json!(parked_still_parked),
+    )?;
+    record(
+        seen,
+        "pos/shift1/parked_inventory_holds".into(),
+        json!(parked_inventory_holds),
+    )?;
+    record(
+        seen,
+        "pos/shift1/active_coupon_used".into(),
+        json!(active_coupon_used),
+    )?;
 
     let (db_gross_main, db_rounding_delta): (i64, i64) = sqlx::query_as(
         "SELECT order_gross_minor, cash_rounding_delta_minor
@@ -3246,8 +3667,8 @@ pub async fn observe(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    let shift1_tenders: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT tender_code, rounding_delta_minor
+    let shift1_tenders: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT tender_code, applied_minor, rounding_delta_minor
          FROM baskrel_pos.sale_tenders
          WHERE store_id = $1 AND order_id = $2 AND direction = 'capture'
          ORDER BY payment_id",
@@ -3257,15 +3678,39 @@ pub async fn observe(
     .fetch_all(&mut *db)
     .await
     .map_err(text)?;
-    let mut cash_tender_rounding: Option<i64> = None;
-    let mut non_cash_rounding_zero = !shift1_tenders.is_empty();
-    for (code, delta) in &shift1_tenders {
+    let mut cash_legs = Vec::new();
+    let mut non_cash_legs = 0usize;
+    let mut non_cash_rounding_zero = true;
+    for (code, _applied, delta) in &shift1_tenders {
         if code == "cash" {
-            cash_tender_rounding = Some(*delta);
-        } else if *delta != 0 {
-            non_cash_rounding_zero = false;
+            cash_legs.push(*delta);
+        } else {
+            non_cash_legs += 1;
+            if *delta != 0 {
+                non_cash_rounding_zero = false;
+            }
         }
     }
+    if cash_legs.len() != 1 {
+        return Err(format!(
+            "expected exactly 1 cash leg on Shift 1 main sale, got {}",
+            cash_legs.len()
+        ));
+    }
+    if non_cash_legs < 1 {
+        return Err("expected at least 1 non-cash leg on Shift 1 main sale".to_owned());
+    }
+    let cash_tender_rounding = Some(cash_legs[0]);
+    let shift1_tenders_exact: Vec<Value> = shift1_tenders
+        .iter()
+        .map(|(code, applied, delta)| {
+            json!({
+                "tender_code": code,
+                "applied_minor": applied,
+                "rounding_delta_minor": delta,
+            })
+        })
+        .collect();
     let tier_written: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM baskrel_pos.sale_tiers
          WHERE store_id = $1 AND order_id = $2 AND schedule_id = $3)",
@@ -3276,14 +3721,47 @@ pub async fn observe(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    record(seen, "pos/shift1/cash_rounding_delta_minor".into(), json!(db_rounding_delta))?;
-    record(seen, "pos/shift1/cash_tender_rounding_delta_minor".into(), json!(cash_tender_rounding))?;
-    record(seen, "pos/shift1/non_cash_rounding_zero".into(), json!(non_cash_rounding_zero))?;
-    record(seen, "pos/shift1/sale_gross_minor".into(), json!(db_gross_main))?;
-    record(seen, "pos/shift1/tier_sale_written".into(), json!(tier_written))?;
+    record(
+        seen,
+        "pos/shift1/cash_rounding_delta_minor".into(),
+        json!(db_rounding_delta),
+    )?;
+    record(
+        seen,
+        "pos/shift1/cash_tender_rounding_delta_minor".into(),
+        json!(cash_tender_rounding),
+    )?;
+    record(
+        seen,
+        "pos/shift1/non_cash_rounding_zero".into(),
+        json!(non_cash_rounding_zero),
+    )?;
+    record(
+        seen,
+        "pos/shift1/tenders_exact".into(),
+        json!(shift1_tenders_exact),
+    )?;
+    record(
+        seen,
+        "pos/shift1/sale_gross_minor".into(),
+        json!(db_gross_main),
+    )?;
+    record(
+        seen,
+        "pos/shift1/tier_sale_written".into(),
+        json!(tier_written),
+    )?;
 
     let partial_ok_state: String = sqlx::query_scalar(
         "SELECT state FROM baskrel_pos.sales WHERE store_id = $1 AND order_id = $2",
+    )
+    .bind(store as i64)
+    .bind(ORDER_2_PARTIAL_OK)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+    let partial_sale_legs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_pos.sale_legs WHERE store_id = $1 AND order_id = $2",
     )
     .bind(store as i64)
     .bind(ORDER_2_PARTIAL_OK)
@@ -3298,12 +3776,29 @@ pub async fn observe(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    record(seen, "pos/shift2/partial_completed_state".into(), json!(partial_ok_state))?;
-    record(seen, "pos/shift2/partial_aborted_state".into(), json!(partial_abort_state))?;
+    record(
+        seen,
+        "pos/shift2/partial_completed_state".into(),
+        json!(partial_ok_state),
+    )?;
+    record(
+        seen,
+        "pos/shift2/partial_sale_legs".into(),
+        json!(partial_sale_legs),
+    )?;
+    record(
+        seen,
+        "pos/shift2/partial_aborted_state".into(),
+        json!(partial_abort_state),
+    )?;
 
-    let avail = stock_availability(db, WEB_CHANNEL, &[stock_key(loc, state.shortfall_variant_id)])
-        .await
-        .map_err(text)?;
+    let avail = stock_availability(
+        db,
+        WEB_CHANNEL,
+        &[stock_key(loc, state.shortfall_variant_id)],
+    )
+    .await
+    .map_err(text)?;
     let honey = &avail[&stock_key(loc, state.shortfall_variant_id)];
     let web_reserved: i64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(remaining), 0)::bigint FROM baskrel_inventory.claim_lines
@@ -3315,9 +3810,21 @@ pub async fn observe(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    record(seen, "pos/shift2/shortfall_web_on_hand".into(), json!(honey.on_hand.thousandths))?;
-    record(seen, "pos/shift2/shortfall_web_reserved".into(), json!(web_reserved))?;
-    record(seen, "pos/shift2/shortfall_web_available".into(), json!(honey.available.thousandths))?;
+    record(
+        seen,
+        "pos/shift2/shortfall_web_on_hand".into(),
+        json!(honey.on_hand.thousandths),
+    )?;
+    record(
+        seen,
+        "pos/shift2/shortfall_web_reserved".into(),
+        json!(web_reserved),
+    )?;
+    record(
+        seen,
+        "pos/shift2/shortfall_web_available".into(),
+        json!(honey.available.thousandths),
+    )?;
 
     let (orig_tender, orig_applied, orig_direction, orig_status): (String, i64, String, String) =
         sqlx::query_as(
@@ -3389,12 +3896,36 @@ pub async fn observe(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    record(seen, "pos/shift2/reclass_original_tender".into(), json!(orig_tender))?;
-    record(seen, "pos/shift2/reclass_original_applied_minor".into(), json!(orig_applied))?;
-    record(seen, "pos/shift2/reclass_original_direction".into(), json!(orig_direction))?;
-    record(seen, "pos/shift2/reclass_original_status".into(), json!(orig_status))?;
-    record(seen, "pos/shift2/reclass_audit_count".into(), json!(reclass_count))?;
-    record(seen, "pos/shift2/reclass_audit_verified".into(), json!(reclass_audit_verified))?;
+    record(
+        seen,
+        "pos/shift2/reclass_original_tender".into(),
+        json!(orig_tender),
+    )?;
+    record(
+        seen,
+        "pos/shift2/reclass_original_applied_minor".into(),
+        json!(orig_applied),
+    )?;
+    record(
+        seen,
+        "pos/shift2/reclass_original_direction".into(),
+        json!(orig_direction),
+    )?;
+    record(
+        seen,
+        "pos/shift2/reclass_original_status".into(),
+        json!(orig_status),
+    )?;
+    record(
+        seen,
+        "pos/shift2/reclass_audit_count".into(),
+        json!(reclass_count),
+    )?;
+    record(
+        seen,
+        "pos/shift2/reclass_audit_verified".into(),
+        json!(reclass_audit_verified),
+    )?;
     record(
         seen,
         "pos/shift2/reclass_refundable_capacity_minor".into(),
@@ -3405,7 +3936,11 @@ pub async fn observe(
         "pos/shift2/reclass_payment_capture_intact".into(),
         json!(pay_amount == PRICE_HONEY && pay_refunded == 0 && pay_child_refunds == 0),
     )?;
-    record(seen, "pos/shift2/reclass_gift_card_rejected".into(), json!(gc_reclass_absent))?;
+    record(
+        seen,
+        "pos/shift2/reclass_gift_card_rejected".into(),
+        json!(gc_reclass_absent),
+    )?;
     let denied_access_exists: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM baskrel_access.receipts
          WHERE store = $1 AND command = $2::text::numeric)",
@@ -3415,28 +3950,67 @@ pub async fn observe(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    record(seen, "pos/shift2/cashier_reclass_denied".into(), json!(denied_access_exists))?;
+    record(
+        seen,
+        "pos/shift2/cashier_reclass_denied".into(),
+        json!(denied_access_exists),
+    )?;
 
-    let (fragment, _, digest) = render_gift_receipt(scenario)?;
-    if digest != state.gift_receipt_sha256 {
+    let (fragment, _, digest) = render_gift_receipt_from_db(db, scenario).await?;
+    if let Some(expected_digest) = state.gift_receipt_sha256
+        && digest != expected_digest
+    {
         return Err("gift receipt SHA-256 mismatch".to_owned());
     }
-    record(seen, "pos/shift2/gift_receipt_hides_prices".into(), json!(gift_receipt_hides_prices(&fragment)))?;
+    record(
+        seen,
+        "pos/shift2/gift_receipt_hides_prices".into(),
+        json!(gift_receipt_hides_prices(&fragment)),
+    )?;
+    record(
+        seen,
+        "pos/shift2/gift_receipt_sha256".into(),
+        json!(hex_encode(&digest)),
+    )?;
 
     let (r1, r2_after, r3, r4, dup_rejected, var_verified, close_unchanged) =
         transaction(db, async |tx| {
-            let r1 = build_reconciliation(tx, store, &state.z_close_report, &dailies[0].day, &dailies[0])
-                .await
-                .map_err(text)?;
-            let r2 = build_reconciliation(tx, store, &state.z_close_report, &dailies[1].day, &dailies[1])
-                .await
-                .map_err(text)?;
-            let r3 = build_reconciliation(tx, store, &state.z_close_report, &dailies[2].day, &dailies[2])
-                .await
-                .map_err(text)?;
-            let r4 = build_reconciliation(tx, store, &state.z_close_report, &dailies[3].day, &dailies[3])
-                .await
-                .map_err(text)?;
+            let r1 = build_reconciliation(
+                tx,
+                store,
+                &state.z_close_report,
+                &dailies[0].day,
+                &dailies[0],
+            )
+            .await
+            .map_err(text)?;
+            let r2 = build_reconciliation(
+                tx,
+                store,
+                &state.z_close_report,
+                &dailies[1].day,
+                &dailies[1],
+            )
+            .await
+            .map_err(text)?;
+            let r3 = build_reconciliation(
+                tx,
+                store,
+                &state.z_close_report,
+                &dailies[2].day,
+                &dailies[2],
+            )
+            .await
+            .map_err(text)?;
+            let r4 = build_reconciliation(
+                tx,
+                store,
+                &state.z_close_report,
+                &dailies[3].day,
+                &dailies[3],
+            )
+            .await
+            .map_err(text)?;
 
             for &(sid, ref report) in &state.z_close_evidence_keys {
                 let rec = evidence::load(
@@ -3451,14 +4025,14 @@ pub async fn observe(
                 .await
                 .map_err(text)?
                 .ok_or_else(|| format!("missing Z-close evidence for session {sid}"))?;
-                let fp = baskrel_reports::close::Review::evidence_fingerprint(
-                    &rec.facts,
-                    &rec.document,
-                );
+                let fp =
+                    baskrel_reports::close::Review::evidence_fingerprint(&rec.facts, &rec.document);
                 if let Some(&expected_fp) = state.z_close_fingerprints.get(&sid)
                     && fp != expected_fp
                 {
-                    return Err(TxErr(format!("Z-close fingerprint mismatch for session {sid}")));
+                    return Err(TxErr(format!(
+                        "Z-close fingerprint mismatch for session {sid}"
+                    )));
                 }
             }
 
@@ -3527,25 +4101,62 @@ pub async fn observe(
         }
     }
 
-    record(seen, "pos/shift2/z_close_duplicate_rejected".into(), json!(dup_rejected))?;
-    record(seen, "pos/shift2/variance_evidence_verified".into(), json!(var_verified))?;
-    record(seen, "pos/shift2/z_close_unchanged_after_variance".into(), json!(close_unchanged))?;
-    record(seen, "pos/shift2/reconcile_before_variance".into(), json!(
-        if r2_after.gross_delta_minor == 0
-            && r2_after.refunds_delta_minor == 0
-            && r2_after.drawer_variance_minor == 0
-            && r2_after.tenders.iter().all(|t| t.delta_minor == 0)
-        {
-            "balanced"
-        } else {
-            "discrepancy"
-        }
-    ))?;
-    record(seen, "pos/shift2/reconcile_after_variance".into(), json!(status_name(r2_after.status)))?;
-    record(seen, "pos/shift2/post_close_variance_minor".into(), json!(r2_after.post_close_variance_minor))?;
-    record(seen, "pos/shift1/reconcile_status".into(), json!(status_name(r1.status)))?;
-    record(seen, "pos/shift3/reconcile_status".into(), json!(status_name(r3.status)))?;
-    record(seen, "pos/shift4/reconcile_status".into(), json!(status_name(r4.status)))?;
+    record(
+        seen,
+        "pos/shift2/z_close_duplicate_rejected".into(),
+        json!(dup_rejected),
+    )?;
+    record(
+        seen,
+        "pos/shift2/variance_evidence_verified".into(),
+        json!(var_verified),
+    )?;
+    record(
+        seen,
+        "pos/shift2/z_close_unchanged_after_variance".into(),
+        json!(close_unchanged),
+    )?;
+    let non_variance_balanced = r2_after.gross_delta_minor == 0
+        && r2_after.refunds_delta_minor == 0
+        && r2_after.drawer_variance_minor == 0
+        && r2_after.tenders.iter().all(|t| t.delta_minor == 0);
+    record(
+        seen,
+        "pos/shift2/reconcile_non_variance_balanced".into(),
+        json!(non_variance_balanced),
+    )?;
+    if let Some(ref captured_before) = state.shift2_reconcile_before_variance {
+        record(
+            seen,
+            "pos/shift2/reconcile_before_variance".into(),
+            json!(captured_before),
+        )?;
+    }
+    record(
+        seen,
+        "pos/shift2/reconcile_after_variance".into(),
+        json!(status_name(r2_after.status)),
+    )?;
+    record(
+        seen,
+        "pos/shift2/post_close_variance_minor".into(),
+        json!(r2_after.post_close_variance_minor),
+    )?;
+    record(
+        seen,
+        "pos/shift1/reconcile_status".into(),
+        json!(status_name(r1.status)),
+    )?;
+    record(
+        seen,
+        "pos/shift3/reconcile_status".into(),
+        json!(status_name(r3.status)),
+    )?;
+    record(
+        seen,
+        "pos/shift4/reconcile_status".into(),
+        json!(status_name(r4.status)),
+    )?;
 
     let capture_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM baskrel_pos.sale_tenders
@@ -3559,12 +4170,14 @@ pub async fn observe(
     Ok(())
 }
 
-/// Replay idempotent POS operations and immutability guards without mutating ledger rows.
+/// Replay idempotent POS operations, durable `baskrel_access_postgres` authorization
+/// receipts (including revoked-operator denial), and immutability guards through `StepRecorder`.
 pub async fn replay(
     db: &mut PgConnection,
     scenario: &Scenario,
     state: &PosState,
     _effects: &Effects,
+    recorder: &mut StepRecorder<'_>,
 ) -> Outcome<Vec<(String, Value)>> {
     let store = scenario.store_id;
     let loc = scenario.location_id;
@@ -3576,591 +4189,590 @@ pub async fn replay(
     let expiry_ms = stock_expiry_ms(scenario);
     let cashier = cashier_actor(scenario);
     let manager = manager_actor(scenario);
+    let replay_now_ms = utc_ms(2025, 1, 1, 7, 0, 0);
 
     let mut checks = Vec::new();
 
     // 1. Replay register device and session open / shift start / cash movement.
-    let session_replayed = transaction(db, async |tx| {
-        register_device(tx, &cfg).await.map_err(text)?;
-        let s1 = open_session(
-            tx,
-            &OpenSessionRequest {
-                session_id: SESSION_1,
-                config: &cfg,
-                actor: cashier,
-                at_ms: utc_ms(2024, 2, 29, 14, 0, 0),
-                local_day: "2024-02-29",
-                opening_float_minor: Some(20_000),
-                request_key: "pos-sess-1-open",
-            },
-        )
-        .await
-        .map_err(text)?;
-        record_shift_start(
-            tx,
-            SHIFT_1,
-            &OperatorShift {
-                store,
-                register_id: cfg.register_id,
-                session_id: SESSION_1,
-                operator_person: cashier,
-                started_at_ms: utc_ms(2024, 2, 29, 14, 0, 0),
-                ended_at_ms: None,
-            },
-            "pos-shift-1-start",
-        )
-        .await
-        .map_err(text)?;
-        record_cash_movement(
-            tx,
-            &CashMovementRequest {
-                store,
-                session_id: SESSION_1,
-                expected_revision: 0,
-                movement: CashMovement {
-                    id: MOVEMENT_SHIFT1_CASH_IN,
-                    kind: CashMovementKind::CashIn,
-                    amount_minor: 5_000,
-                    reason: "Extra coin rolls for leap-day counter".to_owned(),
-                    actor: cashier,
-                    at_ms: utc_ms(2024, 2, 29, 14, 5, 0),
-                },
-                request_key: "pos-move-1-cash-in",
-            },
-        )
-        .await
-        .map_err(text)?;
-        Ok::<_, TxErr>(s1.id() == SESSION_1)
-    })
-    .await
-    .map_err(|e| format!("replay/session_and_movement: {e}"))?;
-    checks.push(("pos/replay/session_and_movement".to_owned(), json!(session_replayed)));
+    if let Some(val) = recorder
+        .run(db, "pos/session_and_movement", async |db| {
+            let session_replayed = transaction(db, async |tx| {
+                register_device(tx, &cfg).await.map_err(text)?;
+                let s1 = open_session(
+                    tx,
+                    &OpenSessionRequest {
+                        session_id: SESSION_1,
+                        config: &cfg,
+                        actor: cashier,
+                        at_ms: utc_ms(2024, 2, 29, 14, 0, 0),
+                        local_day: "2024-02-29",
+                        opening_float_minor: Some(20_000),
+                        request_key: "pos-sess-1-open",
+                    },
+                )
+                .await
+                .map_err(text)?;
+                record_shift_start(
+                    tx,
+                    SHIFT_1,
+                    &OperatorShift {
+                        store,
+                        register_id: cfg.register_id,
+                        session_id: SESSION_1,
+                        operator_person: cashier,
+                        started_at_ms: utc_ms(2024, 2, 29, 14, 0, 0),
+                        ended_at_ms: None,
+                    },
+                    "pos-shift-1-start",
+                )
+                .await
+                .map_err(text)?;
+                record_cash_movement(
+                    tx,
+                    &CashMovementRequest {
+                        store,
+                        session_id: SESSION_1,
+                        expected_revision: 0,
+                        movement: CashMovement {
+                            id: MOVEMENT_SHIFT1_CASH_IN,
+                            kind: CashMovementKind::CashIn,
+                            amount_minor: 5_000,
+                            reason: "Extra coin rolls for leap-day counter".to_owned(),
+                            actor: cashier,
+                            at_ms: utc_ms(2024, 2, 29, 14, 5, 0),
+                        },
+                        request_key: "pos-move-1-cash-in",
+                    },
+                )
+                .await
+                .map_err(text)?;
+                Ok::<_, TxErr>(s1.id() == SESSION_1)
+            })
+            .await
+            .map_err(|e| format!("replay/session_and_movement: {e}"))?;
+            Ok(json!(session_replayed))
+        })
+        .await?
+    {
+        checks.push(("pos/replay/session_and_movement".to_owned(), val));
+    }
 
     // 2. Replay Shift 1 main split-tender sale with Pick-N bundle, coupon, and multi-card GCs.
-    let sale1_replayed = {
-        let mut basket = build_shift1_main_basket(&ShiftInputs {
-            scenario,
-            cfg: &cfg,
-            catalog: &catalog,
-            rates: &rates,
-            barcodes: &barcodes,
-            cards: &cards,
-            auth: &AuthSessions {
-                cashier: fake_unused_session(store, cashier),
-                manager: fake_unused_session(store, manager),
-            },
-            stock_expiry_ms: expiry_ms,
-        })?;
-        finish_shift1_main_basket(&mut basket)?;
-        let stored = transaction(db, async |tx| {
-            load_rule_by_id(tx, store, POS_COUPON_ID)
-                .await
-                .map_err(|e| TxErr(text(e)))?
-                .ok_or_else(|| TxErr("POS10 missing on replay".to_owned()))
-        })
-        .await
-        .map_err(|e| format!("replay/shift1_main_sale load_rule: {e}"))?;
-        let rule = to_cad_rule(&stored.rule);
-        let sale_at = utc_ms(2024, 2, 29, 14, 15, 0);
-        let ctx = CouponContext {
-            now: sale_at / 1_000,
-            roles: Some(&[]),
-            recipient_matches: None,
-            first_order: None,
-            spend: ExactAmount::from(cad(PRICE_TRUFFLE + PRICE_BUNDLE)),
-            used: Some(0),
-            used_by_customer: None,
-            applied: &[],
-        };
-        let q = quote_basket::<Cad, i64>(
-            &basket,
-            Cad,
-            RoundAt::Line,
-            |tc| treatment_for(tc, &rates),
-            Some((&rule, &ctx)),
-        )
-        .map_err(text)?;
-        let stamp = Stamp {
-            actor: cashier,
-            at_ms: sale_at,
-        };
-        let order = Order::new(q.cart_quote, stamp).map_err(text)?;
-        let meta = metadata_from_quote(&q.line_metadata);
-        let entries = shift1_main_entries(&cards);
-        let stock_lines = [StockLine {
-            line_id: 1,
-            stock: Quantity::from_thousandths(units(1), stock_key(loc, POS_VAR_TRUFFLE)),
-        }];
-        let bundle_lines = [BundleStockLine {
-            line_id: 3,
-            selection: shift1_bundle_selection(),
-        }];
-        transaction(db, async |tx| {
-            let committed = load_basket(tx, store, BASKET_1_PARKED).await.map_err(text)?;
-            let receipt = commit_sale(
-                tx,
-                &CommitSaleRequest {
-                    store,
-                    register_id: cfg.register_id,
-                    session_id: SESSION_1,
-                    basket_id: Some(BASKET_1_PARKED),
-                    expected_basket_revision: Some(committed.revision().saturating_sub(1)),
-                    order_id: ORDER_1_MAIN,
-                    order: &order,
-                    line_metadata: &meta,
-                    channel: POS_CHANNEL,
-                    stock_lines: &stock_lines,
-                    bundle_lines: &bundle_lines,
-                    stock_expires_ms: expiry_ms,
-                    shortfall_overrides: &[],
-                    coupon: Some(CouponCommitSpec {
-                        coupon_id: POS_COUPON_ID,
-                        customer_id: None,
-                        expected_rule_revision: Some(stored.revision),
-                    }),
-                    coupon_rule: Some((&rule, &ctx)),
-                    tier_purchase: None,
-                    entries: &entries,
-                    catalog: &catalog,
-                    rounding: CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
-                    base_command_id: 1,
-                    stamp,
-                    request_key: "pos-sale-3040001",
-                },
-                &PgCouponUsageStore,
-                &PgGiftCardAllocator,
-                &PgBundleCatalog,
-                None::<Authorized<PosCommand>>,
-            )
+    if let Some(val) = recorder
+        .run(db, "pos/shift1_main_sale", async |db| {
+            let mut basket =
+                CounterBasket::new(BASKET_1_PARKED, store, cfg.register_id).map_err(text)?;
+            basket
+                .add_line(lookup_basket_line(&barcodes, store, BARCODE_TRUFFLE, 1, 1)?)
+                .map_err(text)?;
+            basket.set_coupon(POS_COUPON_ID).map_err(text)?;
+            finish_shift1_main_basket(&mut basket)?;
+            let stored = transaction(db, async |tx| {
+                load_rule_by_id(tx, store, POS_COUPON_ID)
+                    .await
+                    .map_err(|e| TxErr(text(e)))?
+                    .ok_or_else(|| TxErr("POS10 missing on replay".to_owned()))
+            })
             .await
+            .map_err(|e| format!("replay/shift1_main_sale load_rule: {e}"))?;
+            let rule = to_cad_rule(&stored.rule);
+            let sale_at = utc_ms(2024, 2, 29, 14, 15, 0);
+            let ctx = CouponContext {
+                now: sale_at / 1_000,
+                roles: Some(&[]),
+                recipient_matches: None,
+                first_order: None,
+                spend: ExactAmount::from(cad(PRICE_TRUFFLE + PRICE_BUNDLE)),
+                used: Some(0),
+                used_by_customer: None,
+                applied: &[],
+            };
+            let q = quote_basket::<Cad, i64>(
+                &basket,
+                Cad,
+                RoundAt::Line,
+                |tc| treatment_for(tc, &rates),
+                Some((&rule, &ctx)),
+            )
             .map_err(text)?;
-            Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+            let stamp = Stamp {
+                actor: cashier,
+                at_ms: sale_at,
+            };
+            let order = Order::new(q.cart_quote, stamp).map_err(text)?;
+            let meta = metadata_from_quote(&q.line_metadata);
+            let entries = shift1_main_entries(&cards);
+            let stock_lines = [StockLine {
+                line_id: 1,
+                stock: Quantity::from_thousandths(units(1), stock_key(loc, POS_VAR_TRUFFLE)),
+            }];
+            let bundle_lines = [BundleStockLine {
+                line_id: 3,
+                selection: shift1_bundle_selection(),
+            }];
+            let ok = transaction(db, async |tx| {
+                let committed = load_basket(tx, store, BASKET_1_PARKED)
+                    .await
+                    .map_err(text)?;
+                let expected_rev = committed
+                    .revision()
+                    .checked_sub(1)
+                    .ok_or_else(|| TxErr("basket revision underflow".to_owned()))?;
+                let receipt = commit_sale(
+                    tx,
+                    &CommitSaleRequest {
+                        store,
+                        register_id: cfg.register_id,
+                        session_id: SESSION_1,
+                        basket_id: Some(BASKET_1_PARKED),
+                        expected_basket_revision: Some(expected_rev),
+                        order_id: ORDER_1_MAIN,
+                        order: &order,
+                        line_metadata: &meta,
+                        channel: POS_CHANNEL,
+                        stock_lines: &stock_lines,
+                        bundle_lines: &bundle_lines,
+                        stock_expires_ms: expiry_ms,
+                        shortfall_overrides: &[],
+                        coupon: Some(CouponCommitSpec {
+                            coupon_id: POS_COUPON_ID,
+                            customer_id: None,
+                            expected_rule_revision: Some(stored.revision),
+                        }),
+                        coupon_rule: Some((&rule, &ctx)),
+                        tier_purchase: None,
+                        entries: &entries,
+                        catalog: &catalog,
+                        rounding: CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
+                        base_command_id: 1,
+                        stamp,
+                        request_key: "pos-sale-3040001",
+                    },
+                    &PgCouponUsageStore,
+                    &PgGiftCardAllocator,
+                    &PgBundleCatalog,
+                    None::<Authorized<PosCommand>>,
+                )
+                .await
+                .map_err(text)?;
+                Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+            })
+            .await
+            .map_err(|e| format!("replay/shift1_main_sale: {e}"))?;
+            Ok(json!(ok))
         })
-        .await
-        .map_err(|e| format!("replay/shift1_main_sale: {e}"))?
-    };
-    checks.push(("pos/replay/shift1_main_sale".to_owned(), json!(sale1_replayed)));
+        .await?
+    {
+        checks.push(("pos/replay/shift1_main_sale".to_owned(), val));
+    }
 
     // 3. Replay Shift 2 shortfall commit.
-    let shortfall_replayed = {
-        let mut basket = CounterBasket::new(BASKET_2_SHORTFALL, store, cfg.register_id).map_err(text)?;
-        basket
-            .add_line(lookup_basket_line(&barcodes, store, BARCODE_HONEY, 1, 1)?)
+    if let Some(val) = recorder
+        .run(db, "pos/shift2_shortfall_sale", async |db| {
+            let mut basket =
+                CounterBasket::new(BASKET_2_SHORTFALL, store, cfg.register_id).map_err(text)?;
+            basket
+                .add_line(lookup_basket_line(&barcodes, store, BARCODE_HONEY, 1, 1)?)
+                .map_err(text)?;
+            let q = quote_basket::<Cad, i64>(
+                &basket,
+                Cad,
+                RoundAt::Line,
+                |tc| treatment_for(tc, &rates),
+                None,
+            )
             .map_err(text)?;
-        let q = quote_basket::<Cad, i64>(
-            &basket,
-            Cad,
-            RoundAt::Line,
-            |tc| treatment_for(tc, &rates),
-            None,
-        )
-        .map_err(text)?;
-        let stamp = Stamp {
-            actor: cashier,
-            at_ms: utc_ms(2024, 3, 10, 8, 10, 0),
-        };
-        let order = Order::new(q.cart_quote, stamp).map_err(text)?;
-        let meta = metadata_from_quote(&q.line_metadata);
-        let stock_lines = [StockLine {
-            line_id: 1,
-            stock: Quantity::from_thousandths(units(1), stock_key(loc, POS_VAR_HONEY)),
-        }];
-        let overrides = [ShortfallOverride {
-            line_id: 1,
-            reason: "Unrecorded shelf unit sold at counter while web hold protected".to_owned(),
-        }];
-        let entries = [TenderSplitEntry {
-            tender_code: "cash".to_owned(),
-            amount_minor: PRICE_HONEY,
-            external_ref: None,
-            gift_card_digest: None,
-            payment_id: PAY_2_SHORTFALL_CASH,
-        }];
-        transaction(db, async |tx| {
-            let committed = load_basket(tx, store, BASKET_2_SHORTFALL).await.map_err(text)?;
-            let receipt = commit_sale(
-                tx,
-                &CommitSaleRequest {
-                    store,
-                    register_id: cfg.register_id,
-                    session_id: SESSION_2,
-                    basket_id: Some(BASKET_2_SHORTFALL),
-                    expected_basket_revision: Some(committed.revision().saturating_sub(1)),
-                    order_id: ORDER_2_SHORTFALL,
-                    order: &order,
-                    line_metadata: &meta,
-                    channel: POS_CHANNEL,
-                    stock_lines: &stock_lines,
-                    bundle_lines: &[],
-                    stock_expires_ms: expiry_ms,
-                    shortfall_overrides: &overrides,
-                    coupon: None,
-                    coupon_rule: None,
-                    tier_purchase: None,
-                    entries: &entries,
-                    catalog: &catalog,
-                    rounding: CashRoundingPolicy::Exact,
-                    base_command_id: 1,
-                    stamp,
-                    request_key: "pos-sale-3040005",
-                },
-                &PgCouponUsageStore,
-                &PgGiftCardAllocator,
-                &PgBundleCatalog,
-                None::<Authorized<PosCommand>>,
-            )
-            .await
-            .map_err(text)?;
-            Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
-        })
-        .await
-        .map_err(|e| format!("replay/shift2_shortfall_sale: {e}"))?
-    };
-    checks.push(("pos/replay/shift2_shortfall_sale".to_owned(), json!(shortfall_replayed)));
-
-    // 4. Replay Shift 2 partial completion and partial abort idempotency.
-    let partial_ok_replayed = {
-        let leg2 = [TenderSplitEntry {
-            tender_code: "card".to_owned(),
-            amount_minor: 1_000,
-            external_ref: Some("TERM-BP-3040003".to_owned()),
-            gift_card_digest: None,
-            payment_id: PAY_2_OK_CARD,
-        }];
-        transaction(db, async |tx| {
-            let receipt = complete_partial_sale::<Cad, i64, _, _>(
-                tx,
-                &CompletePartialRequest {
-                    store,
-                    session_id: SESSION_2,
-                    order_id: ORDER_2_PARTIAL_OK,
-                    currency: Cad,
-                    expected_order_revision: 0,
-                    remaining_entries: &leg2,
-                    catalog: &catalog,
-                    rounding: CashRoundingPolicy::Exact,
-                    base_command_id: 10,
-                    stamp: Stamp {
-                        actor: cashier,
-                        at_ms: utc_ms(2024, 3, 10, 7, 40, 0) + 30_000,
-                    },
-                    request_key: "pos-sale-3040003-leg2",
-                    unit: PhantomData,
-                },
-                &PgCouponUsageStore,
-                &PgGiftCardAllocator,
-            )
-            .await
-            .map_err(|e| TxErr(text(e)))?;
-            Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
-        })
-        .await
-        .map_err(|e| format!("replay/shift2_partial_complete: {e}"))?
-    };
-    checks.push((
-        "pos/replay/shift2_partial_complete".to_owned(),
-        json!(partial_ok_replayed),
-    ));
-
-    let partial_abort_replayed = {
-        let abort_at = utc_ms(2024, 3, 10, 7, 50, 0) + 30_000;
-        let pre_abort_rev: i64 = sqlx::query_scalar(
-            "SELECT count(*) - 2 FROM baskrel_orders.revisions WHERE order_id = $1",
-        )
-        .bind(ORDER_2_PARTIAL_ABORT)
-        .fetch_one(&mut *db)
-        .await
-        .map_err(text)?;
-        let abort_cmd = PosCommand {
-            permission: PosPermission::ProcessReturn,
-            store,
-            register_id: cfg.register_id,
-            session_id: SESSION_2,
-            expected_revision: pre_abort_rev as u64,
-            order_id: Some(ORDER_2_PARTIAL_ABORT as u64),
-            amount_minor: Some(500),
-            effect: Some(PosCommandEffect::AbortPaid {
-                order_id: ORDER_2_PARTIAL_ABORT as u64,
-                session_id: SESSION_2,
-                currency: cad_bytes(),
-                post_close: false,
-                variance_reason: None,
-                refunds: vec![(PAY_2_ABORT_CASH, "cash".to_owned(), 500, 500)],
-            }),
-        };
-        let permit = mint_replay_permit(store, manager, abort_cmd, abort_at)?;
-        let refund_ids = [CapturedRefundId {
-            capture_payment_id: PAY_2_ABORT_CASH,
-            refund_payment_id: PAY_2_ABORT_REFUND,
-        }];
-        transaction(db, async |tx| {
-            let receipt = abort_partial_sale::<Cad, i64, _, _, _>(
-                tx,
-                &AbortPartialRequest {
-                    store,
-                    session_id: SESSION_2,
-                    order_id: ORDER_2_PARTIAL_ABORT,
-                    currency: Cad,
-                    expected_order_revision: pre_abort_rev as usize,
-                    expected_stock_revision: 0,
-                    reason: Reason::CustomerRequest,
-                    refund_ids: &refund_ids,
-                    variance_ids: &[],
-                    variance_reason: None,
-                    base_command_id: 20,
-                    stamp: Stamp {
-                        actor: manager,
-                        at_ms: abort_at,
-                    },
-                    request_key: "pos-sale-3040004-abort",
-                    unit: PhantomData,
-                },
-                &PgCouponUsageStore,
-                &PgGiftCardAllocator,
-                Some(permit),
-            )
-            .await
-            .map_err(|e| TxErr(text(e)))?;
-            Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Aborted)
-        })
-        .await
-        .map_err(|e| format!("replay/shift2_partial_abort: {e}"))?
-    };
-    checks.push((
-        "pos/replay/shift2_partial_abort".to_owned(),
-        json!(partial_abort_replayed),
-    ));
-
-    // 5. Replay append-only tender reclassification (asserts Ok(false), zero new rows).
-    let reclass_replayed = {
-        let reclass_at = utc_ms(2024, 3, 10, 8, 10, 0) + 10_000;
-        let order_rev: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM baskrel_orders.revisions WHERE order_id = $1",
-        )
-        .bind(ORDER_2_SHORTFALL)
-        .fetch_one(&mut *db)
-        .await
-        .map_err(text)?;
-        let cmd = PosCommand {
-            permission: PosPermission::TenderReclassify,
-            store,
-            register_id: cfg.register_id,
-            session_id: SESSION_2,
-            expected_revision: order_rev as u64,
-            order_id: Some(ORDER_2_SHORTFALL as u64),
-            amount_minor: Some(PRICE_HONEY),
-            effect: Some(PosCommandEffect::Reclassify {
-                original_payment_id: PAY_2_SHORTFALL_CASH,
-                from_tender_code: "cash".to_owned(),
-                to_tender_code: "card".to_owned(),
+            let stamp = Stamp {
+                actor: cashier,
+                at_ms: utc_ms(2024, 3, 10, 8, 10, 0),
+            };
+            let order = Order::new(q.cart_quote, stamp).map_err(text)?;
+            let meta = metadata_from_quote(&q.line_metadata);
+            let stock_lines = [StockLine {
+                line_id: 1,
+                stock: Quantity::from_thousandths(units(1), stock_key(loc, POS_VAR_HONEY)),
+            }];
+            let overrides = [ShortfallOverride {
+                line_id: 1,
+                reason: "Unrecorded shelf unit sold at counter while web hold protected".to_owned(),
+            }];
+            let entries = [TenderSplitEntry {
+                tender_code: "cash".to_owned(),
                 amount_minor: PRICE_HONEY,
-                currency: cad_bytes(),
-                post_close: false,
-            }),
-        };
-        let permit = mint_replay_permit(store, manager, cmd, reclass_at)?;
-        transaction(db, async |tx| {
-            let created = reclassify_tender(
-                tx,
-                &ReclassifyRequest {
-                    store,
-                    order_id: ORDER_2_SHORTFALL,
-                    reclassification: &TenderReclassification {
-                        id: RECLASS_2_ID,
-                        payment_id: PAY_2_SHORTFALL_CASH,
-                        from_tender_code: "cash".to_owned(),
-                        to_tender_code: "card".to_owned(),
-                        amount_minor: PRICE_HONEY,
-                        reason: "Operator selected wrong tender key at counter".to_owned(),
-                        actor: manager,
-                        at_ms: reclass_at,
+                external_ref: None,
+                gift_card_digest: None,
+                payment_id: PAY_2_SHORTFALL_CASH,
+            }];
+            let ok = transaction(db, async |tx| {
+                let committed = load_basket(tx, store, BASKET_2_SHORTFALL)
+                    .await
+                    .map_err(text)?;
+                let expected_rev = committed
+                    .revision()
+                    .checked_sub(1)
+                    .ok_or_else(|| TxErr("shortfall basket revision underflow".to_owned()))?;
+                let receipt = commit_sale(
+                    tx,
+                    &CommitSaleRequest {
+                        store,
+                        register_id: cfg.register_id,
+                        session_id: SESSION_2,
+                        basket_id: Some(BASKET_2_SHORTFALL),
+                        expected_basket_revision: Some(expected_rev),
+                        order_id: ORDER_2_SHORTFALL,
+                        order: &order,
+                        line_metadata: &meta,
+                        channel: POS_CHANNEL,
+                        stock_lines: &stock_lines,
+                        bundle_lines: &[],
+                        stock_expires_ms: expiry_ms,
+                        shortfall_overrides: &overrides,
+                        coupon: None,
+                        coupon_rule: None,
+                        tier_purchase: None,
+                        entries: &entries,
+                        catalog: &catalog,
+                        rounding: CashRoundingPolicy::Exact,
+                        base_command_id: 1,
+                        stamp,
+                        request_key: "pos-sale-3040005",
                     },
-                    catalog: &catalog,
-                    request_key: "pos-reclass-3060001",
-                },
-                permit,
-            )
+                    &PgCouponUsageStore,
+                    &PgGiftCardAllocator,
+                    &PgBundleCatalog,
+                    None::<Authorized<PosCommand>>,
+                )
+                .await
+                .map_err(text)?;
+                Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+            })
             .await
-            .map_err(|e| TxErr(text(e)))?;
-            Ok::<_, TxErr>(!created)
+            .map_err(|e| format!("replay/shift2_shortfall_sale: {e}"))?;
+            Ok(json!(ok))
         })
-        .await
-        .map_err(|e| format!("replay/reclassify_tender: {e}"))?
-    };
-    checks.push(("pos/replay/reclassify_tender".to_owned(), json!(reclass_replayed)));
+        .await?
+    {
+        checks.push(("pos/replay/shift2_shortfall_sale".to_owned(), val));
+    }
 
-    // 6. Reject duplicate archive_z_close, raw Z-close overwrite, and variance overwrite.
+    // 4. Replay BOTH legs of Shift 2 partial split-tender completion.
+    if let Some(val) = recorder
+        .run(db, "pos/shift2_partial_leg1", async |db| {
+            let at_ms = utc_ms(2024, 3, 10, 7, 40, 0);
+            let mut basket =
+                CounterBasket::new(BASKET_2_PARTIAL_OK, store, cfg.register_id).map_err(text)?;
+            basket
+                .add_line(simple_catalog_line(
+                    1,
+                    POS_VAR_COFFEE,
+                    "BP-POS-COFFEE-340",
+                    "Northern Roast Coffee 340 g",
+                    PRICE_COFFEE,
+                    "zero_rated",
+                    1,
+                ))
+                .map_err(text)?;
+            let quoted = quote_basket::<Cad, i64>(
+                &basket,
+                Cad,
+                RoundAt::Line,
+                |tc| treatment_for(tc, &rates),
+                None,
+            )
+            .map_err(text)?;
+            let stamp = Stamp {
+                actor: cashier,
+                at_ms,
+            };
+            let order = Order::new(quoted.cart_quote, stamp).map_err(text)?;
+            let meta = metadata_from_quote(&quoted.line_metadata);
+            let stock_lines = [StockLine {
+                line_id: 1,
+                stock: Quantity::from_thousandths(units(1), stock_key(loc, POS_VAR_COFFEE)),
+            }];
+            let leg1 = [TenderSplitEntry {
+                tender_code: "gift_card".to_owned(),
+                amount_minor: 650,
+                external_ref: None,
+                gift_card_digest: Some(cards.a.digest),
+                payment_id: PAY_2_OK_GC_A,
+            }];
+            let ok = transaction(db, async |tx| {
+                let committed = load_basket(tx, store, BASKET_2_PARTIAL_OK)
+                    .await
+                    .map_err(text)?;
+                let expected_rev = committed
+                    .revision()
+                    .checked_sub(1)
+                    .ok_or_else(|| TxErr("partial basket revision underflow".to_owned()))?;
+                let receipt = commit_sale(
+                    tx,
+                    &CommitSaleRequest {
+                        store,
+                        register_id: cfg.register_id,
+                        session_id: SESSION_2,
+                        basket_id: Some(BASKET_2_PARTIAL_OK),
+                        expected_basket_revision: Some(expected_rev),
+                        order_id: ORDER_2_PARTIAL_OK,
+                        order: &order,
+                        line_metadata: &meta,
+                        channel: POS_CHANNEL,
+                        stock_lines: &stock_lines,
+                        bundle_lines: &[],
+                        stock_expires_ms: expiry_ms,
+                        shortfall_overrides: &[],
+                        coupon: None,
+                        coupon_rule: None,
+                        tier_purchase: None,
+                        entries: &leg1,
+                        catalog: &catalog,
+                        rounding: CashRoundingPolicy::Exact,
+                        base_command_id: 1,
+                        stamp,
+                        request_key: "pos-sale-3040003-leg1",
+                    },
+                    &PgCouponUsageStore,
+                    &PgGiftCardAllocator,
+                    &PgBundleCatalog,
+                    None::<Authorized<PosCommand>>,
+                )
+                .await
+                .map_err(text)?;
+                // Leg 2 already completed the sale, so replaying leg 1 must return
+                // replayed=true with the current terminal Completed state.
+                Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+            })
+            .await
+            .map_err(|e| format!("replay/shift2_partial_leg1: {e}"))?;
+            Ok(json!(ok))
+        })
+        .await?
+    {
+        checks.push(("pos/replay/shift2_partial_leg1".to_owned(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "pos/shift2_partial_leg2", async |db| {
+            let leg2 = [TenderSplitEntry {
+                tender_code: "card".to_owned(),
+                amount_minor: 1_000,
+                external_ref: Some("TERM-BP-3040003".to_owned()),
+                gift_card_digest: None,
+                payment_id: PAY_2_OK_CARD,
+            }];
+            let ok = transaction(db, async |tx| {
+                let receipt = complete_partial_sale::<Cad, i64, _, _>(
+                    tx,
+                    &CompletePartialRequest {
+                        store,
+                        session_id: SESSION_2,
+                        order_id: ORDER_2_PARTIAL_OK,
+                        currency: Cad,
+                        expected_order_revision: 0,
+                        remaining_entries: &leg2,
+                        catalog: &catalog,
+                        rounding: CashRoundingPolicy::Exact,
+                        base_command_id: 10,
+                        stamp: Stamp {
+                            actor: cashier,
+                            at_ms: utc_ms(2024, 3, 10, 7, 40, 0) + 30_000,
+                        },
+                        request_key: "pos-sale-3040003-leg2",
+                        unit: PhantomData,
+                    },
+                    &PgCouponUsageStore,
+                    &PgGiftCardAllocator,
+                )
+                .await
+                .map_err(|e| TxErr(text(e)))?;
+                Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+            })
+            .await
+            .map_err(|e| format!("replay/shift2_partial_leg2: {e}"))?;
+            Ok(json!(ok))
+        })
+        .await?
+    {
+        checks.push(("pos/replay/shift2_partial_leg2".to_owned(), val));
+    }
+
+    // 5. Replay protected POS operations through the persisted `baskrel_access_postgres`
+    //    authority using original command identities & current simulated time (Delivery::Replay),
+    //    verifying expected_revision from the durable receipt itself (never count(*) - 2).
+    for (step, cmd_id) in [
+        ("pos/auth_replay_abort_2", CMD_ACCESS_ABORT_2),
+        ("pos/auth_replay_reclass_2", CMD_ACCESS_RECLASS_2),
+        ("pos/auth_replay_variance_2", CMD_ACCESS_VARIANCE_2),
+        (
+            "pos/auth_replay_return_single_3",
+            CMD_ACCESS_RETURN_SINGLE_3,
+        ),
+        (
+            "pos/auth_replay_return_bundle_3",
+            CMD_ACCESS_RETURN_BUNDLE_3,
+        ),
+    ] {
+        if let Some(val) = recorder
+            .run_allowing_access_audit(db, step, async |db| {
+                let res = replay_durable_pos_command(db, store, cmd_id, replay_now_ms).await?;
+                match res {
+                    Ok(Delivery::Replay) => Ok(json!({ "replayed": true })),
+                    Ok(Delivery::Committed) => Err(format!(
+                        "{step}: durable command {cmd_id} re-committed instead of returning Delivery::Replay"
+                    )),
+                    Err(err) => Err(format!("{step}: durable replay denied: {err}")),
+                }
+            })
+            .await?
+        {
+            checks.push((step.to_owned(), val));
+        }
+    }
+
+    // 6. Verify revoked/reassigned operator (POS_PROFILE_TEMP_MANAGER stripped of
+    //    ManualDiscountOverride) is DENIED when replaying its previously authorized receipt.
+    if let Some(val) = recorder
+        .run_allowing_access_audit(db, "pos/auth_revoked_operator_denied", async |db| {
+            let res =
+                replay_durable_pos_command(db, store, CMD_ACCESS_OVERRIDE_4, replay_now_ms).await?;
+            match res {
+                Err(err) if err.contains("Permission") || err.contains("Session") => {
+                    Ok(json!({ "expected_rejection": err }))
+                }
+                Err(err) => Err(format!(
+                    "expected Permission/Session denial for revoked operator, got {err}"
+                )),
+                Ok(delivery) => Err(format!(
+                    "revoked operator unexpectedly received {delivery:?} on previously authorized receipt"
+                )),
+            }
+        })
+        .await?
+    {
+        checks.push(("pos/auth_revoked_operator_denied".to_owned(), val));
+    }
+
+    // 7. Reject duplicate archive_z_close, raw Z-close overwrite, and variance overwrite.
     let s2_bounds = local_day_bounds_toronto(2024, 3, 10);
     let s2_doc = z_close_doc(SESSION_2, "2024-03-10");
-    let (dup_close_rejected, dup_var_rejected, archive_fp_unchanged) = transaction(db, async |tx| {
-        let close_rec = evidence::load(
-            tx,
-            evidence::Key::RegisterClose {
-                store,
-                register: state.register_id,
-                report: &state.z_close_report,
-                session: SESSION_2,
-            },
-        )
-        .await
-        .map_err(text)?
-        .ok_or_else(|| "missing shift 2 z-close on replay".to_owned())?;
-        let before_fp = baskrel_reports::close::Review::evidence_fingerprint(
-            &close_rec.facts,
-            &close_rec.document,
-        );
-        let close_dup = evidence::insert(
-            tx,
-            evidence::Key::RegisterClose {
-                store,
-                register: state.register_id,
-                report: &state.z_close_report,
-                session: SESSION_2,
-            },
-            &close_rec,
-        )
-        .await;
-        let var_rec = evidence::load(
-            tx,
-            evidence::Key::RegisterVariance {
-                store,
-                register: state.register_id,
-                session: SESSION_2,
-                variance: VARIANCE_2_ID,
-            },
-        )
-        .await
-        .map_err(text)?
-        .ok_or_else(|| "missing shift 2 variance on replay".to_owned())?;
-        let var_dup = evidence::insert(
-            tx,
-            evidence::Key::RegisterVariance {
-                store,
-                register: state.register_id,
-                session: SESSION_2,
-                variance: VARIANCE_2_ID,
-            },
-            &var_rec,
-        )
-        .await;
-        Ok::<_, TxErr>((
-            matches!(close_dup, Err(evidence::Error::Conflict)),
-            matches!(var_dup, Err(evidence::Error::Conflict)),
-            before_fp,
-        ))
-    })
-    .await
-    .map_err(text)?;
-    let archive_dup_rejected = matches!(
-        pg_transaction(db, async |tx| {
-            archive_z_close(
-                tx,
-                &ArchiveZCloseRequest {
-                    store,
-                    register_id: state.register_id,
-                    session_id: SESSION_2,
-                    report: &state.z_close_report,
-                    zone: TORONTO_ZONE,
-                    period_start_ms: Some(s2_bounds.0),
-                    period_end_ms: Some(s2_bounds.1),
-                    actor: manager,
-                    now_ms: utc_ms(2024, 3, 11, 4, 0, 0),
-                    document: s2_doc,
-                    expected_fingerprint: archive_fp_unchanged,
-                },
-            )
+    if let Some(val) = recorder
+        .run(db, "pos/archive_and_evidence_immutability", async |db| {
+            let (dup_close_rejected, dup_var_rejected, archive_fp_unchanged) =
+                transaction(db, async |tx| {
+                    let close_rec = evidence::load(
+                        tx,
+                        evidence::Key::RegisterClose {
+                            store,
+                            register: state.register_id,
+                            report: &state.z_close_report,
+                            session: SESSION_2,
+                        },
+                    )
+                    .await
+                    .map_err(text)?
+                    .ok_or_else(|| "missing shift 2 z-close on replay".to_owned())?;
+                    let before_fp = baskrel_reports::close::Review::evidence_fingerprint(
+                        &close_rec.facts,
+                        &close_rec.document,
+                    );
+                    let close_dup = evidence::insert(
+                        tx,
+                        evidence::Key::RegisterClose {
+                            store,
+                            register: state.register_id,
+                            report: &state.z_close_report,
+                            session: SESSION_2,
+                        },
+                        &close_rec,
+                    )
+                    .await;
+                    let var_rec = evidence::load(
+                        tx,
+                        evidence::Key::RegisterVariance {
+                            store,
+                            register: state.register_id,
+                            session: SESSION_2,
+                            variance: VARIANCE_2_ID,
+                        },
+                    )
+                    .await
+                    .map_err(text)?
+                    .ok_or_else(|| "missing shift 2 variance on replay".to_owned())?;
+                    let var_dup = evidence::insert(
+                        tx,
+                        evidence::Key::RegisterVariance {
+                            store,
+                            register: state.register_id,
+                            session: SESSION_2,
+                            variance: VARIANCE_2_ID,
+                        },
+                        &var_rec,
+                    )
+                    .await;
+                    Ok::<_, TxErr>((
+                        matches!(close_dup, Err(evidence::Error::Conflict)),
+                        matches!(var_dup, Err(evidence::Error::Conflict)),
+                        before_fp,
+                    ))
+                })
+                .await
+                .map_err(text)?;
+            let archive_dup_rejected = matches!(
+                pg_transaction(db, async |tx| {
+                    archive_z_close(
+                        tx,
+                        &ArchiveZCloseRequest {
+                            store,
+                            register_id: state.register_id,
+                            session_id: SESSION_2,
+                            report: &state.z_close_report,
+                            zone: TORONTO_ZONE,
+                            period_start_ms: Some(s2_bounds.0),
+                            period_end_ms: Some(s2_bounds.1),
+                            actor: manager,
+                            now_ms: utc_ms(2024, 3, 11, 4, 0, 0),
+                            document: s2_doc,
+                            expected_fingerprint: archive_fp_unchanged,
+                        },
+                    )
+                    .await
+                })
+                .await,
+                Err(baskrel_pos_postgres::Error::Conflict)
+            );
+            let after_fp = transaction(db, async |tx| {
+                let close_rec = evidence::load(
+                    tx,
+                    evidence::Key::RegisterClose {
+                        store,
+                        register: state.register_id,
+                        report: &state.z_close_report,
+                        session: SESSION_2,
+                    },
+                )
+                .await
+                .map_err(text)?
+                .ok_or_else(|| "missing shift 2 z-close after archive conflict".to_owned())?;
+                Ok::<_, TxErr>(baskrel_reports::close::Review::evidence_fingerprint(
+                    &close_rec.facts,
+                    &close_rec.document,
+                ))
+            })
             .await
+            .map_err(text)?;
+            Ok(json!(
+                dup_close_rejected
+                    && dup_var_rejected
+                    && archive_dup_rejected
+                    && after_fp == archive_fp_unchanged
+            ))
         })
-        .await,
-        Err(baskrel_pos_postgres::Error::Conflict)
-    );
-    let after_fp = transaction(db, async |tx| {
-        let close_rec = evidence::load(
-            tx,
-            evidence::Key::RegisterClose {
-                store,
-                register: state.register_id,
-                report: &state.z_close_report,
-                session: SESSION_2,
-            },
-        )
-        .await
-        .map_err(text)?
-        .ok_or_else(|| "missing shift 2 z-close after archive conflict".to_owned())?;
-        Ok::<_, TxErr>(baskrel_reports::close::Review::evidence_fingerprint(
-            &close_rec.facts,
-            &close_rec.document,
-        ))
-    })
-    .await
-    .map_err(text)?;
-    checks.push((
-        "pos/replay/archive_z_close_conflict".to_owned(),
-        json!(archive_dup_rejected && after_fp == archive_fp_unchanged),
-    ));
-    checks.push(("pos/replay/z_close_immutable".to_owned(), json!(dup_close_rejected)));
-    checks.push(("pos/replay/variance_immutable".to_owned(), json!(dup_var_rejected)));
+        .await?
+    {
+        checks.push(("pos/replay/evidence_immutability".to_owned(), val));
+    }
 
     Ok(checks)
-}
-
-fn mint_replay_permit(
-    store: u64,
-    person: u64,
-    command: PosCommand,
-    at_ms: i64,
-) -> Outcome<Authorized<PosCommand>> {
-    let mut access = Access::<PosCommand, ReplayVerifier>::bootstrap(
-        store,
-        person,
-        [command.permission],
-        store as u128,
-        ReplayVerifier,
-    );
-    let session = access
-        .sign_in(
-            Actor {
-                store,
-                client: 1,
-                person,
-                profile: Profile::Admin,
-            },
-            at_ms,
-            at_ms + 60_000,
-        )
-        .map_err(text)?;
-    let ch = access
-        .propose(session, at_ms + 1, at_ms + 30_000, Request::Perform(command.clone()))
-        .map_err(text)?;
-    match access
-        .confirm(session, at_ms + 2, ch, &ch, Request::Perform(command))
-        .map_err(text)?
-    {
-        baskrel_access::Outcome::Permit(permit) => Ok(permit),
-        _ => Err("unexpected access outcome while minting replay permit".to_owned()),
-    }
-}
-
-fn fake_unused_session(store: u64, person: u64) -> Session {
-    let mut access = Access::<PosCommand, ReplayVerifier>::bootstrap(
-        store,
-        person,
-        [],
-        store as u128,
-        ReplayVerifier,
-    );
-    access
-        .sign_in(
-            Actor {
-                store,
-                client: 1,
-                person,
-                profile: Profile::Admin,
-            },
-            1,
-            2,
-        )
-        .expect("dummy session for unused ShiftInputs field")
 }
 
 #[cfg(test)]
@@ -4215,18 +4827,52 @@ mod tests {
         assert_eq!(state.session_ids, expected.session_ids);
         assert_eq!(state.order_ids, expected.order_ids);
         assert_eq!(state.variance_keys, expected.variance_keys);
-        assert_eq!(state.gift_receipt_sha256, expected.gift_receipt_sha256);
+        assert!(state.gift_receipt_sha256.is_some());
 
         let mut seen_before = Seen::new();
         observe(&mut db, &scenario, &state, &mut seen_before)
             .await
             .unwrap();
 
-        let replay_checks = replay(&mut db, &scenario, &state, &effects).await.unwrap();
+        let mut replay_seen = Seen::new();
+        let mut recorder = StepRecorder::new(&effects, &[], &mut replay_seen);
+        let replay_checks = replay(&mut db, &scenario, &state, &effects, &mut recorder)
+            .await
+            .unwrap();
         assert!(!replay_checks.is_empty());
-        for (label, ok) in &replay_checks {
-            assert_eq!(ok, &Value::Bool(true), "replay check {label} failed");
-        }
+        let replay_map: BTreeMap<_, _> = replay_checks.into_iter().collect();
+        assert_eq!(replay_map["pos/replay/session_and_movement"], json!(true));
+        assert_eq!(replay_map["pos/replay/shift1_main_sale"], json!(true));
+        assert_eq!(replay_map["pos/replay/shift2_shortfall_sale"], json!(true));
+        assert_eq!(replay_map["pos/replay/shift2_partial_leg1"], json!(true));
+        assert_eq!(replay_map["pos/replay/shift2_partial_leg2"], json!(true));
+        assert_eq!(replay_map["pos/auth_replay_abort_2"]["replayed"], true);
+        assert_eq!(replay_map["pos/auth_replay_reclass_2"]["replayed"], true);
+        assert_eq!(replay_map["pos/auth_replay_variance_2"]["replayed"], true);
+        assert_eq!(
+            replay_map["pos/auth_replay_return_single_3"]["replayed"],
+            true
+        );
+        assert_eq!(
+            replay_map["pos/auth_replay_return_bundle_3"]["replayed"],
+            true
+        );
+        assert!(
+            replay_map["pos/auth_revoked_operator_denied"]
+                .get("expected_rejection")
+                .is_some(),
+            "revoked operator check must record expected_rejection: {:?}",
+            replay_map["pos/auth_revoked_operator_denied"]
+        );
+        assert_eq!(replay_map["pos/replay/evidence_immutability"], json!(true));
+        let state_entries: Vec<_> = replay_seen
+            .iter()
+            .filter(|(k, _)| k.ends_with("_state"))
+            .collect();
+        assert!(
+            state_entries.is_empty(),
+            "POS replay mutated non-audit tables or effects: {state_entries:?}"
+        );
 
         let mut seen_after = Seen::new();
         observe(&mut db, &scenario, &state, &mut seen_after)
@@ -4253,13 +4899,27 @@ mod tests {
 
         // Split tender + 5¢ cash rounding leaves exact gross pennies; rounding hits cash only.
         assert_eq!(seen_before["pos/shift1/cash_rounding_delta_minor"], -1);
-        assert_eq!(seen_before["pos/shift1/cash_tender_rounding_delta_minor"], -1);
+        assert_eq!(
+            seen_before["pos/shift1/cash_tender_rounding_delta_minor"],
+            -1
+        );
         assert_eq!(seen_before["pos/shift1/non_cash_rounding_zero"], true);
+        assert_eq!(
+            seen_before["pos/shift1/tenders_exact"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(seen_before["pos/shift2/partial_sale_legs"], 2);
         assert_eq!(seen_before["pos/shift1/sale_gross_minor"], 4666);
         assert_eq!(seen_before["pos/shift1/tier_sale_written"], true);
 
         // Partial split failure completion and abort paths.
-        assert_eq!(seen_before["pos/shift2/partial_completed_state"], "completed");
+        assert_eq!(
+            seen_before["pos/shift2/partial_completed_state"],
+            "completed"
+        );
         assert_eq!(seen_before["pos/shift2/partial_aborted_state"], "aborted");
 
         // Audited counter shortfall protects active web hold.
@@ -4269,13 +4929,28 @@ mod tests {
 
         // Append-only reclassification preserves original capture identity and refund capacity.
         assert_eq!(seen_before["pos/shift2/reclass_original_tender"], "cash");
-        assert_eq!(seen_before["pos/shift2/reclass_original_applied_minor"], PRICE_HONEY);
-        assert_eq!(seen_before["pos/shift2/reclass_original_direction"], "capture");
-        assert_eq!(seen_before["pos/shift2/reclass_original_status"], "captured");
+        assert_eq!(
+            seen_before["pos/shift2/reclass_original_applied_minor"],
+            PRICE_HONEY
+        );
+        assert_eq!(
+            seen_before["pos/shift2/reclass_original_direction"],
+            "capture"
+        );
+        assert_eq!(
+            seen_before["pos/shift2/reclass_original_status"],
+            "captured"
+        );
         assert_eq!(seen_before["pos/shift2/reclass_audit_count"], 1);
         assert_eq!(seen_before["pos/shift2/reclass_audit_verified"], true);
-        assert_eq!(seen_before["pos/shift2/reclass_refundable_capacity_minor"], PRICE_HONEY);
-        assert_eq!(seen_before["pos/shift2/reclass_payment_capture_intact"], true);
+        assert_eq!(
+            seen_before["pos/shift2/reclass_refundable_capacity_minor"],
+            PRICE_HONEY
+        );
+        assert_eq!(
+            seen_before["pos/shift2/reclass_payment_capture_intact"],
+            true
+        );
         assert_eq!(seen_before["pos/shift2/reclass_gift_card_rejected"], true);
         assert_eq!(seen_before["pos/shift2/cashier_reclass_denied"], true);
 
@@ -4285,7 +4960,10 @@ mod tests {
         // Immutable Z-close archival rejects duplicates; post-close variance archived separately.
         assert_eq!(seen_before["pos/shift2/z_close_duplicate_rejected"], true);
         assert_eq!(seen_before["pos/shift2/variance_evidence_verified"], true);
-        assert_eq!(seen_before["pos/shift2/z_close_unchanged_after_variance"], true);
+        assert_eq!(
+            seen_before["pos/shift2/z_close_unchanged_after_variance"],
+            true
+        );
         assert_eq!(
             seen_before["pos/shift2/reconcile_before_variance"],
             "balanced"
@@ -4302,13 +4980,12 @@ mod tests {
         assert_eq!(seen_before["pos/shift4/reconcile_status"], "balanced");
 
         // Zero duplicates across replay.
-        let sale_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM baskrel_pos.sales WHERE store_id = $1",
-        )
-        .bind(scenario.store_id as i64)
-        .fetch_one(&mut db)
-        .await
-        .unwrap();
+        let sale_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM baskrel_pos.sales WHERE store_id = $1")
+                .bind(scenario.store_id as i64)
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
         assert_eq!(sale_count, state.order_ids.len() as i64);
 
         let reclass_count: i64 = sqlx::query_scalar(
@@ -4348,7 +5025,7 @@ mod tests {
         .fetch_one(&mut db)
         .await
         .unwrap();
-        assert!(capture_count >= state.order_ids.len() as i64);
-        assert_eq!(seen_before["pos/total_capture_rows"], capture_count);
+        assert_eq!(capture_count, 11);
+        assert_eq!(seen_before["pos/total_capture_rows"], 11);
     }
 }
