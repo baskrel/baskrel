@@ -486,3 +486,86 @@ async fn contradictory_provider_amount_prevents_dispatch() {
         Err(Error::Invalid)
     ));
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn split_tenders_block_the_whole_order_while_pending_but_spend_only_the_selected_capture() {
+    let mut db = database().await;
+    let order = 42050;
+    let captures = [42050, 42051];
+    let accounts = ["split/a", "split/b"];
+    let mut remaining = [200, 200];
+    for i in 0..2 {
+        let capture = request(captures[i], accounts[i]);
+        let revision = 1 + 2 * i as i64;
+        transaction(&mut db, async |tx| {
+            start(tx, order, revision, "CAD", &capture).await?;
+            resolve(tx, order, revision + 1, "CAD", &result(capture)).await
+        })
+        .await
+        .unwrap();
+    }
+
+    let refund = |i: usize| Kind::Refund {
+        capture_id: captures[i],
+    };
+    for step in 0..4 {
+        let i = step % 2;
+        let other = 1 - i;
+        let revision = 5 + 3 * step as i64;
+        let id = 42052 + 2 * step as u64;
+        let amount = remaining[i] - (2 + step as i64);
+        let attempt = Attempt {
+            amount: Money::from_minor(amount, 1),
+            ..request(id, accounts[i])
+        };
+        transaction(&mut db, async |tx| {
+            start_payment(tx, order, revision, "CAD", refund(i), &attempt).await
+        })
+        .await
+        .unwrap();
+        let direct = event(id + 1, refund(other), 1);
+        assert!(matches!(
+            write(&mut db, order, revision + 1, direct).await,
+            Err(Error::Invalid)
+        ));
+
+        let outcome = if step < 2 {
+            Outcome::Declined
+        } else {
+            remaining[i] -= amount;
+            Outcome::Refunded {
+                reference: id.to_string(),
+            }
+        };
+        let evidence = Resolution {
+            attempt,
+            occurred_ms: 30,
+            outcome,
+        };
+        for retry in [false, true] {
+            let result = transaction(&mut db, async |tx| {
+                resolve_payment(tx, order, revision + 1, "CAD", refund(i), &evidence).await
+            })
+            .await;
+            if retry {
+                assert!(matches!(result, Err(Error::Invalid)));
+            } else {
+                result.unwrap();
+            }
+        }
+        write(&mut db, order, revision + 2, direct).await.unwrap();
+        remaining[other] -= 1;
+    }
+    for (i, available) in remaining.into_iter().enumerate() {
+        let revision = 17 + i as i64;
+        let payment = |amount| event(42060 + i as u64, refund(i), amount);
+        assert!(matches!(
+            write(&mut db, order, revision, payment(available + 1)).await,
+            Err(Error::Invalid)
+        ));
+        write(&mut db, order, revision, payment(available))
+            .await
+            .unwrap();
+    }
+}

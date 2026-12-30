@@ -469,3 +469,77 @@ fn reconcile_day_rejects_invalid_or_mismatched_inputs() {
     bad.cash_variance_minor = Some(0);
     assert_eq!(reconcile_day(&[bad], &base_daily()), Err(Error::Overflow));
 }
+
+#[test]
+fn generated_register_days_detect_missing_sales_and_refunds_even_when_net_matches() {
+    let codes = ["card", "cash", "gift_card"];
+    for case in 1..=256_u32 {
+        let mut seed = case;
+        let mut draw = |limit: i64| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            i64::from(seed >> 8) % limit
+        };
+        let mut closes = Vec::new();
+        let mut daily = daily_summary(0, 0, codes.map(|code| tender(code, 0, 0)).into());
+        let mut omitted = (0, 0);
+        for sale in 0..16 {
+            let i = draw(3) as usize;
+            let amount = 1 + draw(10_000);
+            let refund = match sale % 4 {
+                0 => amount,
+                1 => 0,
+                _ => draw(amount),
+            };
+            if sale == 0 {
+                omitted = (i, amount);
+            }
+            daily.gross_completed_minor += amount;
+            daily.refunds_minor += refund;
+            let bucket = &mut daily.tenders[i];
+            bucket.captures_minor += amount;
+            bucket.refunds_minor += refund;
+            bucket.net_minor += amount - refund;
+
+            // A later shift can refund a sale made at a different register.
+            for (captured, returned) in [(amount, 0), (0, refund)] {
+                let cash = if codes[i] == "cash" {
+                    captured - returned
+                } else {
+                    0
+                };
+                closes.push(close_summary(
+                    1 + draw(5) as u64,
+                    closes.len() as u64 + 1,
+                    captured,
+                    returned,
+                    cash,
+                    vec![tender(codes[i], captured, returned)],
+                ));
+            }
+        }
+        let report = reconcile_day(&closes, &daily).unwrap();
+        assert_eq!(report.status, ReconciliationStatus::Balanced, "case {case}");
+        assert_eq!(report.tenders.len(), codes.len(), "case {case}");
+        for (row, expected) in report.tenders.iter().zip(&daily.tenders) {
+            assert_eq!(row.z_close_net_minor, expected.net_minor, "case {case}");
+        }
+
+        let (i, amount) = omitted;
+        daily.gross_completed_minor -= amount;
+        daily.refunds_minor -= amount;
+        daily.tenders[i].captures_minor -= amount;
+        daily.tenders[i].refunds_minor -= amount;
+        let report = reconcile_day(&closes, &daily).unwrap();
+        assert_eq!(
+            report.status,
+            ReconciliationStatus::Discrepancy,
+            "case {case}"
+        );
+        assert_eq!(report.gross_delta_minor, amount, "case {case}");
+        assert_eq!(report.refunds_delta_minor, amount, "case {case}");
+        assert!(
+            report.tenders.iter().all(|row| row.delta_minor == 0),
+            "case {case}"
+        );
+    }
+}
