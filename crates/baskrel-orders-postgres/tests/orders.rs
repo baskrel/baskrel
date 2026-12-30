@@ -1,6 +1,8 @@
-use baskrel_cart::{Kind, Line, Promotion, quote};
+use baskrel_cart::{Kind, Line, Promotion, quote, selections::Selection};
 use baskrel_orders::{Order, Stamp};
-use baskrel_orders_postgres::{Currency, Error, accept, load};
+use baskrel_orders_postgres::{
+    Currency, Error, LineChoices, Purchase, accept, accept_selected, line_history, load,
+};
 use baskrel_postgres::transaction;
 use baskrel_tax::{Rate, RoundAt, Treatment};
 use baskrel_values::{Money, Quantity};
@@ -669,3 +671,269 @@ mod recovery {
 #[cfg(feature = "inventory")]
 #[path = "orders/cancellation.rs"]
 mod cancellation;
+
+fn shirt(size: &str) -> Purchase {
+    Purchase {
+        variant: 4101,
+        sku: "SHIRT".into(),
+        selection: Selection {
+            product: 41,
+            revision: 1,
+            values: [
+                ("size".into(), size.into()),
+                ("colour".into(), "red".into()),
+            ]
+            .into(),
+        },
+        display: vec![
+            ("size".into(), "Size".into(), size.into()),
+            ("colour".into(), "Colour".into(), "Red".into()),
+        ],
+    }
+}
+
+fn shirts() -> Order<Cash, i64> {
+    let lines = [7, u64::MAX].map(|id| Line {
+        id,
+        kind: Kind::Product {
+            unit_price: Money::from_minor(1000, Cash::A).per(3),
+            quantity: Quantity::from_thousandths(1000, 3),
+            eligible: false,
+        },
+        treatment: Treatment::ZeroRated,
+    });
+    Order::new(
+        quote(&lines, Promotion::None, RoundAt::Line).unwrap(),
+        stamp(10),
+    )
+    .unwrap()
+}
+
+async fn sell(
+    db: &mut PgConnection,
+    id: i64,
+    order: &Order<Cash, i64>,
+    lines: &LineChoices,
+) -> Result<bool, Error> {
+    transaction(db, async |tx| accept_selected(tx, id, order, lines).await).await
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn same_price_size_swap_is_a_conflict() {
+    let order = shirts();
+    let mut a = db().await;
+    let small = shirt("S");
+    let medium = shirt("M");
+    let original = LineChoices::from([(7, Some(small.clone())), (u64::MAX, Some(medium.clone()))]);
+    let created = sell(&mut a, 22410, &order, &original).await.unwrap();
+    assert!(created);
+    let remove = Action::Reduce {
+        line_id: 7,
+        quantity: Quantity::from_thousandths(1000, 3),
+        reason: Reason::CustomerRequest,
+    };
+    transaction(&mut a, async |tx| {
+        apply(tx, 22410, Cash::A, command(1, 0, remove)).await
+    })
+    .await
+    .unwrap();
+
+    let mut renamed = original.clone();
+    renamed.get_mut(&7).unwrap().as_mut().unwrap().display[0].2 = "Small".into();
+    assert!(matches!(
+        sell(&mut a, 22410, &order, &renamed).await,
+        Err(Error::Conflict)
+    ));
+    let exact_retry = sell(&mut a, 22410, &order, &original).await.unwrap();
+    assert!(!exact_retry);
+    let changed = [(7, Some(medium.clone())), (u64::MAX, Some(small.clone()))].into();
+    let swapped = sell(&mut a, 22410, &order, &changed).await;
+    assert!(matches!(swapped, Err(Error::Conflict)));
+    let legacy_retry = transaction(&mut a, async |tx| accept(tx, 22410, &order).await).await;
+    assert!(matches!(legacy_retry, Err(Error::Conflict)));
+    let history = transaction(&mut a, async |tx| line_history(tx, 22410, 1).await)
+        .await
+        .unwrap();
+    assert_eq!(history, vec![(0, 7, small), (0, u64::MAX, medium)]);
+
+    transaction(&mut a, async |tx| accept(tx, 22411, &order).await)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sell(&mut a, 22411, &order, &original).await,
+        Err(Error::Conflict)
+    ));
+    let legacy_history = transaction(&mut a, async |tx| line_history(tx, 22411, 0).await)
+        .await
+        .unwrap();
+    assert!(legacy_history.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn only_merchandise_is_classified_and_custom_is_plain() {
+    let mut a = db().await;
+    let price = Money::from_minor(1000, Cash::A);
+    let line = |id, kind| Line {
+        id,
+        kind,
+        treatment: Treatment::ZeroRated,
+    };
+    let lines = [
+        line(
+            7,
+            Kind::Product {
+                unit_price: price.per(3),
+                quantity: Quantity::from_thousandths(1000, 3),
+                eligible: false,
+            },
+        ),
+        line(
+            8,
+            Kind::Custom {
+                unit_price: price.per(3),
+                quantity: Quantity::from_thousandths(1000, 3),
+                discountable: false,
+                returnable: false,
+            },
+        ),
+        line(9, Kind::Shipping(price)),
+        line(10, Kind::Fee(price)),
+    ];
+    let order: Order<Cash, i64> = Order::new(
+        quote(&lines, Promotion::None, RoundAt::Line).unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+    for invalid in [
+        LineChoices::new(),
+        [(7, None)].into(),
+        [(8, None)].into(),
+        [(7, None), (8, None), (9, None)].into(),
+        [(7, None), (8, None), (10, None)].into(),
+        [(7, None), (8, Some(shirt("S")))].into(),
+    ] {
+        let result = sell(&mut a, 22412, &order, &invalid).await;
+        assert!(
+            matches!(result, Err(Error::Invalid)),
+            "{invalid:?}: {result:?}"
+        );
+    }
+    let classified = [(7, None), (8, None)].into();
+    let mut duplicate = order.original().clone();
+    duplicate.lines[1].id = 7;
+    let duplicate = Order::new(duplicate, stamp(10)).unwrap();
+    let result = sell(&mut a, 22412, &duplicate, &classified).await;
+    assert!(matches!(result, Err(Error::Invalid)), "{result:?}");
+    assert!(sell(&mut a, 22412, &order, &classified).await.unwrap());
+    assert!(
+        !transaction(&mut a, async |tx| accept(tx, 22412, &order).await)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn malformed_purchases_cannot_be_accepted_or_read() {
+    let order = shirts();
+    let mut a = db().await;
+    for damage in [
+        (|p: &mut Purchase| p.selection.revision = 0) as fn(&mut Purchase),
+        |p| p.variant = 0,
+        |p| p.sku.clear(),
+        |p| p.display.clear(),
+        |p| p.display[1].0 = "size".into(),
+        |p| p.display[1].0 = "other".into(),
+        |p| p.display[0].1 = " ".into(),
+        |p| p.display[0].2.clear(),
+    ] {
+        let mut invalid = shirt("S");
+        damage(&mut invalid);
+        let choices = [(7, Some(invalid)), (u64::MAX, None)].into();
+        let result = sell(&mut a, 22413, &order, &choices).await;
+        assert!(
+            matches!(result, Err(Error::Invalid)),
+            "{choices:?}: {result:?}"
+        );
+    }
+    let choices = [(7, Some(shirt("S"))), (u64::MAX, None)].into();
+    assert!(sell(&mut a, 22413, &order, &choices).await.unwrap());
+    sqlx::query("UPDATE baskrel_orders.line_choices SET purchase=jsonb_set(purchase,'{display}','[]') WHERE order_id=22413")
+        .execute(&mut a).await.unwrap();
+    assert!(matches!(
+        transaction(&mut a, async |tx| line_history(tx, 22413, 0).await).await,
+        Err(Error::Invalid)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn optional_descriptions_cannot_contradict_a_sale_sku_in_either_direction() {
+    use baskrel_orders_postgres::{LineMetadata, load_line_metadata, save_line_metadata};
+    let order = shirts();
+    let mut a = db().await;
+    let choices = [(7, Some(shirt("S"))), (u64::MAX, Some(shirt("M")))].into();
+    assert!(sell(&mut a, 22414, &order, &choices).await.unwrap());
+    let mut items = [7, u64::MAX].map(|line_id| LineMetadata {
+        line_id,
+        description: "Red shirt".into(),
+        sku: None,
+        label: None,
+    });
+    items[1].sku = Some("SHIRT-RED-XL".into());
+    let mismatch = transaction(&mut a, async |tx| {
+        save_line_metadata(tx, 22414, 0, &items).await
+    })
+    .await;
+    assert!(matches!(mismatch, Err(Error::Conflict)));
+    items[1].sku = Some("SHIRT".into());
+    transaction(&mut a, async |tx| {
+        save_line_metadata(tx, 22414, 0, &items).await
+    })
+    .await
+    .unwrap();
+    assert!(!sell(&mut a, 22414, &order, &choices).await.unwrap());
+    assert_eq!(
+        transaction(&mut a, async |tx| load_line_metadata(tx, 22414, 0).await)
+            .await
+            .unwrap(),
+        items
+    );
+
+    // Simulate a store whose pre-existing metadata disagrees with the original purchase.
+    sqlx::query("UPDATE baskrel_orders.line_metadata SET sku='SHIRT-RED-XL' WHERE order_id=22414")
+        .execute(&mut a)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sell(&mut a, 22414, &order, &choices).await,
+        Err(Error::Conflict)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_sizes_bind_one_winner_in_quote_order() {
+    let mut a = db().await;
+    let mut b = db().await;
+    let mut reversed = shirts().original().clone();
+    reversed.lines.reverse();
+    let order = Order::new(reversed, stamp(10)).unwrap();
+    let first = [(7, Some(shirt("S"))), (u64::MAX, Some(shirt("M")))].into();
+    let second = [(7, Some(shirt("M"))), (u64::MAX, Some(shirt("S")))].into();
+    let attempts = tokio::join!(
+        sell(&mut a, 22415, &order, &first),
+        sell(&mut b, 22415, &order, &second)
+    );
+    let (low, high) = match attempts {
+        (Ok(true), Err(Error::Conflict)) => (shirt("S"), shirt("M")),
+        (Err(Error::Conflict), Ok(true)) => (shirt("M"), shirt("S")),
+        result => panic!("expected one winner: {result:?}"),
+    };
+    let history = transaction(&mut a, async |tx| line_history(tx, 22415, 0).await)
+        .await
+        .unwrap();
+    assert_eq!(history, vec![(0, u64::MAX, high), (0, 7, low)]);
+}

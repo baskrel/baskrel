@@ -1,5 +1,5 @@
 //! Line-level metadata and multi-component stock links scoped to a persisted quote revision.
-use crate::{Error, Tx, lock_order};
+use crate::{Error, Tx, choices, lock_order};
 use sqlx::{Row, postgres::PgRow};
 use std::collections::{BTreeSet, HashSet};
 
@@ -79,6 +79,11 @@ pub async fn save_line_metadata(
     lock_order(tx, order_id).await?;
     ensure_quote_exists(tx, order_id, revision).await?;
 
+    for (_, line, purchase) in choices::read(tx, order_id, revision, revision).await? {
+        if let Ok(index) = canonical.binary_search_by_key(&line, |item| item.line_id) {
+            purchase.check_sku(canonical[index].sku.as_deref())?;
+        }
+    }
     let existing = load_line_metadata(tx, order_id, revision).await?;
     if !existing.is_empty() {
         if existing == canonical {

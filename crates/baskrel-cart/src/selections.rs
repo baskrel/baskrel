@@ -34,7 +34,8 @@ pub enum ItemError {
 }
 
 impl Selection {
-    fn valid(&self) -> bool {
+    /// Check the saved shape. The host still verifies the catalogue revision and values.
+    pub fn valid(&self) -> bool {
         self.product > 0
             && self.revision > 0
             && self.values.len() <= 64

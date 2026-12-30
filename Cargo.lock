@@ -576,6 +576,8 @@ dependencies = [
  "baskrel-pricing",
  "baskrel-tax",
  "baskrel-values",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
