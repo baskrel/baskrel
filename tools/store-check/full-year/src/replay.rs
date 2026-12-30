@@ -628,7 +628,9 @@ enum ReplayShape {
     ReplayedTrue,
     MonthlyOrder,
     AppliedFalse,
-    SequenceReplayed,
+    SequenceOrder,
+    SequenceInvoice,
+    SequenceCreditNote,
     GiftCardIssue,
     ExpectedRejection,
     MarketingEnqueuedReplay,
@@ -643,8 +645,13 @@ const REQUIRED_REPLAY_STEPS: &[(&str, ReplayShape)] = &[
     // Web workflows
     ("web/order_accept_guest", ReplayShape::InsertedFalse),
     ("web/order_reserve_guest", ReplayShape::ReplayedTrue),
+    ("web/order_guest_capture_request", ReplayShape::ReplayedTrue),
+    ("web/order_guest_reconcile", ReplayShape::ReplayedTrue),
+    ("web/order_guest_complete", ReplayShape::ReplayedTrue),
     ("web/b2b_coupon_and_stock", ReplayShape::ReplayedTrue),
     ("web/gift_card_issue", ReplayShape::GiftCardIssue),
+    ("web/gift_card_issue_payment", ReplayShape::ReplayedTrue),
+    ("web/gift_card_issue_complete", ReplayShape::ReplayedTrue),
     ("web/gift_card_mail_enqueue", ReplayShape::ReplayedTrue),
     ("web/gift_card_multi_redeem", ReplayShape::ReplayedTrue),
     ("web/over_capture_settled", ReplayShape::ReplayedTrue),
@@ -679,9 +686,9 @@ const REQUIRED_REPLAY_STEPS: &[(&str, ReplayShape)] = &[
     ("web/mail_process_outbox", ReplayShape::WebMailDrain),
     ("web/forms_submit_retry", ReplayShape::ReplayedTrue),
     // Back-office workflows
-    ("bo/sequence_order", ReplayShape::SequenceReplayed),
-    ("bo/sequence_invoice", ReplayShape::SequenceReplayed),
-    ("bo/sequence_credit_note", ReplayShape::SequenceReplayed),
+    ("bo/sequence_order", ReplayShape::SequenceOrder),
+    ("bo/sequence_invoice", ReplayShape::SequenceInvoice),
+    ("bo/sequence_credit_note", ReplayShape::SequenceCreditNote),
     ("bo/order_accept_and_notes", ReplayShape::InsertedFalse),
     ("bo/inventory_adjust", ReplayShape::ReplayedTrue),
     ("bo/order_reduce", ReplayShape::ReplayedTrue),
@@ -890,9 +897,192 @@ const MAIL_DRAIN_FIELDS: &[&str] = &[
     "lease_lost",
 ];
 
+const INVARIANT_SUMMARY_FIELDS: &[&str] = &[
+    "balances_checked",
+    "obligations_checked",
+    "quotes_checked",
+    "quote_lines_checked",
+    "revisions_checked",
+    "orders_checked",
+    "secrets_checked",
+    "mail_audit_rows_checked",
+    "mail_outbox_rows_checked",
+    "mail_attachments_checked",
+    "sequence_counters_checked",
+    "sequence_allocations_checked",
+    "evidence_rows_checked",
+    "z_close_rows_checked",
+    "gift_cards_checked",
+    "coupon_rules_checked",
+    "effects_moneris_charges",
+    "effects_mail_deliveries",
+    "effects_analytics_events",
+];
+
+const KNOWN_DATA_KEYS: &[&str] = &[
+    "analytics/denied_dropped",
+    "analytics/granted_count",
+    "analytics/granted_currency",
+    "analytics/granted_value_minor",
+    "b2b/coupon_usage_state",
+    "b2b/discount_minor",
+    "b2b/gross_minor",
+    "b2b/shipping_minor",
+    "b2b/tax_minor",
+    "backoffice/digests/content_sha256_matches_db",
+    "backoffice/digests/content_sha256s",
+    "backoffice/digests/mail_chronology_valid",
+    "backoffice/digests/mail_statuses",
+    "backoffice/digests/order_counts_by_period",
+    "backoffice/digests/runs",
+    "backoffice/inventory/on_hand",
+    "backoffice/inventory/reservation_state",
+    "backoffice/invoice/credit_note",
+    "backoffice/invoice/extended_fields_present",
+    "backoffice/invoice/pdf_sha256",
+    "backoffice/invoice/reconciles",
+    "backoffice/invoice/starts_with_pdf",
+    "backoffice/mail/invoice_attachment_sha256s",
+    "backoffice/mail/invoice_audit_outcomes",
+    "backoffice/mail/invoice_chronology_valid",
+    "backoffice/mail/invoice_status",
+    "backoffice/mail/invoice_trigger_completed",
+    "backoffice/order/accepted_day",
+    "backoffice/order/balance",
+    "backoffice/order/completed_day",
+    "backoffice/order/custom_label",
+    "backoffice/order/gross_minor",
+    "backoffice/order/id",
+    "backoffice/order/line_kinds",
+    "backoffice/order/metadata_count",
+    "backoffice/order/net_minor",
+    "backoffice/order/notes",
+    "backoffice/order/payment_method",
+    "backoffice/order/status",
+    "backoffice/order/tax_minor",
+    "backoffice/packing_slip/pdf_sha256",
+    "backoffice/packing_slip/price_free",
+    "backoffice/sequences/allocations",
+    "backoffice/sequences/counters",
+    "cms/banner_active_after_end",
+    "cms/banner_active_midyear",
+    "cms/page_block_present",
+    "cms/popup_active_leap_day",
+    "cms/popup_active_outside_window",
+    "customer/blocked/active_company_memberships",
+    "customer/blocked/active_oauth_grants",
+    "customer/blocked/blocked",
+    "customer/blocked/exchanged_and_revoked_grants",
+    "customer/blocked/oauth_order_exists",
+    "customer/blocked/revision",
+    "customer/blocked/was_blocked",
+    "customer/blocked/was_unblocked",
+    "customer/pending_signup/order_exists",
+    "customer/pending_signup/payment_exists",
+    "customer/pending_signup/reservation_exists",
+    "customer/pending_signup/status",
+    "feeds/formats_generated",
+    "gift_cards/audit_entry_count",
+    "gift_cards/audit_preview_redacted",
+    "gift_cards/balances_minor",
+    "gift_cards/multi_card_redemption/count",
+    "gift_cards/secret_audit_clean",
+    "inventory/backorder/captured_matches_requested",
+    "inventory/backorder/fifo_first_allocated",
+    "inventory/backorder/fifo_first_remaining",
+    "inventory/backorder/fifo_second_allocated",
+    "inventory/backorder/fifo_second_captured",
+    "inventory/backorder/fifo_second_remaining",
+    "inventory/backorder/fulfilled_matches_requested",
+    "mail/outbox_statuses",
+    "marketing/abandoned_cart/converted",
+    "marketing/abandoned_cart/converted_order_id",
+    "marketing/anniversary/status",
+    "marketing/unsubscribed/delivered_by_transport",
+    "marketing/unsubscribed/trigger_status",
+    "marketing/winback/status",
+    "orders/bundle/component_return_count",
+    "orders/bundle/restock_deltas",
+    "orders/bundle/return_deltas_verified",
+    "orders/bundle/return_replayed_cleanly",
+    "orders/option_addon/attachment_count",
+    "orders/option_addon/unit_price_minor",
+    "orders/returns_credit/dispositions",
+    "orders/returns_credit/net_captured_minor",
+    "orders/returns_credit/shipping_credit_minor",
+    "orders/returns_credit/stock_deltas",
+    "orders/returns_credit/stock_deltas_verified",
+    "orders/totals_gross_minor",
+    "payments/uncertain_capture/gateway_captures",
+    "payments/uncertain_capture/net_captured_minor",
+    "payments/uncertain_capture/reconciled",
+    "pos/dst/fall_day_hours",
+    "pos/dst/spring_day_hours",
+    "pos/non_variance_all_days_balanced",
+    "pos/shift1/active_coupon_used",
+    "pos/shift1/cash_rounding_delta_minor",
+    "pos/shift1/cash_tender_rounding_delta_minor",
+    "pos/shift1/non_cash_rounding_zero",
+    "pos/shift1/parked_basket_still_parked",
+    "pos/shift1/parked_inventory_holds",
+    "pos/shift1/reconcile_status",
+    "pos/shift1/sale_gross_minor",
+    "pos/shift1/tenders_exact",
+    "pos/shift1/tenders_exact_verified",
+    "pos/shift1/tier_sale_written",
+    "pos/shift2/cashier_reclass_denied",
+    "pos/shift2/gift_receipt_hides_prices",
+    "pos/shift2/gift_receipt_sha256",
+    "pos/shift2/overdue_detected",
+    "pos/shift2/partial_aborted_state",
+    "pos/shift2/partial_completed_state",
+    "pos/shift2/partial_sale_legs",
+    "pos/shift2/post_close_variance_minor",
+    "pos/shift2/reclass_audit_count",
+    "pos/shift2/reclass_audit_verified",
+    "pos/shift2/reclass_gift_card_rejected",
+    "pos/shift2/reclass_original_applied_minor",
+    "pos/shift2/reclass_original_direction",
+    "pos/shift2/reclass_original_status",
+    "pos/shift2/reclass_original_tender",
+    "pos/shift2/reclass_payment_capture_intact",
+    "pos/shift2/reclass_refundable_capacity_minor",
+    "pos/shift2/reconcile_after_variance",
+    "pos/shift2/reconcile_before_variance",
+    "pos/shift2/reconcile_non_variance_balanced",
+    "pos/shift2/shortfall_web_available",
+    "pos/shift2/shortfall_web_on_hand",
+    "pos/shift2/shortfall_web_reserved",
+    "pos/shift2/variance_evidence_verified",
+    "pos/shift2/z_close_duplicate_rejected",
+    "pos/shift2/z_close_unchanged_after_variance",
+    "pos/shift3/overdue_detected",
+    "pos/shift3/reconcile_status",
+    "pos/shift4/overdue_detected",
+    "pos/shift4/reconcile_status",
+    "pos/total_capture_rows",
+    "rate_limit/ipv6_blocked",
+    "rate_limit/pruned_buckets",
+    "rate_limit/retry_after_ms",
+    "search/facet_category_count",
+    "search/fts_hit_count",
+    "seo/editorial/title",
+    "seo/redirects/301_pattern_status",
+    "seo/redirects/301_status",
+    "seo/redirects/302_status",
+    "seo/redirects/410_status",
+    "seo/redirects/all_hits_recorded",
+    "seo/sitemap/shard_count",
+];
+
 fn short_digest(raw: &str) -> String {
     let digest = sha256_hex_raw(&Sha256::digest(raw.as_bytes()));
     digest[..12].to_owned()
+}
+
+fn digest16(raw: &str) -> String {
+    let digest = sha256_hex_raw(&Sha256::digest(raw.as_bytes()));
+    digest[..16].to_owned()
 }
 
 fn is_sha256_hex(s: &str) -> bool {
@@ -901,15 +1091,99 @@ fn is_sha256_hex(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn is_valid_sequence_number(s: &str) -> bool {
-    let Some(digits) = s
-        .strip_prefix("ORD-")
-        .or_else(|| s.strip_prefix("INV-"))
-        .or_else(|| s.strip_prefix("CN-"))
-    else {
+fn is_sequence_with_prefix(s: &str, prefix: &str) -> bool {
+    let Some(digits) = s.strip_prefix(prefix) else {
         return false;
     };
     digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_sequence_number(s: &str) -> bool {
+    is_sequence_with_prefix(s, "ORD-")
+        || is_sequence_with_prefix(s, "INV-")
+        || is_sequence_with_prefix(s, "CN-")
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let digits_ok = bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    if !digits_ok {
+        return false;
+    }
+    let month: u8 = s[5..7].parse().unwrap_or(0);
+    let day: u8 = s[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn is_valid_baskrel_table(t: &str) -> bool {
+    let Some((schema, table)) = t.split_once('.') else {
+        return false;
+    };
+    let Some(schema_rest) = schema.strip_prefix("baskrel_") else {
+        return false;
+    };
+    !schema_rest.is_empty()
+        && schema_rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'_')
+        && !table.is_empty()
+        && table
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_safe_projected_string(s: &str) -> bool {
+    is_sha256_hex(s)
+        || is_valid_sequence_number(s)
+        || is_iso_date(s)
+        || matches!(
+            s,
+            "balanced"
+                | "discrepancy"
+                | "CAD"
+                | "enqueued_replay"
+                | "denied:Permission"
+                | "allowed"
+                | "Captured"
+                | "completed"
+                | "aborted"
+                | "restock"
+                | "discard"
+                | "quarantine"
+                | "internal"
+                | "customer_visible"
+                | "cash"
+                | "card"
+                | "gift_card"
+                | "capture"
+                | "captured"
+                | "sent"
+                | "suppressed"
+                | "pending"
+                | "delivered"
+                | "skipped"
+                | "converted"
+                | "unsubscribed"
+                | "active"
+                | "blocked"
+                | "approved"
+                | "rejected"
+                | "bank_transfer"
+                | "deferred"
+                | "Held"
+                | "Released"
+                | "Expired"
+                | "Refund"
+                | "Paid"
+                | "Open"
+                | "Closed"
+        )
 }
 
 fn require_closed_keys(
@@ -952,6 +1226,22 @@ fn validate_effects_summary(key: &str, value: &Value, violations: &mut Vec<Strin
     }
 }
 
+fn validate_invariant_summary(key: &str, value: Option<&Value>, violations: &mut Vec<String>) {
+    let Some(map) = value.and_then(Value::as_object) else {
+        violations.push(format!("{key}.summary: expected closed 19-field object"));
+        return;
+    };
+    require_closed_keys(
+        map,
+        &format!("{key}.summary"),
+        INVARIANT_SUMMARY_FIELDS,
+        violations,
+    );
+    for field in INVARIANT_SUMMARY_FIELDS {
+        require_u64(map, &format!("{key}.summary"), field, None, violations);
+    }
+}
+
 fn validate_state_diff_value(key: &str, value: &Value, violations: &mut Vec<String>) {
     let Some(map) = value.as_object() else {
         violations.push(format!("{key}: expected state diff object"));
@@ -976,10 +1266,10 @@ fn validate_state_diff_value(key: &str, value: &Value, violations: &mut Vec<Stri
             if !obj
                 .get("table")
                 .and_then(Value::as_str)
-                .is_some_and(|t| t.starts_with("baskrel_") && !t.contains(char::is_whitespace))
+                .is_some_and(is_valid_baskrel_table)
             {
                 violations.push(format!(
-                    "{key}.db.table: expected baskrel_* table identifier"
+                    "{key}.db.table: expected schema-qualified baskrel_[a-z_]+.[a-z0-9_]+"
                 ));
             }
             for field in ["before_count", "after_count", "symmetric_diff_rows"] {
@@ -1031,7 +1321,9 @@ fn required_fields_for(shape: ReplayShape) -> &'static [&'static str] {
         ReplayShape::ReplayedTrue => &["replayed"],
         ReplayShape::MonthlyOrder => &["replayed", "inserted"],
         ReplayShape::AppliedFalse => &["applied"],
-        ReplayShape::SequenceReplayed => &["created", "replayed", "formatted"],
+        ReplayShape::SequenceOrder
+        | ReplayShape::SequenceInvoice
+        | ReplayShape::SequenceCreditNote => &["created", "replayed", "formatted"],
         ReplayShape::GiftCardIssue => &[
             "replayed",
             "order_inserted",
@@ -1107,16 +1399,24 @@ fn check_replay_value(
                 ReplayShape::AppliedFalse => {
                     require_bool(map, key, "applied", false, violations);
                 }
-                ReplayShape::SequenceReplayed => {
+                ReplayShape::SequenceOrder
+                | ReplayShape::SequenceInvoice
+                | ReplayShape::SequenceCreditNote => {
                     require_bool(map, key, "created", false, violations);
                     require_bool(map, key, "replayed", true, violations);
+                    let required_prefix = match expected_shape {
+                        ReplayShape::SequenceOrder => "ORD-",
+                        ReplayShape::SequenceInvoice => "INV-",
+                        ReplayShape::SequenceCreditNote => "CN-",
+                        _ => unreachable!(),
+                    };
                     if !map
                         .get("formatted")
                         .and_then(Value::as_str)
-                        .is_some_and(is_valid_sequence_number)
+                        .is_some_and(|s| is_sequence_with_prefix(s, required_prefix))
                     {
                         violations.push(format!(
-                            "{key}.formatted: expected sequence matching (ORD|INV|CN)-[0-9]{{6}}"
+                            "{key}.formatted: expected sequence matching {required_prefix}[0-9]{{6}}"
                         ));
                     }
                 }
@@ -1324,6 +1624,13 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
                         &["all_passed", "violations", "summary"],
                         violations,
                     );
+                    validate_invariant_summary(
+                        &format!("{side}: {inv_key}"),
+                        obj.get("summary"),
+                        violations,
+                    );
+                } else {
+                    violations.push(format!("{side}: {inv_key}: expected invariant object"));
                 }
                 let all_passed = inv.get("all_passed") == Some(&Value::Bool(true));
                 let violations_empty = inv
@@ -1367,6 +1674,36 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
         let violation_key = format!("{base}effects/replay_violation");
         if seen.contains_key(&violation_key) {
             violations.push(format!("{side}: {violation_key} is present"));
+        }
+        let summary_key = format!("{base}effects/unexpected_new_effects_summary");
+        if seen.contains_key(&summary_key)
+            && (seen.get(&clean_key) == Some(&Value::Bool(true))
+                || seen.get(&unexpected_key) != Some(&Value::Bool(true)))
+        {
+            violations.push(format!(
+                "{side}: {summary_key} contradicts clean effects flags"
+            ));
+        }
+        let replayed_base = if base.starts_with("new-data/") {
+            format!("new-data/replayed/{SHOP_PREFIX}")
+        } else {
+            format!("existing-data/replayed/{SHOP_PREFIX}")
+        };
+        for (step, _) in REQUIRED_REPLAY_STEPS {
+            let base_state_key = format!("{base}{step}_state");
+            let replayed_state_key = format!("{replayed_base}{step}_state");
+            let has_base = seen.contains_key(&base_state_key);
+            let has_replayed = seen.contains_key(&replayed_state_key);
+            if has_base != has_replayed {
+                violations.push(format!(
+                    "{side}: unpaired state summary {base_state_key} (base={has_base}, replayed={has_replayed})"
+                ));
+            }
+            if has_base || has_replayed {
+                violations.push(format!(
+                    "{side}: unexpected state summary {base_state_key} on clean report"
+                ));
+            }
         }
 
         let results_prefix = format!("{base}replay_results/");
@@ -1428,19 +1765,56 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
     }
 }
 
+fn project_closed_scalar(val: &Value) -> Value {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
+        Value::String(s) if is_safe_projected_string(s) || is_valid_baskrel_table(s) => {
+            Value::String(s.clone())
+        }
+        Value::String(s) => Value::String(format!("sha256:{}", digest16(s))),
+        _ => Value::String(format!(
+            "sha256:{}",
+            digest16(&serde_json::to_string(val).unwrap_or_default())
+        )),
+    }
+}
+
 fn project_closed_object(map: &serde_json::Map<String, Value>, allowed: &[&str]) -> Value {
     let mut out = serde_json::Map::new();
     for field in allowed {
         if let Some(val) = map.get(*field) {
-            out.insert((*field).to_owned(), val.clone());
+            out.insert((*field).to_owned(), project_closed_scalar(val));
         }
     }
     Value::Object(out)
 }
 
-/// Build a sanitized comparison projection strictly containing validated namespaces
-/// and closed-set replay/audit/effect fields so raw unvalidated values can never reach
-/// the immutable Track 1 comparator.
+fn project_data_key(prefix: &str, rest: &str) -> String {
+    if KNOWN_DATA_KEYS.contains(&rest) {
+        return format!("{prefix}{rest}");
+    }
+    let (ns, suffix) = rest.split_once('/').unwrap_or((rest, ""));
+    format!("{prefix}{ns}/obs_sha256:{}", digest16(suffix))
+}
+
+fn project_data_value(value: &Value) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(s) if is_safe_projected_string(s) => Value::String(s.clone()),
+        Value::String(s) => Value::String(format!("sha256:{}", digest16(s))),
+        // Hash objects and arrays canonically so arbitrary nested keys/values
+        // under data namespaces can never pass through unredacted.
+        Value::Array(_) | Value::Object(_) => Value::String(format!(
+            "sha256:{}",
+            digest16(&serde_json::to_string(value).unwrap_or_default())
+        )),
+    }
+}
+
+/// Build a sanitized comparison projection strictly containing closed-set
+/// replay/audit/effect/invariant schemas and deterministically digesting unknown
+/// data-namespace key suffixes and arbitrary string, object, or array values so
+/// raw unvalidated content can never reach the immutable Track 1 comparator.
 pub fn project_sanitized_observations(seen: &Seen) -> Seen {
     let base_prefixes = [
         format!("new-data/{SHOP_PREFIX}"),
@@ -1462,8 +1836,11 @@ pub fn project_sanitized_observations(seen: &Seen) -> Seen {
                     let mut inv = serde_json::Map::new();
                     inv.insert("all_passed".into(), json!(true));
                     inv.insert("violations".into(), json!([]));
-                    if let Some(summary) = obj.get("summary") {
-                        inv.insert("summary".into(), summary.clone());
+                    if let Some(summary) = obj.get("summary").and_then(Value::as_object) {
+                        inv.insert(
+                            "summary".into(),
+                            project_closed_object(summary, INVARIANT_SUMMARY_FIELDS),
+                        );
                     }
                     out.insert(key.clone(), Value::Object(inv));
                 }
@@ -1518,7 +1895,7 @@ pub fn project_sanitized_observations(seen: &Seen) -> Seen {
                 .iter()
                 .any(|ns| rest.starts_with(ns))
             {
-                out.insert(key.clone(), value.clone());
+                out.insert(project_data_key(prefix, rest), project_data_value(value));
             }
         } else if let Some(prefix) = replayed_prefixes
             .iter()
@@ -1530,8 +1907,11 @@ pub fn project_sanitized_observations(seen: &Seen) -> Seen {
                     let mut inv = serde_json::Map::new();
                     inv.insert("all_passed".into(), json!(true));
                     inv.insert("violations".into(), json!([]));
-                    if let Some(summary) = obj.get("summary") {
-                        inv.insert("summary".into(), summary.clone());
+                    if let Some(summary) = obj.get("summary").and_then(Value::as_object) {
+                        inv.insert(
+                            "summary".into(),
+                            project_closed_object(summary, INVARIANT_SUMMARY_FIELDS),
+                        );
                     }
                     out.insert(key.clone(), Value::Object(inv));
                 }
@@ -1547,7 +1927,7 @@ pub fn project_sanitized_observations(seen: &Seen) -> Seen {
                 .iter()
                 .any(|ns| rest.starts_with(ns))
             {
-                out.insert(key.clone(), value.clone());
+                out.insert(project_data_key(prefix, rest), project_data_value(value));
             }
         }
     }
@@ -1759,8 +2139,14 @@ mod tests {
             ReplayShape::ReplayedTrue => json!({ "replayed": true }),
             ReplayShape::MonthlyOrder => json!({ "replayed": true, "inserted": false }),
             ReplayShape::AppliedFalse => json!({ "applied": false }),
-            ReplayShape::SequenceReplayed => {
+            ReplayShape::SequenceOrder => {
                 json!({ "created": false, "replayed": true, "formatted": "ORD-000001" })
+            }
+            ReplayShape::SequenceInvoice => {
+                json!({ "created": false, "replayed": true, "formatted": "INV-000001" })
+            }
+            ReplayShape::SequenceCreditNote => {
+                json!({ "created": false, "replayed": true, "formatted": "CN-000001" })
             }
             ReplayShape::GiftCardIssue => json!({
                 "replayed": true,
@@ -1806,6 +2192,14 @@ mod tests {
         }
     }
 
+    fn clean_invariant_summary() -> Value {
+        let mut map = serde_json::Map::new();
+        for field in INVARIANT_SUMMARY_FIELDS {
+            map.insert((*field).to_owned(), json!(0));
+        }
+        Value::Object(map)
+    }
+
     fn clean_observations() -> Seen {
         let mut seen = Seen::new();
         for prefix in [
@@ -1816,7 +2210,11 @@ mod tests {
         ] {
             seen.insert(
                 format!("{prefix}invariants"),
-                json!({ "all_passed": true, "violations": [], "summary": {} }),
+                json!({
+                    "all_passed": true,
+                    "violations": [],
+                    "summary": clean_invariant_summary(),
+                }),
             );
             for obs in REQUIRED_TRUE_OBSERVATIONS {
                 seen.insert(format!("{prefix}{obs}"), json!(true));
