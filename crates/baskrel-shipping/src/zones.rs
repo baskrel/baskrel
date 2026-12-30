@@ -91,6 +91,7 @@ impl Destination {
 
 /// Specificity rank of a parsed postal pattern.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[non_exhaustive]
 pub enum PostalSpecificity {
     Prefix { len: usize },
     Exact,
@@ -148,6 +149,7 @@ pub struct Zone {
 
 /// How a destination matched the selected zone rule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum MatchKind {
     PostalExact,
     PostalPrefix { len: usize },
@@ -291,6 +293,7 @@ impl ZoneTable {
 
 /// Fulfillment method represented by a service rate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ServiceKind {
     Delivery,
     LocalPickup { location_id: u64 },
@@ -298,6 +301,7 @@ pub enum ServiceKind {
 
 /// Pricing formula for a zone service rate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RateFormula<C> {
     Flat {
         fee: Money<C>,
@@ -488,6 +492,7 @@ impl FreeShippingPolicy {
 
 /// Fail-closed result of checking cart items against a [`FreeShippingPolicy`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum FreeShippingDecision {
     Eligible,
     ExcludedByClass { line_id: u64, class_id: u64 },
