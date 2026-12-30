@@ -920,6 +920,127 @@ async fn return_line_rejects_multi_component_and_handles_inventory_only_zero_bal
     assert_eq!(pos_after.available.thousandths, 1_000);
 }
 
+#[cfg(feature = "inventory")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn return_line_rejects_classified_pack_multiplier_without_mutation() {
+    use baskrel_inventory::{Action as StockAction, ReturnDisposition};
+    use baskrel_inventory_postgres::{self as stock, Key};
+    use baskrel_orders_postgres::{StockComponent, return_line, save_stock_components_classified};
+
+    let mut db = connect().await;
+    stock::migrate(&mut db).await.unwrap();
+
+    let id = 94153;
+    let key = "wave1-pack-multiplier";
+    let component_key = Key {
+        location: id,
+        variant: 7,
+    };
+    let order = Order::new(
+        quote(
+            &[Line {
+                id: 1,
+                kind: Kind::Product {
+                    unit_price: cad(500).per(1),
+                    quantity: qty(1_000),
+                    eligible: true,
+                },
+                treatment: Treatment::ZeroRated,
+            }],
+            Promotion::Fixed(cad(500)),
+            RoundAt::Line,
+        )
+        .unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+    assert_eq!(order.totals().gross, cad(0));
+
+    let opening = Quantity::from_thousandths(6_000, component_key);
+    let completed = transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        save_stock_components_classified(
+            tx,
+            id,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 7,
+                quantity_thousandths: 6_000,
+            }],
+            &[],
+        )
+        .await?;
+        stock::load_opening(tx, &[opening]).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &[opening])
+            .await
+            .unwrap();
+        stock::transition(tx, key, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed.revision, 1);
+
+    let rejected = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_line_id, _variant| component_key,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(rejected, Err(Error::Invalid)));
+
+    let unchanged: Order<Cad, i64> = transaction(&mut db, async |tx| load(tx, id, Cad).await)
+        .await
+        .unwrap();
+    assert_eq!(unchanged.history().len(), 1);
+
+    let pos = stock::availability(&mut db, "web", &[component_key])
+        .await
+        .unwrap()[&component_key];
+    assert_eq!(pos.on_hand.thousandths, 0);
+    assert_eq!(pos.available.thousandths, 0);
+
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM baskrel_inventory.reservations WHERE request_key=$1")
+            .bind(key)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(state, "captured");
+}
+
 #[cfg(feature = "payments")]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
