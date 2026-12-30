@@ -7,6 +7,7 @@ mod graph;
 mod html;
 pub mod redirects;
 pub mod safe_regex;
+pub mod schema;
 mod sitemap;
 pub mod social;
 pub use sitemap::{
@@ -79,6 +80,10 @@ pub struct HeadOptions {
     pub social: Option<social::SocialMeta>,
     pub meta_keywords: Option<String>,
     pub robots: Option<editorial::RobotsDirective>,
+    pub merchant: Option<schema::MerchantEntity>,
+    pub rich_product: Option<schema::RichProduct>,
+    pub collection: Option<schema::Collection>,
+    pub faq: Vec<schema::FaqItem>,
 }
 
 const MAX_META_KEYWORDS_CHARS: usize = 500;
@@ -121,6 +126,14 @@ pub(crate) fn valid_label(s: &str) -> bool {
 
 pub(crate) fn valid_bounded_text(s: &str, max_chars: usize) -> bool {
     !s.trim().is_empty() && s.chars().count() <= max_chars && !s.chars().any(char::is_control)
+}
+
+pub(crate) fn validate_offer_amount(currency: &str, amount_cents: i64) -> Result<(), Error> {
+    if amount_cents < 0 || currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_uppercase())
+    {
+        return Err(Error::Offer);
+    }
+    Ok(())
 }
 
 fn language(tag: &str) -> Result<(), Error> {
@@ -185,6 +198,18 @@ impl Page {
         {
             return Err(Error::Text);
         }
+        if let Some(entity) = &options.merchant {
+            entity.validate_with_origin(&site)?;
+        }
+        if let Some(rich) = &options.rich_product {
+            rich.validate(&site)?;
+        }
+        if let Some(collection) = &options.collection {
+            collection.validate(&site)?;
+        }
+        if !options.faq.is_empty() {
+            schema::validate_faq(&options.faq)?;
+        }
         for (name, url) in &self.breadcrumbs {
             if !valid_label(name) {
                 return Err(Error::Text);
@@ -198,15 +223,10 @@ impl Page {
             }
             for offer in &product.offers {
                 local(&offer.url, &site)?;
-                if offer.price_cents < 0
-                    || offer.currency.len() != 3
-                    || !offer.currency.bytes().all(|c| c.is_ascii_uppercase())
-                {
-                    return Err(Error::Offer);
-                }
+                validate_offer_amount(&offer.currency, offer.price_cents)?;
             }
         }
-        let data = graph::structured(self, merchant, &site);
+        let data = graph::structured(self, merchant, options, &site);
         Ok(html::head(self, merchant, options, &data))
     }
 

@@ -49,13 +49,13 @@ pub(super) fn head(p: &Page, merchant: Option<&str>, options: &HeadOptions, data
             .unwrap();
         }
     }
-    if let Some(name) = merchant {
+    if let Some(name) = merchant.or_else(|| options.merchant.as_ref().map(|m| m.name.as_str())) {
         meta(&mut out, "og:site_name", name);
     }
     meta(
         &mut out,
         "og:type",
-        if p.product.is_some() {
+        if p.product.is_some() || options.rich_product.is_some() {
             "product"
         } else {
             "website"

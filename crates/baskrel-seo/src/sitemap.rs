@@ -234,7 +234,7 @@ fn valid_filename_prefix(prefix: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn validate_lastmod(date: &str) -> Result<(), Error> {
+pub(crate) fn validate_lastmod(date: &str) -> Result<(), Error> {
     let bytes = date.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return Err(Error::SitemapIndex);
