@@ -1,0 +1,28 @@
+[package]
+name = "baskrel-coupons-postgres"
+description = "PostgreSQL persistence for coupon rules, atomic usage reservations, company tier schedules, and cleanup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+mcp = ["dep:baskrel-access", "dep:baskrel-mcp"]
+
+[dependencies]
+baskrel-access = { path = "../baskrel-access", optional = true }
+baskrel-companies = { path = "../baskrel-companies" }
+baskrel-coupons = { path = "../baskrel-coupons" }
+baskrel-mcp = { path = "../baskrel-mcp", optional = true }
+baskrel-pricing = { path = "../baskrel-pricing" }
+baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-postgres = { path = "../baskrel-postgres" }
+tokio.workspace = true

@@ -251,6 +251,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-coupons-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-access",
+ "baskrel-companies",
+ "baskrel-coupons",
+ "baskrel-mcp",
+ "baskrel-postgres",
+ "baskrel-pricing",
+ "baskrel-values",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-customer-postgres"
 version = "0.44.0"
 dependencies = [
