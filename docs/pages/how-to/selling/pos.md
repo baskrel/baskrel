@@ -20,7 +20,9 @@ Create a `CounterBasket`. Resolve each barcode in the correct store before addin
 
 A parked basket reserves no stock or coupon use. Recheck both after resuming. Choose a cashier coupon **or** a manual override. Obtain the required permit for the override. On a fresh sale the checkout adapter also verifies a supplied manual coupon when a company discount wins instead.
 
-Scanning works through the `BarcodeLookup` trait. A USB or Bluetooth scanner usually types the code and presses Enter. Your application passes that text to `lookup(store, code)` and adds the item it returns. The Core catalogue stores a SKU and no separate barcode, so keep the barcode-to-SKU mapping in your store.
+A scanner usually types the code and presses Enter. Remove the scanner terminator and keep leading zeros. If you use the [PostgreSQL catalogue](../../reference/products/catalogue.md#barcodes), call `lookup_barcode(tx, store, code)` before building the basket line. For a variant match, call `load_variant` and use its `product_id` to load the parent. For a product match, have the cashier choose the variant. Check both records are eligible for this sale and use the current price. If no code matches, stop and [check the assignment](pos-troubleshoot.md#a-scan-finds-nothing).
+
+The register's `BarcodeLookup::lookup(store, code)` is synchronous. Your application can supply the resolved `CatalogLookupItem` from memory or keep its existing mapping.
 
 - **Price on the spot.** Use a `Custom` line for a repair fee or an item that isn't in the catalogue.
 - **Named customer.** Call `set_customer` on the basket.

@@ -73,6 +73,7 @@ Created by `baskrel-catalog-postgres`.
 | --- | --- |
 | `products` | `store`, `product_id`, `slug`, `title`, `status`, `tax_class`, `revision`, `updated_by`, `updated_at_ms`, `description`, `short_description`, `purchase_note` |
 | `variants` | `store`, `variant_id`, `product_id`, `sku`, `currency`, `regular_price_minor`, `sale_price_minor`, `shipping_class`, `selling_unit`, `step_thousandths`, `pieces_per_unit`, `min_thousandths`, `max_thousandths`, `status`, `revision`, `updated_by`, `updated_at_ms`, `description` |
+| `barcodes` | `store`, `code`, `product_id`, `variant_id` |
 | `taxonomy_terms` | `store`, `term_id`, `taxonomy`, `slug`, `label`, `revision`, `updated_by`, `updated_at_ms` |
 | `product_terms` | `store`, `product_id`, `term_id` |
 | `product_upsells` | `store`, `product_id`, `target_product_id`, `position` |

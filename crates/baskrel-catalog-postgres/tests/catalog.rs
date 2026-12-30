@@ -2,10 +2,11 @@ use baskrel_catalog::gallery::{Edit, Error as GalleryError, Photo};
 use baskrel_catalog::recommendations::{Links, upsells};
 use baskrel_catalog::units::StaffOverride;
 use baskrel_catalog_postgres::{
-    Error, ProductInput, ProductStatus, TaxonomyTermInput, VariantInput, VariantStatus,
-    apply_gallery_edit, assign_product_term, check_and_audit_variant_quantity, create_gallery,
-    list_product_terms, list_products, list_unit_override_audits, list_variants_for_product,
-    load_gallery, load_product, load_upsell_links, load_variant, migrate, remove_product_term,
+    BarcodeTarget, Error, ProductInput, ProductStatus, TaxonomyTermInput, VariantInput,
+    VariantStatus, apply_gallery_edit, assign_barcode, assign_product_term,
+    check_and_audit_variant_quantity, create_gallery, list_product_terms, list_products,
+    list_unit_override_audits, list_variants_for_product, load_barcode, load_gallery, load_product,
+    load_upsell_links, load_variant, lookup_barcode, migrate, remove_barcode, remove_product_term,
     replace_upsells, select_visible_upsells, upsert_product, upsert_taxonomy_term, upsert_variant,
 };
 use baskrel_postgres::transaction;
@@ -929,4 +930,61 @@ async fn concurrent_reciprocal_upsells_do_not_deadlock() {
             .unwrap(),
         vec![1]
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn barcodes_are_unique_across_products_and_variants_in_one_store() {
+    let mut db = connect().await;
+    let store = 10_040;
+    let other = 10_041;
+    let ean = "0012345678905";
+    let product = BarcodeTarget::Product(1);
+    let variant = BarcodeTarget::Variant(1);
+    transaction(&mut db, async |tx| {
+        let input = product_input(1, "box", "Box", ProductStatus::Published);
+        upsert_product(tx, store, &input, None, 9, 1_000).await?;
+        upsert_product(tx, other, &input, None, 9, 1_000).await?;
+        let item = variant_input(1, 1, "BOX-1", 900, None, VariantStatus::Active);
+        upsert_variant(tx, store, &item, None, 9, 1_000).await?;
+        assign_barcode(tx, store, variant, ean).await?;
+        assert_eq!(lookup_barcode(tx, other, ean).await?, None);
+        assign_barcode(tx, other, product, ean).await
+    })
+    .await
+    .unwrap();
+
+    for (target, code) in [(product, ean), (variant, "BOX-B")] {
+        let duplicate = transaction(&mut db, async |tx| {
+            assign_barcode(tx, store, target, code).await
+        })
+        .await;
+        assert!(matches!(duplicate, Err(Error::Conflict)));
+    }
+    let foreign = transaction(&mut db, async |tx| {
+        assign_barcode(tx, other, variant, "BOX-B").await
+    })
+    .await;
+    assert!(matches!(foreign, Err(Error::Missing)));
+
+    transaction(&mut db, async |tx| {
+        assert_eq!(lookup_barcode(tx, store, ean).await?, Some(variant));
+        assert_eq!(lookup_barcode(tx, other, ean).await?, Some(product));
+        assert_eq!(
+            load_barcode(tx, store, variant).await?.as_deref(),
+            Some(ean)
+        );
+        assert_eq!(load_barcode(tx, store, product).await?, None);
+        assert!(matches!(
+            lookup_barcode(tx, store, "BOX-B\n").await,
+            Err(Error::Invalid)
+        ));
+        assert!(!remove_barcode(tx, store, product, ean).await?);
+        assert!(!remove_barcode(tx, store, variant, "BOX-B").await?);
+        assert!(remove_barcode(tx, store, variant, ean).await?);
+        assert_eq!(lookup_barcode(tx, store, ean).await?, None);
+        assign_barcode(tx, store, product, ean).await
+    })
+    .await
+    .unwrap();
 }

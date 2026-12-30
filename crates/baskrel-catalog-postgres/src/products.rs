@@ -808,6 +808,106 @@ pub async fn upsert_taxonomy_term(
     row.into_stored()
 }
 
+/// A product barcode identifies the family. Select a variant before selling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarcodeTarget {
+    Product(i64),
+    Variant(i64),
+}
+
+impl BarcodeTarget {
+    fn ids(self) -> Result<(Option<i64>, Option<i64>), Error> {
+        Ok(match self {
+            Self::Product(id) => (Some(require_positive_i64(id)?), None),
+            Self::Variant(id) => (None, Some(require_positive_i64(id)?)),
+        })
+    }
+}
+
+/// A store can assign a code only once. An occupied target also returns `Conflict`.
+pub async fn assign_barcode(
+    tx: &mut Tx<'_>,
+    store: u64,
+    target: BarcodeTarget,
+    code: &str,
+) -> Result<(), Error> {
+    require_read_committed(tx).await?;
+    let (product, variant) = target.ids()?;
+    sqlx::query(
+        "INSERT INTO baskrel_catalog.barcodes (store, product_id, variant_id, code)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(product)
+    .bind(variant)
+    .bind(validate_text(code, 128)?)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_err)?;
+    Ok(())
+}
+
+/// Remove only the exact assignment the caller observed.
+pub async fn remove_barcode(
+    tx: &mut Tx<'_>,
+    store: u64,
+    target: BarcodeTarget,
+    code: &str,
+) -> Result<bool, Error> {
+    require_read_committed(tx).await?;
+    let (product, variant) = target.ids()?;
+    let result = sqlx::query(
+        "DELETE FROM baskrel_catalog.barcodes
+         WHERE store = $1 AND (product_id = $2 OR variant_id = $3) AND code = $4",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(product)
+    .bind(variant)
+    .bind(validate_text(code, 128)?)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn load_barcode(
+    tx: &mut Tx<'_>,
+    store: u64,
+    target: BarcodeTarget,
+) -> Result<Option<String>, Error> {
+    let (product, variant) = target.ids()?;
+    Ok(sqlx::query_scalar(
+        "SELECT code FROM baskrel_catalog.barcodes
+         WHERE store = $1 AND (product_id = $2 OR variant_id = $3)",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(product)
+    .bind(variant)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Exact lookup, including hidden and archived records. Check eligibility before selling.
+pub async fn lookup_barcode(
+    tx: &mut Tx<'_>,
+    store: u64,
+    code: &str,
+) -> Result<Option<BarcodeTarget>, Error> {
+    let row = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+        "SELECT product_id, variant_id FROM baskrel_catalog.barcodes
+         WHERE store = $1 AND code = $2",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(validate_text(code, 128)?)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match row {
+        None => Ok(None),
+        Some((Some(id), None)) => Ok(Some(BarcodeTarget::Product(id))),
+        Some((None, Some(id))) => Ok(Some(BarcodeTarget::Variant(id))),
+        _ => Err(Error::Invalid),
+    }
+}
+
 pub async fn assign_product_term(
     tx: &mut Tx<'_>,
     store: u64,

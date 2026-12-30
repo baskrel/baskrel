@@ -23,12 +23,22 @@ Limits are UTF-8 **bytes**. A visible character can occupy multiple bytes. All f
 | Product `purchase_note` | 2,048 |
 | Variant `description` | 4,096 |
 | Product `title`, term `label` | 256 |
-| Product or term `slug`, variant `sku` | 128 |
+| Product or term `slug`, variant `sku`, barcode | 128 |
 | `tax_class`, `shipping_class`, `selling_unit`, `taxonomy` | 64 |
 
 Supply every description and purchase note as a `String` on each upsert. An empty string leaves the field blank on creation or clears it on update. Both load and list operations return the saved strings on `StoredProduct` and `StoredVariant`.
 
 The adapter’s text checks do not establish URL safety. Applications define canonical slugs, case handling and redirects.
+
+## Barcodes
+
+Use `baskrel_catalog_postgres` to answer “Which product has this barcode?” Pass the exact text, including leading zeros. The adapter checks the [text limits](#text-limits). Your application verifies the format and check digit for a GTIN, UPC, EAN or ISBN.
+
+1. Call `assign_barcode(tx, store, BarcodeTarget::Variant(1), "0012345678905")` after saving variant 1. Use `BarcodeTarget::Product(id)` for a code shared by a product family. Each target can have one barcode. An existing code anywhere in that store or an occupied target gives `Conflict`, even on a repeat. An unknown target gives `Missing`.
+2. Call `lookup_barcode(tx, store, "0012345678905")` to get `Some(BarcodeTarget::Variant(1))`. An unassigned code gives `None`. Check product and variant status separately [before selling](../../how-to/selling/pos.md#scan-park-or-resume). Lookup includes hidden and archived records.
+3. Read the optional code with `load_barcode(tx, store, target)` when preparing a feed or checking a previous write. To correct the code, call `remove_barcode(tx, store, target, old_code)`. Only assign the replacement if removal returned `true`. Roll back both steps if assignment fails.
+
+These link writes require a read-committed transaction and leave the SKU and catalogue revisions unchanged. The application authorizes and audits each change.
 
 ## Variant pricing and quantity
 
