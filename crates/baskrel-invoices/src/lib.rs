@@ -274,8 +274,8 @@ fn validate_payment_summary(text: &str) -> Result<(), Error> {
 }
 
 impl Snapshot {
-    /// Check the invoice total before issuance. Signed adjustments include
-    /// discounts, taxes and freight. Never reprice settled or measured lines.
+    /// Check the subtotal plus signed adjustments against the total. This does
+    /// not check line amounts; use [`Self::itemized_reconciles`] for itemized invoices.
     pub fn reconciles(&self) -> bool {
         self.adjustments
             .iter()
@@ -283,6 +283,18 @@ impl Snapshot {
                 sum + i128::from(item.amount_minor)
             })
             == i128::from(self.total_minor)
+    }
+
+    /// Check settled line amounts against the subtotal and the summary against
+    /// the total before issuing an itemized invoice. Does not reprice lines.
+    pub fn itemized_reconciles(&self) -> bool {
+        self.reconciles()
+            && self
+                .lines
+                .iter()
+                .map(|line| i128::from(line.amount_minor))
+                .sum::<i128>()
+                == i128::from(self.subtotal_minor)
     }
 
     fn value(&self, field: Field) -> Option<&str> {

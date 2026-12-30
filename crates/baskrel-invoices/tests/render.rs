@@ -241,6 +241,31 @@ fn trade_keeps_item_options_secondary_and_single_amounts_intact() {
 }
 
 #[test]
+fn itemized_issuance_checks_settled_lines_and_summary_with_wide_arithmetic() {
+    let mut s = sample();
+    assert!(s.itemized_reconciles());
+    s.lines[0].amount_minor = 30;
+    assert!(s.reconciles());
+    assert!(!s.itemized_reconciles());
+    s.lines.push(Line {
+        amount_minor: 270,
+        ..s.lines[0].clone()
+    });
+    assert!(s.itemized_reconciles());
+    s.lines[1].amount_minor -= 1;
+    assert!(s.reconciles());
+    assert!(!s.itemized_reconciles());
+    s.lines[1].amount_minor += 1;
+    s.total_minor += 1;
+    assert!(!s.itemized_reconciles());
+    s.lines[0].amount_minor = i64::MAX;
+    s.lines[1].amount_minor = i64::MAX;
+    s.subtotal_minor = -2;
+    s.total_minor = -27;
+    assert!(!s.itemized_reconciles());
+}
+
+#[test]
 fn issuance_reconciles_signed_adjustments_without_wrapping_or_pricing_lines_again() {
     let mut s = sample();
     // Measured quantities and discounts can already be settled in line amounts.
