@@ -132,11 +132,21 @@ Follow the current monotonic revision and tombstone model. A product's own revis
 
 ## Protect checkout under load
 
-The proposed initial limit is **two executing searches per store database across all application processes**. Measure one, two and four before choosing a deployment value. Four is the initial upper bound. A local semaphore alone multiplies the allowance with every application replica.
+The proposed initial limit is **two executing searches per store database across all application processes**. Benchmark one, two and four before choosing a deployment value. A store administrator may set a higher positive limit after testing its effect on checkout. A local semaphore alone multiplies the allowance with every application replica.
+
+The host may expose the following settings in its own configuration. This example shows the defaults.
+
+```toml
+[search]
+max_concurrent = 2
+statement_timeout_ms = 250
+```
+
+Treat PostgreSQL as authoritative for admission. Only an authorized administrator can provision or change these settings. Apply a revision-checked change to the single policy for the store, drain active searches safely on a reduction and let all workers pick it up without a restart. A worker starting with an old configuration cannot reset the stored policy. The pool and any stricter host deadline can still limit actual capacity.
 
 1. The host supplies a small dedicated search pool and reserves separate connections for checkout. Budget aggregate pool sizes across processes within PostgreSQL's connection limit. Never lend checkout's reserved connections to search. Validate a request and try to take a local permit before pool acquisition. If none is free, return `Busy` immediately. Bound acquisition time and avoid an application wait queue.
 2. Use a short read-only transaction on the store database. All Core PostgreSQL search entry points, including generic document queries and staff searches, share the same nonblocking admission check before expensive SQL. Keep one authoritative store limit in the database. Try up to that many distinct transaction-scoped PostgreSQL advisory lock slots in a reserved namespace. Stop at the first success. If all are occupied, roll back and return `Busy`. No waiting lock and no global checkout lock. Drain active searches before lowering the limit.
-3. Bound statement time and the entire request, including admission and pool time. Start testing with a 250 ms statement budget and a 300 ms total budget. Apply transaction-local limits without relaxing stricter host settings. Bound work memory and query parallelism for the search role. Explicitly cancel, finish rollback or discard the connection on error, timeout or caller disconnect. Release both permits on every exit. PostgreSQL releases the slot on transaction end or disconnect.
+3. Bound statement time and the entire request, including admission and pool time. Start testing with a 250 ms statement budget and a 300 ms total budget. Keep the total budget as a hard deadline even if the operator allows a longer statement. Apply transaction-local limits without relaxing stricter host settings. Bound work memory and query parallelism for the search role. Explicitly cancel, finish rollback or discard the connection on error, timeout or caller disconnect. Release both permits on every exit. PostgreSQL releases the slot on transaction end or disconnect.
 4. Retain the borrowed-transaction API for compatibility. It uses the same database slots, held until the caller ends the transaction. The host must keep that transaction short and separate from business writes. Only the managed search path can guarantee pool isolation and the end-to-end deadline. Direct SQL outside Core is outside this guarantee.
 5. Distinguish overload, timeout, invalid input, storage failure and a genuine empty result. Offer a retryable response for overload. No automatic retries, unbounded queues, broadened queries or unrestricted fallback. Keep checkout available independently. Report attempts, admissions, rejections, timeouts, active slots, latency by query path, summary lag and checkout throughput and tail latency. Avoid logging shopper data.
 
@@ -159,7 +169,7 @@ Drive production changes by small failing tests first. Use the repository's disp
 | Search | For bounded generated catalogues enumerate complete choices as an independent oracle. Compare both views, buckets, ordering and pages to it. Include multidimensional exceptions, hidden and sold-out exact matches, conflicting text and filters, stock and price on different variants, and parity of summary and grouped results. |
 | Cart and checkout | Two sizes sharing one SKU survive save, reload, counter resume and checkout. Identical choices merge. Exercise quantity overflow, aggregate limits, default edits, stale winners, legacy writes, owner isolation, concurrent publication and the last available unit. Verify one combined reservation, rejected unsupported conversions and a reviewed split between immediate delivery and backorder. |
 | History | Reject a same-price size swap on replay. Retry after an uncertain commit, edit and rename. Check old orders, snapshots at each revision, partial returns, receipt reads and unchanged report totals. |
-| Recovery and load shedding | Race refreshes, withdrawal, late commits and rebuilds. Saturate slots across separate pools and processes. Check immediate rejection, deadline, cancellation, crash and rollback recovery, no bypass through generic queries, and a successful checkout while search is full. |
+| Recovery and load shedding | Race refreshes, withdrawal, late commits and rebuilds. Saturate slots across separate pools and processes. Verify authorized live changes, including a cap above four, a safe reduction and stale configuration rejection. Check immediate rejection, deadline, cancellation, crash and rollback recovery, no bypass through generic queries, and a successful checkout while search is full. |
 
 ### Performance acceptance
 
