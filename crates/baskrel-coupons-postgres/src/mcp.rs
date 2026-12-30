@@ -39,9 +39,10 @@ use std::collections::BTreeSet;
 /// `lock_and_verify_cleanup_candidates` and `cleanup_expired_candidates`
 /// (reconstructing the exact command from the locked verified set and preserved
 /// `cutoff_sec`) inside one single `READ COMMITTED` transaction so approval
-/// consumption, audit, and candidate deletion commit or roll back as one
-/// persisted unit. In-memory `Access` is test-only and does not roll back on
-/// SQL rollback.
+/// consumption, successful execution evidence, and candidate deletion commit
+/// atomically, while denial and rollback audit evidence survives failed
+/// execution. In-memory `Access` is test-only and does not roll back on SQL
+/// rollback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CouponPermission {
     Lookup,
@@ -585,8 +586,10 @@ fn prepare_cleanup(snapshot: &CouponSnapshot, args: &Arguments) -> Result<Coupon
 /// [`CouponSnapshot`]; durable DB-backed hosts must consume approval via
 /// `baskrel-access-postgres` alongside `lock_and_verify_cleanup_candidates`
 /// and `cleanup_expired_candidates` in one single `READ COMMITTED` transaction
-/// so approval consumption, audit, and deletion commit or roll back together
-/// (in-memory `Access` is test-only and does not roll back on SQL rollback).
+/// so approval consumption, successful execution evidence, and deletion commit
+/// atomically, while denial and rollback audit evidence survives failed
+/// execution (in-memory `Access` is test-only and does not roll back on SQL
+/// rollback).
 pub fn tools() -> Vec<Tool<CouponCommand, CouponSnapshot>> {
     vec![
         Tool {

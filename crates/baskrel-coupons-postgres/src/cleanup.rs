@@ -233,10 +233,11 @@ async fn lock_and_verify_with_cutoff(
 /// tx, store, cutoff_sec, &candidates)` (reconstructing the exact command from
 /// the locked verified set and preserved `cutoff_sec`) and
 /// `cleanup_expired_candidates(tx, store, cutoff_sec, &verified)` inside one
-/// single `READ COMMITTED` transaction so locks remain held and approval
-/// consumption, audit, and candidate deletion commit or roll back as one
-/// persisted unit. In-memory `Access` is test-only and does not roll back on
-/// SQL rollback.
+/// single `READ COMMITTED` transaction so locks remain held: approval
+/// consumption, successful execution evidence, and candidate deletion commit
+/// atomically, while denial and rollback audit evidence survives failed
+/// execution. In-memory `Access` is test-only and does not roll back on SQL
+/// rollback.
 pub async fn lock_and_verify_cleanup_candidates(
     tx: &mut Tx<'_>,
     store: u64,
@@ -257,9 +258,10 @@ pub async fn lock_and_verify_cleanup_candidates(
 /// confirmation on durable DB-backed hosts, run inside the same single
 /// `READ COMMITTED` transaction immediately after
 /// [`lock_and_verify_cleanup_candidates`] and approval consumption via
-/// `baskrel-access-postgres` so approval consumption, audit, and deletion
-/// commit or roll back as one persisted unit (in-memory `Access` is test-only
-/// and does not roll back on SQL rollback).
+/// `baskrel-access-postgres` so approval consumption, successful execution
+/// evidence, and deletion commit atomically, while denial and rollback audit
+/// evidence survives failed execution (in-memory `Access` is test-only and
+/// does not roll back on SQL rollback).
 pub async fn cleanup_expired_candidates(
     tx: &mut Tx<'_>,
     store: u64,
