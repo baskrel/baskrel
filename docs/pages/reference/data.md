@@ -235,6 +235,8 @@ Created by `baskrel-orders-postgres`.
 | `substitutions` | `order_id`, `revision`, `request_key`, `stock_revision` |
 | `cancellations` | `order_id`, `revision`, `request_key`, `stock_revision`, `expired` |
 | `increases` | `order_id`, `revision`, `request_key`, `stock_revision` |
+| `promise_claims` | `order_id`, `request_key`, `channel`, `expires_ms` |
+| `line_promises` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `immediate`, `deferred`, `obligation` |
 | `line_choices` | `order_id`, `revision`, `line_id`, `purchase` |
 | `line_metadata` | `order_id`, `revision`, `line_id`, `description`, `sku`, `label` |
 | `line_stock_components` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `quantity_thousandths` |

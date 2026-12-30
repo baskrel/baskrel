@@ -9,7 +9,7 @@ mod cancellation;
 #[cfg(feature = "inventory")]
 mod increase;
 #[cfg(feature = "inventory")]
-pub use increase::{IncreaseReceipt, increase};
+pub use increase::{IncreaseReceipt, increase, increase_selected};
 mod choices;
 pub use choices::{LineChoices, Purchase, line_history};
 mod metadata;
@@ -20,6 +20,10 @@ pub use metadata::{
 };
 mod notes;
 pub use notes::{append_note, list_notes};
+#[cfg(feature = "inventory")]
+mod promises;
+#[cfg(feature = "inventory")]
+pub use promises::{Promise, load_promises, reserve_reviewed};
 pub mod quote;
 #[cfg(feature = "inventory")]
 mod returns;
@@ -36,13 +40,13 @@ pub use unpaid::{cancel_if_unpaid, unpaid_candidates};
 mod stock_links;
 #[cfg(feature = "inventory")]
 mod substitution;
-pub use revisions::{Command, Receipt, apply};
+pub use revisions::{Command, Receipt, apply, apply_selected};
 #[cfg(feature = "payments")]
 pub use revisions::{
     reconcile, reconcile_refund, request_authorize, request_capture_from_authorization,
 };
 #[cfg(feature = "inventory")]
-pub use substitution::{SubstitutionReceipt, substitute};
+pub use substitution::{SubstitutionReceipt, substitute, substitute_selected};
 
 #[derive(Debug)]
 #[non_exhaustive]

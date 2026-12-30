@@ -2,13 +2,14 @@
 use super::{Error, Receipt, Tx};
 use baskrel_inventory_postgres as stock;
 
-// The store establishes ownership at acceptance. If Core already has a
-// stock edit receipt, its order and reservation must agree in both directions.
+// Reviewed promises and stock edits bind the order and claim in both directions.
 pub(super) async fn check_prior_links(tx: &mut Tx<'_>, id: i64, key: &str) -> Result<(), Error> {
     let links: Vec<(i64, String)> = sqlx::query_as(
         "SELECT order_id,request_key FROM baskrel_orders.substitutions
          WHERE order_id=$1 OR request_key=$2
          UNION SELECT order_id,request_key FROM baskrel_orders.increases
+         WHERE order_id=$1 OR request_key=$2
+         UNION SELECT order_id,request_key FROM baskrel_orders.promise_claims
          WHERE order_id=$1 OR request_key=$2
          UNION SELECT order_id,request_key FROM baskrel_orders.returns
          WHERE order_id=$1 OR request_key=$2",
