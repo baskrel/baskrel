@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use baskrel_postgres::transaction;
 use baskrel_search::{
@@ -6,9 +7,10 @@ use baskrel_search::{
     Visibility,
 };
 use baskrel_search_postgres::{
-    Error, ExtensionConfig, UpsertOutcome, delete, install_extensions, migrate, probe_extensions,
-    search, search_limits, set_search_limits, upsert,
+    Error, ExtensionConfig, SearchPool, UpsertOutcome, delete, install_extensions, migrate,
+    probe_extensions, search, search_limits, set_search_limits, upsert,
 };
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 
 fn set(items: &[&str]) -> BTreeSet<String> {
@@ -79,6 +81,190 @@ async fn connect_isolated(db_name: &str) -> (String, PgConnection) {
     migrate(&mut db).await.unwrap();
     migrate(&mut db).await.unwrap();
     (url, db)
+}
+
+async fn wait_for_session(db: &mut PgConnection, condition: &'static str) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !sqlx::query_scalar::<_, bool>(condition)
+            .fetch_one(&mut *db)
+            .await
+            .unwrap()
+        {}
+    })
+    .await
+    .unwrap_or_else(|_| panic!("session condition never held: {condition}"));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cancelled_search_never_holds_checkout_capacity() {
+    const DISCONNECTED: &str = "SELECT NOT EXISTS (SELECT FROM pg_stat_activity
+        WHERE datname = current_database() AND application_name = 'managed')";
+    let (url, mut observer) = connect_isolated("search_cancel").await;
+    let mut edit = observer.begin().await.unwrap();
+    set_search_limits(&mut edit, 1, 1, 2000).await.unwrap();
+    edit.commit().await.unwrap();
+
+    let checkout = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut purchase = checkout.begin().await.unwrap();
+    let dedicated = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(&format!("{url}&application_name=managed"))
+        .await
+        .unwrap();
+    let pool = SearchPool::new(dedicated.clone());
+    let query = SearchQuery::storefront_default(1);
+    let ext = ExtensionConfig::default();
+
+    // The warm pool skips its ping. Poll once to send BEGIN, then withhold the reply.
+    let mut starting = Box::pin(pool.documents(&query, &ext));
+    std::future::poll_fn(|cx| {
+        assert!(starting.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    wait_for_session(&mut observer,
+        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+         AND application_name = 'managed' AND state = 'idle in transaction' AND query LIKE 'BEGIN%')"
+    ).await;
+    drop(starting);
+    wait_for_session(&mut observer, DISCONNECTED).await;
+    assert_eq!(pool.active(), 0);
+
+    let mut blocker = PgConnection::connect(&url).await.unwrap();
+    let mut lock = blocker.begin().await.unwrap();
+    sqlx::query("LOCK TABLE baskrel_search.documents IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let worker = pool.clone();
+    let blocked = tokio::spawn(async move {
+        worker
+            .documents(
+                &SearchQuery::storefront_default(1),
+                &ExtensionConfig::default(),
+            )
+            .await
+    });
+    wait_for_session(
+        &mut observer,
+        "SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+          WHERE datname = current_database() AND application_name = 'managed'
+            AND wait_event_type = 'Lock' AND locktype = 'advisory' AND objid > 0 AND granted)",
+    )
+    .await;
+    assert_eq!(pool.active(), 1);
+    let invalid = SearchQuery {
+        limit: 0,
+        ..query.clone()
+    };
+    assert!(matches!(
+        pool.documents(&invalid, &ext).await,
+        Err(Error::Invalid(_))
+    ));
+    let overflow = pool.clone().documents(&query, &ext).await;
+    assert!(matches!(overflow, Err(Error::Busy)));
+    sqlx::query("CREATE TEMP TABLE checkout_receipt AS SELECT 1 AS id")
+        .execute(&mut *purchase)
+        .await
+        .unwrap();
+    let checkout_committed = purchase.commit().await.is_ok();
+    blocked.abort();
+    assert!(blocked.await.unwrap_err().is_cancelled());
+
+    wait_for_session(&mut observer, DISCONNECTED).await;
+    let slow = tokio::time::timeout(Duration::from_secs(1), pool.documents(&query, &ext))
+        .await
+        .expect("total deadline must beat the 2 s policy");
+    assert!(matches!(slow, Err(Error::Timeout)));
+    lock.rollback().await.unwrap();
+    wait_for_session(
+        &mut observer,
+        "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+         AND application_name = 'managed' AND xact_start IS NOT NULL)",
+    )
+    .await;
+    let (idle_open_transactions, abandoned_slots): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE state LIKE 'idle in transaction%'),
+                count(*) FILTER (WHERE locktype = 'advisory' AND objid > 0)
+           FROM pg_stat_activity LEFT JOIN pg_locks USING (pid)
+          WHERE datname = current_database() AND application_name = 'managed'",
+    )
+    .fetch_one(&mut observer)
+    .await
+    .unwrap();
+    assert_eq!(
+        (pool.active(), idle_open_transactions, abandoned_slots),
+        (0, 0, 0)
+    );
+    let next_search = pool.documents(&query, &ext).await;
+    assert!(checkout_committed && next_search.is_ok());
+
+    let held = dedicated.acquire().await.unwrap();
+    let unavailable = tokio::time::timeout(Duration::from_secs(1), pool.documents(&query, &ext))
+        .await
+        .expect("total deadline must include acquisition");
+    assert!(matches!(unavailable, Err(Error::Timeout)));
+    assert_eq!(pool.active(), 0);
+    drop(held);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn managed_search_reuses_clean_connections_and_keeps_stricter_limits() {
+    let (url, mut admin) = connect_isolated("search_reuse").await;
+    let dedicated = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&dedicated)
+        .await
+        .unwrap();
+    sqlx::query("SET statement_timeout = 100")
+        .execute(&dedicated)
+        .await
+        .unwrap();
+    let pool = SearchPool::new(dedicated);
+    let query = SearchQuery::storefront_default(1);
+    let ext = ExtensionConfig::default();
+
+    sqlx::query("ALTER TABLE baskrel_search.documents RENAME TO original_documents")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let failed = pool.documents(&query, &ext).await;
+    assert!(
+        matches!(failed, Err(Error::Database(sqlx::Error::Database(e))) if e.code().as_deref() == Some("42P01"))
+    );
+
+    // Observe the transaction settings from inside the actual search statement.
+    sqlx::query(
+        "CREATE VIEW baskrel_search.documents AS
+         SELECT 1::bigint AS store, pg_backend_pid()::bigint AS doc_id,
+                current_setting('transaction_read_only') AS title,
+                setting::bigint AS updated_at_ms, NULL::text AS sku,
+                'public'::text AS visibility, 'in_stock'::text AS availability,
+                NULL::bigint AS price_cents, NULL::text AS currency,
+                '{}'::text[] AS categories, '{}'::text[] AS tags
+           FROM pg_settings WHERE name = 'statement_timeout'",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let result = pool.documents(&query, &ext).await.unwrap();
+        let hit = &result.hits[0];
+        assert_eq!(hit.doc_id, pid as u64);
+        assert_eq!(hit.title, "on");
+        assert_eq!(hit.updated_at_ms, 100);
+    }
 }
 
 #[tokio::test]

@@ -18,9 +18,13 @@ Give workers and the dedicated administrator role `USAGE` on `baskrel_search` an
 
 Read `search_limits(tx).await?` to show the administrator both values and the current revision. After authorizing the edit in the host, call `set_search_limits(tx, expected, max_concurrent, statement_timeout_ms).await?` using the revision the administrator saw. Each limit must be between 1 and 2,147,483,647. Commit the transaction to save both values at the returned revision. A missing row on read returns `Error::InvalidState`.
 
-Use a short `READ COMMITTED` transaction for `search`, separate from checkout and business writes. Staff and storefront queries share the same slots across all workers. Repeated searches reuse one slot until commit, rollback or disconnect. Reserve PostgreSQL two-key advisory locks with first key `1112755020` for this adapter. Key zero protects policy changes and positive keys identify slots.
+For shopper requests, reserve a dedicated SQLx `PgPool` for search and a separate pool for checkout. Limit the search role’s connections, `work_mem` and `max_parallel_workers_per_gather`. Budget connections across all processes. Grant search readers `SELECT` on `baskrel_search.documents` and `baskrel_search.document_attributes` as well as the limits table.
 
-Admission tries slots without waiting, up to the smaller of the configured cap and PostgreSQL’s connection limit. The adapter bounds admission probes to 300 ms. Extension probes and the search statement use the lower of the policy timeout and any nonzero caller statement timeout. Success restores the caller’s setting. The host owns the overall deadline and connection isolation for borrowed transactions.
+Create `let pool = SearchPool::new(search_pg_pool);` once and share clones. With Tokio timers enabled, `pool.documents(&query, &extensions).await?` runs in a read-only `READ COMMITTED` transaction. Its 300 ms deadline includes connection acquisition, admission, SQL and transaction completion. Each search statement also respects the remaining budget. Cancellation discards a connection whose transaction outcome is uncertain. `pool.active()` counts local requests holding a permit, including those acquiring a connection. The local cap is the pool’s maximum connection count and stays fixed when the database policy changes.
+
+For borrowed `search`, use a short `READ COMMITTED` transaction separate from checkout and business writes. Staff and storefront queries share the same slots across all workers. Repeated searches reuse one slot until commit, rollback or disconnect. Reserve PostgreSQL two-key advisory locks with first key `1112755020` for this adapter. Key zero protects policy changes and positive keys identify slots.
+
+Admission tries slots without waiting, up to the smaller of the configured cap and PostgreSQL’s connection limit. A borrowed search starts no new slot probes after 300 ms of admission. A probe already in progress can finish later. Extension probes and the search statement use the lower of the policy timeout and any nonzero caller statement timeout. Success restores the caller’s setting. The host owns the overall deadline and connection isolation for borrowed transactions.
 
 Use a separate `READ COMMITTED` transaction for policy edits. The administrator waits up to 300 ms for active search transactions to finish, subject to stricter caller timeouts. The adapter then checks the revision. Commit promptly to admit searches under the new policy. **Roll back on every error** from either operation. Never turn overload or a timeout into an empty result or automatically retry.
 
@@ -109,8 +113,8 @@ Extension schemas and custom dictionary names use `validate_sql_ident`. Names co
 
 | Adapter error | Meaning and response |
 | --- | --- |
-| `Busy` | All slots are occupied or a policy edit blocks admission. Offer a retryable response. A policy edit also returns this error if its transaction holds a search slot. |
-| `Timeout` | Admission ran out of time or PostgreSQL cancelled a statement or timed out waiting for a lock. Check long transactions and query costs. |
+| `Busy` | Local permits or database slots are full, or a policy edit blocks admission. Offer a retryable response. A policy edit also returns this error if its transaction holds a search slot. |
+| `Timeout` | A managed request, pool acquisition or admission ran out of time, or PostgreSQL cancelled a statement or timed out waiting for a lock. Check long transactions and query costs. |
 | `Conflict` | No policy row matched the expected revision. Roll back, reload the policy and review the change before submitting again. |
 | `Invalid` | Wraps the domain error. For example, price sorting without a currency gives `Invalid(InvalidFacet)`. Correct the input before retrying. |
 | `ExtensionSchemaMismatch` | At least one extension is elsewhere. This check takes precedence over a missing extension. Inspect both locations. |

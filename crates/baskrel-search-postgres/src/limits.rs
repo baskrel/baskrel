@@ -1,4 +1,5 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use super::{Error, Tx};
 
@@ -43,7 +44,7 @@ pub async fn set_search_limits(
 ) -> Result<SearchLimits, Error> {
     let cap = positive_limit(max_concurrent)?;
     let timeout = positive_limit(statement_timeout_ms)?;
-    with_budget(tx, async |tx, _| {
+    with_budget(tx, None, async |tx, _| {
         // PostgreSQL can upgrade its own shared lock without waiting for itself.
         if owns_slot(tx, i32::MAX).await? {
             return Err(Error::Busy);
@@ -93,6 +94,7 @@ fn classify_timeout(error: sqlx::Error) -> Error {
 
 async fn with_budget<T>(
     tx: &mut Tx<'_>,
+    deadline: Option<Instant>,
     work: impl AsyncFnOnce(&mut Tx<'_>, i32) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let original: i32 = sqlx::query_scalar(
@@ -104,8 +106,9 @@ async fn with_budget<T>(
     .await
     .map_err(classify_timeout)?
     .ok_or(Error::InvalidState)?;
-    if original == 0 || original > ADMISSION_MS {
-        set_timeout(tx, ADMISSION_MS).await?;
+    let admission = limit_timeout(original, ADMISSION_MS, deadline)?;
+    if admission != original {
+        set_timeout(tx, admission).await?;
     }
     let result = work(tx, original).await.map_err(|err| match err {
         Error::Database(db) => classify_timeout(db),
@@ -113,6 +116,25 @@ async fn with_budget<T>(
     })?;
     set_timeout(tx, original).await?;
     Ok(result)
+}
+
+fn limit_timeout(original: i32, policy: i32, deadline: Option<Instant>) -> Result<i32, Error> {
+    let ms = if original == 0 {
+        policy
+    } else {
+        original.min(policy)
+    };
+    let Some(deadline) = deadline else {
+        return Ok(ms);
+    };
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    // A zero PostgreSQL timeout disables cancellation.
+    if remaining == 0 {
+        return Err(Error::Timeout);
+    }
+    Ok(remaining.min(ms as u128) as i32)
 }
 
 async fn set_timeout(tx: &mut Tx<'_>, ms: i32) -> Result<(), Error> {
@@ -126,12 +148,22 @@ async fn set_timeout(tx: &mut Tx<'_>, ms: i32) -> Result<(), Error> {
 
 pub(super) async fn with_admission<T>(
     tx: &mut Tx<'_>,
+    deadline: Option<Instant>,
+    extensions: Option<&str>,
     work: impl AsyncFnOnce(&mut Tx<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    with_budget(tx, async |tx, original| {
+    with_budget(tx, deadline, async |tx, original| {
         let limits = admit(tx).await?;
         let ms = limits.statement_timeout_ms as i32;
-        set_timeout(tx, if original == 0 { ms } else { original.min(ms) }).await?;
+        let timeout = limit_timeout(original, ms, deadline)?;
+        set_timeout(tx, timeout).await?;
+        if let Some(schema) = extensions {
+            super::probe_extensions(tx, Some(schema)).await?;
+            let remaining = limit_timeout(original, ms, deadline)?;
+            if remaining < timeout {
+                set_timeout(tx, remaining).await?;
+            }
+        }
         work(tx).await
     })
     .await

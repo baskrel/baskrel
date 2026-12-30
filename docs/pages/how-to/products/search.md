@@ -44,11 +44,13 @@ Set `updated_at_ms` from a trusted source. Exclude private descriptions, unpubli
 
 ## Offer a filtered search
 
-This fragment uses the example store in a search transaction. Supply `tx` and set `currency` to `*b"TST"` for this offer. Derive the store ID from server context in a real shop.
+Reserve a dedicated SQLx `PgPool` for search and keep checkout connections separate. At startup, wrap the search pool once with `baskrel_search_postgres::SearchPool::new`. Share clones as `pool` below. The [300 ms request deadline](../../reference/products/search.md#store-search-limits) includes waiting for a connection.
+
+Set `currency` to `*b"TST"` for this offer. Derive the store ID from server context in a real shop.
 
 ```rust
 use baskrel_search::{Dictionary, SearchQuery, SortOrder};
-use baskrel_search_postgres::{ExtensionConfig, search};
+use baskrel_search_postgres::ExtensionConfig;
 
 let mut query = SearchQuery::storefront_default(1);
 query.dictionary = Dictionary::French;
@@ -57,7 +59,7 @@ query.facets.categories.insert("desserts".into());
 query.facets.currency = Some(currency);
 query.facets.max_price_cents = Some(1500);
 query.sort = SortOrder::PriceAsc;
-let page = search(tx, &query, &ExtensionConfig::default()).await?;
+let page = pool.documents(&query, &ExtensionConfig::default()).await?;
 ```
 
 With this one document, expect `page.total == 1` and a hit for Crème Brûlée. The `flavor` bucket includes caramel with count 1. Try these changes one at a time.
@@ -98,7 +100,8 @@ Use this option if you want PostgreSQL's `unaccent` and an additional similarity
 
 ## Keep browsing during a failure
 
-- **Only one extension is present.** Even a browse request in configured mode checks both extensions. Roll back a failed operation, probe again in a fresh transaction and resolve the [extension error](../../reference/products/search.md#postgresql-extensions-and-errors). If the installed one is in the intended schema, rerun installation there to add the missing one.
+- **Search is busy or timed out.** On `Error::Busy` or `Error::Timeout`, keep the shopper’s filters and offer a manual retry. Never show zero matches or retry automatically.
+- **Only one extension is present.** Even a browse request in configured mode checks both extensions. Roll back any borrowed transaction that failed. Probe again in a fresh transaction and resolve the [extension error](../../reference/products/search.md#postgresql-extensions-and-errors). If the installed one is in the intended schema, rerun installation there to add the missing one.
 - **Extensions are unavailable.** The adapter won't switch modes for you. If the index is current, you can explicitly use default settings with no text to offer filtered browsing. For text search, confirm the index was built with matching settings or rebuild before relying on the results.
 - **The index is unreachable or publication is uncertain.** Offer a verified public catalogue from your application if available. Otherwise report search as unavailable. Avoid showing stale cards, counts or a misleading zero-results message.
 

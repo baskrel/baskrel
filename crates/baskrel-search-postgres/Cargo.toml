@@ -11,7 +11,7 @@ repository.workspace = true
 [dependencies]
 baskrel-search = { path = "../baskrel-search" }
 sqlx.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 baskrel-postgres = { path = "../baskrel-postgres" }
-tokio.workspace = true

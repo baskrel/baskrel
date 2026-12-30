@@ -18,8 +18,10 @@ use baskrel_search::{
 use sqlx::{AssertSqlSafe, Executor, PgConnection, Postgres, QueryBuilder, Row, Transaction};
 
 mod limits;
+mod pool;
 
 pub use limits::{SearchLimits, search_limits, set_search_limits};
+pub use pool::SearchPool;
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -465,17 +467,39 @@ pub async fn search(
     query: &SearchQuery,
     extensions: &ExtensionConfig,
 ) -> Result<SearchResult, Error> {
-    query.validate()?;
-    let store = positive_i64(query.store)?;
-    let regconfig = regconfig_sql(&query.dictionary)?;
-    let ext_schema = extensions.validated_schema()?;
-    limits::with_admission(tx, async |tx| {
-        if let Some(schema) = ext_schema {
-            probe_extensions(tx, Some(schema)).await?;
-        }
-        search_documents(tx, query, store, &regconfig, ext_schema).await
-    })
-    .await
+    DocumentQuery::new(query, extensions)?
+        .execute(tx, None)
+        .await
+}
+
+struct DocumentQuery<'a> {
+    query: &'a SearchQuery,
+    store: i64,
+    regconfig: String,
+    ext_schema: Option<&'a str>,
+}
+
+impl<'a> DocumentQuery<'a> {
+    fn new(query: &'a SearchQuery, extensions: &'a ExtensionConfig) -> Result<Self, Error> {
+        query.validate()?;
+        Ok(Self {
+            query,
+            store: positive_i64(query.store)?,
+            regconfig: regconfig_sql(&query.dictionary)?,
+            ext_schema: extensions.validated_schema()?,
+        })
+    }
+
+    async fn execute(
+        self,
+        tx: &mut Tx<'_>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<SearchResult, Error> {
+        limits::with_admission(tx, deadline, self.ext_schema, async |tx| {
+            search_documents(tx, self.query, self.store, &self.regconfig, self.ext_schema).await
+        })
+        .await
+    }
 }
 
 async fn search_documents(
