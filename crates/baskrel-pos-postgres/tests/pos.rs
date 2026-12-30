@@ -9673,9 +9673,10 @@ async fn fix_pass_3_regressions() {
     .await
     .unwrap();
 
-    // 5. Critical #3: permits prepared with post_close: false rejected after session close!
+    // 5. Critical #3: permits prepared with post_close: false rejected after session close,
+    //    asserting unchanged state inside the transaction before rollback.
     let ret_stale_cutoff = transaction(&mut db, async |tx| {
-        return_pos_line(
+        let err = return_pos_line(
             tx,
             &PosReturnRequest {
                 store,
@@ -9719,31 +9720,40 @@ async fn fix_pass_3_regressions() {
             ),
             |_l, _u| key_a,
         )
+        .await;
+        assert!(matches!(
+            err,
+            Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+        ));
+        let ret_rcpt_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_pos.return_receipts WHERE store_id = $1 AND request_key = 'ret-951004-split'",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut **tx)
         .await
+        .unwrap();
+        assert_eq!(ret_rcpt_count, 0);
+        let stale_var_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_pos.post_close_variances WHERE store_id = $1 AND variance_id IN (951807, 951808)",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        assert_eq!(stale_var_count, 0);
+        let ord_951004 = orders::load::<Cad, i64>(tx, 951_004, Cad).await.unwrap();
+        assert_eq!(ord_951004.history().len(), 3);
+        assert_eq!(ord_951004.balance(), OrderBalance::Settled);
+        err
     })
     .await;
     assert!(matches!(
         ret_stale_cutoff,
         Err(Error::Pos(baskrel_pos::Error::Unauthorized))
     ));
-    let ret_rcpt_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM baskrel_pos.return_receipts WHERE store_id = $1 AND request_key = 'ret-951004-split'",
-    )
-    .bind(store as i64)
-    .fetch_one(&mut db)
-    .await
-    .unwrap();
-    assert_eq!(ret_rcpt_count, 0);
-    let ord_951004 = transaction(&mut db, async |tx| {
-        orders::load::<Cad, i64>(tx, 951_004, Cad).await
-    })
-    .await
-    .unwrap();
-    assert_eq!(ord_951004.history().len(), 3);
-    assert_eq!(ord_951004.balance(), OrderBalance::Settled);
 
     let abort_stale_cutoff = transaction(&mut db, async |tx| {
-        abort_partial_sale::<Cad, i64, _, _, _>(
+        let err = abort_partial_sale::<Cad, i64, _, _, _>(
             tx,
             &AbortPartialRequest {
                 store,
@@ -9782,31 +9792,40 @@ async fn fix_pass_3_regressions() {
                 7,
             )),
         )
+        .await;
+        assert!(matches!(
+            err,
+            Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+        ));
+        let abort_rcpt_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_pos.abort_receipts WHERE store_id = $1 AND request_key = 'abort-951005'",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut **tx)
         .await
+        .unwrap();
+        assert_eq!(abort_rcpt_count, 0);
+        let stale_var_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_pos.post_close_variances WHERE store_id = $1 AND variance_id = 951809",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        assert_eq!(stale_var_count, 0);
+        let ord_951005 = orders::load::<Cad, i64>(tx, 951_005, Cad).await.unwrap();
+        assert_eq!(ord_951005.history().len(), 1);
+        assert!(matches!(ord_951005.balance(), OrderBalance::Due(_)));
+        err
     })
     .await;
     assert!(matches!(
         abort_stale_cutoff,
         Err(Error::Pos(baskrel_pos::Error::Unauthorized))
     ));
-    let abort_rcpt_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM baskrel_pos.abort_receipts WHERE store_id = $1 AND request_key = 'abort-951005'",
-    )
-    .bind(store as i64)
-    .fetch_one(&mut db)
-    .await
-    .unwrap();
-    assert_eq!(abort_rcpt_count, 0);
-    let ord_951005 = transaction(&mut db, async |tx| {
-        orders::load::<Cad, i64>(tx, 951_005, Cad).await
-    })
-    .await
-    .unwrap();
-    assert_eq!(ord_951005.history().len(), 1);
-    assert!(matches!(ord_951005.balance(), OrderBalance::Due(_)));
 
     let reclass_stale_cutoff = transaction(&mut db, async |tx| {
-        reclassify_tender(
+        let err = reclassify_tender(
             tx,
             &ReclassifyRequest {
                 store,
@@ -9837,29 +9856,34 @@ async fn fix_pass_3_regressions() {
                 7,
             ),
         )
+        .await;
+        assert!(matches!(
+            err,
+            Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+        ));
+        let stale_var_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_pos.post_close_variances WHERE store_id = $1 AND variance_id IN (951807, 951808, 951809)",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut **tx)
         .await
+        .unwrap();
+        assert_eq!(stale_var_count, 0);
+        let stale_rc_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM baskrel_pos.tender_reclassifications WHERE store_id = $1 AND reclassification_id = 951901",
+        )
+        .bind(store as i64)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        assert_eq!(stale_rc_count, 0);
+        err
     })
     .await;
     assert!(matches!(
         reclass_stale_cutoff,
         Err(Error::Pos(baskrel_pos::Error::Unauthorized))
     ));
-    let stale_var_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM baskrel_pos.post_close_variances WHERE store_id = $1 AND variance_id IN (951807, 951808, 951809)",
-    )
-    .bind(store as i64)
-    .fetch_one(&mut db)
-    .await
-    .unwrap();
-    assert_eq!(stale_var_count, 0);
-    let stale_rc_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM baskrel_pos.tender_reclassifications WHERE store_id = $1 AND reclassification_id = 951901",
-    )
-    .bind(store as i64)
-    .fetch_one(&mut db)
-    .await
-    .unwrap();
-    assert_eq!(stale_rc_count, 0);
 
     // 6. Important #5: reserved pos-auto-var: namespace rejected on standalone call,
     //    and fresh refund refuses to reuse a pre-existing standalone variance_id.
@@ -11112,6 +11136,110 @@ async fn fix_pass_4_regressions() {
     .unwrap();
     assert_eq!(ok_role.state, SaleState::Completed);
 
+    // Identified customer (customer_id = Some(77), customer_roles = None) with an
+    // exclusion-only coupon rejects ctx.roles = Some(&[]) (empty-role fallback is guest-only)
+    // and rejects ctx.roles = None via Rule::quote.
+    let mut b_excl = CounterBasket::new(401_003, store, register_id).unwrap();
+    b_excl
+        .add_line(catalog_line(1, var_a as u64, 1_000, 1))
+        .unwrap();
+    b_excl.set_customer(Some(77), None).unwrap();
+    b_excl.set_coupon(403).unwrap();
+    transaction(&mut db, async |tx| save_basket(tx, &b_excl, None).await)
+        .await
+        .unwrap();
+    let mut rule_excl = Rule::new(403, Cad, Benefit::Percent(1_000));
+    rule_excl.excluded_roles = vec!["blocked".into()];
+    let excl_ms = t0 + 2_500;
+    let ctx_excl_guest = Context {
+        now: excl_ms.div_euclid(1_000),
+        roles: Some(&[]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(1_000, Cad)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    let q_excl = quote_basket::<Cad, i64>(
+        &b_excl,
+        Cad,
+        RoundAt::Line,
+        |_| Ok(Treatment::Exempt),
+        Some((&rule_excl, &ctx_excl_guest)),
+    )
+    .unwrap();
+    let meta_excl = metadata_from_quote(&q_excl.line_metadata);
+    let ord_excl = Order::new(
+        q_excl.cart_quote,
+        Stamp {
+            actor: 7,
+            at_ms: excl_ms,
+        },
+    )
+    .unwrap();
+    for (label, supplied_roles) in [
+        ("sale-401003-excl-empty-roles", Some(&[][..])),
+        ("sale-401003-excl-none-roles", None),
+    ] {
+        let bad_ctx = Context {
+            roles: supplied_roles,
+            ..ctx_excl_guest
+        };
+        let err = transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id,
+                    session_id: s1.id(),
+                    basket_id: Some(401_003),
+                    expected_basket_revision: Some(b_excl.revision()),
+                    order_id: 401_003,
+                    order: &ord_excl,
+                    line_metadata: &meta_excl,
+                    channel: "pos",
+                    stock_lines: &[StockLine {
+                        line_id: 1,
+                        stock: Quantity::from_thousandths(1_000, key_a),
+                    }],
+                    stock_expires_ms: stock_exp,
+                    shortfall_overrides: &[],
+                    coupon: Some(CouponCommitSpec {
+                        coupon_id: 403,
+                        customer_id: Some(77),
+                        expected_rule_revision: None,
+                    }),
+                    coupon_rule: Some((&rule_excl, &bad_ctx)),
+                    entries: &[TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 900,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_103,
+                    }],
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 1,
+                    stamp: Stamp {
+                        actor: 7,
+                        at_ms: excl_ms,
+                    },
+                    request_key: label,
+                },
+                &coupons,
+                &gift_cards,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(err, Err(Error::Conflict)),
+            "{label}: expected Conflict, got {err:?}"
+        );
+    }
+
     // 3. Concurrent multi-item returns on the same session (orders contain A and B;
     //    order 1 returns B while order 2 returns A) succeed without deadlock.
     let make_two_line_ord = |price_a: i64, price_b: i64, at_ms: i64| {
@@ -11713,4 +11841,214 @@ async fn fix_pass_4_regressions() {
     );
     let mix_err2 = r_abort_mix.err().or_else(|| r_sale_mix2.err()).unwrap();
     assert_collision_not_deadlock(&mix_err2, "abort-vs-partial-sale");
+
+    // 4c. Synchronized two-abort collision on held gift-card tenders:
+    //     Tx A holds GC 401_950 + captured cash 401_451 (refunded with payment ID 401_960);
+    //     Tx B holds GC 401_960 + captured cash 401_452 (refunded with payment ID 401_950).
+    let gc_3: [u8; 32] = Sha256::digest(b"gc-fix5-3").into();
+    let gc_4: [u8; 32] = Sha256::digest(b"gc-fix5-4").into();
+    FakeGiftCards::seed(&mut db, 401_003, store, gc_3, 1_000).await;
+    FakeGiftCards::seed(&mut db, 401_004, store, gc_4, 1_000).await;
+    let (ord_abort_a, meta_abort_a) = make_single_ord(register_id, var_a, 500, t0 + 7_400);
+    let (ord_abort_b, meta_abort_b) = make_single_ord(register_id_2, var_b, 500, t0 + 7_410);
+    transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 401_025,
+                order: &ord_abort_a,
+                line_metadata: &meta_abort_a,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_a),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[
+                    TenderSplitEntry {
+                        tender_code: "gift_card".into(),
+                        amount_minor: 100,
+                        external_ref: None,
+                        gift_card_digest: Some(gc_3),
+                        payment_id: 401_950,
+                    },
+                    TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 200,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_451,
+                    },
+                ],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 7_400,
+                },
+                request_key: "sale-401025-abort-gc-a",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await?;
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id: register_id_2,
+                session_id: s2.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 401_026,
+                order: &ord_abort_b,
+                line_metadata: &meta_abort_b,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_b),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[
+                    TenderSplitEntry {
+                        tender_code: "gift_card".into(),
+                        amount_minor: 100,
+                        external_ref: None,
+                        gift_card_digest: Some(gc_4),
+                        payment_id: 401_960,
+                    },
+                    TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 200,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 401_452,
+                    },
+                ],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 7_410,
+                },
+                request_key: "sale-401026-abort-gc-b",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    for round in 0..10_i64 {
+        let rk_a = format!("abort-401025-gc-r{round}");
+        let rk_b = format!("abort-401026-gc-r{round}");
+        let (r_abort_a, r_abort_b) = tokio::join!(
+            async {
+                transaction(&mut c1, async |tx| {
+                    abort_partial_sale::<Cad, i64, _, _, _>(
+                        tx,
+                        &AbortPartialRequest {
+                            store,
+                            session_id: s1.id(),
+                            order_id: 401_025,
+                            currency: Cad,
+                            expected_order_revision: 1,
+                            expected_stock_revision: 0,
+                            reason: Reason::CustomerRequest,
+                            refund_ids: &[CapturedRefundId {
+                                capture_payment_id: 401_451,
+                                refund_payment_id: 401_960,
+                            }],
+                            variance_ids: &[],
+                            variance_reason: None,
+                            base_command_id: 10,
+                            stamp: Stamp {
+                                actor: 7,
+                                at_ms: t0 + 7_500 + round,
+                            },
+                            request_key: &rk_a,
+                            unit: PhantomData,
+                        },
+                        &coupons,
+                        &gift_cards,
+                        Some(abort_paid_permit(
+                            store,
+                            register_id,
+                            s1.id(),
+                            1,
+                            401_025,
+                            200,
+                            vec![(401_451, "cash".into(), 200, 200)],
+                            7,
+                        )),
+                    )
+                    .await
+                })
+                .await
+            },
+            async {
+                transaction(&mut c2, async |tx| {
+                    abort_partial_sale::<Cad, i64, _, _, _>(
+                        tx,
+                        &AbortPartialRequest {
+                            store,
+                            session_id: s2.id(),
+                            order_id: 401_026,
+                            currency: Cad,
+                            expected_order_revision: 1,
+                            expected_stock_revision: 0,
+                            reason: Reason::CustomerRequest,
+                            refund_ids: &[CapturedRefundId {
+                                capture_payment_id: 401_452,
+                                refund_payment_id: 401_950,
+                            }],
+                            variance_ids: &[],
+                            variance_reason: None,
+                            base_command_id: 10,
+                            stamp: Stamp {
+                                actor: 7,
+                                at_ms: t0 + 7_500 + round,
+                            },
+                            request_key: &rk_b,
+                            unit: PhantomData,
+                        },
+                        &coupons,
+                        &gift_cards,
+                        Some(abort_paid_permit(
+                            store,
+                            register_id_2,
+                            s2.id(),
+                            1,
+                            401_026,
+                            200,
+                            vec![(401_452, "cash".into(), 200, 200)],
+                            7,
+                        )),
+                    )
+                    .await
+                })
+                .await
+            }
+        );
+        let err_a = r_abort_a.expect_err("abort A refund ID 401_960 collides with B held GC");
+        let err_b = r_abort_b.expect_err("abort B refund ID 401_950 collides with A held GC");
+        assert_collision_not_deadlock(&err_a, "two-abort-gc-a");
+        assert_collision_not_deadlock(&err_b, "two-abort-gc-b");
+    }
 }

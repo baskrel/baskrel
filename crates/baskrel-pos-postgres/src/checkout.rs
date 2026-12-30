@@ -1359,8 +1359,8 @@ fn validate_coupon_rule<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     if ctx.now != stamp_at_ms.div_euclid(1_000) {
         return Err(Error::Conflict);
     }
-    match (basket.customer_roles(), ctx.roles) {
-        (Some(stored), Some(supplied)) => {
+    match (basket.customer_id(), basket.customer_roles(), ctx.roles) {
+        (_, Some(stored), Some(supplied)) => {
             if supplied.len() != stored.len()
                 || supplied
                     .iter()
@@ -1370,9 +1370,11 @@ fn validate_coupon_rule<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
                 return Err(Error::Conflict);
             }
         }
-        (Some(_), None) => return Err(Error::Conflict),
-        (None, None | Some(&[])) => {}
-        (None, Some(_)) => return Err(Error::Conflict),
+        (_, Some(_), None) => return Err(Error::Conflict),
+        (_, None, None) => {}
+        // Empty-role fallback applies strictly to genuine guest baskets.
+        (None, None, Some(&[])) => {}
+        (_, None, Some(_)) => return Err(Error::Conflict),
     }
     let mut coupon_lines = Vec::new();
     let mut expected_spend = baskrel_values::ExactAmount::from(Money::from_minor(0, currency));
@@ -3189,24 +3191,12 @@ where
             .await?;
         validate_gc_receipt(&items, CardState::Released, expected_replayed, &rel)?;
         gc_replayed = Some(rel.replayed);
-
-        if !expected_replayed {
-            for r in &held_gc {
-                sqlx::query(
-                    "UPDATE baskrel_pos.sale_tenders SET status = 'released'
-                     WHERE store_id = $1 AND payment_id = $2::text::numeric",
-                )
-                .bind(store_id)
-                .bind(r.payment_id.to_string())
-                .execute(&mut **tx)
-                .await?;
-            }
-        }
     }
 
     // 6. Refund any already-captured tenders sorted ascending by refund_payment_id:
-    //    complete ALL order payment ops BEFORE inserting ANY refund sale_tenders rows
-    //    so concurrent partial-sale and split-refund requests never interleave locks.
+    //    complete ALL order payment ops BEFORE any sale_tenders write (held GC release
+    //    UPDATEs and refund INSERTs combined in ascending payment_id order, matching
+    //    complete_partial_sale) so concurrent aborts and partial sales cannot deadlock.
     let capture_by_id: BTreeMap<u64, &TenderDbRow> =
         captured.iter().map(|c| (c.payment_id, c)).collect();
     let mut sorted_refunds: Vec<&PersistedAbortRefund> = planned_refunds.iter().collect();
@@ -3244,72 +3234,104 @@ where
     let mut pending_variances: Vec<(u64, PostCloseVariance)> = Vec::new();
     let mut total_cash_refund = 0_i64;
     if !expected_replayed {
+        enum TenderWrite<'a> {
+            ReleaseHeld(u64),
+            InsertRefund(&'a PersistedAbortRefund),
+        }
+        let mut writes: Vec<(u64, TenderWrite<'_>)> =
+            Vec::with_capacity(held_gc.len() + sorted_refunds.len());
+        for r in &held_gc {
+            writes.push((r.payment_id, TenderWrite::ReleaseHeld(r.payment_id)));
+        }
         for ref_item in &sorted_refunds {
-            let cap = capture_by_id
-                .get(&ref_item.capture_payment_id)
-                .ok_or(Error::Conflict)?;
-            insert_tender_row(
-                tx,
-                store_id,
-                req.order_id,
-                session_id,
+            writes.push((
                 ref_item.refund_payment_id,
-                Some(ref_item.capture_payment_id),
-                "refund",
-                "captured",
-                &ref_item.tender_code,
-                ref_item.tender_kind,
-                cap.cash_rounding_eligible,
-                ref_item.physical_minor,
-                ref_item.applied_minor,
-                0,
-                ref_item.rounding_delta_minor,
-                None,
-                cap.gift_card_digest,
-                post_close,
-                actor,
-                req.stamp.at_ms,
-                req.request_key,
-            )
-            .await?;
-            if !post_close {
-                if ref_item.tender_kind == TenderKind::Cash && ref_item.physical_minor > 0 {
-                    total_cash_refund = total_cash_refund
-                        .checked_add(ref_item.physical_minor)
-                        .ok_or(Error::Invalid)?;
-                }
-            } else if let Some(vid) = ref_item.variance_id {
-                let delta = ref_item
-                    .physical_minor
-                    .checked_neg()
-                    .ok_or(Error::Invalid)?;
-                let reason = if ref_item.physical_minor == 0 {
-                    format!(
-                        "{} (exact credit {} minor, physical cash 0)",
-                        req.variance_reason
-                            .unwrap_or("Post-close rounded-to-zero abort cash credit"),
-                        ref_item.applied_minor
+                TenderWrite::InsertRefund(ref_item),
+            ));
+        }
+        writes.sort_by_key(|(payment_id, _)| *payment_id);
+
+        for (_, write) in writes {
+            match write {
+                TenderWrite::ReleaseHeld(payment_id) => {
+                    sqlx::query(
+                        "UPDATE baskrel_pos.sale_tenders SET status = 'released'
+                         WHERE store_id = $1 AND payment_id = $2::text::numeric",
                     )
-                } else {
-                    req.variance_reason
-                        .unwrap_or("Abort partial refund")
-                        .to_string()
-                };
-                pending_variances.push((
-                    ref_item.refund_payment_id,
-                    PostCloseVariance {
-                        id: vid,
-                        store: req.store,
-                        register_id: u64::try_from(sale.register_id).map_err(|_| Error::Invalid)?,
-                        session_id: req.session_id,
-                        order_id: Some(order_id_u64),
-                        tender_code: Some(ref_item.tender_code.clone()),
-                        delta_minor: delta,
-                        reason,
-                        recorded_by: u64::try_from(actor).map_err(|_| Error::Invalid)?,
-                        at_ms: req.stamp.at_ms,
-                    },
-                ));
+                    .bind(store_id)
+                    .bind(payment_id.to_string())
+                    .execute(&mut **tx)
+                    .await?;
+                }
+                TenderWrite::InsertRefund(ref_item) => {
+                    let cap = capture_by_id
+                        .get(&ref_item.capture_payment_id)
+                        .ok_or(Error::Conflict)?;
+                    insert_tender_row(
+                        tx,
+                        store_id,
+                        req.order_id,
+                        session_id,
+                        ref_item.refund_payment_id,
+                        Some(ref_item.capture_payment_id),
+                        "refund",
+                        "captured",
+                        &ref_item.tender_code,
+                        ref_item.tender_kind,
+                        cap.cash_rounding_eligible,
+                        ref_item.physical_minor,
+                        ref_item.applied_minor,
+                        0,
+                        ref_item.rounding_delta_minor,
+                        None,
+                        cap.gift_card_digest,
+                        post_close,
+                        actor,
+                        req.stamp.at_ms,
+                        req.request_key,
+                    )
+                    .await?;
+                    if !post_close {
+                        if ref_item.tender_kind == TenderKind::Cash && ref_item.physical_minor > 0 {
+                            total_cash_refund = total_cash_refund
+                                .checked_add(ref_item.physical_minor)
+                                .ok_or(Error::Invalid)?;
+                        }
+                    } else if let Some(vid) = ref_item.variance_id {
+                        let delta = ref_item
+                            .physical_minor
+                            .checked_neg()
+                            .ok_or(Error::Invalid)?;
+                        let reason = if ref_item.physical_minor == 0 {
+                            format!(
+                                "{} (exact credit {} minor, physical cash 0)",
+                                req.variance_reason
+                                    .unwrap_or("Post-close rounded-to-zero abort cash credit"),
+                                ref_item.applied_minor
+                            )
+                        } else {
+                            req.variance_reason
+                                .unwrap_or("Abort partial refund")
+                                .to_string()
+                        };
+                        pending_variances.push((
+                            ref_item.refund_payment_id,
+                            PostCloseVariance {
+                                id: vid,
+                                store: req.store,
+                                register_id: u64::try_from(sale.register_id)
+                                    .map_err(|_| Error::Invalid)?,
+                                session_id: req.session_id,
+                                order_id: Some(order_id_u64),
+                                tender_code: Some(ref_item.tender_code.clone()),
+                                delta_minor: delta,
+                                reason,
+                                recorded_by: u64::try_from(actor).map_err(|_| Error::Invalid)?,
+                                at_ms: req.stamp.at_ms,
+                            },
+                        ));
+                    }
+                }
             }
         }
     }
