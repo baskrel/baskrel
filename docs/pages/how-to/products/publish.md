@@ -92,6 +92,29 @@ Propagate both errors to the transaction helper so a rejected SKU rolls back the
 
 Require a published parent and an active variant on every public purchase path, including direct SKU links and checkout. A successful `load_product` or `load_variant` can return any status.
 
+## Record the weight of one box
+
+For a 250 g box, save the [measurements](../../reference/products/catalogue.md#weight-and-dimensions) on variant 4101. In the example above, bind the result of `upsert_variant` to `let saved` and continue in the same transaction.
+
+```rust
+use baskrel_catalog_postgres::{CatalogTarget, Measurements, set_measurements};
+
+let packed = Measurements {
+    weight_g: Some(250),
+    length_mm: Some(180),
+    width_mm: Some(120),
+    height_mm: Some(35),
+};
+let revision = set_measurements(
+    tx, store, CatalogTarget::Variant(saved.variant_id),
+    packed, saved.revision, actor, now_ms,
+).await?;
+```
+
+Keep the returned variant revision (2 here). After commit, call `load_variant(tx, store, 4101)` and check that `measurements.weight_g` is `Some(250)`. A negative weight gives `Invalid`. Roll back and correct the measurement.
+
+When preparing a [packing slip](../operations/packing-slips.md), copy the weight for the allocated SKU into the snapshot. For `Some(g)`, set `PackingSlipLine.weight` to `format!("{g} g")`. Two boxes show a quantity of 2 and a weight of 250 g per box. Leave an optional weight blank when unknown. If the slip requires weight, resolve any gaps before printing. Keep the snapshot for reprints.
+
 ## Review and publish
 
 1. Assign [categories](categories.md) and a [cover photo](gallery.md). Check the [shipping class](../selling/shipping-rates.md), [tax mapping](../selling/tax.md) and unit label.

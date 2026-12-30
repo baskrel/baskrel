@@ -1219,3 +1219,159 @@ fn variant_choices_expand_only_wildcards_and_validate_each_dimension() {
     choices.attributes[0].values.remove(0);
     assert!(matches!(choices.attributes_for(1), Err(Error::Invalid)));
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn measurements_keep_product_and_variant_separate_and_reach_the_packing_slip() {
+    use baskrel_catalog_postgres::{CatalogTarget, Measurements, set_measurements};
+    use baskrel_invoices::packing_slip::{
+        PackingSlipColumn, PackingSlipLine, PackingSlipPolicy, PackingSlipSnapshot, render,
+    };
+
+    let mut db = connect().await;
+    let store = 10_140;
+    let product = product_input(1, "truffles", "Truffles", ProductStatus::Published);
+    let variant = variant_input(1, 1, "BOX", 1800, None, VariantStatus::Active);
+    let size = Measurements {
+        length_mm: Some(180),
+        width_mm: Some(120),
+        height_mm: Some(35),
+        ..Default::default()
+    };
+    let packed = Measurements {
+        weight_g: Some(250),
+        ..size
+    };
+    transaction(&mut db, async |tx| {
+        let p = upsert_product(tx, store, &product, None, 9, 1000).await?;
+        let v = upsert_variant(tx, store, &variant, None, 9, 1000).await?;
+        assert_eq!(v.measurements, Measurements::default());
+        set_measurements(
+            tx,
+            store,
+            CatalogTarget::Product(1),
+            size,
+            p.revision,
+            9,
+            1001,
+        )
+        .await?;
+        let revision = set_measurements(
+            tx,
+            store,
+            CatalogTarget::Variant(1),
+            packed,
+            v.revision,
+            10,
+            1002,
+        )
+        .await?;
+        assert_eq!(revision, 2);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let loaded = transaction(&mut db, async |tx| {
+        let products = list_products(tx, store, false, false).await?;
+        assert_eq!(products[0].measurements, size);
+        let v = load_variant(tx, store, 1).await?.unwrap();
+        assert_eq!(v.measurements, packed);
+        assert_eq!((v.revision, v.updated_by, v.updated_at_ms), (2, 10, 1002));
+        Ok::<_, Error>(v)
+    })
+    .await
+    .unwrap();
+    let slip = PackingSlipSnapshot {
+        number: "PS-1".into(),
+        issued: "2026-04-21".into(),
+        ordered: "2026-04-19".into(),
+        order_reference: "O-1".into(),
+        seller: "Truffle shop".into(),
+        ship_to: "Test kitchen".into(),
+        shipping_phone: String::new(),
+        shipping_method: "Parcel".into(),
+        packing_note: String::new(),
+        lines: vec![PackingSlipLine {
+            description: product.title,
+            sku: loaded.sku,
+            parent_sku: String::new(),
+            weight: format!("{} g", loaded.measurements.weight_g.unwrap()),
+            quantity: "2".into(),
+            metadata: String::new(),
+        }],
+    };
+    let policy = PackingSlipPolicy {
+        required_columns: vec![PackingSlipColumn::Weight],
+        ..Default::default()
+    };
+    let pdf = render(&slip, &Default::default(), &policy).unwrap();
+    assert!(String::from_utf8_lossy(&pdf).contains("250 g"));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn measurements_reject_negative_and_stale_edits_without_losing_zero() {
+    use baskrel_catalog_postgres::{CatalogTarget::Variant, Measurements, set_measurements};
+
+    let mut db = connect().await;
+    let store = 10_141;
+    let product = product_input(1, "sample", "Sample", ProductStatus::Hidden);
+    let variant = variant_input(2, 1, "SAMPLE", 100, None, VariantStatus::Hidden);
+    let zero = Measurements {
+        weight_g: Some(0),
+        ..Default::default()
+    };
+    transaction(&mut db, async |tx| {
+        upsert_product(tx, store, &product, None, 1, 1000).await?;
+        upsert_variant(tx, store, &variant, None, 1, 1000).await?;
+        set_measurements(tx, store, Variant(2), zero, 1, 1, 1001).await
+    })
+    .await
+    .unwrap();
+    for bad in [
+        Measurements {
+            weight_g: Some(-1),
+            ..zero
+        },
+        Measurements {
+            length_mm: Some(-1),
+            ..zero
+        },
+        Measurements {
+            width_mm: Some(-1),
+            ..zero
+        },
+        Measurements {
+            height_mm: Some(-1),
+            ..zero
+        },
+    ] {
+        let result = transaction(&mut db, async |tx| {
+            set_measurements(tx, store, Variant(2), bad, 2, 1, 1002).await
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Invalid)), "{result:?}");
+    }
+    let clear = Measurements::default();
+    let stale = transaction(&mut db, async |tx| {
+        set_measurements(tx, store, Variant(2), clear, 1, 1, 1003).await
+    })
+    .await;
+    assert!(matches!(stale, Err(Error::Conflict)));
+    let missing = transaction(&mut db, async |tx| {
+        set_measurements(tx, store + 1, Variant(2), clear, 2, 1, 1003).await
+    })
+    .await;
+    assert!(matches!(missing, Err(Error::Missing)));
+    transaction(&mut db, async |tx| {
+        let saved = upsert_variant(tx, store, &variant, Some(2), 1, 1004).await?;
+        assert_eq!(saved.measurements, zero);
+        set_measurements(tx, store, Variant(2), clear, saved.revision, 1, 1005).await?;
+        let variants = list_variants_for_product(tx, store, 1, true, false).await?;
+        assert_eq!(variants[0].measurements, clear);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}

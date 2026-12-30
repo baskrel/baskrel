@@ -6,7 +6,7 @@ A useful product page answers three questions. What will I get? What will it cos
 
 Ask a connected staff assistant for the saved short and long descriptions of product 41. A store can also save a description for each variant and a purchase note for the buyer. The store decides where each appears. Preview the page to see what shoppers see.
 
-A product edit replaces the whole record. Keep the current descriptions and purchase note when changing the title. Sending empty text clears a field.
+A product edit replaces the descriptions and purchase note. Keep the current descriptions and purchase note when changing the title. Sending empty text clears a field.
 
 ## Which sizes do we sell for product 41?
 
@@ -21,6 +21,12 @@ Offer alternatives on the product page and complementary items in the cart. A me
 ## Which product has this barcode?
 
 A store using the PostgreSQL catalogue can look up a barcode to find a product or a specific variant. Keep the leading zeros when scanning. If the code identifies a whole product, choose the right variant before adding it to a sale. For example, give each box size its own code so a scan identifies the size directly.
+
+## Which products have no weight recorded?
+
+Ask your shop for products with a blank weight. Check each SKU separately. A box of twelve can weigh 250 g even if the product page covers several box sizes and has no weight of its own. A recorded zero counts as a measurement.
+
+The PostgreSQL catalogue stores weight in grams and length, width and height in millimetres. Your shop can copy the weight of one box onto a packing slip. Changing that weight leaves the selling price and stock count alone.
 
 ## Price by case, item or weight
 

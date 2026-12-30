@@ -92,6 +92,7 @@ pub struct StoredProduct {
     pub purchase_note: String,
     pub status: ProductStatus,
     pub tax_class: String,
+    pub measurements: Measurements,
     pub revision: u64,
     pub updated_by: u64,
     pub updated_at_ms: i64,
@@ -132,6 +133,7 @@ pub struct StoredVariant {
     pub min_thousandths: i64,
     pub max_thousandths: Option<i64>,
     pub status: VariantStatus,
+    pub measurements: Measurements,
     pub revision: u64,
     pub updated_by: u64,
     pub updated_at_ms: i64,
@@ -217,6 +219,8 @@ struct ProductRow {
     purchase_note: String,
     status: String,
     tax_class: String,
+    #[sqlx(flatten)]
+    measurements: Measurements,
     revision: i64,
     updated_by: i64,
     updated_at_ms: i64,
@@ -234,6 +238,7 @@ impl ProductRow {
             purchase_note: self.purchase_note,
             status: ProductStatus::parse(&self.status)?,
             tax_class: self.tax_class,
+            measurements: self.measurements,
             revision: to_positive_u64(self.revision)?,
             updated_by: to_positive_u64(self.updated_by)?,
             updated_at_ms: self.updated_at_ms,
@@ -258,6 +263,8 @@ struct VariantRow {
     min_thousandths: i64,
     max_thousandths: Option<i64>,
     status: String,
+    #[sqlx(flatten)]
+    measurements: Measurements,
     revision: i64,
     updated_by: i64,
     updated_at_ms: i64,
@@ -281,6 +288,7 @@ impl VariantRow {
             min_thousandths: self.min_thousandths,
             max_thousandths: self.max_thousandths,
             status: VariantStatus::parse(&self.status)?,
+            measurements: self.measurements,
             revision: to_positive_u64(self.revision)?,
             updated_by: to_positive_u64(self.updated_by)?,
             updated_at_ms: self.updated_at_ms,
@@ -432,7 +440,8 @@ pub async fn upsert_product(
                  description, short_description, purchase_note)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              RETURNING store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
-                 description, short_description, purchase_note",
+                 description, short_description, purchase_note,
+                 weight_g, length_mm, width_mm, height_mm",
         )
         .bind(store_i64)
         .bind(input.product_id)
@@ -464,7 +473,8 @@ pub async fn upsert_product(
                      purchase_note = $13
                  WHERE store = $1 AND product_id = $2 AND revision = $3
                  RETURNING store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
-                     description, short_description, purchase_note",
+                     description, short_description, purchase_note,
+                     weight_g, length_mm, width_mm, height_mm",
             )
             .bind(store_i64)
             .bind(input.product_id)
@@ -485,21 +495,8 @@ pub async fn upsert_product(
             match updated {
                 Some(row) => row,
                 None => {
-                    let exists: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM baskrel_catalog.products
-                             WHERE store = $1 AND product_id = $2
-                         )",
-                    )
-                    .bind(store_i64)
-                    .bind(input.product_id)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                    return Err(if exists {
-                        Error::Conflict
-                    } else {
-                        Error::Missing
-                    });
+                    return Err(CatalogTarget::Product(input.product_id)
+                        .update_error(tx, store_i64).await);
                 }
             }
         }
@@ -516,7 +513,8 @@ pub async fn load_product(
     require_positive_i64(product_id)?;
     let row = sqlx::query_as::<_, ProductRow>(
         "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
-            description, short_description, purchase_note
+            description, short_description, purchase_note,
+            weight_g, length_mm, width_mm, height_mm
          FROM baskrel_catalog.products
          WHERE store = $1 AND product_id = $2",
     )
@@ -536,7 +534,8 @@ pub async fn list_products(
     let store_i64 = to_positive_i64(store)?;
     let rows = sqlx::query_as::<_, ProductRow>(
         "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
-            description, short_description, purchase_note
+            description, short_description, purchase_note,
+            weight_g, length_mm, width_mm, height_mm
          FROM baskrel_catalog.products
          WHERE store = $1
            AND (status = 'published'
@@ -577,7 +576,8 @@ pub async fn upsert_variant(
              RETURNING store, variant_id, product_id, sku, currency, regular_price_minor,
                        sale_price_minor, shipping_class, selling_unit, step_thousandths,
                        pieces_per_unit, min_thousandths, max_thousandths, status, revision,
-                       updated_by, updated_at_ms, description",
+                       updated_by, updated_at_ms, description,
+                       weight_g, length_mm, width_mm, height_mm",
         )
         .bind(store_i64)
         .bind(input.variant_id)
@@ -622,7 +622,8 @@ pub async fn upsert_variant(
                  RETURNING store, variant_id, product_id, sku, currency, regular_price_minor,
                            sale_price_minor, shipping_class, selling_unit, step_thousandths,
                            pieces_per_unit, min_thousandths, max_thousandths, status, revision,
-                           updated_by, updated_at_ms, description",
+                           updated_by, updated_at_ms, description,
+                           weight_g, length_mm, width_mm, height_mm",
             )
             .bind(store_i64)
             .bind(input.variant_id)
@@ -649,21 +650,8 @@ pub async fn upsert_variant(
             match updated {
                 Some(row) => row,
                 None => {
-                    let exists: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM baskrel_catalog.variants
-                             WHERE store = $1 AND variant_id = $2
-                         )",
-                    )
-                    .bind(store_i64)
-                    .bind(input.variant_id)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                    return Err(if exists {
-                        Error::Conflict
-                    } else {
-                        Error::Missing
-                    });
+                    return Err(CatalogTarget::Variant(input.variant_id)
+                        .update_error(tx, store_i64).await);
                 }
             }
         }
@@ -682,7 +670,8 @@ pub async fn load_variant(
         "SELECT store, variant_id, product_id, sku, currency, regular_price_minor,
                 sale_price_minor, shipping_class, selling_unit, step_thousandths,
                 pieces_per_unit, min_thousandths, max_thousandths, status, revision,
-                updated_by, updated_at_ms, description
+                updated_by, updated_at_ms, description,
+                weight_g, length_mm, width_mm, height_mm
          FROM baskrel_catalog.variants
          WHERE store = $1 AND variant_id = $2",
     )
@@ -706,7 +695,8 @@ pub async fn list_variants_for_product(
         "SELECT store, variant_id, product_id, sku, currency, regular_price_minor,
                 sale_price_minor, shipping_class, selling_unit, step_thousandths,
                 pieces_per_unit, min_thousandths, max_thousandths, status, revision,
-                updated_by, updated_at_ms, description
+                updated_by, updated_at_ms, description,
+                weight_g, length_mm, width_mm, height_mm
          FROM baskrel_catalog.variants
          WHERE store = $1 AND product_id = $2
            AND (status = 'active'
@@ -808,20 +798,116 @@ pub async fn upsert_taxonomy_term(
     row.into_stored()
 }
 
-/// A product barcode identifies the family. Select a variant before selling.
+/// A product family or a specific variant in the authenticated store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BarcodeTarget {
+pub enum CatalogTarget {
     Product(i64),
     Variant(i64),
 }
 
-impl BarcodeTarget {
+/// A product barcode identifies the family. Select a variant before selling.
+pub use CatalogTarget as BarcodeTarget;
+
+impl CatalogTarget {
+    async fn update_error(self, tx: &mut Tx<'_>, store: i64) -> Error {
+        let (id, statement) = match self {
+            Self::Product(id) => (
+                id,
+                "SELECT EXISTS(SELECT 1 FROM baskrel_catalog.products WHERE store = $1 AND product_id = $2)",
+            ),
+            Self::Variant(id) => (
+                id,
+                "SELECT EXISTS(SELECT 1 FROM baskrel_catalog.variants WHERE store = $1 AND variant_id = $2)",
+            ),
+        };
+        let exists = sqlx::query_scalar(statement)
+            .bind(store)
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await;
+        match exists {
+            Ok(true) => Error::Conflict,
+            Ok(false) => Error::Missing,
+            Err(err) => Error::Storage(err),
+        }
+    }
+
     fn ids(self) -> Result<(Option<i64>, Option<i64>), Error> {
         Ok(match self {
             Self::Product(id) => (Some(require_positive_i64(id)?), None),
             Self::Variant(id) => (None, Some(require_positive_i64(id)?)),
         })
     }
+}
+
+/// Physical measurements in whole grams and millimetres. None means unrecorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct Measurements {
+    pub weight_g: Option<i64>,
+    pub length_mm: Option<i64>,
+    pub width_mm: Option<i64>,
+    pub height_mm: Option<i64>,
+}
+
+/// Replace all four measurements and return the new product or variant revision.
+pub async fn set_measurements(
+    tx: &mut Tx<'_>,
+    store: u64,
+    target: CatalogTarget,
+    measurements: Measurements,
+    expected_revision: u64,
+    actor: u64,
+    now_ms: i64,
+) -> Result<u64, Error> {
+    require_read_committed(tx).await?;
+    let Measurements {
+        weight_g,
+        length_mm,
+        width_mm,
+        height_mm,
+    } = measurements;
+    if [weight_g, length_mm, width_mm, height_mm]
+        .into_iter()
+        .flatten()
+        .any(|value| value < 0)
+    {
+        return Err(Error::Invalid);
+    }
+    let (expected, next) = next_revision_i64(Some(expected_revision))?;
+    let (id, statement) = match target {
+        CatalogTarget::Product(id) => (
+            id,
+            "UPDATE baskrel_catalog.products
+             SET weight_g = $4, length_mm = $5, width_mm = $6, height_mm = $7,
+                 revision = $8, updated_by = $9, updated_at_ms = $10
+             WHERE store = $1 AND product_id = $2 AND revision = $3",
+        ),
+        CatalogTarget::Variant(id) => (
+            id,
+            "UPDATE baskrel_catalog.variants
+             SET weight_g = $4, length_mm = $5, width_mm = $6, height_mm = $7,
+                 revision = $8, updated_by = $9, updated_at_ms = $10
+             WHERE store = $1 AND variant_id = $2 AND revision = $3",
+        ),
+    };
+    let store = to_positive_i64(store)?;
+    let updated = sqlx::query(statement)
+        .bind(store)
+        .bind(require_positive_i64(id)?)
+        .bind(expected)
+        .bind(weight_g)
+        .bind(length_mm)
+        .bind(width_mm)
+        .bind(height_mm)
+        .bind(next)
+        .bind(to_positive_i64(actor)?)
+        .bind(require_positive_i64(now_ms)?)
+        .execute(&mut **tx)
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Err(target.update_error(tx, store).await);
+    }
+    to_positive_u64(next)
 }
 
 /// A store can assign a code only once. An occupied target also returns `Conflict`.
