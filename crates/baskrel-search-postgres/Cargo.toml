@@ -1,0 +1,17 @@
+[package]
+name = "baskrel-search-postgres"
+description = "Decoupled PostgreSQL FTS and trigram search adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-search = { path = "../baskrel-search" }
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-postgres = { path = "../baskrel-postgres" }
+tokio.workspace = true

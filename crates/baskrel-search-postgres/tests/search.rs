@@ -1,0 +1,950 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use baskrel_postgres::transaction;
+use baskrel_search::{
+    Availability, Dictionary, FacetCount, FacetFilter, SearchDocument, SearchQuery, SortOrder,
+    Visibility,
+};
+use baskrel_search_postgres::{
+    Error, ExtensionConfig, UpsertOutcome, delete, install_extensions, migrate, probe_extensions,
+    search, upsert,
+};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn attrs(pairs: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
+    pairs
+        .iter()
+        .map(|(k, vals)| ((*k).to_owned(), set(vals)))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn doc(
+    store: u64,
+    doc_id: u64,
+    revision: u64,
+    sku: Option<&str>,
+    title: &str,
+    body: &str,
+    visibility: Visibility,
+    availability: Availability,
+    price: Option<(i64, [u8; 3])>,
+    categories: &[&str],
+    tags: &[&str],
+    attributes: &[(&str, &[&str])],
+    updated_at_ms: i64,
+) -> SearchDocument {
+    SearchDocument {
+        store,
+        doc_id,
+        revision,
+        sku: sku.map(str::to_owned),
+        title: title.to_owned(),
+        body: body.to_owned(),
+        visibility,
+        availability,
+        price_cents: price.map(|(cents, _)| cents),
+        currency: price.map(|(_, currency)| currency),
+        categories: set(categories),
+        tags: set(tags),
+        attributes: attrs(attributes),
+        updated_at_ms,
+    }
+}
+
+fn base_db_url() -> String {
+    std::env::var("BASKREL_TEST_DATABASE_URL").expect("BASKREL_TEST_DATABASE_URL")
+}
+
+fn db_url_for(db_name: &str) -> String {
+    let base = base_db_url();
+    let replaced = base.replacen("/postgres?", &format!("/{db_name}?"), 1);
+    assert_ne!(replaced, base, "expected /postgres? in test database URL");
+    replaced
+}
+
+async fn connect_isolated(db_name: &str) -> (String, PgConnection) {
+    let mut admin = PgConnection::connect(&base_db_url()).await.unwrap();
+    let create = format!("CREATE DATABASE \"{db_name}\"");
+    sqlx::query(AssertSqlSafe(create))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let url = db_url_for(db_name);
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    (url, db)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn extension_free_fts_trigram_facets_visibility_and_revision_monotonicity() {
+    let (_, mut db) = connect_isolated("search_ext_free").await;
+    let ext = ExtensionConfig::default();
+
+    // Verify no extensions are installed in the fresh isolated database.
+    let status = transaction::<_, Error>(&mut db, async |tx| probe_extensions(tx, None).await)
+        .await
+        .unwrap();
+    assert_eq!(status.unaccent_schema, None);
+    assert_eq!(status.pg_trgm_schema, None);
+
+    let creme = doc(
+        1,
+        10,
+        2,
+        Some("CB-01"),
+        "Crème Brûlée",
+        "Classic vanilla custard dessert with caramelized sugar",
+        Visibility::Public,
+        Availability::InStock,
+        Some((1200, *b"CAD")),
+        &["desserts", "french"],
+        &["sweet", "classic"],
+        &[("flavor", &["vanilla"]), ("size", &["small", "large"])],
+        200,
+    );
+    let macaron = doc(
+        1,
+        11,
+        1,
+        Some("MC-01"),
+        "Macaron Assorti",
+        "Almond meringue cookie box with raspberry and pistachio",
+        Visibility::Public,
+        Availability::InStock,
+        Some((2400, *b"CAD")),
+        &["desserts", "gift"],
+        &["sweet", "box"],
+        &[("flavor", &["raspberry"]), ("size", &["large"])],
+        300,
+    );
+    let tea = doc(
+        1,
+        12,
+        1,
+        Some("TE-01"),
+        "Thé Épicé",
+        "Warm spiced black tea blend",
+        Visibility::Public,
+        Availability::Backorder,
+        Some((1800, *b"CAD")),
+        &["drinks"],
+        &["spiced"],
+        &[("flavor", &["cinnamon"]), ("size", &["small"])],
+        100,
+    );
+    let usd_item = doc(
+        1,
+        13,
+        1,
+        Some("US-01"),
+        "Maple Syrup",
+        "Pure amber maple syrup bottled in Quebec",
+        Visibility::Public,
+        Availability::OutOfStock,
+        Some((1500, *b"USD")),
+        &["pantry"],
+        &["sweet"],
+        &[("origin", &["quebec"])],
+        400,
+    );
+    let hidden = doc(
+        1,
+        14,
+        1,
+        Some("HD-01"),
+        "Hidden Crème",
+        "Staff-only crème sample",
+        Visibility::Hidden,
+        Availability::InStock,
+        Some((500, *b"CAD")),
+        &["desserts"],
+        &["internal"],
+        &[("flavor", &["vanilla"])],
+        500,
+    );
+    let archived = doc(
+        1,
+        15,
+        1,
+        Some("AR-01"),
+        "Archived Crème",
+        "Discontinued crème recipe",
+        Visibility::Archived,
+        Availability::OutOfStock,
+        Some((600, *b"CAD")),
+        &["desserts"],
+        &["legacy"],
+        &[("flavor", &["vanilla"])],
+        600,
+    );
+    // Concise document in store 3 so single-word typo "brullee" has Jaccard in (0.20, 0.30)
+    // — below pg_trgm's default 0.30 GUC threshold, proving GUC-free matching.
+    let fuzzy_doc = doc(
+        3,
+        20,
+        1,
+        None,
+        "Crème Brûlée",
+        "",
+        Visibility::Public,
+        Availability::InStock,
+        Some((900, *b"CAD")),
+        &["pastry"],
+        &["hot"],
+        &[],
+        150,
+    );
+
+    // Verify rollback leaves the index untouched.
+    let rollback_err = transaction::<(), Error>(&mut db, async |tx| {
+        let out = upsert(tx, &creme, Dictionary::French, &ext).await?;
+        assert_eq!(out, UpsertOutcome::Applied { revision: 2 });
+        Err(Error::InvalidState)
+    })
+    .await;
+    assert!(matches!(rollback_err, Err(Error::InvalidState)));
+
+    let empty = transaction::<_, Error>(&mut db, async |tx| {
+        search(tx, &SearchQuery::storefront_default(1), &ext).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(empty.total, 0);
+    assert!(empty.hits.is_empty());
+
+    // Insert all documents and verify revision monotonicity.
+    transaction::<_, Error>(&mut db, async |tx| {
+        assert_eq!(
+            upsert(tx, &creme, Dictionary::French, &ext).await?,
+            UpsertOutcome::Applied { revision: 2 }
+        );
+        assert_eq!(
+            upsert(tx, &creme, Dictionary::French, &ext).await?,
+            UpsertOutcome::AlreadyCurrent { revision: 2 }
+        );
+        let mut stale = creme.clone();
+        stale.revision = 1;
+        stale.title = "Stale Title".to_owned();
+        assert_eq!(
+            upsert(tx, &stale, Dictionary::French, &ext).await?,
+            UpsertOutcome::Stale {
+                current_revision: 2
+            }
+        );
+
+        assert_eq!(
+            upsert(tx, &macaron, Dictionary::French, &ext).await?,
+            UpsertOutcome::Applied { revision: 1 }
+        );
+        assert_eq!(
+            upsert(tx, &tea, Dictionary::French, &ext).await?,
+            UpsertOutcome::Applied { revision: 1 }
+        );
+        assert_eq!(
+            upsert(tx, &usd_item, Dictionary::English, &ext).await?,
+            UpsertOutcome::Applied { revision: 1 }
+        );
+        assert_eq!(
+            upsert(tx, &hidden, Dictionary::French, &ext).await?,
+            UpsertOutcome::Applied { revision: 1 }
+        );
+        assert_eq!(
+            upsert(tx, &archived, Dictionary::French, &ext).await?,
+            UpsertOutcome::Applied { revision: 1 }
+        );
+        assert_eq!(
+            upsert(tx, &fuzzy_doc, Dictionary::French, &ext).await?,
+            UpsertOutcome::Applied { revision: 1 }
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Update revision 2 -> 3 and verify old attribute is replaced cleanly.
+    let mut creme_v3 = creme.clone();
+    creme_v3.revision = 3;
+    creme_v3.attributes = attrs(&[("flavor", &["caramel"]), ("size", &["small", "large"])]);
+    transaction::<_, Error>(&mut db, async |tx| {
+        assert_eq!(
+            upsert(tx, &creme_v3, Dictionary::French, &ext).await?,
+            UpsertOutcome::Applied { revision: 3 }
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Accent-folded search "creme" finds public "Crème Brûlée" only by default.
+    let mut q_creme = SearchQuery::storefront_default(1);
+    q_creme.dictionary = Dictionary::French;
+    q_creme.text = Some("creme".to_owned());
+    let res = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_creme, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(res.total, 1);
+    assert_eq!(res.hits[0].doc_id, 10);
+    assert_eq!(res.hits[0].title, "Crème Brûlée");
+    assert_eq!(
+        res.facets.attributes.get("flavor"),
+        Some(&vec![FacetCount {
+            value: "caramel".to_owned(),
+            count: 1
+        }])
+    );
+
+    // Visibility opt-in flags expose Hidden and Archived separately.
+    let mut q_hidden = q_creme.clone();
+    q_hidden.include_hidden = true;
+    let res_hidden = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_hidden, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(res_hidden.total, 2);
+
+    let mut q_all = q_hidden.clone();
+    q_all.include_archived = true;
+    let res_all = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_all, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(res_all.total, 3);
+
+    // Fuzzy typo "brullee" matches via Rust trigram Jaccard overlap at threshold 0.2.
+    let mut q_fuzzy = SearchQuery::storefront_default(3);
+    q_fuzzy.dictionary = Dictionary::French;
+    q_fuzzy.text = Some("brullee".to_owned());
+    q_fuzzy.fuzzy_threshold = Some(0.2);
+    let res_fuzzy = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_fuzzy, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(res_fuzzy.total, 1);
+    assert_eq!(res_fuzzy.hits[0].doc_id, 20);
+    assert!(
+        res_fuzzy.hits[0].score >= 0.2 && res_fuzzy.hits[0].score < 0.3,
+        "expected score in [0.2, 0.3), got {}",
+        res_fuzzy.hits[0].score
+    );
+
+    // At threshold 0.3 or without fuzzy matching, typo "brullee" does not match.
+    q_fuzzy.fuzzy_threshold = Some(0.3);
+    let res_high = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_fuzzy, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(res_high.total, 0);
+
+    q_fuzzy.fuzzy_threshold = None;
+    let res_strict = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_fuzzy, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(res_strict.total, 0);
+
+    // Multi-facet filtering: categories OR, tags OR, attributes OR within key + AND across keys,
+    // availability OR, currency-scoped price range.
+    let mut q_facet = SearchQuery::storefront_default(1);
+    q_facet.facets = FacetFilter {
+        categories: set(&["desserts", "drinks"]),
+        tags: set(&["sweet", "spiced"]),
+        availability: [Availability::InStock, Availability::Backorder]
+            .into_iter()
+            .collect(),
+        attributes: attrs(&[("flavor", &["caramel", "raspberry"]), ("size", &["large"])]),
+        currency: Some(*b"CAD"),
+        min_price_cents: Some(1000),
+        max_price_cents: Some(2500),
+    };
+    q_facet.sort = SortOrder::PriceAsc;
+    let res_facet = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_facet, &ext).await)
+        .await
+        .unwrap();
+    let ids: Vec<u64> = res_facet.hits.iter().map(|h| h.doc_id).collect();
+    assert_eq!(ids, vec![10, 11]);
+    assert_eq!(res_facet.total, 2);
+
+    // Deterministic facet counts across unpaginated storefront catalog (4 public docs).
+    let mut q_catalog = SearchQuery::storefront_default(1);
+    q_catalog.limit = 2;
+    q_catalog.offset = 0;
+    q_catalog.sort = SortOrder::UpdatedDesc;
+    let page1 = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_catalog, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(page1.total, 4);
+    assert_eq!(
+        page1.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
+        vec![13, 11]
+    );
+    assert_eq!(
+        page1.facets.categories,
+        vec![
+            FacetCount {
+                value: "desserts".to_owned(),
+                count: 2
+            },
+            FacetCount {
+                value: "drinks".to_owned(),
+                count: 1
+            },
+            FacetCount {
+                value: "french".to_owned(),
+                count: 1
+            },
+            FacetCount {
+                value: "gift".to_owned(),
+                count: 1
+            },
+            FacetCount {
+                value: "pantry".to_owned(),
+                count: 1
+            },
+        ]
+    );
+    assert_eq!(
+        page1.facets.tags,
+        vec![
+            FacetCount {
+                value: "sweet".to_owned(),
+                count: 3
+            },
+            FacetCount {
+                value: "box".to_owned(),
+                count: 1
+            },
+            FacetCount {
+                value: "classic".to_owned(),
+                count: 1
+            },
+            FacetCount {
+                value: "spiced".to_owned(),
+                count: 1
+            },
+        ]
+    );
+    assert_eq!(
+        page1.facets.availability,
+        vec![
+            FacetCount {
+                value: "in_stock".to_owned(),
+                count: 2
+            },
+            FacetCount {
+                value: "backorder".to_owned(),
+                count: 1
+            },
+            FacetCount {
+                value: "out_of_stock".to_owned(),
+                count: 1
+            },
+        ]
+    );
+
+    // Pagination page 2 + remaining sort orders.
+    q_catalog.offset = 2;
+    let page2 = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_catalog, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(page2.total, 4);
+    assert_eq!(
+        page2.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
+        vec![10, 12]
+    );
+    assert_eq!(page2.facets, page1.facets);
+
+    let mut q_sort = SearchQuery::storefront_default(1);
+    q_sort.sort = SortOrder::PriceDesc;
+    let by_price_desc =
+        transaction::<_, Error>(&mut db, async |tx| search(tx, &q_sort, &ext).await)
+            .await
+            .unwrap();
+    assert_eq!(
+        by_price_desc
+            .hits
+            .iter()
+            .map(|h| h.doc_id)
+            .collect::<Vec<_>>(),
+        vec![11, 12, 13, 10]
+    );
+
+    q_sort.sort = SortOrder::TitleAsc;
+    let by_title = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_sort, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        by_title.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
+        vec![10, 11, 13, 12]
+    );
+
+    // Delete removes document and cascades document_attributes.
+    let (deleted_first, deleted_second) = transaction::<_, Error>(&mut db, async |tx| {
+        Ok((delete(tx, 1, 10).await?, delete(tx, 1, 10).await?))
+    })
+    .await
+    .unwrap();
+    assert!(deleted_first);
+    assert!(!deleted_second);
+
+    let remaining_attrs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_search.document_attributes WHERE store = 1 AND doc_id = 10",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(remaining_attrs, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn custom_extension_schema_works_for_non_superuser_with_empty_search_path() {
+    let (db_url, mut admin) = connect_isolated("search_custom_ext").await;
+
+    // Install extensions into custom schema `search_ext`, NOT `public`.
+    install_extensions(&mut admin, "search_ext").await.unwrap();
+    // Idempotent when called again with the same schema.
+    install_extensions(&mut admin, "search_ext").await.unwrap();
+
+    // Installing into a mismatched second schema must fail cleanly.
+    let mismatch = install_extensions(&mut admin, "other_ext").await;
+    assert!(matches!(mismatch, Err(Error::ExtensionSchemaMismatch)));
+
+    // Verify neither extension landed in `public`.
+    let public_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_extension e
+         JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+         WHERE e.extname IN ('unaccent', 'pg_trgm') AND n.nspname = 'public'",
+    )
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(public_count, 0);
+
+    // Create a non-superuser role with search_path = pg_catalog and minimal grants.
+    sqlx::query("CREATE ROLE search_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("ALTER ROLE search_reader SET search_path = pg_catalog")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("GRANT USAGE ON SCHEMA baskrel_search, search_ext TO search_reader")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON baskrel_search.documents, baskrel_search.document_attributes TO search_reader",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    let reader_url = db_url.replace("postgresql://postgres@", "postgresql://search_reader@");
+    let mut reader = PgConnection::connect(&reader_url).await.unwrap();
+    let ext = ExtensionConfig::with_schema("search_ext").unwrap();
+
+    let probed = transaction::<_, Error>(&mut reader, async |tx| {
+        probe_extensions(tx, Some("search_ext")).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(probed.unaccent_schema.as_deref(), Some("search_ext"));
+    assert_eq!(probed.pg_trgm_schema.as_deref(), Some("search_ext"));
+
+    let wrong_schema_probe = transaction::<_, Error>(&mut reader, async |tx| {
+        probe_extensions(tx, Some("wrong_schema")).await
+    })
+    .await;
+    assert!(matches!(
+        wrong_schema_probe,
+        Err(Error::ExtensionSchemaMismatch)
+    ));
+
+    let d1 = doc(
+        7,
+        1,
+        1,
+        None,
+        "Crème Brûlée",
+        "Pâtisserie",
+        Visibility::Public,
+        Availability::InStock,
+        Some((1450, *b"CAD")),
+        &[],
+        &[],
+        &[],
+        100,
+    );
+    let d2 = doc(
+        7,
+        2,
+        1,
+        Some("EN-01"),
+        "Café au Lait",
+        "Smooth espresso and steamed milk",
+        Visibility::Public,
+        Availability::InStock,
+        Some((650, *b"CAD")),
+        &["boissons"],
+        &["cafe"],
+        &[("style", &["chaud"])],
+        200,
+    );
+
+    transaction::<_, Error>(&mut reader, async |tx| {
+        assert_eq!(
+            upsert(tx, &d1, Dictionary::French, &ext).await?,
+            UpsertOutcome::Applied { revision: 1 }
+        );
+        assert_eq!(
+            upsert(tx, &d2, Dictionary::Simple, &ext).await?,
+            UpsertOutcome::Applied { revision: 1 }
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Accent-insensitive FTS via schema-qualified unaccent.
+    let mut q_fts = SearchQuery::storefront_default(7);
+    q_fts.dictionary = Dictionary::French;
+    q_fts.text = Some("patisserie".to_owned());
+    let fts_res = transaction::<_, Error>(&mut reader, async |tx| search(tx, &q_fts, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(fts_res.total, 1);
+    assert_eq!(fts_res.hits[0].doc_id, 1);
+
+    // Fuzzy similarity via schema-qualified pg_trgm (and GUC-free below 0.30).
+    let mut q_fuzzy = SearchQuery::storefront_default(7);
+    q_fuzzy.dictionary = Dictionary::Simple;
+    q_fuzzy.text = Some("brullee".to_owned());
+    q_fuzzy.fuzzy_threshold = Some(0.2);
+    let fuzzy_res =
+        transaction::<_, Error>(&mut reader, async |tx| search(tx, &q_fuzzy, &ext).await)
+            .await
+            .unwrap();
+    assert_eq!(fuzzy_res.total, 1);
+    assert_eq!(fuzzy_res.hits[0].doc_id, 1);
+    assert!(
+        fuzzy_res.hits[0].score >= 0.2 && fuzzy_res.hits[0].score < 0.3,
+        "expected score in [0.2, 0.3), got {}",
+        fuzzy_res.hits[0].score
+    );
+
+    // Ensure mismatched ExtensionConfig on upsert/search returns ExtensionSchemaMismatch.
+    let bad_ext = ExtensionConfig::with_schema("public").unwrap();
+    let bad_search =
+        transaction::<_, Error>(&mut reader, async |tx| search(tx, &q_fts, &bad_ext).await).await;
+    assert!(matches!(bad_search, Err(Error::ExtensionSchemaMismatch)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn store_isolation_and_no_cross_schema_dependencies() {
+    let (_, mut db) = connect_isolated("search_isolation").await;
+    let ext = ExtensionConfig::default();
+
+    let s1 = doc(
+        1,
+        1,
+        1,
+        Some("S1"),
+        "Maple Cookie",
+        "Sweet biscuit",
+        Visibility::Public,
+        Availability::InStock,
+        Some((500, *b"CAD")),
+        &["cookies"],
+        &["maple"],
+        &[("flavor", &["maple"])],
+        10,
+    );
+    let s2 = doc(
+        2,
+        1,
+        1,
+        Some("S2"),
+        "Maple Tart",
+        "Sweet tart",
+        Visibility::Public,
+        Availability::InStock,
+        Some((700, *b"CAD")),
+        &["tarts"],
+        &["maple"],
+        &[("flavor", &["pecan"])],
+        20,
+    );
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        upsert(tx, &s1, Dictionary::English, &ext).await?;
+        upsert(tx, &s2, Dictionary::English, &ext).await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let mut q1 = SearchQuery::storefront_default(1);
+    q1.dictionary = Dictionary::English;
+    q1.text = Some("maple".to_owned());
+    let r1 = transaction::<_, Error>(&mut db, async |tx| search(tx, &q1, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(r1.total, 1);
+    assert_eq!(r1.hits[0].title, "Maple Cookie");
+    assert_eq!(
+        r1.facets.categories,
+        vec![FacetCount {
+            value: "cookies".to_owned(),
+            count: 1
+        }]
+    );
+    assert_eq!(
+        r1.facets.attributes.get("flavor"),
+        Some(&vec![FacetCount {
+            value: "maple".to_owned(),
+            count: 1
+        }])
+    );
+
+    // Deleting store 2 doc_id 1 must not affect store 1 doc_id 1.
+    let deleted = transaction::<_, Error>(&mut db, async |tx| delete(tx, 2, 1).await)
+        .await
+        .unwrap();
+    assert!(deleted);
+    let r1_after = transaction::<_, Error>(&mut db, async |tx| search(tx, &q1, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(r1_after.total, 1);
+
+    // Zero triggers, zero functions, and zero cross-schema foreign keys in baskrel_search.
+    let trigger_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_trigger t
+         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'baskrel_search' AND NOT t.tgisinternal",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(trigger_count, 0);
+
+    let function_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_proc p
+         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'baskrel_search'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(function_count, 0);
+
+    let cross_schema_fks: Vec<String> = sqlx::query(
+        "SELECT rn.nspname AS ref_schema
+         FROM pg_catalog.pg_constraint con
+         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid
+         JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
+         WHERE con.contype = 'f' AND n.nspname = 'baskrel_search' AND rn.nspname <> 'baskrel_search'",
+    )
+    .fetch_all(&mut db)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| row.get("ref_schema"))
+    .collect();
+    assert!(cross_schema_fks.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn malformed_query_syntax_and_injection_inputs_stay_safe() {
+    let (_, mut db) = connect_isolated("search_malformed").await;
+    let ext = ExtensionConfig::default();
+
+    let item = doc(
+        1,
+        1,
+        1,
+        Some("FOO-1"),
+        "Foo Bar",
+        "Sample document body",
+        Visibility::Public,
+        Availability::InStock,
+        Some((1000, *b"CAD")),
+        &["general"],
+        &[],
+        &[],
+        100,
+    );
+    transaction::<_, Error>(&mut db, async |tx| {
+        upsert(tx, &item, Dictionary::Simple, &ext).await
+    })
+    .await
+    .unwrap();
+
+    // Malformed tsquery syntax normalizes cleanly and finds "foo".
+    let mut q_syntax = SearchQuery::storefront_default(1);
+    q_syntax.text = Some("foo & | ! :* ( )".to_owned());
+    let syntax_res = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_syntax, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(syntax_res.total, 1);
+
+    // Punctuation-only query normalizes to empty token list and returns storefront docs safely.
+    let mut q_punct = SearchQuery::storefront_default(1);
+    q_punct.text = Some("& | ! ( )".to_owned());
+    let punct_res = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_punct, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(punct_res.total, 1);
+
+    // SQL injection payload is treated strictly as data; table remains intact.
+    let mut q_inj = SearchQuery::storefront_default(1);
+    q_inj.text = Some("'; DROP TABLE baskrel_search.documents;--".to_owned());
+    let inj_res = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_inj, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(inj_res.total, 0);
+
+    let still_there: i64 = sqlx::query_scalar("SELECT count(*) FROM baskrel_search.documents")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(still_there, 1);
+
+    // Mixed-currency price filter never matches CAD documents; price without currency fails.
+    let mut q_usd = SearchQuery::storefront_default(1);
+    q_usd.facets.currency = Some(*b"USD");
+    q_usd.facets.min_price_cents = Some(100);
+    q_usd.facets.max_price_cents = Some(5000);
+    let usd_res = transaction::<_, Error>(&mut db, async |tx| search(tx, &q_usd, &ext).await)
+        .await
+        .unwrap();
+    assert_eq!(usd_res.total, 0);
+
+    let mut q_no_currency = SearchQuery::storefront_default(1);
+    q_no_currency.facets.min_price_cents = Some(100);
+    let err =
+        transaction::<_, Error>(&mut db, async |tx| search(tx, &q_no_currency, &ext).await).await;
+    assert!(matches!(
+        err,
+        Err(Error::Invalid(baskrel_search::Error::InvalidFacet))
+    ));
+
+    // Invalid ExtensionConfig schema names are rejected before issuing SQL.
+    assert!(matches!(
+        ExtensionConfig::with_schema("public; DROP TABLE x"),
+        Err(Error::Invalid(baskrel_search::Error::InvalidIdentifier))
+    ));
+    let tampered = ExtensionConfig {
+        schema: Some("BadSchema".to_owned()),
+    };
+    let err_tampered =
+        transaction::<_, Error>(&mut db, async |tx| search(tx, &q_syntax, &tampered).await).await;
+    assert!(matches!(
+        err_tampered,
+        Err(Error::Invalid(baskrel_search::Error::InvalidIdentifier))
+    ));
+
+    // MissingExtension returned when schema is requested without extensions installed.
+    let missing_ext = ExtensionConfig::with_schema("search_ext").unwrap();
+    let err_missing = transaction::<_, Error>(&mut db, async |tx| {
+        search(tx, &q_syntax, &missing_ext).await
+    })
+    .await;
+    assert!(matches!(err_missing, Err(Error::MissingExtension)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_initial_upserts_serialize_under_read_committed() {
+    let (db_url, mut db1) = connect_isolated("search_concurrency").await;
+    let mut db2 = PgConnection::connect(&db_url).await.unwrap();
+    let mut observer = PgConnection::connect(&db_url).await.unwrap();
+    let ext = ExtensionConfig::default();
+
+    let v1 = doc(
+        9,
+        42,
+        1,
+        Some("RACE-1"),
+        "First Revision",
+        "Initial content",
+        Visibility::Public,
+        Availability::InStock,
+        Some((100, *b"CAD")),
+        &["race"],
+        &[],
+        &[],
+        10,
+    );
+    let mut v2 = v1.clone();
+    v2.revision = 2;
+    v2.title = "Second Revision".to_owned();
+
+    // Begin tx1 and insert v2 without committing yet, holding the primary key lock.
+    let mut tx1 = db1.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx1)
+        .await
+        .unwrap();
+    let out1 = upsert(&mut tx1, &v2, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    assert_eq!(out1, UpsertOutcome::Applied { revision: 2 });
+
+    // Launch tx2 inserting older v1 concurrently and wait until Postgres reports lock wait.
+    let handle2 = tokio::spawn(async move {
+        transaction::<_, Error>(&mut db2, async |tx2| {
+            upsert(tx2, &v1, Dictionary::Simple, &ext).await
+        })
+        .await
+    });
+    let mut saw_lock_wait = false;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_stat_activity
+                WHERE datname = current_database()
+                  AND wait_event_type = 'Lock'
+                  AND state = 'active'
+            )",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        if waiting {
+            saw_lock_wait = true;
+            break;
+        }
+    }
+    assert!(saw_lock_wait, "expected tx2 to block on row/PK lock");
+    tx1.commit().await.unwrap();
+
+    let out2 = handle2.await.unwrap().unwrap();
+    assert_eq!(
+        out2,
+        UpsertOutcome::Stale {
+            current_revision: 2
+        }
+    );
+
+    let final_title: String = sqlx::query_scalar(
+        "SELECT title FROM baskrel_search.documents WHERE store = 9 AND doc_id = 42",
+    )
+    .fetch_one(&mut db1)
+    .await
+    .unwrap();
+    assert_eq!(final_title, "Second Revision");
+}
