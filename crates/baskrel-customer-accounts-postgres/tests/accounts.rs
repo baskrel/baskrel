@@ -1382,7 +1382,6 @@ async fn concurrent_block_and_account_first_delegated_read_serialize_without_dea
     use http::Request;
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
-    use tokio::sync::Barrier;
 
     let pool = sqlx::PgPool::connect(&std::env::var("BASKREL_TEST_DATABASE_URL").unwrap())
         .await
@@ -1470,11 +1469,12 @@ async fn concurrent_block_and_account_first_delegated_read_serialize_without_dea
         .unwrap();
     tx.commit().await.unwrap();
 
-    // Run blocking (accounts FOR UPDATE -> grants FOR UPDATE) concurrently with the
-    // canonical account-first delegated read (peek -> accounts FOR SHARE -> grants FOR SHARE).
-    let barrier = Arc::new(Barrier::new(2));
-    let b1 = barrier.clone();
-    let b2 = barrier.clone();
+    // Run blocking (accounts FOR UPDATE -> grants FOR UPDATE) deterministically
+    // against the canonical account-first delegated read (peek -> accounts FOR SHARE
+    // -> grants FOR SHARE) by waiting for pg_stat_activity wait_event_type = 'Lock'.
+    let (writer_locked_tx, writer_locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_writer_tx, release_writer_rx) = tokio::sync::oneshot::channel::<()>();
+    let (reader_pid_tx, reader_pid_rx) = tokio::sync::oneshot::channel::<i32>();
     let p1 = pool.clone();
     let p2 = pool.clone();
     let s1 = server.clone();
@@ -1486,7 +1486,6 @@ async fn concurrent_block_and_account_first_delegated_read_serialize_without_dea
             .execute(&mut *tx)
             .await
             .unwrap();
-        b1.wait().await;
         let res = block_account_and_revoke_delegations(
             &mut tx,
             store,
@@ -1498,6 +1497,8 @@ async fn concurrent_block_and_account_first_delegated_read_serialize_without_dea
         )
         .await
         .unwrap();
+        writer_locked_tx.send(()).unwrap();
+        release_writer_rx.await.unwrap();
         tx.commit().await.unwrap();
         res
     });
@@ -1510,30 +1511,368 @@ async fn concurrent_block_and_account_first_delegated_read_serialize_without_dea
             .await
             .unwrap();
         let peeked = authority.peek_token_subject(&mut tx, &tok).await.unwrap();
-        b2.wait().await;
-        let outcome = if let Some(subj) = peeked {
-            match verify_session_revision(&mut tx, store, subj.account as u64, subj.revision as u64)
+        assert_eq!(peeked, Some(subject));
+        writer_locked_rx.await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        reader_pid_tx.send(pid).unwrap();
+        let subj = peeked.unwrap();
+        let outcome = match verify_session_revision(
+            &mut tx,
+            store,
+            subj.account as u64,
+            subj.revision as u64,
+        )
+        .await
+        {
+            Ok(_) => authority
+                .lock(&mut tx, &tok)
                 .await
-            {
-                Ok(_) => authority
-                    .lock(&mut tx, &tok)
-                    .await
-                    .unwrap()
-                    .filter(|g| g.subject() == subj)
-                    .map(|_| ()),
-                Err(Error::Conflict | Error::Blocked) => None,
-                Err(err) => panic!("unexpected reader error: {err:?}"),
-            }
-        } else {
-            None
+                .unwrap()
+                .filter(|g| g.subject() == subj)
+                .map(|_| ()),
+            Err(Error::Conflict | Error::Blocked) => None,
+            Err(err) => panic!("unexpected reader error: {err:?}"),
         };
         tx.rollback().await.unwrap();
         outcome
     });
 
+    let reader_pid = reader_pid_rx.await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE pid = $1 AND wait_event_type = 'Lock'
+             )",
+        )
+        .bind(reader_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reader did not enter Lock wait behind block_account_and_revoke_delegations"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    release_writer_tx.send(()).unwrap();
+
     let (writer_res, reader_res) = tokio::join!(writer, reader);
     let (blocked, revoked) = writer_res.unwrap();
     assert!(blocked.blocked);
     assert_eq!(revoked, 1);
-    let _ = reader_res.unwrap();
+    assert_eq!(reader_res.unwrap(), None);
+}
+
+#[cfg(feature = "customer")]
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn peek_code_subject_is_unlocked_and_account_first_exchange_contends_cleanly() {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL},
+    };
+    use baskrel_customer_accounts_postgres::block_account_and_revoke_delegations;
+    use baskrel_customer_postgres::{Authority, Subject, migrate as migrate_customer};
+    use baskrel_oauth::{Client, Server};
+    use http::Request;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    migrate(&mut pool.acquire().await.unwrap()).await.unwrap();
+    migrate_customer(&pool).await.unwrap();
+    let store = 810_902u64;
+    let account_id = 902u64;
+    let customer_id = 903u64;
+
+    let mut db = pool.acquire().await.unwrap();
+    seed_tier(&mut db, store, "retail", false, true).await;
+    let account = transaction(&mut db, async |tx| {
+        register_account(
+            tx,
+            store,
+            &reg(account_id, customer_id, "req-exchange-902", "retail", &[]),
+            1,
+            T0,
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .account;
+
+    let issuer = "https://shop.example.org";
+    let resource = "https://shop.example.org/mcp";
+    let callback = "https://client.example.org/return";
+    let wrong_callback = "https://client.example.org/wrong";
+    let server = Arc::new(
+        Server::customer(
+            issuer,
+            resource,
+            [Client {
+                id: 1,
+                name: "agent".into(),
+                redirect: callback.into(),
+                secret_hash: Sha256::digest(URL.encode([2; 32])).into(),
+            }],
+            &["orders.read"],
+        )
+        .unwrap(),
+    );
+    let authority = Authority::new(store as i64, &server);
+    let subject = Subject {
+        account: account_id as i64,
+        customer: customer_id as i64,
+        revision: account.revision as i64,
+        company: None,
+        membership: None,
+    };
+    let make_code = |proof: i64| {
+        let srv = server.clone();
+        let p = pool.clone();
+        async move {
+            let auth_srv = Authority::new(store as i64, &srv);
+            let challenge = URL.encode(Sha256::digest(URL.encode([6; 32])));
+            let auth = srv
+                .authorize(
+                    &Request::get(format!(
+                        "/authorize?response_type=code&client_id=agent&redirect_uri={callback}&scope=orders.read&state=x&code_challenge_method=S256&code_challenge={challenge}&resource={resource}"
+                    ))
+                    .body(vec![])
+                    .unwrap(),
+                )
+                .unwrap();
+            let mut tx = p.begin().await.unwrap();
+            let code = auth_srv
+                .issue(&mut tx, subject, &auth, "orders.read", proof)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            code
+        }
+    };
+    let token_req = |secret: u8, redirect: &str, code: &str| {
+        let basic = STANDARD.encode(format!("agent:{}", URL.encode([secret; 32])));
+        Request::post("/token")
+            .header("authorization", format!("Basic {basic}"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(
+                format!(
+                    "grant_type=authorization_code&code={code}&redirect_uri={redirect}&resource={resource}&code_verifier={}",
+                    URL.encode([6; 32])
+                )
+                .into_bytes(),
+            )
+            .unwrap()
+    };
+
+    let code_valid = make_code(1).await;
+    let code_expired = make_code(2).await;
+    let code_revoked = make_code(3).await;
+    let code_redeemed = make_code(4).await;
+    sqlx::query(
+        "UPDATE baskrel_customer.grants SET code_until_ms = 0 WHERE proof = 2 AND store = $1",
+    )
+    .bind(store as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE baskrel_customer.grants SET revoked_ms = 1 WHERE proof = 3 AND store = $1")
+        .bind(store as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let _issued_redeemed = authority
+        .exchange(&mut tx, &token_req(2, callback, &code_redeemed))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Verify unlocked SELECT, valid/reject/bad-client/missing/expired/revoked/redeemed semantics.
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(2, callback, &code_valid))
+            .await
+            .unwrap(),
+        Some(subject)
+    );
+    let strong_locks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks
+         WHERE pid = pg_backend_pid()
+           AND (
+               locktype = 'tuple'
+               OR (relation = 'baskrel_customer.grants'::regclass AND mode <> 'AccessShareLock')
+           )",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(strong_locks, 0, "peek_code_subject must hold no row locks");
+    assert!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(9, callback, &code_valid))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(2, wrong_callback, &code_valid))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(2, callback, &URL.encode([7; 32])))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(2, callback, &code_expired))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(2, callback, &code_revoked))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(2, callback, &code_redeemed))
+            .await
+            .unwrap(),
+        Some(subject)
+    );
+    tx.rollback().await.unwrap();
+
+    // Deterministic contention: account-first exchange blocks on verify_session_revision
+    // while block_account_and_revoke_delegations holds accounts FOR UPDATE, then fails closed.
+    let (writer_locked_tx, writer_locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_writer_tx, release_writer_rx) = tokio::sync::oneshot::channel::<()>();
+    let (exchanger_pid_tx, exchanger_pid_rx) = tokio::sync::oneshot::channel::<i32>();
+    let p1 = pool.clone();
+    let p2 = pool.clone();
+    let s1 = server.clone();
+    let req_for_exchange = token_req(2, callback, &code_valid);
+
+    let writer = tokio::spawn(async move {
+        let mut tx = p1.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let res = block_account_and_revoke_delegations(
+            &mut tx,
+            store,
+            account_id,
+            account.revision,
+            Some("review"),
+            9,
+            T0 + 60,
+        )
+        .await
+        .unwrap();
+        writer_locked_tx.send(()).unwrap();
+        release_writer_rx.await.unwrap();
+        tx.commit().await.unwrap();
+        res
+    });
+
+    let exchanger = tokio::spawn(async move {
+        let auth = Authority::new(store as i64, &s1);
+        let mut tx = p2.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let peeked = auth
+            .peek_code_subject(&mut tx, &req_for_exchange)
+            .await
+            .unwrap();
+        assert_eq!(peeked, Some(subject));
+        writer_locked_rx.await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        exchanger_pid_tx.send(pid).unwrap();
+        let subj = peeked.unwrap();
+        let outcome = match verify_session_revision(
+            &mut tx,
+            store,
+            subj.account as u64,
+            subj.revision as u64,
+        )
+        .await
+        {
+            Ok(_) => auth
+                .exchange(&mut tx, &req_for_exchange)
+                .await
+                .unwrap()
+                .filter(|issued| issued.grant.subject() == subj)
+                .map(|_| ()),
+            Err(Error::Conflict | Error::Blocked) => None,
+            Err(err) => panic!("unexpected exchanger error: {err:?}"),
+        };
+        tx.rollback().await.unwrap();
+        outcome
+    });
+
+    let exchanger_pid = exchanger_pid_rx.await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE pid = $1 AND wait_event_type = 'Lock'
+             )",
+        )
+        .bind(exchanger_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "exchanger did not enter Lock wait behind block_account_and_revoke_delegations"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    release_writer_tx.send(()).unwrap();
+
+    let (writer_res, exchanger_res) = tokio::join!(writer, exchanger);
+    let (blocked, revoked) = writer_res.unwrap();
+    assert!(blocked.blocked);
+    // code_valid, code_expired (still revoked_ms IS NULL), and code_redeemed are revoked.
+    assert_eq!(revoked, 3);
+    assert_eq!(exchanger_res.unwrap(), None);
+
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        authority
+            .exchange(&mut tx, &token_req(2, callback, &code_valid))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

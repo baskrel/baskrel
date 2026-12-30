@@ -87,6 +87,7 @@ struct ClaimedItem {
 enum OutcomeDecision {
     Sent {
         provider_message_id: Option<String>,
+        provider_accepted_at_ms: i64,
     },
     Retried {
         next_available_at_ms: i64,
@@ -555,6 +556,7 @@ async fn dispatch_with_transport<T: MailTransport>(
                 claimed.sensitivity,
                 Some(&receipt.provider_message_id),
             ),
+            provider_accepted_at_ms: non_negative_timestamp(receipt.accepted_ms)?,
         }),
         Err(TransportError::Permanent { code }) => Ok(OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::DeadLetter,
@@ -677,7 +679,15 @@ async fn commit_outcome(
     let provider_message_id = match decision {
         OutcomeDecision::Sent {
             provider_message_id,
+            ..
         } => provider_message_id.as_deref(),
+        _ => None,
+    };
+    let provider_accepted_at_ms = match decision {
+        OutcomeDecision::Sent {
+            provider_accepted_at_ms,
+            ..
+        } => Some(*provider_accepted_at_ms),
         _ => None,
     };
     let error_code = match decision {
@@ -699,6 +709,7 @@ async fn commit_outcome(
                  lease_expires_at_ms = NULL,
                  available_at_ms = COALESCE($4, available_at_ms),
                  provider_message_id = $5,
+                 provider_accepted_at_ms = $10,
                  last_error_code = $6,
                  subject = CASE WHEN $7 THEN $9 ELSE subject END,
                  text_body = CASE WHEN $7 THEN NULL ELSE text_body END,
@@ -717,6 +728,7 @@ async fn commit_outcome(
         .bind(should_scrub)
         .bind(now_ms)
         .bind(REDACTED_SUBJECT)
+        .bind(provider_accepted_at_ms)
         .execute(&mut **tx)
         .await?;
 

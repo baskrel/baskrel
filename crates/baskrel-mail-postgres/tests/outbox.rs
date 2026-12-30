@@ -2155,3 +2155,131 @@ async fn marketing_consent_check_runs_after_lease_renewal_and_suppresses_send() 
         Some("unsubscribed_during_renew")
     );
 }
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn worker_persists_provider_accepted_at_and_enforces_status_check() {
+    struct FixedAcceptedTransport {
+        accepted_ms: i64,
+        done: Arc<std::sync::atomic::AtomicBool>,
+        perm_fail: bool,
+    }
+    impl MailTransport for FixedAcceptedTransport {
+        async fn send(
+            &self,
+            _message: &DispatchMessage,
+        ) -> Result<DeliveryReceipt, TransportError> {
+            self.done.store(true, Ordering::SeqCst);
+            if self.perm_fail {
+                Err(TransportError::Permanent {
+                    code: "bounce".into(),
+                })
+            } else {
+                Ok(DeliveryReceipt {
+                    provider_message_id: "msg-r4-mail".into(),
+                    accepted_ms: self.accepted_ms,
+                })
+            }
+        }
+    }
+
+    let mut db = connection().await;
+    let store = 99;
+    let sent_msg = base_message("r4-sent", Sensitivity::Standard);
+    let dead_msg = base_message("r4-dead", Sensitivity::Standard);
+    let sent_id = transaction(&mut db, async |tx| enqueue(tx, store, 900, &sent_msg).await)
+        .await
+        .unwrap()
+        .outbox_id;
+    let dead_id = transaction(&mut db, async |tx| enqueue(tx, store, 900, &dead_msg).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let send_transport = FixedAcceptedTransport {
+        accepted_ms: 1_000,
+        done: done.clone(),
+        perm_fail: false,
+    };
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 1_000,
+        max_delay_ms: 10_000,
+        lease_duration_ms: 10_000,
+    };
+    let report = process_outbox(
+        &mut db,
+        || {
+            if done.load(Ordering::SeqCst) {
+                1_500
+            } else {
+                1_000
+            }
+        },
+        1,
+        &policy,
+        &send_transport,
+        &baskrel_mail::DenyAllMarketingConsent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.sent, 1);
+
+    let sent_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, sent_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(sent_row.status, OutboxStatus::Sent);
+    assert_eq!(sent_row.provider_accepted_at_ms, Some(1_000));
+    assert_eq!(sent_row.updated_at_ms, 1_500);
+
+    let fail_transport = FixedAcceptedTransport {
+        accepted_ms: 1_000,
+        done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        perm_fail: true,
+    };
+    let dead_report = process_outbox(
+        &mut db,
+        || 1_200,
+        1,
+        &policy,
+        &fail_transport,
+        &baskrel_mail::DenyAllMarketingConsent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dead_report.dead_lettered, 1);
+    let dead_row = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, dead_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(dead_row.status, OutboxStatus::DeadLetter);
+    assert_eq!(dead_row.provider_accepted_at_ms, None);
+
+    // CHECK constraint forbids non-NULL provider_accepted_at_ms on non-sent rows,
+    // forbids negative values, and allows NULL on legacy pre-0002 'sent' rows.
+    assert!(
+        sqlx::query("UPDATE baskrel_mail.outbox SET provider_accepted_at_ms = 100 WHERE id = $1")
+            .bind(dead_id)
+            .execute(&mut db)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE baskrel_mail.outbox SET provider_accepted_at_ms = -1 WHERE id = $1")
+            .bind(sent_id)
+            .execute(&mut db)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE baskrel_mail.outbox SET provider_accepted_at_ms = NULL WHERE id = $1")
+        .bind(sent_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+}

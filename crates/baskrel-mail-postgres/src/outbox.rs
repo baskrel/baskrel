@@ -86,6 +86,7 @@ pub struct OutboxRecord {
     pub lease_expires_at_ms: Option<i64>,
     pub available_at_ms: i64,
     pub provider_message_id: Option<String>,
+    pub provider_accepted_at_ms: Option<i64>,
     pub last_error_code: Option<String>,
     pub scrubbed_at_ms: Option<i64>,
     pub created_at_ms: i64,
@@ -111,6 +112,7 @@ impl fmt::Debug for OutboxRecord {
                 "has_provider_message_id",
                 &self.provider_message_id.is_some(),
             )
+            .field("provider_accepted_at_ms", &self.provider_accepted_at_ms)
             .field("has_last_error_code", &self.last_error_code.is_some())
             .field("scrubbed_at_ms", &self.scrubbed_at_ms)
             .field("created_at_ms", &self.created_at_ms)
@@ -259,6 +261,7 @@ struct OutboxRow {
     lease_expires_at_ms: Option<i64>,
     available_at_ms: i64,
     provider_message_id: Option<String>,
+    provider_accepted_at_ms: Option<i64>,
     last_error_code: Option<String>,
     scrubbed_at_ms: Option<i64>,
     created_at_ms: i64,
@@ -293,6 +296,7 @@ impl TryFrom<OutboxRow> for OutboxRecord {
             lease_expires_at_ms: row.lease_expires_at_ms,
             available_at_ms: row.available_at_ms,
             provider_message_id: row.provider_message_id,
+            provider_accepted_at_ms: row.provider_accepted_at_ms,
             last_error_code: row.last_error_code,
             scrubbed_at_ms: row.scrubbed_at_ms,
             created_at_ms: row.created_at_ms,
@@ -493,8 +497,8 @@ pub async fn load_outbox_item(
                 subject, text_body, html_body, unsubscribe_url,
                 subject_sha256, body_sha256, payload_fingerprint,
                 status, attempts, lease_token, lease_expires_at_ms,
-                available_at_ms, provider_message_id, last_error_code,
-                scrubbed_at_ms, created_at_ms, updated_at_ms
+                available_at_ms, provider_message_id, provider_accepted_at_ms,
+                last_error_code, scrubbed_at_ms, created_at_ms, updated_at_ms
          FROM baskrel_mail.outbox
          WHERE store = $1 AND id = $2",
     )

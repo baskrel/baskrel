@@ -45,10 +45,11 @@ impl TryFrom<ConsentRow> for ConsentRecord {
 
 /// Record a marketing opt-in and append an `opt_in` ledger event with a strictly monotonic revision.
 ///
-/// Rejects stale updates (`now_ms < existing.updated_at_ms`) and equal-timestamp
-/// overwrites of an `unsubscribed` row with `Err(Error::Conflict)`. Repeating an
-/// `opt_in` at the exact same timestamp for the same normalized email returns the
-/// existing row idempotently.
+/// Rejects stale updates (`now_ms < existing.updated_at_ms`), equal-timestamp
+/// overwrites of an `unsubscribed` row, and equal-timestamp `opt_in` conflicts
+/// carrying a different normalized email with `Err(Error::Conflict)`. Repeating
+/// an `opt_in` at the exact same timestamp for the same normalized email returns
+/// the existing row idempotently.
 pub async fn record_opt_in(
     tx: &mut Tx<'_>,
     store: u64,
@@ -103,12 +104,10 @@ pub async fn record_opt_in(
         return Err(Error::Conflict);
     }
     if now_ms == existing.updated_at_ms {
-        if existing.status == ConsentStatus::Unsubscribed {
+        if existing.status == ConsentStatus::Unsubscribed || existing.email != normalized {
             return Err(Error::Conflict);
         }
-        if existing.email == normalized {
-            return Ok(existing);
-        }
+        return Ok(existing);
     }
 
     let next_revision = existing.revision.checked_add(1).ok_or(Error::Invalid)?;

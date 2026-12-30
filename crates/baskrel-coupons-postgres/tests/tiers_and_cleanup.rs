@@ -1033,3 +1033,83 @@ async fn load_discount_candidates_uses_single_mvcc_snapshot_and_checks_currency(
     assert!(missing_rule.manual_rule.is_none());
     assert_eq!(missing_rule.tier_schedules.len(), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cleanup_expired_single_use_pairs_allows_shared_coupon_id_with_distinct_instances() {
+    use baskrel_coupons_postgres::{
+        PairCleanupReport, cleanup_expired_single_use_in_set, cleanup_expired_single_use_pairs,
+    };
+
+    let mut db = connect().await;
+    let store = 741_108;
+    let mut rule = Rule::new(750, *b"CAD", Benefit::Percent(500));
+    rule.usage_limit = Some(1);
+    rule.expires_at = Some(100);
+
+    let first = transaction(&mut db, async |tx| {
+        upsert_rule(tx, store, "PAIR_750", &rule, true, None, 1, 1_000).await
+    })
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM baskrel_coupons.rules WHERE store = $1 AND coupon_id = 750")
+        .bind(store as i64)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let second = transaction(&mut db, async |tx| {
+        upsert_rule(tx, store, "PAIR_750", &rule, true, None, 1, 1_100).await
+    })
+    .await
+    .unwrap();
+    assert_ne!(first.instance_id, second.instance_id);
+
+    let pair_list = [(750, first.instance_id), (750, second.instance_id)];
+    let in_set_err = transaction(&mut db, async |tx| {
+        cleanup_expired_single_use_in_set(tx, store, 200, &pair_list, 10).await
+    })
+    .await;
+    assert!(matches!(in_set_err, Err(Error::Invalid)));
+
+    let dup_pair_err = transaction(&mut db, async |tx| {
+        cleanup_expired_single_use_pairs(
+            tx,
+            store,
+            200,
+            &[(750, second.instance_id), (750, second.instance_id)],
+            10,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(dup_pair_err, Err(Error::Invalid)));
+
+    let non_pos_err = transaction(&mut db, async |tx| {
+        cleanup_expired_single_use_pairs(tx, store, 200, &[(750, 0)], 10).await
+    })
+    .await;
+    assert!(matches!(non_pos_err, Err(Error::Invalid)));
+
+    let report = transaction(&mut db, async |tx| {
+        cleanup_expired_single_use_pairs(tx, store, 200, &pair_list, 10).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        report,
+        PairCleanupReport {
+            deleted: vec![CleanupCandidate {
+                coupon_id: 750,
+                instance_id: second.instance_id,
+                revision: 1,
+            }],
+            retained_referenced: 0,
+        }
+    );
+    assert!(
+        transaction(&mut db, async |tx| load_rule_by_id(tx, store, 750).await)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

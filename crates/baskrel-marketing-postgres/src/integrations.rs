@@ -4,7 +4,7 @@
 use baskrel_coupons::Rule;
 #[cfg(feature = "coupons")]
 use baskrel_coupons_postgres::{
-    cleanup_expired_single_use_in_set,
+    cleanup_expired_single_use_pairs,
     rules::{StoredRule, load_rule_by_id, upsert_rule},
 };
 #[cfg(feature = "mail")]
@@ -174,12 +174,18 @@ pub async fn run_winback_with_mail(
 
 /// Reconcile a mail-linked trigger's durable lifecycle status from `baskrel_mail.outbox`.
 ///
-/// Locks `baskrel_marketing.triggers` first (`triggers -> outbox` lock order) and
+/// Reconciles both `TriggerStatus::Enqueued` and `TriggerStatus::Failed` triggers
+/// (so manually requeued `Standard` dead-letter items recover cleanly). Locks
+/// `baskrel_marketing.triggers` first (`triggers -> outbox` lock order) and
 /// performs a read-only lookup of the linked outbox row:
-/// - `OutboxStatus::Sent` -> `TriggerStatus::Dispatched` with `dispatched_at_ms = outbox.updated_at_ms`
-/// - `OutboxStatus::Suppressed` -> `TriggerStatus::Suppressed`
-/// - `OutboxStatus::DeadLetter` -> `TriggerStatus::Failed`
-/// - `OutboxStatus::Pending | OutboxStatus::InFlight` -> unchanged (`Enqueued`)
+/// - `OutboxStatus::Sent` -> `TriggerStatus::Dispatched` with
+///   `dispatched_at_ms = outbox.provider_accepted_at_ms.unwrap_or(outbox.updated_at_ms)`
+///   (legacy pre-`0002` `'sent'` rows lacking `provider_accepted_at_ms` fall back
+///   to `outbox.updated_at_ms`)
+/// - `OutboxStatus::Suppressed` -> `TriggerStatus::Suppressed` (`dispatched_at_ms = None`)
+/// - `OutboxStatus::DeadLetter` -> `TriggerStatus::Failed` (`dispatched_at_ms = None`)
+/// - `OutboxStatus::Pending | OutboxStatus::InFlight` -> `TriggerStatus::Enqueued`
+///   (`dispatched_at_ms = None`)
 #[cfg(feature = "mail")]
 pub async fn reconcile_mail_trigger_status(
     tx: &mut Tx<'_>,
@@ -200,7 +206,10 @@ pub async fn reconcile_mail_trigger_status(
     let Some(outbox_id) = record.mail_outbox_id else {
         return Ok(Some(record));
     };
-    if record.status != TriggerStatus::Enqueued {
+    if !matches!(
+        record.status,
+        TriggerStatus::Enqueued | TriggerStatus::Failed
+    ) {
         return Ok(Some(record));
     }
 
@@ -209,15 +218,20 @@ pub async fn reconcile_mail_trigger_status(
     };
     let (next_status, dispatched_at_ms) = match outbox.status {
         OutboxStatus::Sent => {
-            if outbox.updated_at_ms <= 0 {
-                return Err(Error::Invalid);
-            }
-            (TriggerStatus::Dispatched, Some(outbox.updated_at_ms))
+            let accepted_at = non_negative_timestamp(
+                outbox
+                    .provider_accepted_at_ms
+                    .unwrap_or(outbox.updated_at_ms),
+            )?;
+            (TriggerStatus::Dispatched, Some(accepted_at))
         }
         OutboxStatus::Suppressed => (TriggerStatus::Suppressed, None),
         OutboxStatus::DeadLetter => (TriggerStatus::Failed, None),
-        OutboxStatus::Pending | OutboxStatus::InFlight => return Ok(Some(record)),
+        OutboxStatus::Pending | OutboxStatus::InFlight => (TriggerStatus::Enqueued, None),
     };
+    if record.status == next_status && record.dispatched_at_ms == dispatched_at_ms {
+        return Ok(Some(record));
+    }
 
     sqlx::query(
         "UPDATE baskrel_marketing.triggers
@@ -458,9 +472,16 @@ pub async fn run_anniversary_with_coupon_and_mail(
 ///
 /// Preserves canonical `triggers -> baskrel_coupons.rules` lock order by locking
 /// eligible anniversary trigger rows (`FOR UPDATE SKIP LOCKED` in ascending
-/// `coupon_id` order) before delegating strictly that `(coupon_id, instance_id)`
-/// allowlist to `baskrel_coupons_postgres::cleanup_expired_single_use_in_set`.
-/// Unrelated promotional single-use coupons are never selected or deleted.
+/// `(coupon_id, coupon_instance_id)` order) before delegating the deduplicated
+/// exact `(coupon_id, coupon_instance_id)` pair set to
+/// `baskrel_coupons_postgres::cleanup_expired_single_use_pairs`. Only triggers
+/// matching the exact deleted `(coupon_id, coupon_instance_id)` pairs are marked
+/// `cleaned_up`. Unrelated promotional single-use coupons are never selected or
+/// deleted.
+///
+/// Retention policy: `suppressed` and `failed` anniversary triggers are
+/// intentionally excluded from anniversary cleanup so their expired coupons
+/// remain retained outside this job unless cleaned up separately.
 #[cfg(feature = "coupons")]
 pub async fn cleanup_expired_anniversary_coupons(
     tx: &mut Tx<'_>,
@@ -486,7 +507,7 @@ pub async fn cleanup_expired_anniversary_coupons(
            AND coupon_instance_id IS NOT NULL
            AND coupon_expires_at IS NOT NULL
            AND coupon_expires_at <= $2
-         ORDER BY coupon_id ASC
+         ORDER BY coupon_id ASC, coupon_instance_id ASC
          FOR UPDATE SKIP LOCKED",
     )
     .bind(store_id)
@@ -494,36 +515,42 @@ pub async fn cleanup_expired_anniversary_coupons(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut allowed_map = std::collections::BTreeMap::new();
+    let mut allowed_set = std::collections::BTreeSet::new();
     for (coupon_id, instance_id) in candidate_rows {
         let coupon_id_u64 = positive_u64(coupon_id)?;
         if instance_id <= 0 {
             return Err(Error::Invalid);
         }
-        allowed_map.entry(coupon_id_u64).or_insert(instance_id);
+        allowed_set.insert((coupon_id_u64, instance_id));
     }
-    let allowed: Vec<(u64, i64)> = allowed_map.into_iter().collect();
+    let allowed: Vec<(u64, i64)> = allowed_set.into_iter().collect();
 
-    let report = cleanup_expired_single_use_in_set(tx, store, now_sec, &allowed, limit).await?;
-    let marked_triggers = if report.deleted_ids.is_empty() {
+    let report = cleanup_expired_single_use_pairs(tx, store, now_sec, &allowed, limit).await?;
+    let mut deleted_coupon_ids = Vec::with_capacity(report.deleted.len());
+    let mut deleted_ids_i64 = Vec::with_capacity(report.deleted.len());
+    let mut deleted_instances = Vec::with_capacity(report.deleted.len());
+    for candidate in report.deleted {
+        deleted_coupon_ids.push(candidate.coupon_id);
+        deleted_ids_i64.push(positive_i64(candidate.coupon_id)?);
+        deleted_instances.push(candidate.instance_id);
+    }
+    let marked_triggers = if deleted_ids_i64.is_empty() {
         0
     } else {
-        let ids_i64: Vec<i64> = report
-            .deleted_ids
-            .iter()
-            .map(|&id| positive_i64(id))
-            .collect::<Result<_, _>>()?;
         let updated = sqlx::query(
             "UPDATE baskrel_marketing.triggers
              SET status = 'cleaned_up',
-                 updated_at_ms = $3
+                 updated_at_ms = $4
              WHERE store = $1
                AND kind = 'anniversary'
-               AND coupon_id = ANY($2)
-               AND status IN ('enqueued', 'dispatched')",
+               AND status IN ('enqueued', 'dispatched')
+               AND (coupon_id, coupon_instance_id) IN (
+                   SELECT * FROM unnest($2::bigint[], $3::bigint[])
+               )",
         )
         .bind(store_id)
-        .bind(&ids_i64)
+        .bind(&deleted_ids_i64)
+        .bind(&deleted_instances)
         .bind(now_ms)
         .execute(&mut **tx)
         .await?;
@@ -531,7 +558,7 @@ pub async fn cleanup_expired_anniversary_coupons(
     };
 
     Ok(AnniversaryCleanupReport {
-        deleted_coupon_ids: report.deleted_ids,
+        deleted_coupon_ids,
         marked_triggers,
         retained_referenced: report.retained_referenced,
     })

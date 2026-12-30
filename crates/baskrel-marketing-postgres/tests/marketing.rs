@@ -820,6 +820,54 @@ async fn consent_rejects_stale_and_equal_timestamp_opt_in_after_unsubscribe() {
 
 #[tokio::test]
 #[ignore]
+async fn consent_rejects_conflicting_equal_timestamp_opt_ins() {
+    let mut db = connect_fresh().await;
+    let store = 110;
+    let subject = "cust:consent-equal-ts-email";
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let a = record_opt_in(tx, store, subject, "a@example.com", "signup", 1_000).await?;
+        assert_eq!(a.email, "a@example.com");
+        assert_eq!(a.revision, 1);
+
+        // Equal-timestamp opt-in with a different normalized email fails closed (R1).
+        assert!(matches!(
+            record_opt_in(tx, store, subject, "b@example.com", "signup", 1_000).await,
+            Err(Error::Conflict)
+        ));
+        let persisted = load_consent(tx, store, subject).await?.unwrap();
+        assert_eq!(persisted.email, "a@example.com");
+        assert_eq!(persisted.revision, 1);
+
+        // Later opt-in changes the email cleanly.
+        let b = record_opt_in(tx, store, subject, "b@example.com", "account", 2_000).await?;
+        assert_eq!(b.email, "b@example.com");
+        assert_eq!(b.revision, 2);
+
+        // Retrying old email A at the newer timestamp 2000 cannot restore A.
+        assert!(matches!(
+            record_opt_in(tx, store, subject, "a@example.com", "signup", 2_000).await,
+            Err(Error::Conflict)
+        ));
+        let persisted = load_consent(tx, store, subject).await?.unwrap();
+        assert_eq!(persisted.email, "b@example.com");
+        assert_eq!(persisted.revision, 2);
+
+        // Genuine later change to C at 3000 succeeds; identical retry at 3000 is idempotent.
+        let c = record_opt_in(tx, store, subject, "c@example.com", "account", 3_000).await?;
+        assert_eq!(c.email, "c@example.com");
+        assert_eq!(c.revision, 3);
+        let c_retry = record_opt_in(tx, store, subject, "C@EXAMPLE.COM", "account", 3_000).await?;
+        assert_eq!(c_retry.email, "c@example.com");
+        assert_eq!(c_retry.revision, 3);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
 async fn concurrent_abandoned_cart_runs_serialize_cooldown() {
     use sqlx::PgPool;
     use std::sync::Arc;
@@ -1716,6 +1764,318 @@ mod mail_tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reconcile_uses_provider_accepted_at_from_real_worker_and_epoch_zero() {
+        use std::sync::atomic::AtomicBool;
+
+        use baskrel_marketing_postgres::reconcile_mail_trigger_status;
+
+        struct AcceptedAtTransport {
+            accepted_ms: i64,
+            done: Arc<AtomicBool>,
+        }
+        impl MailTransport for AcceptedAtTransport {
+            async fn send(
+                &self,
+                _message: &DispatchMessage,
+            ) -> Result<DeliveryReceipt, TransportError> {
+                self.done.store(true, Ordering::SeqCst);
+                Ok(DeliveryReceipt {
+                    provider_message_id: "msg-r4-accepted".to_owned(),
+                    accepted_ms: self.accepted_ms,
+                })
+            }
+        }
+
+        let (_guard, pool) = mail_pool().await;
+        let store = 510;
+        let policy = AbandonedCartPolicy {
+            delay_ms: 500,
+            cooldown_ms: 1_000,
+            max_cart_age_ms: 10_000,
+            attribution_window_ms: 5_000,
+        };
+        let subject = "cust:r4-accepted";
+        let mut conn = pool.acquire().await.unwrap();
+        let (trigger_key, outbox_id) = transaction::<_, Error>(&mut conn, async |tx| {
+            record_opt_in(tx, store, subject, "r4@example.com", "signup", 0).await?;
+            let rec = match run_abandoned_cart_with_mail(
+                tx,
+                store,
+                &policy,
+                &CartActivity {
+                    cart_id: 5101,
+                    consent_subject: subject.to_owned(),
+                    email: "r4@example.com".to_owned(),
+                    last_activity_ms: 400,
+                    converted_order_id: None,
+                    opted_in: true,
+                },
+                1_000,
+                |email| marketing_msg("mkt:r4:1", email, subject),
+            )
+            .await?
+            .outcome
+            {
+                TriggerOutcome::Enqueued { record, .. } => record,
+                other => panic!("expected enqueued, got {other:?}"),
+            };
+            Ok((rec.trigger_key, rec.mail_outbox_id.unwrap()))
+        })
+        .await
+        .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let transport = AcceptedAtTransport {
+            accepted_ms: 1_000,
+            done: done.clone(),
+        };
+        let consent = PgConsentLedger::new(pool.clone());
+        let report = process_outbox(
+            &mut conn,
+            || {
+                if done.load(Ordering::SeqCst) {
+                    1_500
+                } else {
+                    1_000
+                }
+            },
+            1,
+            &retry_policy(),
+            &transport,
+            &consent,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.sent, 1);
+
+        transaction::<_, Error>(&mut conn, async |tx| {
+            let outbox = load_outbox_item(tx, store, outbox_id).await?.unwrap();
+            assert_eq!(outbox.status, OutboxStatus::Sent);
+            assert_eq!(outbox.provider_accepted_at_ms, Some(1_000));
+            assert_eq!(outbox.updated_at_ms, 1_500);
+
+            let reconciled = reconcile_mail_trigger_status(tx, store, &trigger_key, 1_600)
+                .await?
+                .unwrap();
+            assert_eq!(reconciled.status, TriggerStatus::Dispatched);
+            assert_eq!(reconciled.dispatched_at_ms, Some(1_000));
+
+            // Order placed at 1200 (after accepted_ms=1000, before ack updated_at_ms=1500) attributes!
+            let converted =
+                attribute_abandoned_cart_conversion(tx, store, &policy, 5101, 9510, 1_200, 1_600)
+                    .await?
+                    .expect("order placed after provider acceptance must attribute");
+            assert_eq!(converted.status, TriggerStatus::Converted);
+            assert_eq!(converted.dispatched_at_ms, Some(1_000));
+            assert_eq!(converted.converted_order_id, Some(9510));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Legacy pre-0002 'sent' rows (provider_accepted_at_ms = NULL) fall back to updated_at_ms,
+        // and epoch-0 dispatched_at_ms is permitted by both SQL CHECK and TriggerRecord::try_from.
+        let subject_zero = "cust:r4-zero";
+        let (key_zero, outbox_zero) = transaction::<_, Error>(&mut conn, async |tx| {
+            record_opt_in(tx, store, subject_zero, "z@example.com", "signup", 0).await?;
+            let rec = match run_abandoned_cart_with_mail(
+                tx,
+                store,
+                &policy,
+                &CartActivity {
+                    cart_id: 5102,
+                    consent_subject: subject_zero.to_owned(),
+                    email: "z@example.com".to_owned(),
+                    last_activity_ms: 0,
+                    converted_order_id: None,
+                    opted_in: true,
+                },
+                500,
+                |email| marketing_msg("mkt:r4:zero", email, subject_zero),
+            )
+            .await?
+            .outcome
+            {
+                TriggerOutcome::Enqueued { record, .. } => record,
+                other => panic!("expected enqueued, got {other:?}"),
+            };
+            Ok((rec.trigger_key, rec.mail_outbox_id.unwrap()))
+        })
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE baskrel_mail.outbox
+             SET status = 'sent', provider_accepted_at_ms = NULL, updated_at_ms = 0
+             WHERE id = $1",
+        )
+        .bind(outbox_zero)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        transaction::<_, Error>(&mut conn, async |tx| {
+            let rec = reconcile_mail_trigger_status(tx, store, &key_zero, 10)
+                .await?
+                .unwrap();
+            assert_eq!(rec.status, TriggerStatus::Dispatched);
+            assert_eq!(rec.dispatched_at_ms, Some(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn requeued_dead_letter_recovers_from_failed_to_enqueued_to_dispatched() {
+        use std::sync::atomic::AtomicBool;
+
+        use baskrel_mail_postgres::requeue_dead_letter;
+        use baskrel_marketing_postgres::reconcile_mail_trigger_status;
+
+        struct FailOnceThenSend {
+            failed_once: AtomicBool,
+            accepted_ms: i64,
+        }
+        impl MailTransport for FailOnceThenSend {
+            async fn send(
+                &self,
+                _message: &DispatchMessage,
+            ) -> Result<DeliveryReceipt, TransportError> {
+                if !self.failed_once.swap(true, Ordering::SeqCst) {
+                    Err(TransportError::Permanent {
+                        code: "mailbox_temp".to_owned(),
+                    })
+                } else {
+                    Ok(DeliveryReceipt {
+                        provider_message_id: "msg-n3-requeued".to_owned(),
+                        accepted_ms: self.accepted_ms,
+                    })
+                }
+            }
+        }
+
+        let (_guard, pool) = mail_pool().await;
+        let store = 511;
+        let policy = abandoned_policy();
+        let subject = "cust:n3-requeue";
+        let mut conn = pool.acquire().await.unwrap();
+
+        let (trigger_key, outbox_id) = transaction::<_, Error>(&mut conn, async |tx| {
+            record_opt_in(
+                tx,
+                store,
+                subject,
+                "n3@example.com",
+                "signup",
+                MONDAY_MS - DAY_MS,
+            )
+            .await?;
+            let rec = match run_abandoned_cart_with_mail(
+                tx,
+                store,
+                &policy,
+                &CartActivity {
+                    cart_id: 5111,
+                    consent_subject: subject.to_owned(),
+                    email: "n3@example.com".to_owned(),
+                    last_activity_ms: MONDAY_MS - 2 * HOUR_MS,
+                    converted_order_id: None,
+                    opted_in: true,
+                },
+                MONDAY_MS,
+                |email| marketing_msg("mkt:n3:1", email, subject),
+            )
+            .await?
+            .outcome
+            {
+                TriggerOutcome::Enqueued { record, .. } => record,
+                other => panic!("expected enqueued, got {other:?}"),
+            };
+            Ok((rec.trigger_key, rec.mail_outbox_id.unwrap()))
+        })
+        .await
+        .unwrap();
+
+        let accepted_ms = MONDAY_MS + 10_000;
+        let transport = FailOnceThenSend {
+            failed_once: AtomicBool::new(false),
+            accepted_ms,
+        };
+        let consent = PgConsentLedger::new(pool.clone());
+
+        let first = process_outbox(
+            &mut conn,
+            || MONDAY_MS + 1_000,
+            1,
+            &retry_policy(),
+            &transport,
+            &consent,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.dead_lettered, 1);
+
+        transaction::<_, Error>(&mut conn, async |tx| {
+            let failed = reconcile_mail_trigger_status(tx, store, &trigger_key, MONDAY_MS + 2_000)
+                .await?
+                .unwrap();
+            assert_eq!(failed.status, TriggerStatus::Failed);
+            assert_eq!(failed.dispatched_at_ms, None);
+
+            requeue_dead_letter(tx, store, outbox_id, MONDAY_MS + 5_000).await?;
+
+            let requeued =
+                reconcile_mail_trigger_status(tx, store, &trigger_key, MONDAY_MS + 6_000)
+                    .await?
+                    .unwrap();
+            assert_eq!(requeued.status, TriggerStatus::Enqueued);
+            assert_eq!(requeued.dispatched_at_ms, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let second = process_outbox(
+            &mut conn,
+            || MONDAY_MS + 12_000,
+            1,
+            &retry_policy(),
+            &transport,
+            &consent,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.sent, 1);
+
+        transaction::<_, Error>(&mut conn, async |tx| {
+            let dispatched =
+                reconcile_mail_trigger_status(tx, store, &trigger_key, MONDAY_MS + 13_000)
+                    .await?
+                    .unwrap();
+            assert_eq!(dispatched.status, TriggerStatus::Dispatched);
+            assert_eq!(dispatched.dispatched_at_ms, Some(accepted_ms));
+
+            let converted = attribute_abandoned_cart_conversion(
+                tx,
+                store,
+                &policy,
+                5111,
+                9511,
+                accepted_ms + 1_000,
+                MONDAY_MS + 14_000,
+            )
+            .await?
+            .expect("requeued and dispatched trigger must attribute");
+            assert_eq!(converted.status, TriggerStatus::Converted);
+            assert_eq!(converted.converted_order_id, Some(9511));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(feature = "coupons")]
@@ -2210,6 +2570,358 @@ mod coupon_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn cleanup_expired_anniversary_coupons_preserves_instance_identity() {
+        let mut db = connect_coupons().await;
+        let store = 611;
+        let policy = anniversary_policy("N1-");
+        let past_ms = MONDAY_MS - 10_000_000;
+        let now_sec = sqlx::query_scalar::<_, i64>(
+            "SELECT floor(extract(epoch from clock_timestamp()))::bigint",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            record_opt_in(
+                tx,
+                store,
+                "cust:n1-old",
+                "old@example.com",
+                "signup",
+                past_ms,
+            )
+            .await?;
+            record_opt_in(
+                tx,
+                store,
+                "cust:n1-new",
+                "new@example.com",
+                "signup",
+                past_ms,
+            )
+            .await?;
+
+            let old_cand = AnniversaryCandidate {
+                consent_subject: "cust:n1-old".to_owned(),
+                email: "old@example.com".to_owned(),
+                milestone_year: 2024,
+                milestone_month: 3,
+                milestone_day: 2,
+                opted_in: true,
+            };
+            let rec_old = match run_anniversary_with_coupon(
+                tx,
+                store,
+                &policy,
+                &old_cand,
+                (2026, 3, 2),
+                42,
+                "OLD42",
+                1,
+                past_ms,
+            )
+            .await?
+            .outcome
+            {
+                TriggerOutcome::Enqueued { record, .. } => record,
+                other => panic!("expected enqueued, got {other:?}"),
+            };
+
+            // Simulate external deletion of the earlier rule instance before coupon_id 42 is reused.
+            sqlx::query("DELETE FROM baskrel_coupons.rules WHERE store = $1 AND coupon_id = 42")
+                .bind(store as i64)
+                .execute(&mut **tx)
+                .await?;
+
+            let new_cand = AnniversaryCandidate {
+                consent_subject: "cust:n1-new".to_owned(),
+                email: "new@example.com".to_owned(),
+                milestone_year: 2024,
+                milestone_month: 3,
+                milestone_day: 2,
+                opted_in: true,
+            };
+            let rec_new = match run_anniversary_with_coupon(
+                tx,
+                store,
+                &policy,
+                &new_cand,
+                (2026, 3, 2),
+                42,
+                "NEW42",
+                1,
+                past_ms + 1_000,
+            )
+            .await?
+            .outcome
+            {
+                TriggerOutcome::Enqueued { record, .. } => record,
+                other => panic!("expected enqueued, got {other:?}"),
+            };
+            assert_ne!(rec_old.coupon_instance_id, rec_new.coupon_instance_id);
+
+            let exp = now_sec - 50;
+            let mut stored = load_rule_by_id(tx, store, 42).await?.unwrap();
+            stored.rule.expires_at = Some(exp);
+            baskrel_coupons_postgres::rules::upsert_rule(
+                tx,
+                store,
+                &stored.code,
+                &stored.rule,
+                stored.active,
+                Some(stored.revision),
+                1,
+                now_sec * 1000,
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE baskrel_marketing.triggers
+                 SET coupon_expires_at = $2
+                 WHERE store = $1 AND coupon_id = 42",
+            )
+            .bind(store as i64)
+            .bind(exp)
+            .execute(&mut **tx)
+            .await?;
+
+            let report =
+                cleanup_expired_anniversary_coupons(tx, store, now_sec, 10, now_sec * 1000).await?;
+            assert_eq!(report.deleted_coupon_ids, vec![42]);
+            assert_eq!(report.marked_triggers, 1);
+            assert_eq!(report.retained_referenced, 0);
+            assert!(load_rule_by_id(tx, store, 42).await?.is_none());
+            assert_eq!(
+                load_trigger(tx, store, &rec_new.trigger_key)
+                    .await?
+                    .unwrap()
+                    .status,
+                TriggerStatus::CleanedUp
+            );
+            assert_eq!(
+                load_trigger(tx, store, &rec_old.trigger_key)
+                    .await?
+                    .unwrap()
+                    .status,
+                TriggerStatus::Enqueued
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn concurrent_anniversary_replay_and_cleanup_never_conflict() {
+        use sqlx::PgPool;
+
+        let url =
+            std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+        let pool = PgPool::connect(&url).await.unwrap();
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            migrate(&mut conn).await.unwrap();
+            migrate_coupons(&mut conn).await.unwrap();
+        }
+        let store = 612;
+        let policy = anniversary_policy("N2-");
+        let past_ms = MONDAY_MS - 10_000_000;
+        let now_sec: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let candidate = AnniversaryCandidate {
+            consent_subject: "cust:n2-race".to_owned(),
+            email: "n2@example.com".to_owned(),
+            milestone_year: 2024,
+            milestone_month: 3,
+            milestone_day: 2,
+            opted_in: true,
+        };
+
+        let mut setup = pool.acquire().await.unwrap();
+        transaction::<_, Error>(&mut setup, async |tx| {
+            record_opt_in(
+                tx,
+                store,
+                &candidate.consent_subject,
+                &candidate.email,
+                "signup",
+                past_ms,
+            )
+            .await?;
+            run_anniversary_with_coupon(
+                tx,
+                store,
+                &policy,
+                &candidate,
+                (2026, 3, 2),
+                6120,
+                "N2RACE",
+                1,
+                past_ms,
+            )
+            .await?;
+            let exp = now_sec - 50;
+            let mut stored = load_rule_by_id(tx, store, 6120).await?.unwrap();
+            stored.rule.expires_at = Some(exp);
+            baskrel_coupons_postgres::rules::upsert_rule(
+                tx,
+                store,
+                &stored.code,
+                &stored.rule,
+                stored.active,
+                Some(stored.revision),
+                1,
+                now_sec * 1000,
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE baskrel_marketing.triggers
+                 SET coupon_expires_at = $2
+                 WHERE store = $1 AND coupon_id = 6120",
+            )
+            .bind(store as i64)
+            .bind(exp)
+            .execute(&mut **tx)
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Order A: replay holds triggers FOR SHARE first; cleanup skips locked row.
+        let mut replay_tx = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *replay_tx)
+            .await
+            .unwrap();
+        let replay_a = run_anniversary_with_coupon(
+            &mut replay_tx,
+            store,
+            &policy,
+            &candidate,
+            (2026, 3, 2),
+            6120,
+            "N2RACE",
+            1,
+            past_ms,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            replay_a.outcome,
+            TriggerOutcome::Enqueued { replayed: true, .. }
+        ));
+
+        let mut cleanup_tx = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *cleanup_tx)
+            .await
+            .unwrap();
+        let skipped = cleanup_expired_anniversary_coupons(
+            &mut cleanup_tx,
+            store,
+            now_sec,
+            10,
+            now_sec * 1000,
+        )
+        .await
+        .unwrap();
+        assert!(skipped.deleted_coupon_ids.is_empty());
+        assert_eq!(skipped.marked_triggers, 0);
+        cleanup_tx.commit().await.unwrap();
+        replay_tx.commit().await.unwrap();
+
+        // Order B: cleanup holds triggers FOR UPDATE, deletes rule and marks CleanedUp;
+        // replay blocks deterministically on triggers FOR SHARE, then sees CleanedUp and succeeds.
+        let mut cleanup_tx = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *cleanup_tx)
+            .await
+            .unwrap();
+        let cleaned = cleanup_expired_anniversary_coupons(
+            &mut cleanup_tx,
+            store,
+            now_sec,
+            10,
+            now_sec * 1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleaned.deleted_coupon_ids, vec![6120]);
+        assert_eq!(cleaned.marked_triggers, 1);
+
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<i32>();
+        let p_replay = pool.clone();
+        let replay_cand = candidate.clone();
+        let replay_task = tokio::spawn(async move {
+            let mut tx = p_replay.begin().await.unwrap();
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            pid_tx.send(pid).unwrap();
+            let res = run_anniversary_with_coupon(
+                &mut tx,
+                store,
+                &policy,
+                &replay_cand,
+                (2026, 3, 2),
+                6120,
+                "N2RACE",
+                1,
+                past_ms,
+            )
+            .await;
+            tx.commit().await.unwrap();
+            res
+        });
+
+        let replay_pid = pid_rx.await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity
+                     WHERE pid = $1 AND wait_event_type = 'Lock'
+                 )",
+            )
+            .bind(replay_pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "replay did not enter Lock wait behind cleanup_expired_anniversary_coupons"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        cleanup_tx.commit().await.unwrap();
+
+        let replay_b = replay_task.await.unwrap().unwrap();
+        match replay_b.outcome {
+            TriggerOutcome::Enqueued { record, replayed } => {
+                assert!(replayed);
+                assert_eq!(record.status, TriggerStatus::CleanedUp);
+            }
+            other => panic!("expected replayed cleaned_up record, got {other:?}"),
+        }
     }
 
     #[tokio::test]

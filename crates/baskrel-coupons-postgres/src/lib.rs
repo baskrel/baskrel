@@ -14,8 +14,9 @@ pub mod tier_store;
 pub mod usage_store;
 
 pub use cleanup::{
-    CleanupCandidate, CleanupReport, ExpiredCleanupSnapshot, cleanup_expired_candidates,
-    cleanup_expired_single_use, cleanup_expired_single_use_in_set, load_expired_cleanup_snapshot,
+    CleanupCandidate, CleanupReport, ExpiredCleanupSnapshot, PairCleanupReport,
+    cleanup_expired_candidates, cleanup_expired_single_use, cleanup_expired_single_use_in_set,
+    cleanup_expired_single_use_pairs, load_expired_cleanup_snapshot,
     lock_and_verify_cleanup_candidates,
 };
 pub use rules::{

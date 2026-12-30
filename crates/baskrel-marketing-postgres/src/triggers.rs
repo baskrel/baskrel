@@ -192,10 +192,10 @@ impl TryFrom<TriggerRow> for TriggerRecord {
             Some(id) if id <= 0 => return Err(Error::Invalid),
             other => other,
         };
-        let dispatched_at_ms = match row.dispatched_at_ms {
-            Some(ts) if ts <= 0 => return Err(Error::Invalid),
-            other => other,
-        };
+        let dispatched_at_ms = row
+            .dispatched_at_ms
+            .map(non_negative_timestamp)
+            .transpose()?;
         Ok(Self {
             id: row.id,
             store: positive_u64(row.store)?,
@@ -561,7 +561,9 @@ pub(crate) async fn prepare_anniversary(
     );
 
     let consent = lock_consent_for_update(tx, store_id, &candidate.consent_subject).await?;
-    if let Some(existing) = load_trigger_by_key(tx, store_id, &trigger_key).await? {
+    // Lock any existing anniversary trigger row (consents -> triggers -> rules) so
+    // concurrent cleanup cannot delete the rule between replay load and live check.
+    if let Some(existing) = lock_trigger_for_share(tx, store_id, &trigger_key).await? {
         return check_replay(existing, fingerprint);
     }
 
@@ -625,7 +627,7 @@ pub(crate) async fn insert_trigger_or_load_existing(
         return Ok((TriggerRecord::try_from(row)?, false));
     }
 
-    let existing = load_trigger_by_key(tx, eligible.store_id, &eligible.trigger_key)
+    let existing = lock_trigger_for_share(tx, eligible.store_id, &eligible.trigger_key)
         .await?
         .ok_or(Error::Conflict)?;
     if existing.request_fingerprint != eligible.request_fingerprint {
@@ -720,6 +722,27 @@ pub(crate) async fn attach_coupon_metadata(
     }
     record.updated_at_ms = now_ms;
     Ok(())
+}
+
+async fn lock_trigger_for_share(
+    tx: &mut Tx<'_>,
+    store_id: i64,
+    trigger_key: &str,
+) -> Result<Option<TriggerRecord>, Error> {
+    let row = sqlx::query_as::<_, TriggerRow>(
+        "SELECT id, store, trigger_key, kind, consent_subject, email, status,
+                request_fingerprint, cart_id, converted_order_id, converted_at_ms, target_year,
+                coupon_id, coupon_instance_id, coupon_actor, coupon_code, coupon_expires_at,
+                mail_outbox_id, dispatched_at_ms, sent_at_ms, created_at_ms, updated_at_ms
+         FROM baskrel_marketing.triggers
+         WHERE store = $1 AND trigger_key = $2
+         FOR SHARE",
+    )
+    .bind(store_id)
+    .bind(trigger_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(TriggerRecord::try_from).transpose()
 }
 
 #[cfg(feature = "mail")]

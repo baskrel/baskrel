@@ -362,11 +362,22 @@ pub async fn cleanup_expired_single_use(
     })
 }
 
+/// Report returned by [`cleanup_expired_single_use_pairs`] containing exact
+/// deleted `(coupon_id, instance_id, revision)` rule identities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairCleanupReport {
+    pub deleted: Vec<CleanupCandidate>,
+    pub retained_referenced: u64,
+}
+
 /// Delete expired, unreferenced, single-use rules strictly restricted to the exact
 /// `(coupon_id, instance_id)` pairs in `allowed`.
 ///
-/// Each pair in `allowed` must be positive and unique by `coupon_id` (and `instance_id`).
-/// Returns an empty report immediately when `allowed` is empty.
+/// Each pair in `allowed` must be positive and unique by `coupon_id` (distinct
+/// `instance_id` values sharing a `coupon_id` are rejected; use
+/// [`cleanup_expired_single_use_pairs`] when callers may pass multiple instances
+/// sharing a `coupon_id`). Returns an empty report immediately when `allowed` is
+/// empty.
 ///
 /// Locks matching rules with `FOR UPDATE OF r SKIP LOCKED` in `(expires_at, coupon_id)`
 /// order and re-checks `NOT EXISTS` in `usage_reservations` in a fresh post-lock snapshot.
@@ -377,32 +388,65 @@ pub async fn cleanup_expired_single_use_in_set(
     allowed: &[(u64, i64)],
     limit: i64,
 ) -> Result<CleanupReport, Error> {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for &(coupon_id, instance_id) in allowed {
+        let id_i64 = to_positive_i64(coupon_id)?;
+        if instance_id <= 0 || !seen_ids.insert(id_i64) {
+            return Err(Error::Invalid);
+        }
+    }
+    let report = cleanup_expired_single_use_pairs(tx, store, now_sec, allowed, limit).await?;
+    Ok(CleanupReport {
+        deleted_ids: report.deleted.into_iter().map(|c| c.coupon_id).collect(),
+        retained_referenced: report.retained_referenced,
+    })
+}
+
+/// Delete expired, unreferenced, single-use rules strictly restricted to the exact
+/// `(coupon_id, instance_id)` pairs in `allowed`, preserving instance identity.
+///
+/// Each pair in `allowed` must have positive IDs and be unique by
+/// `(coupon_id, instance_id)` pair; distinct `instance_id` values sharing a
+/// `coupon_id` are permitted. Returns an empty report immediately when `allowed`
+/// is empty.
+///
+/// Locks matching rules with `FOR UPDATE OF r SKIP LOCKED` in
+/// `(expires_at, coupon_id, instance_id)` order, re-checks `NOT EXISTS` in
+/// `usage_reservations` in a fresh post-lock snapshot, and returns the exact
+/// deleted `CleanupCandidate` rows from `DELETE ... RETURNING`.
+pub async fn cleanup_expired_single_use_pairs(
+    tx: &mut Tx<'_>,
+    store: u64,
+    now_sec: i64,
+    allowed: &[(u64, i64)],
+    limit: i64,
+) -> Result<PairCleanupReport, Error> {
     require_read_committed(tx).await?;
     if limit <= 0 {
         return Err(Error::Invalid);
     }
     let store_i64 = to_positive_i64(store)?;
     if allowed.is_empty() {
-        return Ok(CleanupReport {
-            deleted_ids: Vec::new(),
+        return Ok(PairCleanupReport {
+            deleted: Vec::new(),
             retained_referenced: 0,
         });
     }
 
-    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_pairs = std::collections::BTreeSet::new();
     let mut allowed_ids = Vec::with_capacity(allowed.len());
     let mut allowed_instances = Vec::with_capacity(allowed.len());
     for &(coupon_id, instance_id) in allowed {
         let id_i64 = to_positive_i64(coupon_id)?;
-        if instance_id <= 0 || !seen_ids.insert(id_i64) {
+        if instance_id <= 0 || !seen_pairs.insert((id_i64, instance_id)) {
             return Err(Error::Invalid);
         }
         allowed_ids.push(id_i64);
         allowed_instances.push(instance_id);
     }
 
-    let candidates: Vec<i64> = sqlx::query_scalar(
-        "SELECT r.coupon_id
+    let candidates: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT r.coupon_id, r.instance_id
          FROM baskrel_coupons.rules r
          JOIN unnest($3::bigint[], $4::bigint[]) AS allowed(coupon_id, instance_id)
            ON allowed.coupon_id = r.coupon_id
@@ -415,7 +459,7 @@ pub async fn cleanup_expired_single_use_in_set(
                SELECT 1 FROM baskrel_coupons.usage_reservations u
                WHERE u.store = r.store AND u.coupon_id = r.coupon_id
            )
-         ORDER BY r.expires_at ASC, r.coupon_id ASC
+         ORDER BY r.expires_at ASC, r.coupon_id ASC, r.instance_id ASC
          LIMIT $5
          FOR UPDATE OF r SKIP LOCKED",
     )
@@ -427,11 +471,42 @@ pub async fn cleanup_expired_single_use_in_set(
     .fetch_all(&mut **tx)
     .await?;
 
-    let deleted_ids = if candidates.is_empty() {
+    let mut deleted = if candidates.is_empty() {
         Vec::new()
     } else {
-        delete_unreferenced_locked(tx, store_i64, &candidates).await?
+        let del_ids: Vec<i64> = candidates.iter().map(|&(id, _)| id).collect();
+        let del_instances: Vec<i64> = candidates.iter().map(|&(_, inst)| inst).collect();
+        let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "DELETE FROM baskrel_coupons.rules r
+             WHERE r.store = $1
+               AND (r.coupon_id, r.instance_id) IN (
+                   SELECT * FROM unnest($2::bigint[], $3::bigint[])
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM baskrel_coupons.usage_reservations u
+                   WHERE u.store = $1 AND u.coupon_id = r.coupon_id
+               )
+             RETURNING r.coupon_id, r.instance_id, r.revision",
+        )
+        .bind(store_i64)
+        .bind(&del_ids)
+        .bind(&del_instances)
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.into_iter()
+            .map(|(coupon_id, instance_id, revision)| {
+                if instance_id <= 0 {
+                    return Err(Error::Invalid);
+                }
+                Ok(CleanupCandidate {
+                    coupon_id: to_positive_u64(coupon_id)?,
+                    instance_id,
+                    revision: to_positive_u64(revision)?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?
     };
+    deleted.sort_unstable();
 
     let retained_count: i64 = sqlx::query_scalar(
         "SELECT count(*)
@@ -456,8 +531,8 @@ pub async fn cleanup_expired_single_use_in_set(
     .await?;
     let retained_referenced = u64::try_from(retained_count).map_err(|_| Error::Invalid)?;
 
-    Ok(CleanupReport {
-        deleted_ids,
+    Ok(PairCleanupReport {
+        deleted,
         retained_referenced,
     })
 }

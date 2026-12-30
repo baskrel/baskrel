@@ -526,16 +526,24 @@ pub async fn enforce_login_standing(
 /// Verify that an account's persisted revision matches `expected_revision` and
 /// that its standing permits access, acquiring `accounts FOR SHARE`.
 ///
-/// # Canonical account-first delegated-read protocol
+/// # Canonical account-first delegation protocol
 ///
-/// When validating a delegated token alongside the customer account, avoid
-/// lock-order inversion with `block_account_and_revoke_delegations`
-/// (`accounts FOR UPDATE` -> `grants FOR UPDATE`) by:
-/// 1. Calling `baskrel_customer_postgres::Authority::peek_token_subject(tx, token)` (unlocked).
-/// 2. Calling `verify_session_revision(tx, store, subject.account, subject.revision)`
-///    (`accounts FOR SHARE`).
-/// 3. Calling `authority.lock(tx, token)` (`grants FOR SHARE`) and verifying
-///    `grant.subject() == subject`.
+/// When validating a delegated token or exchanging an authorization code
+/// alongside the customer account, avoid lock-order inversion with
+/// `block_account_and_revoke_delegations` (`accounts FOR UPDATE` ->
+/// `grants FOR UPDATE`) by acquiring the account lock first:
+/// - **Delegated reads:** call
+///   `baskrel_customer_postgres::Authority::peek_token_subject(tx, token)`
+///   (unlocked), call
+///   `verify_session_revision(tx, store, subject.account, subject.revision)`
+///   (`accounts FOR SHARE`), then call `authority.lock(tx, token)`
+///   (`grants FOR SHARE`) and verify `grant.subject() == subject`.
+/// - **Token exchange:** call
+///   `baskrel_customer_postgres::Authority::peek_code_subject(tx, request)`
+///   (unlocked), call
+///   `verify_session_revision(tx, store, subject.account, subject.revision)`
+///   (`accounts FOR SHARE`), then call `authority.exchange(tx, request)`
+///   (`grants FOR UPDATE`) and verify `issued.grant.subject() == subject`.
 pub async fn verify_session_revision(
     tx: &mut Tx<'_>,
     store: u64,
@@ -799,12 +807,12 @@ pub async fn update_profile(
 /// [`block_account_and_revoke_delegations`] together with
 /// `baskrel_companies_postgres::revoke_all_for_buyer` inside the same
 /// `READ COMMITTED` transaction (canonical lock order: `accounts FOR UPDATE` ->
-/// `grants FOR UPDATE` -> `companies` -> `memberships`). Coordinate
-/// `bootstrap_initial_manager`, `approve_request`, and suspension on the same
-/// buyer account lock and recheck current buyer standing after acquiring it.
-/// Note that `revoke_all_for_buyer` leaves pending `requests` rows untouched;
-/// callers must cancel pending requests or recheck buyer standing in
-/// `approve_request`.
+/// `grants FOR UPDATE` -> `companies` -> `memberships`).
+/// `bootstrap_initial_manager` and `approve_request` must unconditionally
+/// acquire the target buyer's account lock and recheck current buyer standing
+/// (not blocked / permitted) before inserting a membership; cancelling pending
+/// requests during suspension is strictly optional defense-in-depth and is
+/// not a substitute, because `create_request` only locks the company row.
 pub async fn block_account(
     tx: &mut Tx<'_>,
     store: u64,
@@ -945,18 +953,21 @@ pub async fn unblock_account(
 /// Atomically block an account and revoke all open customer OAuth delegations.
 ///
 /// Acquires locks in canonical `accounts FOR UPDATE` -> `grants FOR UPDATE`
-/// order. Delegated read callers must follow the account-first protocol on
-/// `baskrel_customer_postgres::Authority::peek_token_subject` to avoid
-/// lock-order deadlocks.
+/// order. Delegated read and token-exchange callers must follow the
+/// account-first protocol on
+/// `baskrel_customer_postgres::Authority::{peek_token_subject, peek_code_subject}`
+/// to avoid lock-order deadlocks.
 ///
 /// For full buyer suspension when `baskrel-companies-postgres` is adopted, run
 /// `block_account_and_revoke_delegations` **and**
 /// `baskrel_companies_postgres::revoke_all_for_buyer` in the same
 /// `READ COMMITTED` transaction (`accounts` -> `grants` -> `companies` ->
-/// `memberships`). Coordinate `bootstrap_initial_manager`, `approve_request`,
-/// and suspension on the same buyer account lock and recheck buyer standing.
-/// `revoke_all_for_buyer` leaves pending `requests` rows untouched; callers
-/// must cancel pending requests or recheck buyer standing in `approve_request`.
+/// `memberships`). `bootstrap_initial_manager` and `approve_request` must
+/// unconditionally acquire the target buyer's account lock and recheck current
+/// buyer standing (not blocked / permitted) before inserting a membership;
+/// cancelling pending requests during suspension is strictly optional
+/// defense-in-depth and is not a substitute, because `create_request` only
+/// locks the company row.
 #[cfg(feature = "customer")]
 pub async fn block_account_and_revoke_delegations(
     tx: &mut Tx<'_>,

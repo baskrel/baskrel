@@ -113,7 +113,7 @@ CREATE TABLE baskrel_marketing.triggers (
     ),
     coupon_expires_at bigint NULL,
     mail_outbox_id bigint NULL CHECK (mail_outbox_id IS NULL OR mail_outbox_id > 0),
-    dispatched_at_ms bigint NULL CHECK (dispatched_at_ms IS NULL OR dispatched_at_ms > 0),
+    dispatched_at_ms bigint NULL CHECK (dispatched_at_ms IS NULL OR dispatched_at_ms >= 0),
     sent_at_ms bigint NOT NULL CHECK (sent_at_ms >= 0),
     created_at_ms bigint NOT NULL CHECK (created_at_ms >= 0),
     updated_at_ms bigint NOT NULL CHECK (updated_at_ms >= 0),

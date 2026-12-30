@@ -281,6 +281,11 @@ impl<'a> Authority<'a> {
 
     /// Authenticate the client first. Commit Ok(None) so a replay or bad proof
     /// cannot roll back the revocation. Recheck the subject before release.
+    ///
+    /// On account-backed stores (`baskrel_customer_accounts_postgres`), follow the
+    /// canonical account-first token-exchange protocol documented on
+    /// [`Self::peek_code_subject`] so token exchange and account blocking both
+    /// acquire locks in `accounts` -> `grants` order.
     pub async fn exchange(
         &self,
         tx: &mut Tx<'_>,
@@ -328,6 +333,55 @@ impl<'a> Authority<'a> {
         }))
     }
 
+    /// Authenticate the client and perform an unlocked read-only lookup of the
+    /// live subject bound to an authorization code in `request`.
+    ///
+    /// Returns `Ok(None)` for `Grant::RejectCode`, missing, unredeemed-expired,
+    /// or revoked codes. Already-redeemed grants that have not expired or been
+    /// revoked still return `Ok(Some(subject))` so callers can acquire the
+    /// account lock before [`Self::exchange`] revokes the replayed grant.
+    ///
+    /// # Canonical account-first token-exchange protocol
+    ///
+    /// To prevent lock-order deadlocks with concurrent account blocking
+    /// (`accounts FOR UPDATE` -> `grants FOR UPDATE`), account-backed stores
+    /// must:
+    /// 1. Call `peek_code_subject(tx, request)` (unlocked).
+    /// 2. Lock and verify the account row first via
+    ///    `baskrel_customer_accounts_postgres::verify_session_revision(tx, store, subject.account, subject.revision)`
+    ///    (`accounts FOR SHARE`).
+    /// 3. Call [`Self::exchange`] (`grants FOR UPDATE`) and verify
+    ///    `issued.grant.subject() == subject` before committing or releasing the
+    ///    token (rolling back or denying on mismatch).
+    pub async fn peek_code_subject(
+        &self,
+        tx: &mut Tx<'_>,
+        request: &Request<Vec<u8>>,
+    ) -> Result<Option<Subject>> {
+        let (client, code) = match self.server.token(request).map_err(Error::Protocol)? {
+            Grant::Code { client, code, .. } => (client, code),
+            Grant::RejectCode { .. } => return Ok(None),
+            Grant::Refresh { .. } => return Err(Error::Invalid),
+        };
+        let binding = self
+            .server
+            .customer_client_binding(client)
+            .ok_or(Error::Invalid)?;
+        let grant = sqlx::query_as::<_, Delegation>(
+            "SELECT * FROM baskrel_customer.grants
+             WHERE store=$1 AND code_hash=$2 AND registration=$3 AND revoked_ms IS NULL",
+        )
+        .bind(self.store)
+        .bind(hash(&code).as_slice())
+        .bind(binding.as_slice())
+        .fetch_optional(&mut **tx)
+        .await?;
+        let at = now(tx).await?;
+        Ok(grant
+            .filter(|g| g.live(self.server, at))
+            .map(|g| g.subject()))
+    }
+
     /// Perform an unlocked read-only lookup of the live subject bound to `token`.
     ///
     /// Returns `Ok(None)` for invalid, unredeemed, revoked, or expired tokens.
@@ -343,6 +397,9 @@ impl<'a> Authority<'a> {
     ///    (`accounts FOR SHARE`).
     /// 3. Lock the grant row via [`Self::lock`] (`grants FOR SHARE`) and verify
     ///    `grant.subject() == subject` (retrying or rejecting on mismatch).
+    ///
+    /// For token exchange, follow the matching account-first protocol on
+    /// [`Self::peek_code_subject`].
     pub async fn peek_token_subject(
         &self,
         tx: &mut Tx<'_>,

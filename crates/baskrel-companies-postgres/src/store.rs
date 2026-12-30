@@ -284,11 +284,12 @@ pub async fn load_company(
 /// memberships.
 ///
 /// Full suspension composes `baskrel_customer_accounts_postgres::block_account_and_revoke_delegations`
-/// and [`revoke_all_for_buyer`] in one `READ COMMITTED` transaction. Full
-/// cross-company exclusion against a concurrent suspension requires
-/// `bootstrap_initial_manager`, [`approve_request`], and suspension to
-/// coordinate on the same target **buyer** account lock and recheck buyer
-/// standing after acquiring it.
+/// and [`revoke_all_for_buyer`] in one `READ COMMITTED` transaction.
+/// `bootstrap_initial_manager` and [`approve_request`] must **unconditionally**
+/// acquire the target **buyer**'s account lock and recheck buyer standing (not
+/// blocked / permitted) before inserting a membership; cancelling pending
+/// requests during suspension is strictly optional defense-in-depth, not a
+/// substitute.
 pub async fn bootstrap_initial_manager(
     tx: &mut Tx<'_>,
     store: u64,
@@ -583,11 +584,13 @@ pub async fn cancel_request(
 /// Full suspension composes `baskrel_customer_accounts_postgres::block_account_and_revoke_delegations`
 /// and [`revoke_all_for_buyer`] in one `READ COMMITTED` transaction. Because
 /// `approve_request` is invoked by a manager rather than the buyer, and because
-/// [`revoke_all_for_buyer`] leaves pending `requests` rows untouched, full
-/// cross-company exclusion requires [`bootstrap_initial_manager`],
-/// `approve_request`, and suspension to coordinate on the same target **buyer**
-/// account lock and recheck current buyer standing after acquiring it (or
-/// cancel pending requests during suspension).
+/// [`revoke_all_for_buyer`] leaves pending `requests` rows untouched,
+/// [`bootstrap_initial_manager`] and `approve_request` must **unconditionally**
+/// acquire the target **buyer**'s account lock and recheck current buyer
+/// standing (not blocked / permitted) before inserting a membership. Cancelling
+/// pending requests during suspension is strictly optional defense-in-depth and
+/// is **not** a substitute, because `create_request` only locks the company row
+/// and can insert new pending requests after cancellation.
 #[allow(clippy::too_many_arguments)]
 pub async fn approve_request(
     tx: &mut Tx<'_>,
@@ -909,12 +912,13 @@ pub async fn revoke_membership(
 ///
 /// Full buyer suspension composes
 /// `baskrel_customer_accounts_postgres::block_account_and_revoke_delegations`
-/// and `revoke_all_for_buyer` in one `READ COMMITTED` transaction. Coordinate
-/// [`bootstrap_initial_manager`], [`approve_request`], and suspension on the
-/// same target **buyer** account lock and recheck buyer standing after
-/// acquiring it. `revoke_all_for_buyer` leaves pending `requests` rows
-/// untouched; callers must cancel pending requests or recheck buyer standing
-/// in [`approve_request`].
+/// and `revoke_all_for_buyer` in one `READ COMMITTED` transaction.
+/// [`bootstrap_initial_manager`] and [`approve_request`] must
+/// **unconditionally** acquire the target **buyer**'s account lock and recheck
+/// buyer standing (not blocked / permitted) before inserting a membership.
+/// `revoke_all_for_buyer` leaves pending `requests` rows untouched; cancelling
+/// pending requests during suspension is strictly optional defense-in-depth and
+/// is **not** a substitute, because `create_request` only locks the company row.
 pub async fn revoke_all_for_buyer(
     tx: &mut Tx<'_>,
     store: u64,
