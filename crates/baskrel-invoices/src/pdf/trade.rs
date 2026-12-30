@@ -185,15 +185,17 @@ fn products(
     page: &mut Paper<'_>,
     s: &Snapshot,
     t: &Template,
+    policy: &Policy,
     d: &TradeDetails<'_>,
 ) -> Result<(), Error> {
-    let discounted = d.items.iter().any(|i| i.final_unit_minor.is_some());
+    let show_final_price = policy.required_columns.contains(&Column::FinalUnitPrice)
+        || d.items.iter().any(|i| i.final_unit_minor.is_some());
     let columns: Vec<_> = t
         .columns
         .iter()
         .filter(|c| match c.field {
             Column::Sku | Column::Weight => false,
-            Column::FinalUnitPrice => discounted,
+            Column::FinalUnitPrice => show_final_price,
             _ => true,
         })
         .collect();
@@ -311,7 +313,7 @@ pub fn render_trade(
     }
     let mut page = Paper::new(&title, t.accent, d)?;
     addresses(&mut page, s, t, d)?;
-    products(&mut page, s, t, d)?;
+    products(&mut page, s, t, policy, d)?;
     summary(&mut page, s, t, d)?;
     page.finish(d, t.footer.as_deref().unwrap_or_default())
 }

@@ -6,6 +6,8 @@ A wholesale customer wants product codes on the invoice. Another team wants a cl
 
 Choose the order of fields, change labels, include weight or SKU columns and adjust the accent colour. Preview a PDF with representative items and check how long descriptions wrap. The store can require important fields to stay visible. The invoice uses the amounts already settled for the order. Before issuing an itemized invoice, check `Snapshot::itemized_reconciles()`; it compares settled line amounts to the subtotal and the subtotal plus adjustments to the total. `Snapshot::reconciles()` checks only the summary. Rendering does not perform either reconciliation automatically.
 
+For a trade invoice, add `Column::FinalUnitPrice` to the template and to `Policy::required_columns` to show the final unit price on every invoice. If the column is optional, it appears only when at least one line supplies `final_unit_minor`. Each line without an explicit final price shows its recorded unit price. Preview both a full-price order and one with a mix of discounted and full-price items.
+
 ## Fit a thermal receipt to the printer
 
 Preview the same sale on a 58 or 80 mm roll. Adjust the text size, change the return policy in the footer or hide the cashier’s name. Check how a weighed item, a discount and change appear together before staff use the new layout.

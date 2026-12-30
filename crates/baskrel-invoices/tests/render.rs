@@ -186,6 +186,42 @@ fn trade_document_uses_explicit_line_prices_and_keeps_dates_independent() {
 }
 
 #[test]
+fn trade_keeps_required_final_prices_visible_without_discounts() {
+    let mut invoice = sample();
+    invoice.lines.push(Line {
+        unit_price_minor: 1600,
+        amount_minor: 400,
+        ..invoice.lines[0].clone()
+    });
+    invoice.subtotal_minor += 400;
+    invoice.total_minor += 400;
+    let mut template = Template::default();
+    template.columns.retain(|c| c.field != Column::UnitPrice);
+    template
+        .columns
+        .push(Label::new(Column::FinalUnitPrice, "Net"));
+    let mut required = policy();
+    required.required_columns.push(Column::FinalUnitPrice);
+    let mut details = TradeDetails {
+        items: vec![LineDetail::default(), LineDetail::default()],
+        ..Default::default()
+    };
+
+    let pdf = render_trade(&invoice, &template, &required, &details).unwrap();
+    let output = String::from_utf8_lossy(&pdf);
+    assert!(output.contains("(Net)"));
+    assert!(output.contains("$12.00") && output.contains("$16.00"));
+
+    details.items[0].final_unit_minor = Some(1100);
+    for layout in [policy(), required] {
+        let pdf = render_trade(&invoice, &template, &layout, &details).unwrap();
+        let output = String::from_utf8_lossy(&pdf);
+        assert!(output.contains("(Net)"));
+        assert!(output.contains("$11.00") && output.contains("$16.00"));
+    }
+}
+
+#[test]
 fn trade_page_breaks_preserve_line_identity_and_both_note_and_adjustment_tails() {
     let mut invoice = sample();
     invoice.lines = (0..60)
