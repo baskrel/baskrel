@@ -591,6 +591,7 @@ fn editorial_overrides_merge_and_render_robots_safely() {
         follow: false,
         noarchive: true,
         nosnippet: true,
+        ..RobotsDirective::default()
     };
     assert_eq!(
         robots.as_meta_content(),

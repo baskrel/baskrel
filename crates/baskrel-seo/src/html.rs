@@ -49,6 +49,14 @@ pub(super) fn head(p: &Page, merchant: Option<&str>, options: &HeadOptions, data
             .unwrap();
         }
     }
+    if let Some(pagination) = &options.pagination {
+        if let Some(prev) = pagination.prev.as_deref() {
+            writeln!(out, r#"<link rel="prev" href="{}">"#, escape(prev)).unwrap();
+        }
+        if let Some(next) = pagination.next.as_deref() {
+            writeln!(out, r#"<link rel="next" href="{}">"#, escape(next)).unwrap();
+        }
+    }
     if let Some(name) = merchant.or_else(|| options.merchant.as_ref().map(|m| m.name.as_str())) {
         meta(&mut out, "og:site_name", name);
     }

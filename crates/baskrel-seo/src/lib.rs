@@ -2,6 +2,7 @@
 //! Use trusted configured origins. Never pass unpublished copy or private prices.
 #![forbid(unsafe_code)]
 
+pub mod crawl;
 pub mod editorial;
 mod graph;
 mod html;
@@ -11,8 +12,8 @@ pub mod schema;
 mod sitemap;
 pub mod social;
 pub use sitemap::{
-    MAX_SITEMAP_BYTES, MAX_SITEMAP_URLS, SitemapEntry, SitemapIndex, SitemapShard, sitemap,
-    sitemap_index,
+    MAX_SITEMAP_BYTES, MAX_SITEMAP_URLS, RichSitemapEntry, SitemapAlternate, SitemapEntry,
+    SitemapImage, SitemapIndex, SitemapShard, rich_sitemap_index, sitemap, sitemap_index,
 };
 use std::collections::BTreeSet;
 use url::{Origin, Url};
@@ -80,6 +81,7 @@ pub struct HeadOptions {
     pub social: Option<social::SocialMeta>,
     pub meta_keywords: Option<String>,
     pub robots: Option<editorial::RobotsDirective>,
+    pub pagination: Option<crawl::PaginationLinks>,
     pub merchant: Option<schema::MerchantEntity>,
     pub rich_product: Option<schema::RichProduct>,
     pub collection: Option<schema::Collection>,
@@ -197,6 +199,12 @@ impl Page {
             && !valid_bounded_text(keywords, MAX_META_KEYWORDS_CHARS)
         {
             return Err(Error::Text);
+        }
+        if let Some(robots) = options.robots {
+            robots.validate()?;
+        }
+        if let Some(pagination) = &options.pagination {
+            pagination.validate(&site)?;
         }
         if let Some(entity) = &options.merchant {
             entity.validate_with_origin(&site)?;

@@ -2,33 +2,136 @@
 
 use crate::safe_regex::MAX_INPUT_LEN;
 use crate::{Error, Page, local, origin, valid_label};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_TITLE_LEN: usize = 512;
 pub(crate) const MAX_DESCRIPTION_LEN: usize = 2048;
 pub(crate) const MAX_CATEGORY_LEN: usize = 256;
 
-/// Explicit robots meta directives for a rendered page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Maximum size of an image preview shown in search results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaxImagePreview {
+    None,
+    Standard,
+    Large,
+}
+
+impl MaxImagePreview {
+    /// Return the robots directive token value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Standard => "standard",
+            Self::Large => "large",
+        }
+    }
+
+    /// Parse `"none"`, `"standard"`, or `"large"`.
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        match raw {
+            "none" => Ok(Self::None),
+            "standard" => Ok(Self::Standard),
+            "large" => Ok(Self::Large),
+            _ => Err(Error::Robots),
+        }
+    }
+}
+
+/// Explicit robots meta and `X-Robots-Tag` directives for a rendered page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RobotsDirective {
     pub index: bool,
     pub follow: bool,
+    #[serde(default)]
     pub noarchive: bool,
+    #[serde(default)]
     pub nosnippet: bool,
+    #[serde(default)]
+    pub noimageindex: bool,
+    #[serde(default)]
+    pub max_snippet: Option<i32>,
+    #[serde(default)]
+    pub max_image_preview: Option<MaxImagePreview>,
+    #[serde(default)]
+    pub max_video_preview: Option<i32>,
+}
+
+impl Default for RobotsDirective {
+    fn default() -> Self {
+        Self::index_follow()
+    }
 }
 
 impl RobotsDirective {
+    /// Return the standard `index, follow` directive with no extra restrictions.
+    pub fn index_follow() -> Self {
+        Self {
+            index: true,
+            follow: true,
+            noarchive: false,
+            nosnippet: false,
+            noimageindex: false,
+            max_snippet: None,
+            max_image_preview: None,
+            max_video_preview: None,
+        }
+    }
+
+    /// Return the standard `noindex, nofollow` directive with no extra restrictions.
+    pub fn noindex_nofollow() -> Self {
+        Self {
+            index: false,
+            follow: false,
+            noarchive: false,
+            nosnippet: false,
+            noimageindex: false,
+            max_snippet: None,
+            max_image_preview: None,
+            max_video_preview: None,
+        }
+    }
+
+    /// Validate numeric snippet and video preview limits (`>= -1`).
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.max_snippet.is_some_and(|n| n < -1)
+            || self.max_video_preview.is_some_and(|n| n < -1)
+        {
+            return Err(Error::Robots);
+        }
+        Ok(())
+    }
+
     /// Format as a comma-separated HTML `robots` meta content attribute value.
     pub fn as_meta_content(&self) -> String {
-        let mut parts = Vec::with_capacity(4);
-        parts.push(if self.index { "index" } else { "noindex" });
-        parts.push(if self.follow { "follow" } else { "nofollow" });
+        let mut parts = Vec::with_capacity(8);
+        parts.push(if self.index { "index" } else { "noindex" }.to_owned());
+        parts.push(if self.follow { "follow" } else { "nofollow" }.to_owned());
         if self.noarchive {
-            parts.push("noarchive");
+            parts.push("noarchive".to_owned());
         }
         if self.nosnippet {
-            parts.push("nosnippet");
+            parts.push("nosnippet".to_owned());
+        }
+        if self.noimageindex {
+            parts.push("noimageindex".to_owned());
+        }
+        if let Some(limit) = self.max_snippet {
+            parts.push(format!("max-snippet:{limit}"));
+        }
+        if let Some(preview) = self.max_image_preview {
+            parts.push(format!("max-image-preview:{}", preview.as_str()));
+        }
+        if let Some(limit) = self.max_video_preview {
+            parts.push(format!("max-video-preview:{limit}"));
         }
         parts.join(", ")
+    }
+
+    /// Format as an HTTP `X-Robots-Tag` header value.
+    pub fn as_x_robots_tag(&self) -> String {
+        self.as_meta_content()
     }
 }
 
@@ -68,6 +171,9 @@ impl EditorialOverride {
             && (description.contains('\0') || description.len() > MAX_DESCRIPTION_LEN)
         {
             return Err(Error::Text);
+        }
+        if let Some(robots) = self.robots {
+            robots.validate()?;
         }
         if let Some(category) = &self.primary_category
             && (!valid_label(category) || category.len() > MAX_CATEGORY_LEN)
