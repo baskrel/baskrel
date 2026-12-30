@@ -7,6 +7,10 @@ edition = "2024"
 publish = false
 license = "MIT"
 
+[[bin]]
+name = "baskrel-store-full-year-probe"
+path = "src/bin/probe.rs"
+
 [dependencies]
 baskrel-access = { path = "../../../crates/baskrel-access" }
 baskrel-access-postgres = { path = "../../../crates/baskrel-access-postgres" }

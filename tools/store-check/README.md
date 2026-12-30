@@ -1,6 +1,13 @@
 # Store check
 
-Before moving to a new Core revision, run the same made-up stores on the current one and the new one, and see what changed. Every difference fails until someone has reviewed its exact old and new values.
+Before moving to a new Core revision, run synthetic stores on both the old and new revisions and compare every observation. Any unexpected difference or replay effect fails until reviewed against an upgrade note.
+
+This directory provides two independent tracks:
+
+- **Track 1 (`scripts/check-store.sh`)** — fast `0.43.0`-compatible baseline covering prices, tax, stock, orders, corrections, and sales across compact JSON cases.
+- **Track 2 (`scripts/check-store-full-year.sh`)** — full-year synthetic Boreal Pantry Goods (`borealpantry.example`) capstone replay across all 54 workspace crates, leap-day and `America/Toronto` DST boundaries, web checkout, back-office manual orders/documents/digests, POS multi-shift/Z-close reconciliation, fault-injected external effects, and seven cross-cutting invariants.
+
+## Track 1: Baseline store check
 
 ```sh
 scripts/check-store.sh [--repo DIR] [--cases DIR]... [--expected FILE] OLD_REVISION NEW_REVISION
@@ -8,7 +15,7 @@ scripts/check-store.sh [--repo DIR] [--cases DIR]... [--expected FILE] OLD_REVIS
 
 You need Bash, Git, stable Rust and PostgreSQL 15+ server tools on `PATH`, and a non-root user. `DIR` for `--repo` is a clone that holds both revisions; it defaults to this checkout. The probe and the default cases come from this checkout, including any uncommitted edits. Only committed code is compared.
 
-## Result
+### Result
 
 Standard output is one JSON object. Standard error has plain words and diagnostics, for example:
 
@@ -25,7 +32,7 @@ Compared 95 observations: unexpected changes. Do not upgrade.
 
 A comparison also reports `schema: 1`, `compared` and `old` and `new`, each with `revision` and `version`. An observation seen on one side only is a difference and can never be expected; that side is absent from its entry.
 
-## What it observes
+### What Track 1 observes
 
 - `new-data/…`: each revision runs every case on an empty database. Quoted prices with quantity tiers, spend discount, shipping and tax; order acceptance and its replay; reservations, overselling, cancellation and their replays; stock corrections; units and money sold. A corrected count is not a sale.
 - `existing-data/…`: the old revision fills a database, including a table of its own with a foreign key to Core's orders. The new revision restores a dump of it, migrates that copy, reads it and sends every accept, reservation, capture and cancellation again.
@@ -39,11 +46,11 @@ A correction is replayed only where `correct` recorded the first one.
 
 Revisions without `correct` have their balance edited directly, as a store had to. Later revisions call `correct`, and only the resulting counts and sales are compared.
 
-## Add your own cases
+### Add your own Track 1 cases
 
 Keep `*.json` files in your own repository and pass `--cases DIR`. They run in addition to Core's [cases](cases). Copy one to start: money is in cents, quantities are whole units, tax is in parts per million and `discount_tiers` holds `[minimum spend, basis points]` pairs. `finish` is `sold`, `cancelled` or `held`. Names must be unique. Never use real customer data.
 
-## Accept a reviewed change
+### Accept a reviewed change
 
 Copy the `old` and `new` values from the report into a file of your own:
 
@@ -73,20 +80,44 @@ The area must suit the observation and be marked `changed` in the note:
 
 The flag alone excuses nothing: each entry matches one observation with exactly those values. An entry that no longer happens also fails.
 
+## Track 2: Full-year replay capstone
+
+```sh
+scripts/check-store-full-year.sh [--repo DIR] [--scenario FILE] [--expected FILE] OLD_REVISION NEW_REVISION
+```
+
+Track 2 lives in `tools/store-check/full-year/` (`baskrel-store-full-year` and binary `baskrel-store-full-year-probe`). It stays independent of Track 1's crate graph while reusing `baskrel-store-compare` for comparison and exit codes (`0` pass, `1` unexpected difference or replay effect, `2` setup, build, or environment error). The default scenario is `tools/store-check/full-year/scenarios/boreal-pantry-2024.json` (100% synthetic data under `.example`).
+
+### What Track 2 exercises and checks
+
+- **Workflows:** `web` (checkout, tax, shipping zones, options, Pick-N bundles, B2B/customer-account guards, gift-card claim links, Moneris preauth/lost-ack recovery, backorders, returns/credits, forms, marketing triggers, search, SEO, CMS schedules, IPv6 rate limiting, analytics, catalog feeds), `backoffice` (manual orders with custom lines, sequential document numbers, invoices/packing slips, mail outbox dispatch, DST-aware digests), and `pos` (multi-shift leap-day and `America/Toronto` DST sessions, split tenders, counter shortfall, tender reclassification, gift receipts, bundle/line returns, Z-close reconciliation).
+- **Replay diffing:** `seed` runs `web -> backoffice -> pos` on an empty database, observes everything under `new-data/boreal-pantry/…`, replays all three workflows plus an explicit captured-reservation replay while snapshotting every `baskrel_*` table and external effect ledger around each step, and re-observes under `new-data/replayed/boreal-pantry/…`. `read` restores `old`'s dump, migrates, and repeats observation and replay with fresh `Effects` under `existing-data/boreal-pantry/…` and `existing-data/replayed/boreal-pantry/…`, requiring zero new gateway charges, mail deliveries, or analytics events.
+- **Invariants (`invariants::evaluate_all` / `verify_all`):**
+  1. Every `baskrel_inventory.balances` row satisfies `on_hand >= 0` and `on_hand >= reserved` (held claims + quarantined + uncaptured fulfilled obligations).
+  2. Every quote, quote line, and revision conserves integer net/tax/gross, and every order satisfies `net_captured <= gross`.
+  3. Zero plaintext gift-card claim secrets appear in `baskrel_mail.delivery_audit` or `baskrel_mail.outbox`, and terminal `redacted_audit` rows are scrubbed.
+  4. `baskrel_sequences.counters` and `allocations` stay monotonic, contiguous, and non-reused.
+  5. Zero duplicate `register_close` Z-close evidence rows exist in `baskrel_evidence.records`, with intact checksums and documents.
+  6. Zero negative gift-card balances, broken tax-exempt/post-tax constraints, or coupon usage/per-customer over-limits exist.
+  7. External `Effects` ledgers match exactly across replay (zero duplicate charges, mail deliveries, or analytics events).
+
+Track 2 caches builds separately under `target/store-check-full-year/`.
+
 ## Trust and limits
 
-- **This is not a sandbox.** It compiles and runs both revisions, including their build scripts, as you. Compare only revisions you trust. Your Cargo configuration in `HOME` applies, and Cargo may download locked dependencies.
-- The script always clears its environment except `PATH`, `HOME` and the Cargo and rustup locations. PostgreSQL and the probes get an empty home.
-- No probe takes a socket, address, data directory or connection string, and it refuses `PG*` variables. Each run creates a new mode `0700` directory `/tmp/baskrel-check.*`, initializes a cluster in it, starts `postgres` there as its own child with TCP off, and connects only to that. So it cannot write to a database it did not make, whether run by the script or by hand. A dump given to `probe new` is only read; hand it only a dump you trust.
-- The probe stops its server and removes the directory when it finishes or fails. If it is killed, a directory or server may remain in `/tmp`; it holds only made-up data.
-- This covers the store check only. Core's ignored PostgreSQL tests connect to whatever `BASKREL_TEST_DATABASE_URL` names; run them through `scripts/check-postgres.sh`.
-- A pass covers only the cases and observations above. It does not cover payments, refunds, returns, invoices, receipts, access control, your own code or your real data and reports. Rehearse on a copy of your database too.
-- Corrections before and after `correct` exists are different code, so its history rows and replay receipts are not compared.
-- One probe must build against both revisions. A breaking change to an interface it uses stops the check with exit `2`.
-- Error text is compared as observed, so a renamed refusal shows as a difference.
-- Builds are cached in `target/store-check/`, one directory per revision. Delete it to reclaim space.
+- **This is not a sandbox.** Both runners compile and execute both revisions, including their build scripts, as you. Compare only revisions you trust. Your Cargo configuration in `HOME` applies, and Cargo may download locked dependencies.
+- Both scripts unconditionally clear caller functions and environment variables except `PATH`, `HOME`, `CARGO_HOME`, `RUSTUP_HOME`, and `RUSTUP_TOOLCHAIN`. PostgreSQL and the probes get an empty home.
+- No probe takes a socket, address, data directory or connection string, and each refuses inherited `PG*` variables. Track 1 creates `/tmp/baskrel-check.*`; Track 2 creates `/tmp/baskrel-fy.*` (both mode `0700`, TCP off, removed on exit). A dump given to `probe new` is only read; hand it only a dump you trust.
+- If a probe is killed, a directory or server may remain in `/tmp`; it holds only synthetic data.
+- This covers the store checks only. Core's ignored PostgreSQL tests connect to whatever `BASKREL_TEST_DATABASE_URL` names; run them through `scripts/check-postgres.sh`.
+- Track 1 covers `0.43.0`-compatible revisions; Track 2 requires revisions containing all 54 workspace crates used by `tools/store-check/full-year`.
+- One probe must build against each compared revision. A breaking change to an interface it uses stops the check with exit `2`.
+- Track 1 error text is compared as observed, so a renamed refusal shows as a difference.
+- Delete `target/store-check/` or `target/store-check-full-year/` to reclaim space.
 
-## Test the check
+## Test the checks
+
+Track 1:
 
 ```sh
 cargo test --locked -p baskrel-store-check
@@ -94,4 +125,13 @@ scripts/check-postgres.sh -p baskrel-store-check
 tools/store-check/prove.sh OLD_REVISION CANDIDATE_REVISION
 ```
 
-The third command commits wrong tax rounding, tax charged before the discount, a correction recorded as a sale, a capture replay that takes stock twice and a correction retry that sets an old count again to a throwaway clone, and requires the check to catch each. `OLD_REVISION` must be an ancestor of `CANDIDATE_REVISION`, which must be correction-capable: it has `correct` and the `0005_counts.sql` migration, which some of these defects edit. For example, `tools/store-check/prove.sh a33e900 1ae6cf0` is a tested pair, but it works only in a clone that already has `1ae6cf0`, which is not publicly fetchable. It builds every variant, so it takes several minutes and CI does not run it.
+Track 2:
+
+```sh
+cargo test --locked -p baskrel-store-full-year
+scripts/check-postgres.sh -p baskrel-store-full-year
+scripts/check-store-full-year.sh HEAD HEAD
+tools/store-check/full-year/prove.sh CANDIDATE_REVISION
+```
+
+Track 1's `prove.sh` commits wrong tax rounding, tax charged before the discount, a correction recorded as a sale, a capture replay that takes stock twice, and a correction retry that sets an old count again to a throwaway clone. Track 2's `prove.sh` verifies a clean control run under hostile env vars plus four injected defects: tax rounding truncation, replayed inventory capture mutating stock twice (including shared replay effects), marketing mail skipping consent checks, and counter shortfall failing to protect reserved web stock. Both scripts build every variant and take several minutes; CI does not run them.

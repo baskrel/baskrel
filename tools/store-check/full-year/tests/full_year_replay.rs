@@ -1,0 +1,253 @@
+//! End-to-end and environment-isolation tests for the full-year replay probe and runner.
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn scenario_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/boreal-pantry-2024.json")
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "baskrel-fy-test-{label}-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_exec(path: &PathBuf, body: &str) {
+    fs::write(path, body).expect("write stub");
+    let mut perms = fs::metadata(path).expect("stat stub").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod stub");
+}
+
+#[test]
+fn check_store_full_year_script_scrubs_ambient_env_and_rejects_bad_args() {
+    let script = repo_root().join("scripts/check-store-full-year.sh");
+    let dir = temp_dir("env-scrub");
+    let stubs = dir.join("bin");
+    fs::create_dir_all(&stubs).expect("create stubs dir");
+    let log = dir.join("leaked.txt");
+
+    // Stub git/initdb so we inspect the exact environment seen by subprocesses
+    // without touching PostgreSQL or compiling both revisions.
+    write_exec(
+        &stubs.join("git"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             env | grep -E '^(PG|DATABASE_URL=|BASKREL_TEST_DATABASE_URL=|GIT_|CARGO_TARGET_DIR=)' >> '{}' || true\n\
+             exit 1\n",
+            log.display()
+        ),
+    );
+    write_exec(&stubs.join("initdb"), "#!/usr/bin/env bash\nexit 0\n");
+
+    let path = format!("{}:/usr/bin:/bin", stubs.display());
+    let output = Command::new(&script)
+        .env("PATH", &path)
+        .env("PGHOSTADDR", "203.0.113.1")
+        .env("PGHOST", "db.invalid")
+        .env("DATABASE_URL", "postgres://invalid/prod")
+        .env("BASKREL_TEST_DATABASE_URL", "postgres://invalid/test")
+        .env("GIT_DIR", "/nonexistent/.git")
+        .env("CARGO_TARGET_DIR", "/nonexistent/target")
+        .args(["HEAD", "HEAD"])
+        .output()
+        .expect("run check-store-full-year.sh");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stdout: Value = serde_json::from_slice(&output.stdout).expect("valid error JSON");
+    assert_eq!(stdout["ok"], false);
+    let leaked = fs::read_to_string(&log).unwrap_or_default();
+    assert!(leaked.is_empty(), "ambient env leaked to subprocess: {leaked}");
+
+    for bad_args in [
+        vec!["--unknown", "HEAD", "HEAD"],
+        vec!["HEAD"],
+        vec!["HEAD", "HEAD", "HEAD"],
+        vec!["--scenario"],
+        vec!["--scenario", "/nonexistent/scenario.json", "HEAD", "HEAD"],
+        vec!["--expected", "/nonexistent/expected.json", "HEAD", "HEAD"],
+    ] {
+        let out = Command::new(&script)
+            .env("PATH", &path)
+            .args(&bad_args)
+            .output()
+            .expect("run bad args");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {out:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn full_year_probe_refuses_pg_env_vars() {
+    let probe = env!("CARGO_BIN_EXE_baskrel-store-full-year-probe");
+    let dir = temp_dir("probe-pg-env");
+    let dump = dir.join("store.dump");
+    let scenario = scenario_path();
+
+    for var in ["PGHOST", "PGHOSTADDR", "PGDATA", "PGSERVICE", "PGOPTIONS"] {
+        let out = Command::new(probe)
+            .env_remove("PGHOST")
+            .env_remove("PGHOSTADDR")
+            .env_remove("PGDATA")
+            .env_remove("PGSERVICE")
+            .env_remove("PGOPTIONS")
+            .env(var, "forbidden")
+            .args([
+                "old",
+                dump.to_str().expect("dump path"),
+                scenario.to_str().expect("scenario path"),
+            ])
+            .output()
+            .expect("run probe");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 when {var} is set, got {out:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("PG*"), "stderr should cite PG*: {stderr}");
+        assert!(!dump.exists(), "probe must not create dump when {var} is set");
+    }
+
+    let bad_mode = Command::new(probe)
+        .args([
+            "invalid",
+            dump.to_str().expect("dump path"),
+            scenario.to_str().expect("scenario path"),
+        ])
+        .output()
+        .expect("run probe invalid mode");
+    assert_eq!(bad_mode.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL server tools; run through scripts/check-postgres.sh"]
+fn full_year_end_to_end_replay_is_deterministic_and_idempotent() {
+    let probe = env!("CARGO_BIN_EXE_baskrel-store-full-year-probe");
+    let root = repo_root();
+    let dir = temp_dir("e2e");
+    let dump = dir.join("boreal.dump");
+    let old_json = dir.join("old.json");
+    let new_json = dir.join("new.json");
+    let scenario = scenario_path();
+    let path = std::env::var_os("PATH").expect("PATH");
+
+    let run_probe = |mode: &str, out_path: &PathBuf| {
+        let mut cmd = Command::new(probe);
+        cmd.env_clear()
+            .env("PATH", &path)
+            .env("HOME", &dir)
+            .env("LC_ALL", "C")
+            .args([
+                mode,
+                dump.to_str().expect("dump path"),
+                scenario.to_str().expect("scenario path"),
+            ]);
+        let output = cmd.output().expect("spawn probe");
+        assert!(
+            output.status.success(),
+            "probe {mode} failed ({:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::write(out_path, &output.stdout).expect("write probe json");
+    };
+
+    run_probe("old", &old_json);
+    run_probe("new", &new_json);
+
+    let compare_status = Command::new("cargo")
+        .current_dir(&root)
+        .args([
+            "run",
+            "--quiet",
+            "--locked",
+            "-p",
+            "baskrel-store-check",
+            "--bin",
+            "baskrel-store-compare",
+            "--",
+            "--old",
+            old_json.to_str().expect("old json"),
+            "--new",
+            new_json.to_str().expect("new json"),
+            "--old-revision",
+            "HEAD",
+            "--old-version",
+            "0.44.0",
+            "--new-revision",
+            "HEAD",
+            "--new-version",
+            "0.44.0",
+            "--new-tree",
+            root.to_str().expect("root"),
+        ])
+        .output()
+        .expect("run baskrel-store-compare");
+    assert!(
+        compare_status.status.success(),
+        "compare failed ({:?})\nstdout: {}\nstderr: {}",
+        compare_status.status.code(),
+        String::from_utf8_lossy(&compare_status.stdout),
+        String::from_utf8_lossy(&compare_status.stderr),
+    );
+
+    let report: Value = serde_json::from_slice(&compare_status.stdout).expect("compare JSON");
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["differences"], serde_json::json!([]), "{report}");
+    assert_eq!(report["replay_effects"], serde_json::json!([]), "{report}");
+    assert!(
+        report["compared"].as_u64().unwrap_or(0) >= 80,
+        "expected comprehensive observations, got {}",
+        report["compared"]
+    );
+
+    let old_obs: Value = serde_json::from_slice(&fs::read(&old_json).unwrap()).unwrap();
+    let obj = old_obs.as_object().unwrap();
+    assert!(obj.contains_key("new-data/boreal-pantry/invariants"));
+    assert!(obj.contains_key("existing-data/boreal-pantry/invariants"));
+    assert_eq!(
+        obj["new-data/boreal-pantry/invariants"]["all_passed"],
+        true,
+        "{}",
+        obj["new-data/boreal-pantry/invariants"]
+    );
+    assert_eq!(
+        obj["existing-data/boreal-pantry/invariants"]["all_passed"],
+        true,
+        "{}",
+        obj["existing-data/boreal-pantry/invariants"]
+    );
+
+    // Ensure observations span web, back-office, and POS workflows.
+    assert!(obj.contains_key("new-data/boreal-pantry/marketing/unsubscribed/trigger_status"));
+    assert!(obj.contains_key("new-data/boreal-pantry/backoffice/order/status"));
+    assert!(obj.contains_key("new-data/boreal-pantry/pos/shift2/shortfall_web_on_hand"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -3,7 +3,9 @@ pub mod backoffice;
 pub mod clock;
 pub mod cluster;
 pub mod effects;
+pub mod invariants;
 pub mod pos;
+pub mod replay;
 pub mod scenario;
 pub mod web;
 
