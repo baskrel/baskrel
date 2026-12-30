@@ -3633,7 +3633,7 @@ async fn load_durable_receipt_binding(
     })
 }
 
-fn shift3_bundle_gross(scenario: &Scenario) -> Outcome<i64> {
+fn shift3_sale_totals(scenario: &Scenario) -> Outcome<(i64, i64)> {
     let rates = on_hst_rates(scenario)?;
     let mut basket = CounterBasket::new(
         BASKET_3_RETURNS,
@@ -3671,7 +3671,10 @@ fn shift3_bundle_gross(scenario: &Scenario) -> Outcome<i64> {
         None,
     )
     .map_err(text)?;
-    Ok(quoted.cart_quote.lines[1].assessment.gross.minor)
+    Ok((
+        quoted.cart_quote.totals.gross.minor,
+        quoted.cart_quote.lines[1].assessment.gross.minor,
+    ))
 }
 
 /// Independently reconstruct the expected durable POS command from scenario and
@@ -3752,7 +3755,7 @@ fn reconstruct_durable_pos_command(
             }),
         },
         CMD_ACCESS_RETURN_BUNDLE_3 => {
-            let bundle_gross = shift3_bundle_gross(scenario)?;
+            let (_, bundle_gross) = shift3_sale_totals(scenario)?;
             PosCommand {
                 permission: PosPermission::ProcessReturn,
                 store,
@@ -4097,10 +4100,11 @@ async fn verify_locked_pos_terms(
             }),
         ) => {
             let order_id = expected.order_id.ok_or(invalid)? as i64;
-            let _ = verify_sale_binding(tx, order_id, expected.session_id).await?;
-            if currency != &cad_bytes() {
+            let (_, _, sale_state) = verify_sale_binding(tx, order_id, expected.session_id).await?;
+            if sale_state != "completed" || currency != &cad_bytes() {
                 return Err(invalid);
             }
+            let (expected_capture_gross, _) = shift3_sale_totals(scenario).map_err(|_| invalid)?;
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct PersistedReturnAlloc {
@@ -4206,7 +4210,7 @@ async fn verify_locked_pos_terms(
             {
                 return Err(invalid);
             }
-            type CaptureTenderRow = (String, String, i64, String, String, bool);
+            type CaptureTenderRow = (String, String, i64, String, String, i64, i64, bool);
             type RefundTenderRow = (
                 Option<String>,
                 String,
@@ -4229,7 +4233,7 @@ async fn verify_locked_pos_terms(
             {
                 let cap_row: Option<CaptureTenderRow> = sqlx::query_as(
                     "SELECT direction, status, session_id, tender_code, tender_kind,
-                            (gift_card_digest IS NULL)
+                            tendered_minor, applied_minor, (gift_card_digest IS NULL)
                      FROM baskrel_pos.sale_tenders
                      WHERE store_id = $1 AND order_id = $2 AND payment_id = $3::text::numeric",
                 )
@@ -4238,7 +4242,16 @@ async fn verify_locked_pos_terms(
                 .bind(pay_id.to_string())
                 .fetch_optional(&mut **tx)
                 .await?;
-                let Some((cap_dir, cap_status, cap_sess, cap_code, cap_kind, cap_no_gc)) = cap_row
+                let Some((
+                    cap_dir,
+                    cap_status,
+                    cap_sess,
+                    cap_code,
+                    cap_kind,
+                    cap_tendered,
+                    cap_applied,
+                    cap_no_gc,
+                )) = cap_row
                 else {
                     return Err(baskrel_access_postgres::Error::Missing);
                 };
@@ -4247,6 +4260,8 @@ async fn verify_locked_pos_terms(
                     || cap_sess != expected.session_id as i64
                     || cap_code != *code
                     || cap_kind != "external_terminal"
+                    || cap_tendered != expected_capture_gross
+                    || cap_applied != expected_capture_gross
                     || !cap_no_gc
                 {
                     return Err(invalid);
@@ -5275,7 +5290,13 @@ pub async fn replay(
                 )
                 .await
                 .map_err(text)?;
-                Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+                if !(receipt.replayed && receipt.state == SaleState::Completed) {
+                    return Err(TxErr(format!(
+                        "expected replayed Completed sale receipt, got replayed={} state={:?}",
+                        receipt.replayed, receipt.state
+                    )));
+                }
+                Ok::<_, TxErr>(true)
             })
             .await
             .map_err(|e| format!("replay/shift1_main_sale: {e}"))?;
@@ -5364,7 +5385,13 @@ pub async fn replay(
                 )
                 .await
                 .map_err(text)?;
-                Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+                if !(receipt.replayed && receipt.state == SaleState::Completed) {
+                    return Err(TxErr(format!(
+                        "expected replayed Completed sale receipt, got replayed={} state={:?}",
+                        receipt.replayed, receipt.state
+                    )));
+                }
+                Ok::<_, TxErr>(true)
             })
             .await
             .map_err(|e| format!("replay/shift2_shortfall_sale: {e}"))?;
@@ -5460,7 +5487,13 @@ pub async fn replay(
                 .map_err(text)?;
                 // Leg 2 already completed the sale, so replaying leg 1 must return
                 // replayed=true with the current terminal Completed state.
-                Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+                if !(receipt.replayed && receipt.state == SaleState::Completed) {
+                    return Err(TxErr(format!(
+                        "expected replayed Completed sale receipt, got replayed={} state={:?}",
+                        receipt.replayed, receipt.state
+                    )));
+                }
+                Ok::<_, TxErr>(true)
             })
             .await
             .map_err(|e| format!("replay/shift2_partial_leg1: {e}"))?;
@@ -5505,7 +5538,13 @@ pub async fn replay(
                 )
                 .await
                 .map_err(|e| TxErr(text(e)))?;
-                Ok::<_, TxErr>(receipt.replayed && receipt.state == SaleState::Completed)
+                if !(receipt.replayed && receipt.state == SaleState::Completed) {
+                    return Err(TxErr(format!(
+                        "expected replayed Completed sale receipt, got replayed={} state={:?}",
+                        receipt.replayed, receipt.state
+                    )));
+                }
+                Ok::<_, TxErr>(true)
             })
             .await
             .map_err(|e| format!("replay/shift2_partial_leg2: {e}"))?;
@@ -6350,6 +6389,88 @@ mod tests {
             .await
             .is_err(),
             "wrong refund tender actor must fail verify_locked_pos_terms"
+        );
+        tx.rollback().await.unwrap();
+
+        // 9. Wrong sale state (aborted with completed_session_id cleared).
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE baskrel_pos.sales
+             SET state = 'aborted', completed_session_id = NULL
+             WHERE store_id = $1 AND order_id = $2",
+        )
+        .bind(scenario.store_id as i64)
+        .bind(ORDER_3_RETURNS)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            verify_locked_pos_terms(
+                &mut tx,
+                &scenario,
+                &ret_binding,
+                CMD_ACCESS_RETURN_SINGLE_3,
+                &ret_cmd,
+            )
+            .await
+            .is_err(),
+            "aborted sale state must fail verify_locked_pos_terms"
+        );
+        tx.rollback().await.unwrap();
+
+        // 10. Wrong original capture amount (tendered_minor = 1, applied_minor = 1).
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE baskrel_pos.sale_tenders
+             SET tendered_minor = 1, applied_minor = 1
+             WHERE store_id = $1 AND order_id = $2 AND payment_id = $3::text::numeric",
+        )
+        .bind(scenario.store_id as i64)
+        .bind(ORDER_3_RETURNS)
+        .bind(PAY_3_CARD.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            verify_locked_pos_terms(
+                &mut tx,
+                &scenario,
+                &ret_binding,
+                CMD_ACCESS_RETURN_SINGLE_3,
+                &ret_cmd,
+            )
+            .await
+            .is_err(),
+            "wrong original capture amount must fail verify_locked_pos_terms"
+        );
+        tx.rollback().await.unwrap();
+
+        // 11. Wrong noncash allocation tendered_minor in return_receipts.
+        let mut tx = db.begin().await.unwrap();
+        let mut allocs: Vec<Value> = serde_json::from_str(&raw_allocs).unwrap();
+        let orig_tendered = allocs[0]["tendered_minor"].as_i64().unwrap();
+        allocs[0]["tendered_minor"] = json!(orig_tendered + 1);
+        sqlx::query(
+            "UPDATE baskrel_pos.return_receipts
+             SET refund_allocations_json = $2::text::jsonb
+             WHERE store_id = $1 AND request_key = 'pos-sale-3040006-ret-single'",
+        )
+        .bind(scenario.store_id as i64)
+        .bind(serde_json::to_string(&allocs).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            verify_locked_pos_terms(
+                &mut tx,
+                &scenario,
+                &ret_binding,
+                CMD_ACCESS_RETURN_SINGLE_3,
+                &ret_cmd,
+            )
+            .await
+            .is_err(),
+            "wrong noncash allocation tendered_minor must fail verify_locked_pos_terms"
         );
         tx.rollback().await.unwrap();
     }
