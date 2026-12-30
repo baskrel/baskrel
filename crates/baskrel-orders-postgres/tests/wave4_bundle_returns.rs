@@ -1438,7 +1438,8 @@ async fn bundle_declarations_are_immutable_and_reject_post_revision_classificati
     .await
     .unwrap();
 
-    // First-time mark_bundle_lines after a revision (e.g. partial return) must fail with Conflict.
+    // First-time mark_bundle_lines after a revision must fail with Conflict
+    // (and C1 rejects fresh ordinary Return on an unclassified component).
     let id_post = 95112;
     let post_order = bundle_order(2_000);
     let post_comp = [StockComponent {
@@ -1462,21 +1463,24 @@ async fn bundle_declarations_are_immutable_and_reject_post_revision_classificati
             },
         )
         .await?;
-        apply(
-            tx,
-            id_post,
-            Cad,
-            Command {
-                id: 2,
-                expected: 1,
-                stamp: stamp(25),
-                action: Action::Return {
-                    line_id: 1,
-                    quantity: qty(1_000),
+        assert!(matches!(
+            apply(
+                tx,
+                id_post,
+                Cad,
+                Command {
+                    id: 2,
+                    expected: 1,
+                    stamp: stamp(25),
+                    action: Action::Return {
+                        line_id: 1,
+                        quantity: qty(1_000),
+                    },
                 },
-            },
-        )
-        .await?;
+            )
+            .await,
+            Err(Error::Invalid)
+        ));
         assert!(matches!(
             mark_bundle_lines(tx, id_post, 0, &[1]).await,
             Err(Error::Conflict)
@@ -1541,4 +1545,446 @@ async fn bundle_declarations_are_immutable_and_reject_post_revision_classificati
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn p5_replay_recovers_historical_ordinary_return_before_fresh_guards() {
+    let mut db = connect().await;
+    let id = 95120;
+    let key = "w4-p5-historical-return";
+    let child = Key {
+        location: id,
+        variant: 89,
+    };
+    let order = bundle_order(2_000);
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        let holds = [Quantity::from_thousandths(2_000, child)];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        let committed = return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_, _| child,
+        )
+        .await?;
+        assert!(!committed.replayed);
+        assert_eq!((committed.order_revision, committed.stock_revision), (2, 1));
+        // Simulate pre-polish 6e01c17 historical state: unmarked unequal-quantity component row.
+        sqlx::query(
+            "INSERT INTO baskrel_orders.line_stock_components
+             (order_id, revision, line_id, location_id, variant_id, quantity_thousandths)
+             VALUES ($1, 0, 1, $1, 89, 4000)",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Exact replay via return_line succeeds despite fresh-return guards rejecting the line.
+    let replayed = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_, _| child,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!((replayed.order_revision, replayed.stock_revision), (2, 1));
+
+    // Exact replay via direct apply(Action::Return) also succeeds.
+    let replayed_apply = transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(replayed_apply.replayed);
+    assert_eq!(replayed_apply.revision, 2);
+
+    // Altered disposition on replay still conflicts, and fresh returns are rejected as Invalid.
+    let altered = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Discard,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_, _| child,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(altered, Err(Error::Conflict)));
+
+    let fresh_rl = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            1,
+            ReturnDisposition::Restock,
+            Command {
+                id: 3,
+                expected: 2,
+                stamp: stamp(31),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_, _| child,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(fresh_rl, Err(Error::Invalid)));
+
+    let fresh_apply = transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 3,
+                expected: 2,
+                stamp: stamp(31),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(fresh_apply, Err(Error::Invalid)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn p4_legacy_save_stock_components_rejects_declared_empty_or_post_revision_overwrite() {
+    let mut db = connect().await;
+    let id = 95121;
+    let order = bundle_order(2_000);
+    let comp = [StockComponent {
+        line_id: 1,
+        location_id: id,
+        variant_id: 90,
+        quantity_thousandths: 2_000,
+    }];
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        save_stock_components_classified(tx, id, 0, &[], &[]).await?;
+        // Exact replay of empty mapping against empty declaration remains idempotent.
+        save_stock_components(tx, id, 0, &[]).await?;
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(25),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+        )
+        .await?;
+        assert!(matches!(
+            save_stock_components(tx, id, 0, &comp).await,
+            Err(Error::Conflict)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Undeclared order with zero components also rejects legacy save_stock_components after revisions.
+    let id_undeclared = 95122;
+    let comp_u = [StockComponent {
+        line_id: 1,
+        location_id: id_undeclared,
+        variant_id: 91,
+        quantity_thousandths: 2_000,
+    }];
+    transaction(&mut db, async |tx| {
+        accept(tx, id_undeclared, &order).await?;
+        apply(
+            tx,
+            id_undeclared,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        assert!(matches!(
+            save_stock_components(tx, id_undeclared, 0, &comp_u).await,
+            Err(Error::Conflict)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn c1_equal_qty_unclassified_component_blocks_fresh_ordinary_returns() {
+    let mut db = connect().await;
+    let id = 95123;
+    let key = "w4-c1-equal-qty";
+    let child = Key {
+        location: id,
+        variant: 92,
+    };
+    let order = bundle_order(2_000);
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        save_stock_components(
+            tx,
+            id,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 92,
+                quantity_thousandths: 2_000,
+            }],
+        )
+        .await?;
+        let holds = [Quantity::from_thousandths(2_000, child)];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let rl_err = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_, _| child,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(rl_err, Err(Error::Invalid)));
+
+    let apply_err = transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(apply_err, Err(Error::Invalid)));
+
+    // Explicitly classified standalone equal-qty line allows ordinary partial return.
+    let id_ok = 95124;
+    let key_ok = "w4-c1-standalone-ok";
+    let child_ok = Key {
+        location: id_ok,
+        variant: 93,
+    };
+    transaction(&mut db, async |tx| {
+        accept(tx, id_ok, &order).await?;
+        save_stock_components_classified(
+            tx,
+            id_ok,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id_ok,
+                variant_id: 93,
+                quantity_thousandths: 2_000,
+            }],
+            &[],
+        )
+        .await?;
+        let holds = [Quantity::from_thousandths(2_000, child_ok)];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key_ok, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key_ok, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id_ok,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let ok = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id_ok,
+            Cad,
+            key_ok,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_, _| child_ok,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (ok.order_revision, ok.stock_revision, ok.replayed),
+        (2, 1, false)
+    );
 }

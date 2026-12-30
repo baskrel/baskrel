@@ -1,4 +1,7 @@
-use super::{Currency, Error, Tx, is_bundle_line, load, load_stock_components, quote};
+use super::{
+    Currency, Error, StockComponent, Tx, is_bundle_line, load, load_stock_components,
+    metadata::has_bundle_declaration, quote,
+};
 use baskrel_cart::Kind as LineKind;
 #[cfg(feature = "payments")]
 use baskrel_orders::payments::{Kind, Resolution};
@@ -388,6 +391,34 @@ pub(super) fn quote_revision_and_quantity<C: Copy + Eq, U: Copy + Eq>(
     Err(Error::Order(baskrel_orders::Error::Line))
 }
 
+pub(super) async fn ensure_ordinary_return_allowed<U: Copy + Eq>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    quote_revision: i64,
+    line_id: u64,
+    original_quantity: Quantity<U>,
+) -> Result<Option<StockComponent>, Error> {
+    let components: Vec<_> = load_stock_components(tx, id, quote_revision)
+        .await?
+        .into_iter()
+        .filter(|component| component.line_id == line_id)
+        .collect();
+    if !components.is_empty() {
+        if !has_bundle_declaration(tx, id, quote_revision).await?
+            || is_bundle_line(tx, id, quote_revision, line_id).await?
+            || components.len() != 1
+            || components[0].quantity_thousandths != original_quantity.thousandths
+        {
+            return Err(Error::Invalid);
+        }
+        return Ok(Some(components[0]));
+    }
+    if is_bundle_line(tx, id, quote_revision, line_id).await? {
+        return Err(Error::Invalid);
+    }
+    Ok(None)
+}
+
 /// Lock the header before checking idempotency. A replay returns the original
 /// revision even if other commands have committed in the meantime.
 pub async fn apply<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
@@ -397,25 +428,17 @@ pub async fn apply<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     command: Command<C, U>,
 ) -> Result<Receipt, Error> {
     let order = load(tx, id, currency).await?;
+    if let Some(revision) = check_replay(tx, id, &order, &command).await? {
+        return Ok(Receipt {
+            revision,
+            replayed: true,
+        });
+    }
     if let Action::Return { line_id, .. } = command.action
         && let Ok((quote_revision, original_quantity)) =
             quote_revision_and_quantity(&order, line_id)
     {
-        if is_bundle_line(tx, id, quote_revision, line_id).await? {
-            return Err(Error::Invalid);
-        }
-        let components: Vec<_> = load_stock_components(tx, id, quote_revision)
-            .await?
-            .into_iter()
-            .filter(|component| component.line_id == line_id)
-            .collect();
-        if components.len() > 1
-            || components
-                .first()
-                .is_some_and(|c| c.quantity_thousandths != original_quantity.thousandths)
-        {
-            return Err(Error::Invalid);
-        }
+        ensure_ordinary_return_allowed(tx, id, quote_revision, line_id, original_quantity).await?;
     }
     apply_locked(tx, id, order, command).await
 }

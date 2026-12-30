@@ -1,9 +1,10 @@
 //! Compose a completed order return with its inventory disposition in one transaction.
 use super::stock_links::check_prior_links;
 use super::{
-    Command, Currency, Error, Receipt, StockComponent, Tx, is_bundle_line, load,
-    load_stock_components,
-    revisions::{apply_locked, check_replay, quote_revision_and_quantity},
+    Command, Currency, Error, Receipt, StockComponent, Tx, load, load_stock_components,
+    revisions::{
+        apply_locked, check_replay, ensure_ordinary_return_allowed, quote_revision_and_quantity,
+    },
 };
 use baskrel_inventory::ReturnDisposition;
 use baskrel_inventory_postgres::{self as stock, Key, ReturnEdit};
@@ -33,15 +34,10 @@ fn disposition_name(disposition: ReturnDisposition) -> &'static str {
     }
 }
 
-/// Lock the order, verify the returned line is stock-bearing and maps to at
-/// most one matching stock component, apply the order revision, record the
-/// physical return disposition in inventory, and store a replay receipt in
-/// `baskrel_orders.returns` within the caller's transaction.
-///
-/// Wave 1 enforces a one-to-one line-to-stock-component contract: lines with
-/// multiple rows in `baskrel_orders.line_stock_components`, or a single row
-/// whose `(location_id, variant_id)` disagrees with `map(line_id, unit)`, are
-/// rejected with [`Error::Invalid`] before mutating the order or inventory.
+/// Lock the order, verify the returned line is stock-bearing, check replay
+/// before fresh-return guards so committed historical ordinary returns recover
+/// cleanly, and on fresh returns enforce explicit standalone classification
+/// when `line_stock_components` rows exist before mutating order or inventory.
 #[allow(clippy::too_many_arguments)]
 pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     tx: &mut Tx<'_>,
@@ -62,52 +58,44 @@ pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
         return Err(Error::Invalid);
     }
     let mapped = map(line_id, quantity.unit);
-    let (quote_revision, original_quantity) = quote_revision_and_quantity(&order, line_id)?;
-    if is_bundle_line(tx, id, quote_revision, line_id).await? {
-        return Err(Error::Invalid);
-    }
-    let components: Vec<_> = load_stock_components(tx, id, quote_revision)
-        .await?
-        .into_iter()
-        .filter(|component| component.line_id == line_id)
-        .collect();
-    if components.len() > 1
-        || components
-            .first()
-            .is_some_and(|c| c.quantity_thousandths != original_quantity.thousandths)
-    {
-        return Err(Error::Invalid);
-    }
-    if let Some(component) = components.first()
-        && (component.location_id != mapped.location || component.variant_id != mapped.variant)
-    {
-        return Err(Error::Invalid);
-    }
     let edit = ReturnEdit {
         command: command.id,
         expected: stock_revision,
         quantity: Quantity::from_thousandths(quantity.thousandths, mapped),
         disposition,
     };
-    let order_receipt = apply_locked(tx, id, order, command).await?;
     let expected_disp = disposition_name(disposition);
-    if order_receipt.replayed {
+    let order_receipt = if let Some(revision) = check_replay(tx, id, &order, &command).await? {
         let saved: Option<(String, i64, String)> = sqlx::query_as(
             "SELECT request_key, stock_revision, disposition
              FROM baskrel_orders.returns WHERE order_id=$1 AND revision=$2",
         )
         .bind(id)
-        .bind(order_receipt.revision)
+        .bind(revision)
         .fetch_optional(&mut **tx)
         .await?;
         match saved {
             Some((request, recorded_rev, recorded_disp))
                 if request == key
-                    && recorded_rev - 1 == stock_revision
+                    && recorded_rev.checked_sub(1) == Some(stock_revision)
                     && recorded_disp == expected_disp => {}
             _ => return Err(Error::Conflict),
         }
-    }
+        Receipt {
+            revision,
+            replayed: true,
+        }
+    } else {
+        let (quote_revision, original_quantity) = quote_revision_and_quantity(&order, line_id)?;
+        if let Some(component) =
+            ensure_ordinary_return_allowed(tx, id, quote_revision, line_id, original_quantity)
+                .await?
+            && (component.location_id != mapped.location || component.variant_id != mapped.variant)
+        {
+            return Err(Error::Invalid);
+        }
+        apply_locked(tx, id, order, command).await?
+    };
     let held = stock::record_return(tx, key, edit)
         .await
         .map_err(Error::Stock)?;

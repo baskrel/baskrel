@@ -183,7 +183,7 @@ async fn ensure_product_lines(
     Ok(())
 }
 
-async fn has_bundle_declaration(
+pub(crate) async fn has_bundle_declaration(
     tx: &mut Tx<'_>,
     order_id: i64,
     revision: i64,
@@ -295,10 +295,20 @@ pub async fn save_stock_components(
     ensure_product_lines(tx, order_id, revision, &item_line_ids).await?;
 
     let existing = load_stock_components(tx, order_id, revision).await?;
+    let declared = has_bundle_declaration(tx, order_id, revision).await?;
+    if declared && existing != canonical {
+        return Err(Error::Conflict);
+    }
     if !existing.is_empty() {
         if existing == canonical {
             return Ok(());
         }
+        return Err(Error::Conflict);
+    }
+    if declared {
+        return Ok(());
+    }
+    if has_any_order_revisions(tx, order_id).await? {
         return Err(Error::Conflict);
     }
 
