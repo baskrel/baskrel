@@ -146,95 +146,117 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
     };
 
     // Upsert product via MCP.
-    let product_args = json!({
+    let mut product_args = json!({
         "product_id": 1,
         "slug": "truffle-box",
+        "description": "Dark chocolate with a soft centre.",
+        "short_description": "Dark truffles",
+        "purchase_note": "Keep cool.",
         "title": "Truffle Box",
         "status": "published",
         "tax_class": "standard",
         "expected_revision": ""
-    })
-    .to_string();
+    });
     assert!(matches!(
         registry.begin(
             staff(&mut access, viewer),
             "catalog.upsert_product",
-            &product_args
+            &product_args.to_string()
         ),
         Err(McpError::UnknownTool)
     ));
 
-    let mut stored_product = None;
-    let reply = registry
-        .begin(
-            staff(&mut access, admin),
-            "catalog.upsert_product",
-            &product_args,
-        )
-        .unwrap()
-        .complete_async(100, &empty, async |permit| {
-            let (who, cmd) = permit.into_parts();
-            let CatalogAction::UpsertProduct {
-                input,
-                expected_revision,
-            } = cmd.action
-            else {
-                panic!("unexpected action");
-            };
-            let stored = transaction(&mut db, async |tx| {
-                upsert_product(tx, cmd.store, &input, expected_revision, who.person, 1_000).await
+    let mut product_snapshot = empty.clone();
+    for revision in [1, 2] {
+        if revision == 2 {
+            product_args["expected_revision"] = json!("1");
+            product_args["description"] = json!("Filled with hazelnut praline.");
+            product_args["short_description"] = json!("Hazelnut truffles");
+            product_args["purchase_note"] = json!("");
+        }
+        let mut stored_product = None;
+        let reply = registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_product",
+                &product_args.to_string(),
+            )
+            .unwrap()
+            .complete_async(100, &product_snapshot, async |permit| {
+                let (who, cmd) = permit.into_parts();
+                let CatalogAction::UpsertProduct {
+                    input,
+                    expected_revision,
+                } = cmd.action
+                else {
+                    panic!("unexpected action");
+                };
+                let stored = transaction(&mut db, async |tx| {
+                    upsert_product(tx, cmd.store, &input, expected_revision, who.person, 1_000)
+                        .await
+                })
+                .await
+                .unwrap();
+                stored_product = Some(stored.clone());
+                Ok([("revision", Field::Integer(stored.revision as i64))].into())
             })
             .await
             .unwrap();
-            stored_product = Some(stored.clone());
-            Ok([("revision", Field::Integer(stored.revision as i64))].into())
-        })
-        .await
-        .unwrap();
-    assert_eq!(reply.result()["structuredContent"]["revision"], 1);
-    let product_snapshot = CatalogSnapshot {
-        store,
-        product: stored_product,
-        ..CatalogSnapshot::default()
-    };
+        assert_eq!(reply.result()["structuredContent"]["revision"], revision);
 
-    // Routine upsert_product rejects stale revision AND rejects archiving directly.
-    let stale_prod = json!({
-        "product_id": 1,
-        "slug": "truffle-box",
-        "title": "Stale",
-        "status": "published",
-        "tax_class": "standard",
-        "expected_revision": "2"
-    })
-    .to_string();
+        let loaded = transaction(&mut db, async |tx| load_product(tx, store, 1).await)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_product.as_ref(), Some(&loaded));
+        assert_eq!(loaded.description, product_args["description"]);
+        assert_eq!(loaded.short_description, product_args["short_description"]);
+        assert_eq!(loaded.purchase_note, product_args["purchase_note"]);
+        product_snapshot.product = stored_product;
+    }
+
+    // The previous edit is stale. An archive at the current revision is also denied.
     assert!(matches!(
         registry
             .begin(
                 staff(&mut access, admin),
                 "catalog.upsert_product",
-                &stale_prod
+                &product_args.to_string()
             )
             .unwrap()
             .complete(100, &product_snapshot, |_| panic!("must not run")),
         Err(McpError::InvalidArguments)
     ));
 
-    let archive_via_upsert = json!({
-        "product_id": 1,
-        "slug": "truffle-box",
-        "title": "Truffle Box",
-        "status": "archived",
-        "tax_class": "standard",
-        "expected_revision": "1"
-    })
-    .to_string();
+    product_args["expected_revision"] = json!("2");
+    for (field, value) in [
+        ("description", "line\nbreak".to_owned()),
+        ("short_description", "é".repeat(257)),
+        ("purchase_note", "invalid\u{85}note".to_owned()),
+    ] {
+        let mut invalid = product_args.clone();
+        invalid[field] = json!(value);
+        assert!(matches!(
+            registry
+                .begin(
+                    staff(&mut access, admin),
+                    "catalog.upsert_product",
+                    &invalid.to_string()
+                )
+                .unwrap()
+                .complete(100, &product_snapshot, |_| panic!(
+                    "must reject invalid text"
+                )),
+            Err(McpError::InvalidArguments)
+        ));
+    }
+    product_args["status"] = json!("archived");
     assert!(matches!(
         registry
             .begin(
                 staff(&mut access, admin),
                 "catalog.upsert_product",
-                &archive_via_upsert
+                &product_args.to_string()
             )
             .unwrap()
             .complete(100, &product_snapshot, |_| panic!(
@@ -251,6 +273,7 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
                 "variant_id": vid,
                 "product_id": 1,
                 "sku": sku,
+                "description": "Three pieces",
                 "currency": [67, 65, 68],
                 "regular_price_minor": price,
                 "sale_price_minor": null,
@@ -307,6 +330,7 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
             "variant_id": 10,
             "product_id": 1,
             "sku": "BOX-3",
+            "description": "",
             "currency": [67, 65, 68],
             "regular_price_minor": 2500,
             "sale_price_minor": null,
@@ -340,6 +364,7 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
                 "variant_id": 12,
                 "product_id": 1,
                 "sku": "FREE-VAR",
+                "description": "",
                 "currency": [67, 65, 68],
                 "regular_price_minor": reg,
                 "sale_price_minor": sale,
@@ -807,11 +832,11 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         ),
         (
             "catalog.archive_product",
-            r#"{"product_id":1,"expected_revision":"1"}"#,
+            r#"{"product_id":1,"expected_revision":"2"}"#,
             &product_snapshot,
             CatalogAction::ArchiveProduct {
                 product_id: 1,
-                expected_revision: 1,
+                expected_revision: 2,
             },
         ),
     ] {
@@ -836,18 +861,11 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
     }
 
     // Confirm helpers exist in DB cleanly when queried.
-    assert!(
-        transaction(&mut db, async |tx| load_product(tx, store, 1).await)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        transaction(&mut db, async |tx| load_variant(tx, store, 10).await)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let variant = transaction(&mut db, async |tx| load_variant(tx, store, 10).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(variant.description, "Three pieces");
     assert!(
         transaction(&mut db, async |tx| load_bundle(tx, store, 10).await)
             .await

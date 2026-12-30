@@ -26,11 +26,12 @@ pub use options_store::{
     resolve_and_bind_options, upsert_option_group, upsert_product_fee_override,
 };
 pub use products::{
-    CATEGORY_TAXONOMY, ProductInput, ProductStatus, StoredProduct, StoredTaxonomyTerm,
-    StoredVariant, TaxonomyTermInput, UnitOverrideAuditRow, VariantInput, VariantStatus,
-    assign_product_term, check_and_audit_variant_quantity, list_product_terms, list_products,
-    list_unit_override_audits, list_variants_for_product, load_product, load_upsell_links,
-    load_variant, remove_product_term, replace_upsells, select_visible_upsells, upsert_product,
+    BarcodeTarget, CATEGORY_TAXONOMY, ProductInput, ProductStatus, StoredProduct,
+    StoredTaxonomyTerm, StoredVariant, TaxonomyTermInput, UnitOverrideAuditRow, VariantInput,
+    VariantStatus, assign_barcode, assign_product_term, check_and_audit_variant_quantity,
+    list_product_terms, list_products, list_unit_override_audits, list_variants_for_product,
+    load_barcode, load_product, load_upsell_links, load_variant, lookup_barcode, remove_barcode,
+    remove_product_term, replace_upsells, select_visible_upsells, upsert_product,
     upsert_taxonomy_term, upsert_variant,
 };
 
