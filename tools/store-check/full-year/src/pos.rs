@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use baskrel_access::{
-    Access, Actor, Authorized, Change, Denied, Operation as _, Profile, Request, Session, Verifier,
+    Access, Actor, Authorized, Change, Denied, Profile, Request, Session, Verifier,
 };
 use baskrel_access_postgres::{Confirmation, Delivery, StoredPermission as _};
 use baskrel_cart::{Kind as CartKind, Line as CartLine, Promotion, quote as quote_cart};
@@ -2197,11 +2197,9 @@ async fn run_shift2_partial_complete(
         let res_state: String = sqlx::query_scalar(
             "SELECT r.state
              FROM baskrel_inventory.reservations r
-             WHERE r.request_key LIKE $1
-             ORDER BY r.request_key ASC
-             LIMIT 1",
+             WHERE r.request_key = $1",
         )
-        .bind(format!("%{ORDER_2_PARTIAL_OK}%"))
+        .bind("pos-sale-3040003-leg1")
         .fetch_one(&mut **tx)
         .await?;
         let reloaded_order = load_order::<Cad, i64>(tx, ORDER_2_PARTIAL_OK, Cad)
@@ -2223,7 +2221,8 @@ async fn run_shift2_partial_complete(
         || reloaded_completed_sess.is_some()
         || persisted_leg1_minor != 650
         || held_res_state != "held"
-        || reloaded_due <= 0
+        || reloaded_due != 1_650
+        || reloaded_due - persisted_leg1_minor != 1_000
     {
         return Err(format!(
             "partial split-tender state did not survive tx boundary: state={reloaded_state}, completed_sess={reloaded_completed_sess:?}, leg1={persisted_leg1_minor}, res={held_res_state}, due={reloaded_due}"
@@ -3488,11 +3487,79 @@ struct DurableReceiptBinding {
     last_ms: i64,
 }
 
+fn expected_pos_command_spec(
+    scenario: &Scenario,
+    command_id: u64,
+) -> Outcome<(Actor, PosPermission, u64, i64)> {
+    let store = scenario.store_id;
+    let manager = Actor {
+        store,
+        client: 3,
+        person: manager_actor(scenario),
+        profile: Profile::Staff(POS_PROFILE_MANAGER),
+    };
+    let temp_manager = Actor {
+        store,
+        client: 4,
+        person: temp_manager_actor(scenario),
+        profile: Profile::Staff(POS_PROFILE_TEMP_MANAGER),
+    };
+    match command_id {
+        CMD_ACCESS_ABORT_2 => Ok((
+            manager,
+            PosPermission::ProcessReturn,
+            ORDER_2_PARTIAL_ABORT as u64,
+            utc_ms(2024, 3, 10, 7, 50, 0) + 30_000 + 1,
+        )),
+        CMD_ACCESS_RECLASS_2 => Ok((
+            manager,
+            PosPermission::TenderReclassify,
+            ORDER_2_SHORTFALL as u64,
+            utc_ms(2024, 3, 10, 8, 10, 0) + 10_000 + 1,
+        )),
+        CMD_ACCESS_VARIANCE_2 => Ok((
+            manager,
+            PosPermission::RecordPostCloseVariance,
+            SESSION_2,
+            utc_ms(2024, 3, 11, 4, 30, 0) + 1,
+        )),
+        CMD_ACCESS_RETURN_SINGLE_3 => Ok((
+            manager,
+            PosPermission::ProcessReturn,
+            ORDER_3_RETURNS as u64,
+            utc_ms(2024, 11, 3, 8, 0, 0) + 1,
+        )),
+        CMD_ACCESS_RETURN_BUNDLE_3 => Ok((
+            manager,
+            PosPermission::ProcessReturn,
+            ORDER_3_RETURNS as u64,
+            utc_ms(2024, 11, 3, 8, 15, 0) + 1,
+        )),
+        CMD_ACCESS_OVERRIDE_4 => Ok((
+            temp_manager,
+            PosPermission::ManualDiscountOverride,
+            ORDER_4_OVERRIDE as u64,
+            utc_ms(2025, 1, 1, 5, 35, 0) + 1,
+        )),
+        other => Err(format!("unknown durable POS command id {other}")),
+    }
+}
+
+/// Resolve the expected actor, live session, and original confirmation challenge
+/// strictly from scenario constants and immutable `baskrel_access.audit` +
+/// `baskrel_access.sessions` records — NEVER reading `baskrel_access.receipts`.
 async fn load_durable_receipt_binding(
     db: &mut PgConnection,
-    store: u64,
+    scenario: &Scenario,
     command_id: u64,
 ) -> Outcome<DurableReceiptBinding> {
+    let store = scenario.store_id;
+    let (actor, permission, target, confirmed_at_ms) =
+        expected_pos_command_spec(scenario, command_id)?;
+    let profile_code = match actor.profile {
+        Profile::Admin => -1_i64,
+        Profile::Staff(id) => id as i64,
+    };
     let (epoch_bytes, last_ms): (Vec<u8>, i64) =
         sqlx::query_as("SELECT epoch, last_ms FROM baskrel_access.authorities WHERE store = $1")
             .bind(store as i64)
@@ -3504,41 +3571,44 @@ async fn load_durable_receipt_binding(
         .map_err(|_| "invalid authority epoch length".to_owned())?;
     let epoch = u128::from_be_bytes(epoch_arr);
 
-    // Intentionally omit `terms`: replay reconstructs the expected business command
-    // independently instead of trusting the stored receipt to agree with itself.
-    let (session_serial, challenge_serial): (i64, i64) = sqlx::query_as(
-        "SELECT session, challenge
-         FROM baskrel_access.receipts
-         WHERE store = $1 AND command = $2::text::numeric",
-    )
-    .bind(store as i64)
-    .bind(command_id.to_string())
-    .fetch_one(&mut *db)
-    .await
-    .map_err(text)?;
-    let (person, profile, client, session_expires_ms): (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT person, profile, client, expires_ms
+    let (session_serial, session_expires_ms): (i64, i64) = sqlx::query_as(
+        "SELECT serial, expires_ms
          FROM baskrel_access.sessions
-         WHERE store = $1 AND serial = $2",
+         WHERE store = $1 AND person = $2 AND profile = $3 AND client = $4",
     )
     .bind(store as i64)
-    .bind(session_serial)
+    .bind(actor.person as i64)
+    .bind(profile_code)
+    .bind(actor.client as i64)
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    let prof = if profile == -1 {
-        Profile::Admin
-    } else if profile > 0 {
-        Profile::Staff(profile as u64)
-    } else {
-        return Err(format!("unexpected encoded access profile id {profile}"));
-    };
-    let actor = Actor {
-        store,
-        client: client as u64,
-        person: person as u64,
-        profile: prof,
-    };
+
+    let operation = format!("operation:{}", DurablePosPermission(permission).code());
+    let challenge_serial: i64 = sqlx::query_scalar(
+        "SELECT challenge::bigint
+         FROM baskrel_access.audit
+         WHERE store = $1
+           AND person = $2::text::numeric
+           AND profile = $3::text::numeric
+           AND client = $4::text::numeric
+           AND stage = 'confirm'
+           AND operation = $5
+           AND target = $6::text::numeric
+           AND at_ms = $7
+           AND outcome = 'allowed'",
+    )
+    .bind(store as i64)
+    .bind(actor.person.to_string())
+    .bind(profile_code.to_string())
+    .bind(actor.client.to_string())
+    .bind(&operation)
+    .bind(target.to_string())
+    .bind(confirmed_at_ms)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(text)?;
+
     Ok(DurableReceiptBinding {
         epoch,
         session_serial: session_serial as u64,
@@ -3712,28 +3782,29 @@ fn reconstruct_durable_pos_command(
 }
 
 fn expected_audit_for(
+    scenario: &Scenario,
+    command_id: u64,
     binding: &DurableReceiptBinding,
-    cmd: &DurablePosCommand,
     outcome: &str,
-) -> ExpectedAccessAudit {
-    let actor_profile = match binding.actor.profile {
+    expected_ms: i64,
+) -> Outcome<ExpectedAccessAudit> {
+    let (actor, permission, target, _) = expected_pos_command_spec(scenario, command_id)?;
+    let actor_profile = match actor.profile {
         Profile::Admin => -1,
         Profile::Staff(id) => id as i64,
     };
-    ExpectedAccessAudit {
-        store: binding.actor.store,
-        actor_person: binding.actor.person,
+    Ok(ExpectedAccessAudit {
+        store: actor.store,
+        actor_person: actor.person,
         actor_profile,
-        actor_client: binding.actor.client,
+        actor_client: actor.client,
         stage: "direct",
-        operation: format!(
-            "operation:{}",
-            DurablePosPermission(cmd.command.permission).code()
-        ),
-        target: Some(cmd.target()),
+        operation: format!("operation:{}", DurablePosPermission(permission).code()),
+        target: Some(target),
         challenge_serial: Some(binding.challenge_serial),
         outcome: outcome.to_owned(),
-    }
+        expected_ms,
+    })
 }
 
 /// Strictly scoped in-memory permit helper used ONLY for direct adapter-idempotency
@@ -3779,17 +3850,66 @@ fn scoped_adapter_permit(
 
 async fn replay_durable_pos_command(
     db: &mut PgConnection,
-    store: u64,
+    scenario: &Scenario,
+    command_id: u64,
     binding: &DurableReceiptBinding,
-    expected_cmd: DurablePosCommand,
-    current_sim_ms: i64,
+    expected_ms: i64,
 ) -> Result<Delivery, baskrel_access_postgres::Error> {
-    let replay_ms = current_sim_ms.max(binding.last_ms);
+    let store = scenario.store_id;
     baskrel_access_postgres::run(
         db,
         store,
         ReplayVerifier,
         async |tx, access: &mut Access<DurablePosCommand, ReplayVerifier>| {
+            // Lock the authoritative application record BEFORE reconstructing `current`
+            // (canonical lock order: authority -> order -> register session / basket).
+            let locked_order_id = match command_id {
+                CMD_ACCESS_ABORT_2 => Some(ORDER_2_PARTIAL_ABORT),
+                CMD_ACCESS_RECLASS_2 => Some(ORDER_2_SHORTFALL),
+                CMD_ACCESS_RETURN_SINGLE_3 | CMD_ACCESS_RETURN_BUNDLE_3 => Some(ORDER_3_RETURNS),
+                CMD_ACCESS_OVERRIDE_4 => Some(ORDER_4_OVERRIDE),
+                CMD_ACCESS_VARIANCE_2 => None,
+                _ => return Err(baskrel_access_postgres::Error::Invalid),
+            };
+            if let Some(order_id) = locked_order_id {
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT order_id FROM baskrel_orders.orders WHERE order_id = $1 FOR UPDATE",
+                )
+                .bind(order_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if exists.is_none() {
+                    return Err(baskrel_access_postgres::Error::Missing);
+                }
+            }
+            if command_id == CMD_ACCESS_VARIANCE_2 {
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT session_id FROM baskrel_pos.sessions
+                     WHERE store_id = $1 AND session_id = $2 FOR UPDATE",
+                )
+                .bind(store as i64)
+                .bind(SESSION_2 as i64)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if exists.is_none() {
+                    return Err(baskrel_access_postgres::Error::Missing);
+                }
+            }
+            if command_id == CMD_ACCESS_OVERRIDE_4 {
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT basket_id FROM baskrel_pos.baskets
+                     WHERE store_id = $1 AND basket_id = $2 FOR UPDATE",
+                )
+                .bind(store as i64)
+                .bind(BASKET_4_OVERRIDE as i64)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if exists.is_none() {
+                    return Err(baskrel_access_postgres::Error::Missing);
+                }
+            }
+            let expected_cmd = reconstruct_durable_pos_command(scenario, command_id)
+                .map_err(|_| baskrel_access_postgres::Error::Invalid)?;
             let live = access.resume(binding.actor, (binding.epoch, binding.session_serial))?;
             baskrel_access_postgres::execute(
                 tx,
@@ -3798,7 +3918,7 @@ async fn replay_durable_pos_command(
                     session: live,
                     challenge: (binding.epoch, binding.challenge_serial),
                     proof: &(binding.epoch, binding.challenge_serial),
-                    now_ms: replay_ms,
+                    now_ms: expected_ms,
                     current: expected_cmd,
                 },
                 async |_, _| Err(baskrel_access_postgres::Error::Invalid),
@@ -4919,8 +5039,9 @@ pub async fn replay(
     }
 
     // 5. Replay protected POS operations through the persisted `baskrel_access_postgres`
-    //    authority using independently reconstructed commands (NEVER decoding receipt terms)
-    //    and validating exact appended audit actor/operation/target/challenge/outcome.
+    //    authority using independently resolved identities (NEVER reading `baskrel_access.receipts`),
+    //    reconstructing business commands under the application lock, and validating exact
+    //    audit actor/operation/target/challenge/outcome, exact clock progression, and attempts.
     for (step, cmd_id) in [
         ("pos/auth_replay_abort_2", CMD_ACCESS_ABORT_2),
         ("pos/auth_replay_reclass_2", CMD_ACCESS_RECLASS_2),
@@ -4934,19 +5055,14 @@ pub async fn replay(
             CMD_ACCESS_RETURN_BUNDLE_3,
         ),
     ] {
-        let binding = load_durable_receipt_binding(db, store, cmd_id).await?;
-        let expected_cmd = reconstruct_durable_pos_command(scenario, cmd_id)?;
-        let expected_audit = expected_audit_for(&binding, &expected_cmd, "allowed");
+        let binding = load_durable_receipt_binding(db, scenario, cmd_id).await?;
+        let expected_ms = binding.last_ms.max(replay_now_ms) + 1;
+        let expected_audit =
+            expected_audit_for(scenario, cmd_id, &binding, "allowed", expected_ms)?;
         if let Some(val) = recorder
             .run_allowing_access_audit(db, step, &expected_audit, async |db| {
-                let res = replay_durable_pos_command(
-                    db,
-                    store,
-                    &binding,
-                    expected_cmd,
-                    replay_now_ms,
-                )
-                .await;
+                let res =
+                    replay_durable_pos_command(db, scenario, cmd_id, &binding, expected_ms).await;
                 match res {
                     Ok(Delivery::Replay) => Ok(json!({ "replayed": true })),
                     Ok(Delivery::Committed) => Err(format!(
@@ -4964,28 +5080,34 @@ pub async fn replay(
     // 6. Verify revoked/reassigned operator (POS_PROFILE_TEMP_MANAGER stripped of
     //    ManualDiscountOverride) receives the EXACT typed Denied::Permission while
     //    its staff session remains live in `baskrel_access.sessions`.
-    let override_binding = load_durable_receipt_binding(db, store, CMD_ACCESS_OVERRIDE_4).await?;
-    let override_cmd = reconstruct_durable_pos_command(scenario, CMD_ACCESS_OVERRIDE_4)?;
-    let override_audit = expected_audit_for(&override_binding, &override_cmd, "denied:Permission");
+    let override_binding =
+        load_durable_receipt_binding(db, scenario, CMD_ACCESS_OVERRIDE_4).await?;
+    let override_expected_ms = override_binding.last_ms.max(replay_now_ms) + 1;
+    let override_audit = expected_audit_for(
+        scenario,
+        CMD_ACCESS_OVERRIDE_4,
+        &override_binding,
+        "denied:Permission",
+        override_expected_ms,
+    )?;
     if let Some(val) = recorder
         .run_allowing_access_audit(
             db,
             "pos/auth_revoked_operator_denied",
             &override_audit,
             async |db| {
-                let replay_ms = replay_now_ms.max(override_binding.last_ms);
-                if override_binding.session_expires_ms <= replay_ms {
+                if override_binding.session_expires_ms <= override_expected_ms {
                     return Err(format!(
-                        "revoked operator session unexpectedly expired ({} <= {replay_ms})",
+                        "revoked operator session unexpectedly expired ({} <= {override_expected_ms})",
                         override_binding.session_expires_ms
                     ));
                 }
                 let res = replay_durable_pos_command(
                     db,
-                    store,
+                    scenario,
+                    CMD_ACCESS_OVERRIDE_4,
                     &override_binding,
-                    override_cmd,
-                    replay_now_ms,
+                    override_expected_ms,
                 )
                 .await;
                 match res {
