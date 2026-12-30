@@ -41,6 +41,8 @@ pub struct RegisterCloseSummary {
     pub counted_cash_minor: Option<i64>,
     pub cash_variance_minor: Option<i64>,
     pub post_close_variance_minor: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_post_close_variance: bool,
     pub tenders: Vec<TenderBucketTotal>,
     pub z_close_fingerprint: [u8; 32],
 }
@@ -167,7 +169,10 @@ pub fn reconcile_day(
             return Err(Error::Duplicate);
         }
         let session_drawer_variance = validate_drawer_variance(close)?;
-        if session_drawer_variance != 0 || close.post_close_variance_minor != 0 {
+        if session_drawer_variance != 0
+            || close.post_close_variance_minor != 0
+            || close.has_post_close_variance
+        {
             has_register_variance = true;
         }
         accumulate_close_tenders(&close.tenders, &mut buckets)?;

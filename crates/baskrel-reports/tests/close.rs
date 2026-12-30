@@ -105,6 +105,7 @@ fn close_summary(
         counted_cash_minor: Some(expected_cash),
         cash_variance_minor: Some(0),
         post_close_variance_minor: 0,
+        has_post_close_variance: false,
         tenders,
         z_close_fingerprint: [session_id as u8; 32],
     }
@@ -315,6 +316,14 @@ fn reconcile_day_flags_tender_gross_drawer_and_post_close_discrepancies() {
     let res = reconcile_day(&[reg_post], &base_daily()).unwrap();
     assert_eq!(res.status, ReconciliationStatus::Discrepancy);
     assert_eq!(res.post_close_variance_minor, 15);
+
+    // (e) Intra-session offsetting post-close variances (-800 + +800) still yield Discrepancy
+    let mut reg_offset = base_reg();
+    reg_offset.post_close_variance_minor = 0;
+    reg_offset.has_post_close_variance = true;
+    let res = reconcile_day(&[reg_offset], &base_daily()).unwrap();
+    assert_eq!(res.status, ReconciliationStatus::Discrepancy);
+    assert_eq!(res.post_close_variance_minor, 0);
 }
 
 #[test]

@@ -71,12 +71,7 @@ impl Review {
             source_digest,
         })
         .map_err(|_| Error::Invalid)?;
-        let fingerprint = Sha256::new()
-            .chain_update(b"close-review-v1")
-            .chain_update(Sha256::digest(&facts))
-            .chain_update(Sha256::digest(&document))
-            .finalize()
-            .into();
+        let fingerprint = Self::evidence_fingerprint(&facts, &document);
         Ok(Self {
             end_ms: period.end_ms,
             source_digest,
@@ -84,6 +79,15 @@ impl Review {
             facts,
             document,
         })
+    }
+    /// Compute the review fingerprint for persisted `facts` and `document` bytes.
+    pub fn evidence_fingerprint(facts: &[u8], document: &[u8]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"close-review-v1")
+            .chain_update(Sha256::digest(facts))
+            .chain_update(Sha256::digest(document))
+            .finalize()
+            .into()
     }
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
