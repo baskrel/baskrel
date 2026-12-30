@@ -2,7 +2,9 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL},
 };
-use baskrel_customer_postgres::{Authority, Subject, migrate};
+use baskrel_customer_postgres::{
+    Authority, Subject, migrate, revoke_account_grants, revoke_membership_grants,
+};
 use baskrel_oauth::{Client, Server};
 use http::Request;
 use sha2::{Digest, Sha256};
@@ -527,5 +529,194 @@ async fn browser_recheck_yields_to_competing_revocation_without_waiting_for_comm
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+async fn issue_for(pool: &PgPool, auth: &Authority<'_>, subject: Subject, proof: i64) -> String {
+    let challenge = URL.encode(Sha256::digest(URL.encode([6; 32])));
+    let req = server(2)
+        .authorize(
+            &Request::get(format!(
+                "/authorize?response_type=code&client_id=agent&redirect_uri={CALLBACK}&scope=orders.read&state=x&code_challenge_method=S256&code_challenge={challenge}&resource={RESOURCE}"
+            ))
+            .body(vec![])
+            .unwrap(),
+        )
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let code = auth
+        .issue(&mut tx, subject, &req, "orders.read", proof)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    code
+}
+
+async fn redeem_for(
+    pool: &PgPool,
+    auth: &Authority<'_>,
+    subject: Subject,
+    proof: i64,
+) -> (String, Delegation) {
+    let code = issue_for(pool, auth, subject, proof).await;
+    let mut tx = pool.begin().await.unwrap();
+    let issued = auth
+        .exchange(&mut tx, &request(&code, 6))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    (issued.token, issued.grant)
+}
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn revoke_account_grants_scopes_to_store_account_customer_and_is_idempotent() {
+    let pool = setup().await;
+    let s = server(2);
+    let auth1 = Authority::new(430, &s);
+    let auth2 = Authority::new(431, &s);
+    let personal = Subject {
+        company: None,
+        membership: None,
+        ..OWNER
+    };
+    let other_account = Subject {
+        account: 6,
+        ..OWNER
+    };
+    let other_customer = Subject {
+        customer: 11,
+        ..OWNER
+    };
+
+    let (tok_company, _) = redeem_for(&pool, &auth1, OWNER, 1).await;
+    let (tok_personal, _) = redeem_for(&pool, &auth1, personal, 2).await;
+    let _pending_code = issue_for(&pool, &auth1, OWNER, 3).await;
+    let (tok_other_store, _) = redeem_for(&pool, &auth2, OWNER, 4).await;
+    let (tok_other_account, _) = redeem_for(&pool, &auth1, other_account, 5).await;
+    let (tok_other_customer, _) = redeem_for(&pool, &auth1, other_customer, 6).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    for (st, acc, cust) in [(0, 5, 10), (-1, 5, 10), (430, 0, 10), (430, 5, 0)] {
+        assert!(matches!(
+            revoke_account_grants(&mut tx, st, acc, cust).await,
+            Err(baskrel_customer_postgres::Error::Invalid)
+        ));
+    }
+    let revoked = revoke_account_grants(&mut tx, 430, OWNER.account, OWNER.customer)
+        .await
+        .unwrap();
+    assert_eq!(revoked, 3);
+    assert_eq!(
+        revoke_account_grants(&mut tx, 430, OWNER.account, OWNER.customer)
+            .await
+            .unwrap(),
+        0
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert!(auth1.lock(&mut tx, &tok_company).await.unwrap().is_none());
+    assert!(auth1.lock(&mut tx, &tok_personal).await.unwrap().is_none());
+    assert!(auth1.active(&mut tx, OWNER).await.unwrap().is_empty());
+    assert!(
+        auth2
+            .lock(&mut tx, &tok_other_store)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        auth1
+            .lock(&mut tx, &tok_other_account)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        auth1
+            .lock(&mut tx, &tok_other_customer)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn revoke_membership_grants_leaves_personal_and_other_memberships_active() {
+    let pool = setup().await;
+    let s = server(2);
+    let auth1 = Authority::new(432, &s);
+    let auth2 = Authority::new(433, &s);
+    let target = OWNER; // company 7, membership 8
+    let personal = Subject {
+        company: None,
+        membership: None,
+        ..OWNER
+    };
+    let same_company_other_membership = Subject {
+        membership: Some(9),
+        ..OWNER
+    };
+    let other_company = Subject {
+        company: Some(70),
+        membership: Some(8),
+        ..OWNER
+    };
+
+    let (tok_target_1, _) = redeem_for(&pool, &auth1, target, 1).await;
+    let _pending_target = issue_for(&pool, &auth1, target, 2).await;
+    let (tok_personal, _) = redeem_for(&pool, &auth1, personal, 3).await;
+    let (tok_other_member, _) = redeem_for(&pool, &auth1, same_company_other_membership, 4).await;
+    let (tok_other_company, _) = redeem_for(&pool, &auth1, other_company, 5).await;
+    let (tok_other_store, _) = redeem_for(&pool, &auth2, target, 6).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    for (st, comp, mem) in [(0, 7, 8), (432, -7, 8), (432, 7, 0)] {
+        assert!(matches!(
+            revoke_membership_grants(&mut tx, st, comp, mem).await,
+            Err(baskrel_customer_postgres::Error::Invalid)
+        ));
+    }
+    let revoked = revoke_membership_grants(&mut tx, 432, 7, 8).await.unwrap();
+    assert_eq!(revoked, 2);
+    assert_eq!(
+        revoke_membership_grants(&mut tx, 432, 7, 8).await.unwrap(),
+        0
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert!(auth1.lock(&mut tx, &tok_target_1).await.unwrap().is_none());
+    let remaining = auth1.active(&mut tx, target).await.unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert!(
+        remaining
+            .iter()
+            .all(|g| !(g.subject().company == Some(7) && g.subject().membership == Some(8)))
+    );
+    assert!(auth1.lock(&mut tx, &tok_personal).await.unwrap().is_some());
+    assert!(
+        auth1
+            .lock(&mut tx, &tok_other_member)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        auth1
+            .lock(&mut tx, &tok_other_company)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        auth2
+            .lock(&mut tx, &tok_other_store)
+            .await
+            .unwrap()
+            .is_some()
     );
 }

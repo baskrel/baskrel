@@ -1,0 +1,17 @@
+[package]
+name = "baskrel-companies-postgres"
+description = "PostgreSQL persistence for company accounts, memberships, approvals, and commercial terms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baskrel-companies = { path = "../baskrel-companies" }
+sha2 = "0.11"
+sqlx.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -263,6 +263,16 @@ name = "baskrel-companies"
 version = "0.44.0"
 
 [[package]]
+name = "baskrel-companies-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-companies",
+ "sha2 0.11.3",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-coupons"
 version = "0.44.0"
 dependencies = [

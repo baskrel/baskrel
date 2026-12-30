@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq;
 mod handoff;
 pub use handoff::Handoff;
 
-type Tx<'a> = Transaction<'a, Postgres>;
+pub type Tx<'a> = Transaction<'a, Postgres>;
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 #[non_exhaustive]
@@ -107,6 +107,74 @@ async fn now(tx: &mut Tx<'_>) -> Result<i64> {
             .fetch_one(&mut **tx)
             .await?,
     )
+}
+
+fn require_positive(ids: &[i64]) -> Result<()> {
+    if ids.iter().any(|&id| id <= 0) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+async fn revoke_locked(tx: &mut Tx<'_>, store: i64, ids: Vec<i64>) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let at = now(tx).await?;
+    Ok(sqlx::query(
+        "UPDATE baskrel_customer.grants SET revoked_ms = $1
+         WHERE store = $2 AND id = ANY($3) AND revoked_ms IS NULL",
+    )
+    .bind(at)
+    .bind(store)
+    .bind(&ids)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+/// Revoke all open grants for `(store, account, customer)`, locking rows in
+/// ascending `id` order before stamping `revoked_ms`.
+pub async fn revoke_account_grants(
+    tx: &mut Tx<'_>,
+    store: i64,
+    account: i64,
+    customer: i64,
+) -> Result<u64> {
+    require_positive(&[store, account, customer])?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM baskrel_customer.grants
+         WHERE store = $1 AND account = $2 AND customer = $3 AND revoked_ms IS NULL
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(store)
+    .bind(account)
+    .bind(customer)
+    .fetch_all(&mut **tx)
+    .await?;
+    revoke_locked(tx, store, ids).await
+}
+
+/// Revoke all open grants scoped to `(store, company, membership)`, locking
+/// rows in ascending `id` order before stamping `revoked_ms`.
+pub async fn revoke_membership_grants(
+    tx: &mut Tx<'_>,
+    store: i64,
+    company: i64,
+    membership: i64,
+) -> Result<u64> {
+    require_positive(&[store, company, membership])?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM baskrel_customer.grants
+         WHERE store = $1 AND company = $2 AND membership = $3 AND revoked_ms IS NULL
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(store)
+    .bind(company)
+    .bind(membership)
+    .fetch_all(&mut **tx)
+    .await?;
+    revoke_locked(tx, store, ids).await
 }
 pub struct Authority<'a> {
     store: i64,
