@@ -66,6 +66,16 @@ pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     };
     let expected_disp = disposition_name(disposition);
     let order_receipt = if let Some(revision) = check_replay(tx, id, &order, &command).await? {
+        let has_components: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM baskrel_orders.return_components WHERE order_id = $1 AND revision = $2)",
+        )
+        .bind(id)
+        .bind(revision)
+        .fetch_one(&mut **tx)
+        .await?;
+        if has_components {
+            return Err(Error::Conflict);
+        }
         let saved: Option<(String, i64, String)> = sqlx::query_as(
             "SELECT request_key, stock_revision, disposition
              FROM baskrel_orders.returns WHERE order_id=$1 AND revision=$2",

@@ -308,7 +308,10 @@ pub async fn save_stock_components(
     if declared {
         return Ok(());
     }
-    if has_any_order_revisions(tx, order_id).await? {
+    if canonical.is_empty() {
+        return Ok(());
+    }
+    if has_later_order_revisions(tx, order_id, revision).await? {
         return Err(Error::Conflict);
     }
 
@@ -424,6 +427,60 @@ pub async fn mark_bundle_lines(
     }
 
     insert_bundle_declaration_and_lines(tx, order_id, revision, &canonical).await
+}
+
+/// Backfill an empty `line_bundle_declarations` row for a pre-bundle quote revision
+/// whose `line_stock_components` rows are unambiguously standalone (every line with
+/// component rows is a product line having at most one component whose quantity
+/// equals the line's original ordered quantity). Idempotent if already declared
+/// empty; rejects non-empty bundle declarations with `Error::Conflict` and
+/// ambiguous multi-component, unequal-quantity, or non-product mappings with
+/// `Error::Invalid`.
+pub async fn backfill_standalone_declaration(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    revision: i64,
+) -> Result<(), Error> {
+    if revision < 0 {
+        return Err(Error::Invalid);
+    }
+    lock_order(tx, order_id).await?;
+    ensure_quote_exists(tx, order_id, revision).await?;
+
+    let declared = has_bundle_declaration(tx, order_id, revision).await?;
+    let existing_bundles = load_bundle_lines(tx, order_id, revision).await?;
+    if !existing_bundles.is_empty() {
+        return Err(Error::Conflict);
+    }
+    if declared {
+        return Ok(());
+    }
+
+    let components = load_stock_components(tx, order_id, revision).await?;
+    if components
+        .windows(2)
+        .any(|pair| pair[0].line_id == pair[1].line_id)
+    {
+        return Err(Error::Invalid);
+    }
+    for component in &components {
+        let line: Option<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT kind, thousandths FROM baskrel_orders.quote_lines
+             WHERE order_id=$1 AND revision=$2 AND line_id=$3::text::numeric",
+        )
+        .bind(order_id)
+        .bind(revision)
+        .bind(component.line_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+        match line {
+            Some((kind, Some(original_qty)))
+                if kind == "product" && original_qty == component.quantity_thousandths => {}
+            _ => return Err(Error::Invalid),
+        }
+    }
+
+    insert_bundle_declaration_and_lines(tx, order_id, revision, &[]).await
 }
 
 pub async fn is_bundle_line(

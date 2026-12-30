@@ -5,9 +5,10 @@ use baskrel_inventory::{Action as StockAction, ReturnDisposition};
 use baskrel_inventory_postgres::{self as stock, Key};
 use baskrel_orders::{Action, Order, Reason, Stamp};
 use baskrel_orders_postgres::{
-    BundleReturnReceipt, Command, Currency, Error, StockComponent, accept, apply, is_bundle_line,
-    load, load_bundle_lines, mark_bundle_lines, migrate, return_bundle_line, return_line,
-    save_stock_components, save_stock_components_classified,
+    BundleReturnReceipt, Command, Currency, Error, StockComponent, accept, apply,
+    backfill_standalone_declaration, is_bundle_line, load, load_bundle_lines, mark_bundle_lines,
+    migrate, return_bundle_line, return_line, save_stock_components,
+    save_stock_components_classified,
 };
 use baskrel_postgres::transaction;
 use baskrel_tax::{Rate, RoundAt, Treatment};
@@ -1987,4 +1988,352 @@ async fn c1_equal_qty_unclassified_component_blocks_fresh_ordinary_returns() {
         (ok.order_revision, ok.stock_revision, ok.replayed),
         (2, 1, false)
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn l3_return_line_replay_rejects_bundle_return_component_collision() {
+    let mut db = connect().await;
+    let id = 95130;
+    let key = "w4-l3-collision";
+    let child_a = Key {
+        location: id,
+        variant: 10,
+    };
+    let child_b = Key {
+        location: id,
+        variant: 20,
+    };
+    seed_completed_bundle_order(
+        &mut db,
+        id,
+        key,
+        1_000,
+        &[
+            StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 10,
+                quantity_thousandths: 1_000,
+            },
+            StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 20,
+                quantity_thousandths: 1_000,
+            },
+        ],
+        &[
+            Quantity::from_thousandths(1_000, child_a),
+            Quantity::from_thousandths(1_000, child_b),
+        ],
+    )
+    .await;
+
+    // 2-child bundle return where child_b_cmd == order_cmd (both = 2).
+    // child_a gets stock_revision 1 (cmd 10); child_b gets stock_revision 2 (cmd 2).
+    let receipt = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            &[(child_a, 10), (child_b, 2)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.order_revision, 2);
+    assert_eq!(receipt.stock_revisions, vec![(child_a, 1), (child_b, 2)]);
+
+    // Retrying via ordinary return_line mapping child_b with stock_revision = 1 must conflict.
+    let err = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id,
+            Cad,
+            key,
+            1,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_, _| child_b,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(err, Err(Error::Conflict)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn l2_backfill_standalone_declaration_allows_return_and_rejects_ambiguous() {
+    let mut db = connect().await;
+    let order = bundle_order(2_000);
+
+    // Pre-bundle completed standalone sale (1 component, qty equals original line qty).
+    let id_ok = 95131;
+    let key_ok = "w4-l2-standalone";
+    let sku = Key {
+        location: id_ok,
+        variant: 101,
+    };
+    transaction(&mut db, async |tx| {
+        accept(tx, id_ok, &order).await?;
+        save_stock_components(
+            tx,
+            id_ok,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id_ok,
+                variant_id: 101,
+                quantity_thousandths: 2_000,
+            }],
+        )
+        .await?;
+        let holds = [Quantity::from_thousandths(2_000, sku)];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key_ok, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key_ok, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id_ok,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        // Backfill twice (idempotent).
+        backfill_standalone_declaration(tx, id_ok, 0).await?;
+        backfill_standalone_declaration(tx, id_ok, 0).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let returned = transaction(&mut db, async |tx| {
+        return_line(
+            tx,
+            id_ok,
+            Cad,
+            key_ok,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            |_, _| sku,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            returned.order_revision,
+            returned.stock_revision,
+            returned.replayed
+        ),
+        (2, 1, false)
+    );
+
+    // Multi-component sale rejected by backfill_standalone_declaration.
+    let id_multi = 95132;
+    transaction(&mut db, async |tx| {
+        accept(tx, id_multi, &order).await?;
+        save_stock_components(
+            tx,
+            id_multi,
+            0,
+            &[
+                StockComponent {
+                    line_id: 1,
+                    location_id: id_multi,
+                    variant_id: 1,
+                    quantity_thousandths: 1_000,
+                },
+                StockComponent {
+                    line_id: 1,
+                    location_id: id_multi,
+                    variant_id: 2,
+                    quantity_thousandths: 1_000,
+                },
+            ],
+        )
+        .await?;
+        assert!(matches!(
+            backfill_standalone_declaration(tx, id_multi, 0).await,
+            Err(Error::Invalid)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Unequal-quantity single-component sale rejected by backfill_standalone_declaration.
+    let id_unequal = 95133;
+    transaction(&mut db, async |tx| {
+        accept(tx, id_unequal, &order).await?;
+        save_stock_components(
+            tx,
+            id_unequal,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id_unequal,
+                variant_id: 3,
+                quantity_thousandths: 4_000,
+            }],
+        )
+        .await?;
+        assert!(matches!(
+            backfill_standalone_declaration(tx, id_unequal, 0).await,
+            Err(Error::Invalid)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Already declared non-empty bundle sale conflicts.
+    let id_bundle = 95134;
+    transaction(&mut db, async |tx| {
+        accept(tx, id_bundle, &order).await?;
+        save_stock_components_classified(
+            tx,
+            id_bundle,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id_bundle,
+                variant_id: 4,
+                quantity_thousandths: 2_000,
+            }],
+            &[1],
+        )
+        .await?;
+        assert!(matches!(
+            backfill_standalone_declaration(tx, id_bundle, 0).await,
+            Err(Error::Conflict)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn m7_legacy_save_stock_components_allows_empty_retry_and_add_quote_mapping() {
+    let mut db = connect().await;
+    let id = 95135;
+    let order = bundle_order(1_000);
+    let rates = hst();
+    let add_quote = quote(
+        &[Line {
+            id: 2,
+            kind: Kind::Product {
+                unit_price: cad(500).per(1),
+                quantity: qty(1_000),
+                eligible: true,
+            },
+            treatment: Treatment::Taxable(&rates),
+        }],
+        Promotion::None,
+        RoundAt::Line,
+    )
+    .unwrap();
+
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        save_stock_components(tx, id, 0, &[]).await?;
+        let rev1 = apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::Add {
+                    quote: Box::new(add_quote),
+                    replace: None,
+                    reason: Reason::CustomerRequest,
+                },
+            },
+        )
+        .await?;
+        assert_eq!(rev1.revision, 1);
+
+        // Exact legacy empty-map retry on rev 0 remains idempotent after rev 1.
+        save_stock_components(tx, id, 0, &[]).await?;
+
+        // Mapping components for the newly added quote at rev 1 succeeds (no revision > 1).
+        save_stock_components(
+            tx,
+            id,
+            1,
+            &[StockComponent {
+                line_id: 2,
+                location_id: id,
+                variant_id: 202,
+                quantity_thousandths: 1_000,
+            }],
+        )
+        .await?;
+
+        // Non-empty write on rev 0 still conflicts because rev 1 > 0 exists.
+        assert!(matches!(
+            save_stock_components(
+                tx,
+                id,
+                0,
+                &[StockComponent {
+                    line_id: 1,
+                    location_id: id,
+                    variant_id: 101,
+                    quantity_thousandths: 1_000,
+                }],
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
 }
