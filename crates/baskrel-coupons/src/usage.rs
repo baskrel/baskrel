@@ -1,6 +1,7 @@
 //! Transactional port for reserving, committing, and releasing coupon usage.
 
 use crate::is_valid_request_key;
+use crate::tier::TierDiscountRule;
 use std::fmt;
 
 /// Lifecycle state of a coupon usage reservation bound to an order.
@@ -222,6 +223,33 @@ impl<Tx: Send> CouponUsageStore<Tx> for DenyAllCouponUsage {
         _coupon_id: u64,
         _currency: [u8; 3],
     ) -> Result<Option<RuleSnapshot<[u8; 3]>>, UsageError> {
+        Err(UsageError::Unavailable)
+    }
+}
+
+/// Caller-transaction port for loading active company tier discount schedules.
+pub trait TierScheduleStore<Tx> {
+    fn load_active_tier_schedules(
+        &self,
+        tx: &mut Tx,
+        store: u64,
+        company_id: u64,
+        currency: [u8; 3],
+    ) -> impl Future<Output = Result<Vec<TierDiscountRule<[u8; 3]>>, UsageError>> + Send;
+}
+
+/// Fail-closed default store for deployments without a tier-schedule adapter.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DenyAllTierSchedules;
+
+impl<Tx: Send> TierScheduleStore<Tx> for DenyAllTierSchedules {
+    async fn load_active_tier_schedules(
+        &self,
+        _tx: &mut Tx,
+        _store: u64,
+        _company_id: u64,
+        _currency: [u8; 3],
+    ) -> Result<Vec<TierDiscountRule<[u8; 3]>>, UsageError> {
         Err(UsageError::Unavailable)
     }
 }

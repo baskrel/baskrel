@@ -7,8 +7,9 @@ use baskrel_coupons_postgres::mcp::{
     CouponAction, CouponCommand, CouponPermission, CouponSnapshot, tools,
 };
 use baskrel_coupons_postgres::{
-    Error as StoreError, cleanup_expired_candidates, load_expired_cleanup_snapshot,
-    load_rule_by_code, load_rule_by_id, migrate, upsert_rule, upsert_tier_schedule,
+    CleanupCandidate, Error as StoreError, cleanup_expired_candidates,
+    load_expired_cleanup_snapshot, load_rule_by_code, load_rule_by_id, migrate, upsert_rule,
+    upsert_tier_schedule,
 };
 use baskrel_mcp::{Error as McpError, Field, Registry, Staff};
 use baskrel_postgres::transaction;
@@ -192,7 +193,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         rule: None,
         tier_schedule: None,
         server_now_sec: 0,
-        expired_unreferenced_ids: Vec::new(),
+        expired_unreferenced: Vec::new(),
     };
     let call = registry
         .begin(
@@ -244,7 +245,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         rule: Some(stored_rule.clone()),
         tier_schedule: None,
         server_now_sec: 0,
-        expired_unreferenced_ids: Vec::new(),
+        expired_unreferenced: Vec::new(),
     };
     let lookup_reply = registry
         .call(
@@ -344,7 +345,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         rule: None,
         tier_schedule: stored_tier,
         server_now_sec: 0,
-        expired_unreferenced_ids: Vec::new(),
+        expired_unreferenced: Vec::new(),
     };
 
     // Routine upsert_rule cannot deactivate an active rule (must use Confirm deactivate_rule).
@@ -504,7 +505,13 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     for (snapshot, expected_rev, active_flag, candidate, expected_id) in [
         (&empty_snapshot, "", true, full_rate_tier_new, 802_u64),
         (&tier_snapshot, "1", true, reassigned_active_tier, 801_u64),
-        (&inactive_tier_snapshot, "1", true, base_tier_val, 801_u64),
+        (
+            &inactive_tier_snapshot,
+            "1",
+            true,
+            base_tier_val.clone(),
+            801_u64,
+        ),
     ] {
         let args = json!({
             "schedule_json": candidate.to_string(),
@@ -599,9 +606,70 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     fixed_product_no_cap["minimum"] = json!(500);
     fixed_product_no_cap["cap"] = json!(null);
 
+    let mut fixed_product_eq_min = fixed_product_no_min.clone();
+    fixed_product_eq_min["minimum"] = json!(500);
+    fixed_product_eq_min["cap"] = json!(500);
+
+    let mut fixed_product_gt_min = fixed_product_no_min.clone();
+    fixed_product_gt_min["minimum"] = json!(500);
+    fixed_product_gt_min["cap"] = json!(1000);
+
+    let mut fixed_product_zero_min = fixed_product_no_min.clone();
+    fixed_product_zero_min["minimum"] = json!(0);
+    fixed_product_zero_min["cap"] = json!(100);
+
     let mut fixed_product_safe = fixed_product_no_min.clone();
     fixed_product_safe["minimum"] = json!(500);
-    fixed_product_safe["cap"] = json!(1000);
+    fixed_product_safe["cap"] = json!(499);
+
+    let mut fixed_cart_zero_min = fixed_cart_no_min.clone();
+    fixed_cart_zero_min["minimum"] = json!(0);
+
+    let mut active_now_snapshot = lookup_snapshot.clone();
+    active_now_snapshot.server_now_sec = 500;
+    let mut past_expiry = base_rule_val.clone();
+    past_expiry["expires_at"] = json!(500);
+    let mut earlier_expiry = base_rule_val.clone();
+    earlier_expiry["expires_at"] = json!(100);
+
+    let mut all_zero_tier = base_tier_val.clone();
+    all_zero_tier["tiers"] = json!([
+        { "minimum_minor": 0, "basis_points": 0 },
+        { "minimum_minor": 5000, "basis_points": 0 }
+    ]);
+    let all_zero_tier_res = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_tier_schedule",
+            &json!({
+                "schedule_json": all_zero_tier.to_string(),
+                "active": true,
+                "expected_revision": "1"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &tier_snapshot, |_| {
+            panic!("all-zero active tier schedule must not execute as Routine")
+        });
+    assert!(matches!(all_zero_tier_res, Err(McpError::InvalidArguments)));
+    let all_zero_confirm_reply = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.upsert_tier_schedule_confirmed",
+            &json!({
+                "schedule_json": all_zero_tier.to_string(),
+                "active": true,
+                "expected_revision": "1"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .complete(100, &tier_snapshot, |_| {
+            panic!("ConfirmUpsertTierSchedule must return challenge")
+        })
+        .unwrap();
+    assert!(all_zero_confirm_reply.challenge().is_some());
 
     let mut store_credit = base_rule_val.clone();
     store_credit["id"] = json!(705);
@@ -622,9 +690,15 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         (&empty_snapshot, "", fixed_cart_no_min.clone()),
         (&empty_snapshot, "", fixed_cart_eq_min),
         (&empty_snapshot, "", fixed_cart_lt_min),
+        (&empty_snapshot, "", fixed_cart_zero_min),
         (&empty_snapshot, "", fixed_product_no_min),
         (&empty_snapshot, "", fixed_product_no_cap),
+        (&empty_snapshot, "", fixed_product_eq_min.clone()),
+        (&empty_snapshot, "", fixed_product_gt_min),
+        (&empty_snapshot, "", fixed_product_zero_min),
         (&empty_snapshot, "", store_credit.clone()),
+        (&active_now_snapshot, "1", past_expiry.clone()),
+        (&active_now_snapshot, "1", earlier_expiry),
         (&lookup_snapshot, "1", no_usage_limit),
         (&lookup_snapshot, "1", raised_usage_limit.clone()),
         (&lookup_snapshot, "1", extended_expiry),
@@ -747,6 +821,8 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
 
     for (snapshot, expected_rev, active_flag, candidate) in [
         (&empty_snapshot, "", true, fixed_cart_no_min),
+        (&empty_snapshot, "", true, fixed_product_eq_min),
+        (&active_now_snapshot, "1", true, past_expiry),
         (&empty_snapshot, "", true, store_credit),
         (&inactive_rule_snapshot, "1", true, base_rule_val.clone()),
         (&lookup_snapshot, "1", true, raised_usage_limit),
@@ -900,34 +976,106 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     .await
     .unwrap();
 
-    let (server_now_sec, expired_unreferenced_ids) = transaction(&mut db, async |tx| {
+    let cleanup_snap = transaction(&mut db, async |tx| {
         load_expired_cleanup_snapshot(tx, store, 10).await
     })
     .await
     .unwrap();
-    assert_eq!(expired_unreferenced_ids, vec![701]);
+    let server_now_sec = cleanup_snap.server_now_sec;
+    assert_eq!(
+        cleanup_snap.candidates,
+        vec![CleanupCandidate {
+            coupon_id: 701,
+            revision: 2,
+        }]
+    );
 
     // Future cutoff is rejected by cleanup_expired_candidates as well.
     let bad_cutoff = transaction(&mut db, async |tx| {
-        cleanup_expired_candidates(tx, store, db_now_sec + 86_400, &[799]).await
+        cleanup_expired_candidates(tx, store, db_now_sec + 86_400, &[(799, 1)]).await
     })
     .await;
     assert!(matches!(bad_cutoff, Err(StoreError::Invalid)));
 
     // Even if tampered to list active rule 799, cleanup_expired_candidates skips non-expired rows.
     let tampered_report = transaction(&mut db, async |tx| {
-        cleanup_expired_candidates(tx, store, server_now_sec, &[799]).await
+        cleanup_expired_candidates(tx, store, server_now_sec, &[(799, 1)]).await
     })
     .await
     .unwrap();
     assert!(tampered_report.deleted_ids.is_empty());
+
+    // Duplicate or zero candidate pairs are rejected as Invalid.
+    let dup_err = transaction(&mut db, async |tx| {
+        cleanup_expired_candidates(tx, store, server_now_sec, &[(701, 2), (701, 2)]).await
+    })
+    .await;
+    assert!(matches!(dup_err, Err(StoreError::Invalid)));
+
+    // If a reviewed candidate's revision changed before execution, fail closed with Conflict
+    // and delete nothing (including sibling candidates in the same batch).
+    let mut sibling_expired =
+        baskrel_coupons::Rule::new(708, *b"CAD", baskrel_coupons::Benefit::Percent(500));
+    sibling_expired.usage_limit = Some(1);
+    sibling_expired.expires_at = Some(100);
+    transaction(&mut db, async |tx| {
+        upsert_rule(tx, store, "EXP708", &sibling_expired, true, None, 1, 2_200).await
+    })
+    .await
+    .unwrap();
+    let rev_conflict = transaction(&mut db, async |tx| {
+        cleanup_expired_candidates(tx, store, server_now_sec, &[(701, 1), (708, 1)]).await
+    })
+    .await;
+    assert!(matches!(rev_conflict, Err(StoreError::Conflict)));
+    assert!(
+        transaction(&mut db, async |tx| load_rule_by_id(tx, store, 708).await)
+            .await
+            .unwrap()
+            .is_some(),
+        "savepoint rollback must preserve sibling candidate when any revision mismatches"
+    );
+    sqlx::query("DELETE FROM baskrel_coupons.rules WHERE store = $1 AND coupon_id = 708")
+        .bind(store as i64)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    // prepare_cleanup rejects duplicate coupon_id or zero revision in snapshot.
+    let bad_cleanup_snapshot = CouponSnapshot {
+        store,
+        rule: None,
+        tier_schedule: None,
+        server_now_sec,
+        expired_unreferenced: vec![
+            CleanupCandidate {
+                coupon_id: 701,
+                revision: 2,
+            },
+            CleanupCandidate {
+                coupon_id: 701,
+                revision: 3,
+            },
+        ],
+    };
+    let bad_snap_res = registry
+        .begin(
+            staff(&mut access, admin),
+            "coupons.cleanup_expired",
+            r#"{"limit":10}"#,
+        )
+        .unwrap()
+        .complete(100, &bad_cleanup_snapshot, |_| {
+            panic!("duplicate candidate IDs must fail")
+        });
+    assert!(matches!(bad_snap_res, Err(McpError::InvalidArguments)));
 
     let cleanup_snapshot = CouponSnapshot {
         store,
         rule: None,
         tier_schedule: None,
         server_now_sec,
-        expired_unreferenced_ids,
+        expired_unreferenced: cleanup_snap.candidates,
     };
     let cleanup_reply = registry
         .begin(
@@ -945,7 +1093,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
         store,
         action: CouponAction::CleanupExpired {
             cutoff_sec: server_now_sec,
-            candidate_ids: vec![701],
+            candidates: vec![(701, 2)],
         },
     });
     let Outcome::Permit(cleanup_permit) = access
@@ -963,13 +1111,13 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
     let (_, cleanup_cmd) = cleanup_permit.into_parts();
     let CouponAction::CleanupExpired {
         cutoff_sec,
-        candidate_ids,
+        candidates,
     } = cleanup_cmd.action
     else {
         panic!("unexpected action");
     };
     let report = transaction(&mut db, async |tx| {
-        cleanup_expired_candidates(tx, store, cutoff_sec, &candidate_ids).await
+        cleanup_expired_candidates(tx, store, cutoff_sec, &candidates).await
     })
     .await
     .unwrap();

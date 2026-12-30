@@ -5,7 +5,8 @@ use baskrel_coupons::allocation::{
 };
 use baskrel_coupons::usage::{
     CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition,
-    DenyAllCouponUsage, RuleSnapshot, UsageError, UsageState,
+    DenyAllCouponUsage, DenyAllTierSchedules, RuleSnapshot, TierScheduleStore, UsageError,
+    UsageState,
 };
 use baskrel_coupons::{Benefit, Rule, State};
 use std::collections::BTreeMap;
@@ -1140,5 +1141,9 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
     assert_eq!(
         block_on(coupons.load_rule(&mut tx, 1, 42, *b"cad")),
         Err(UsageError::Invalid)
+    );
+    assert_eq!(
+        block_on(DenyAllTierSchedules.load_active_tier_schedules(&mut tx, 1, 50, *b"CAD")),
+        Err(UsageError::Unavailable)
     );
 }

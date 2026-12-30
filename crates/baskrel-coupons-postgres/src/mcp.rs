@@ -1,3 +1,4 @@
+use crate::cleanup::CleanupCandidate;
 use crate::rules::{StoredRule, decode_rule_json, normalize_code};
 use crate::tier_store::{StoredTierSchedule, decode_tier_schedule_json};
 use baskrel_access::{Actor, Operation, Permission, Protection};
@@ -11,15 +12,17 @@ use std::collections::BTreeSet;
 /// `UpsertRule` and `UpsertTierSchedule` stay `Routine` only for low-impact
 /// creates and updates. `prepare` rejects high-impact mutations on those tools
 /// (full-value `Percent(10_000)` rules, unguarded `FixedCart` or
-/// `FixedProduct` rules, `StoreCredit` rules, full-rate `10_000` bps tier
-/// schedules, activating or deactivating an existing rule or schedule,
-/// loosening usage/per-customer limits or expiry, and reassigning an active
-/// tier schedule to another company), directing callers to the corresponding
-/// `Confirm` tools (`ConfirmUpsertRule`, `DeactivateRule`, and
+/// `FixedProduct` rules, `StoreCredit` rules, past/current `expires_at` on an
+/// active rule when `server_now_sec > 0`, full-rate `10_000` bps or all-zero
+/// active tier schedules, activating or deactivating an existing rule or
+/// schedule, loosening usage/per-customer limits or expiry, and reassigning an
+/// active tier schedule to another company), directing callers to the
+/// corresponding `Confirm` tools (`ConfirmUpsertRule`, `DeactivateRule`, and
 /// `ConfirmUpsertTierSchedule`). Hosts must populate [`CouponSnapshot`] from
 /// the locked database row (and server `clock_timestamp()` plus bounded
-/// expired unreferenced candidate IDs for cleanup) inside the enclosing
-/// transaction before invoking `complete` or `complete_async`.
+/// expired unreferenced candidate `(coupon_id, revision)` pairs for cleanup)
+/// inside the enclosing transaction before invoking `complete` or
+/// `complete_async`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CouponPermission {
     Lookup,
@@ -78,7 +81,7 @@ pub enum CouponAction {
     },
     CleanupExpired {
         cutoff_sec: i64,
-        candidate_ids: Vec<u64>,
+        candidates: Vec<(u64, u64)>,
     },
 }
 
@@ -128,7 +131,7 @@ pub struct CouponSnapshot {
     pub rule: Option<StoredRule>,
     pub tier_schedule: Option<StoredTierSchedule>,
     pub server_now_sec: i64,
-    pub expired_unreferenced_ids: Vec<u64>,
+    pub expired_unreferenced: Vec<CleanupCandidate>,
 }
 
 const LOOKUP_INPUTS: &[Input] = &[Input::Text("code", 64)];
@@ -220,14 +223,29 @@ fn is_high_impact_rule_edit(
     existing: Option<&StoredRule>,
     next: &Rule<[u8; 3]>,
     active: bool,
+    server_now_sec: i64,
 ) -> bool {
     match next.benefit {
         Benefit::Percent(10_000) | Benefit::StoreCredit => return true,
-        Benefit::FixedCart(amount) if next.minimum.is_none_or(|min| min.minor <= amount.minor) => {
+        Benefit::FixedCart(amount)
+            if next
+                .minimum
+                .is_none_or(|min| min.minor <= 0 || min.minor <= amount.minor) =>
+        {
             return true;
         }
-        Benefit::FixedProduct(_) if next.minimum.is_none() || next.cap.is_none() => return true,
+        Benefit::FixedProduct(_)
+            if next.minimum.is_none_or(|min| {
+                next.cap
+                    .is_none_or(|cap| min.minor <= 0 || cap.minor >= min.minor)
+            }) =>
+        {
+            return true;
+        }
         _ => {}
+    }
+    if active && server_now_sec > 0 && next.expires_at.is_some_and(|exp| exp <= server_now_sec) {
+        return true;
     }
     let Some(prev) = existing else {
         return false;
@@ -246,6 +264,9 @@ fn is_high_impact_tier_edit(
     active: bool,
 ) -> bool {
     if next.tiers.iter().any(|t| t.basis_points == 10_000) {
+        return true;
+    }
+    if active && next.tiers.iter().all(|t| t.basis_points == 0) {
         return true;
     }
     let Some(prev) = existing else {
@@ -304,7 +325,12 @@ fn prepare_upsert_rule(
     args: &Arguments,
 ) -> Result<CouponCommand, McpError> {
     let parsed = parse_upsert_rule(snapshot, args)?;
-    if is_high_impact_rule_edit(snapshot.rule.as_ref(), &parsed.rule, parsed.active) {
+    if is_high_impact_rule_edit(
+        snapshot.rule.as_ref(),
+        &parsed.rule,
+        parsed.active,
+        snapshot.server_now_sec,
+    ) {
         return Err(McpError::InvalidArguments);
     }
     Ok(CouponCommand {
@@ -430,24 +456,24 @@ fn prepare_cleanup(snapshot: &CouponSnapshot, args: &Arguments) -> Result<Coupon
     let limit = i64::try_from(args.positive("limit")?).map_err(|_| McpError::InvalidArguments)?;
     let limit_usize = usize::try_from(limit).map_err(|_| McpError::InvalidArguments)?;
     let mut seen = BTreeSet::new();
-    let mut candidate_ids = Vec::new();
-    for &id in &snapshot.expired_unreferenced_ids {
-        if id == 0 {
+    for candidate in &snapshot.expired_unreferenced {
+        if candidate.coupon_id == 0 || candidate.revision == 0 || !seen.insert(candidate.coupon_id)
+        {
             return Err(McpError::InvalidArguments);
         }
-        if seen.insert(id) {
-            candidate_ids.push(id);
-            if candidate_ids.len() == limit_usize {
-                break;
-            }
-        }
     }
-    candidate_ids.sort_unstable();
+    let mut candidates: Vec<(u64, u64)> = snapshot
+        .expired_unreferenced
+        .iter()
+        .take(limit_usize)
+        .map(|c| (c.coupon_id, c.revision))
+        .collect();
+    candidates.sort_unstable_by_key(|&(id, _)| id);
     Ok(CouponCommand {
         store,
         action: CouponAction::CleanupExpired {
             cutoff_sec: snapshot.server_now_sec,
-            candidate_ids,
+            candidates,
         },
     })
 }
@@ -456,13 +482,15 @@ fn prepare_cleanup(snapshot: &CouponSnapshot, args: &Arguments) -> Result<Coupon
 ///
 /// `coupons.upsert_rule` and `coupons.upsert_tier_schedule` stay `Routine` only
 /// for low-impact edits. High-impact rule edits (`Percent(10_000)`, unguarded
-/// `FixedCart` or `FixedProduct`, `StoreCredit`, deactivation, reactivation,
-/// limit loosening, or expiry extension) and high-impact tier edits (`10_000`
-/// bps, deactivation, reactivation, or reassigning an active schedule's
-/// company) require `coupons.upsert_rule_confirmed`, `coupons.deactivate_rule`,
-/// or `coupons.upsert_tier_schedule_confirmed` under `Protection::Confirm`.
-/// `coupons.cleanup_expired` binds confirmation to server time and the bounded
-/// sorted candidate ID list from [`CouponSnapshot`].
+/// `FixedCart` or `FixedProduct`, `StoreCredit`, past/current `expires_at` on
+/// an active rule when `server_now_sec > 0`, deactivation, reactivation, limit
+/// loosening, or expiry extension) and high-impact tier edits (`10_000` bps,
+/// all-zero active schedule, deactivation, reactivation, or reassigning an
+/// active schedule's company) require `coupons.upsert_rule_confirmed`,
+/// `coupons.deactivate_rule`, or `coupons.upsert_tier_schedule_confirmed` under
+/// `Protection::Confirm`. `coupons.cleanup_expired` binds confirmation to
+/// server time and the bounded sorted candidate `(coupon_id, revision)` list
+/// from [`CouponSnapshot`].
 pub fn tools() -> Vec<Tool<CouponCommand, CouponSnapshot>> {
     vec![
         Tool {

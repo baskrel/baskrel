@@ -29,6 +29,18 @@ fn to_usage_u64(value: i64) -> Result<u64, UsageError> {
     u64::try_from(value).map_err(|_| UsageError::Invalid)
 }
 
+pub(crate) fn map_store_error(err: crate::Error) -> UsageError {
+    match err {
+        crate::Error::Conflict => UsageError::Conflict,
+        crate::Error::Missing => UsageError::Missing,
+        crate::Error::Usage(err) => err,
+        crate::Error::Storage(err) => UsageError::Storage(err.to_string()),
+        crate::Error::Invalid | crate::Error::Isolation | crate::Error::Coupon(_) => {
+            UsageError::Invalid
+        }
+    }
+}
+
 fn storage_err(err: sqlx::Error) -> UsageError {
     UsageError::Storage(err.to_string())
 }
@@ -398,13 +410,7 @@ impl CouponUsageStore<Transaction<'_, Postgres>> for PgCouponUsageStore {
         let stored = match load_rule_by_id(tx, store, coupon_id).await {
             Ok(Some(stored)) => stored,
             Ok(None) => return Ok(None),
-            Err(crate::Error::Conflict) => return Err(UsageError::Conflict),
-            Err(crate::Error::Missing) => return Err(UsageError::Missing),
-            Err(crate::Error::Usage(err)) => return Err(err),
-            Err(crate::Error::Storage(err)) => return Err(UsageError::Storage(err.to_string())),
-            Err(crate::Error::Invalid | crate::Error::Isolation | crate::Error::Coupon(_)) => {
-                return Err(UsageError::Invalid);
-            }
+            Err(err) => return Err(map_store_error(err)),
         };
         if stored.rule.currency != currency {
             return Err(UsageError::Conflict);

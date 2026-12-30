@@ -1,13 +1,15 @@
 use crate::{
-    Error, Tx, is_unique_violation, next_revision_i64, require_read_committed, to_currency,
-    to_positive_i64, to_positive_u64,
+    Error, PgCouponUsageStore, Tx, is_unique_violation, next_revision_i64, require_read_committed,
+    to_currency, to_positive_i64, to_positive_u64,
 };
 use baskrel_companies::{Choice, Purchase};
 use baskrel_coupons::Line;
 use baskrel_coupons::tier::{TierDiscountQuote, TierDiscountRule, select_best_tier};
+use baskrel_coupons::usage::{TierScheduleStore, UsageError};
 use baskrel_pricing::Tier;
 use baskrel_values::ExactAmount;
 use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredTierSchedule {
@@ -253,7 +255,7 @@ pub async fn list_tier_schedules_for_companies(
         .collect()
 }
 
-async fn list_tier_schedules_for_company_currency(
+pub(crate) async fn list_tier_schedules_for_company_currency(
     tx: &mut Tx<'_>,
     store: u64,
     company_id: u64,
@@ -296,5 +298,22 @@ pub async fn select_buyer_tier_discount(
                     .await?;
             Ok(select_best_tier(&schedules, &[company_id], spend, lines)?)
         }
+    }
+}
+
+impl TierScheduleStore<Transaction<'_, Postgres>> for PgCouponUsageStore {
+    async fn load_active_tier_schedules(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        store: u64,
+        company_id: u64,
+        currency: [u8; 3],
+    ) -> Result<Vec<TierDiscountRule<[u8; 3]>>, UsageError> {
+        if !currency.iter().all(u8::is_ascii_uppercase) {
+            return Err(UsageError::Invalid);
+        }
+        list_tier_schedules_for_company_currency(tx, store, company_id, currency)
+            .await
+            .map_err(crate::usage_store::map_store_error)
     }
 }

@@ -2,7 +2,9 @@ use baskrel_companies::{
     Approval, Buyer, Choice, Company, Directory, Membership, Period, Permission, Standing,
 };
 use baskrel_coupons::tier::TierDiscountRule;
-use baskrel_coupons::usage::{CouponUsageRequest, CouponUsageStore, CouponUsageTransition};
+use baskrel_coupons::usage::{
+    CouponUsageRequest, CouponUsageStore, CouponUsageTransition, TierScheduleStore, UsageError,
+};
 use baskrel_coupons::{Benefit, Line, Rule};
 use baskrel_coupons_postgres::{
     CleanupReport, Error, PgCouponUsageStore, cleanup_expired_single_use,
@@ -316,6 +318,50 @@ async fn tier_schedule_optimistic_revision_and_buyer_selection() {
         usd_quote.total,
         ExactAmount::from(Money::from_minor(2_000, *b"USD"))
     );
+
+    // TierScheduleStore filters active schedules by store, company, and currency.
+    let store_port = PgCouponUsageStore;
+    let cad_schedules = transaction(&mut db, async |tx| {
+        store_port
+            .load_active_tier_schedules(tx, store, 50, *b"CAD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        cad_schedules.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![201, 202]
+    );
+    let usd_schedules = transaction(&mut db, async |tx| {
+        store_port
+            .load_active_tier_schedules(tx, store, 50, *b"USD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        usd_schedules.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![204]
+    );
+    let other_store_schedules = transaction(&mut db, async |tx| {
+        store_port
+            .load_active_tier_schedules(tx, store + 1, 50, *b"CAD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+    assert!(other_store_schedules.is_empty());
+    let bad_cur = transaction(&mut db, async |tx| {
+        store_port
+            .load_active_tier_schedules(tx, store, 50, *b"cad")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await;
+    assert!(matches!(bad_cur, Err(Error::Usage(UsageError::Invalid))));
 }
 
 #[tokio::test]
