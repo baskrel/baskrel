@@ -6,6 +6,7 @@ use baskrel_orders::{Action as OrderAction, Balance as OrderBalance, payments};
 use baskrel_orders_postgres::load as load_order;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, FromRow, PgConnection};
 
 use crate::backoffice::BackOfficeState;
@@ -32,6 +33,26 @@ impl PartialEq for EffectsCheckpoint {
 
 impl Eq for EffectsCheckpoint {}
 
+fn strings_sha256(items: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for item in items {
+        hasher.update((item.len() as u64).to_be_bytes());
+        hasher.update(item.as_bytes());
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest.as_slice() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 impl EffectsCheckpoint {
     pub fn capture(effects: &Effects) -> Self {
         Self {
@@ -42,6 +63,7 @@ impl EffectsCheckpoint {
     }
 
     pub fn diff_json(&self) -> Value {
+        let delivered_keys = self.mail.delivered_idempotency_keys.as_slice();
         json!({
             "moneris_http_calls": self.moneris.http_calls,
             "moneris_unique_charges": self.moneris.unique_charges,
@@ -51,8 +73,10 @@ impl EffectsCheckpoint {
             "moneris_refunds_by_order": self.moneris.refunds_by_order,
             "mail_transport_attempts": self.mail.transport_attempts,
             "mail_unique_deliveries": self.mail.unique_deliveries,
-            "mail_delivered_keys": self.mail.delivered_idempotency_keys,
-            "analytics_events": self.analytics,
+            "mail_delivered_key_count": delivered_keys.len(),
+            "mail_delivered_keys_sha256": strings_sha256(delivered_keys),
+            "analytics_event_count": self.analytics.len(),
+            "analytics_events_sha256": strings_sha256(&self.analytics),
         })
     }
 }
@@ -331,6 +355,8 @@ struct OutboxRow {
     unsubscribe_url: String,
     last_error_code: String,
     provider_message_id: String,
+    provider_accepted_at_ms: Option<i64>,
+    created_at_ms: i64,
     scrubbed_at_ms: Option<i64>,
 }
 
@@ -557,7 +583,15 @@ async fn check_mail_secrets(
     summary.mail_audit_rows_checked = audit_rows.len();
 
     for row in &audit_rows {
-        if row.sensitivity == "redacted_audit" && !row.subject_preview.is_empty() {
+        if row.event_key == "gift_card.claim_issued" && row.sensitivity != "redacted_audit" {
+            violations.push(format!(
+                "mail delivery_audit id={}: gift_card.claim_issued must have sensitivity=redacted_audit",
+                row.id
+            ));
+        }
+        if (row.sensitivity == "redacted_audit" || row.event_key == "gift_card.claim_issued")
+            && !row.subject_preview.is_empty()
+        {
             violations.push(format!(
                 "mail delivery_audit id={}: redacted_audit row retained subject_preview",
                 row.id
@@ -598,6 +632,8 @@ async fn check_mail_secrets(
                 COALESCE(unsubscribe_url, '') AS unsubscribe_url,
                 COALESCE(last_error_code, '') AS last_error_code,
                 COALESCE(provider_message_id, '') AS provider_message_id,
+                provider_accepted_at_ms,
+                created_at_ms,
                 scrubbed_at_ms
          FROM baskrel_mail.outbox
          ORDER BY id",
@@ -614,7 +650,23 @@ async fn check_mail_secrets(
                 row.id, row.status
             ));
         }
-        if row.sensitivity == "redacted_audit"
+        if row.status == "sent"
+            && !row
+                .provider_accepted_at_ms
+                .is_some_and(|acc| acc >= row.created_at_ms)
+        {
+            violations.push(format!(
+                "mail outbox id={}: sent row missing valid provider_accepted_at_ms >= created_at_ms",
+                row.id
+            ));
+        }
+        if row.event_key == "gift_card.claim_issued" && row.sensitivity != "redacted_audit" {
+            violations.push(format!(
+                "mail outbox id={}: gift_card.claim_issued must have sensitivity=redacted_audit",
+                row.id
+            ));
+        }
+        if (row.sensitivity == "redacted_audit" || row.event_key == "gift_card.claim_issued")
             && matches!(row.status.as_str(), "sent" | "suppressed" | "dead_letter")
             && (row.scrubbed_at_ms.is_none()
                 || row.subject != "[redacted]"
@@ -653,8 +705,9 @@ async fn check_mail_secrets(
         }
     }
 
-    let attachment_rows: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT id, outbox_id, filename
+    type AttachmentRow = (i64, i64, String, String, Option<Vec<u8>>);
+    let attachment_rows: Vec<AttachmentRow> = sqlx::query_as(
+        "SELECT id, outbox_id, filename, content_type, content
          FROM baskrel_mail.attachments
          ORDER BY id",
     )
@@ -662,11 +715,23 @@ async fn check_mail_secrets(
     .await
     .map_err(text)?;
     summary.mail_attachments_checked = attachment_rows.len();
-    for (att_id, outbox_id, filename) in &attachment_rows {
+    for (att_id, outbox_id, filename, content_type, content) in &attachment_rows {
         for secret in &secrets {
             if filename.contains(secret.as_str()) {
                 violations.push(format!(
                     "mail attachment id={att_id} outbox_id={outbox_id} column=filename: leaked secret substring"
+                ));
+            }
+            if content_type.contains(secret.as_str()) {
+                violations.push(format!(
+                    "mail attachment id={att_id} outbox_id={outbox_id} column=content_type: leaked secret substring"
+                ));
+            }
+            if let Some(bytes) = content
+                && contains_bytes(bytes, secret.as_bytes())
+            {
+                violations.push(format!(
+                    "mail attachment id={att_id} outbox_id={outbox_id} column=content: leaked secret substring"
                 ));
             }
         }

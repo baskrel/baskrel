@@ -76,7 +76,7 @@ fn collect_secrets(base: &[String], effects: &Effects) -> Vec<String> {
     out
 }
 
-fn changed_row_count(before: &[String], after: &[String]) -> usize {
+fn symmetric_diff_rows(before: &[String], after: &[String]) -> usize {
     let mut counts = BTreeMap::<&str, isize>::new();
     for row in before {
         *counts.entry(row.as_str()).or_default() += 1;
@@ -91,14 +91,14 @@ fn changed_row_count(before: &[String], after: &[String]) -> usize {
 pub fn summarize_table_diff(table: &str, before: &[String], after: &[String]) -> (Value, Value) {
     let before_digest = rows_sha256(before);
     let after_digest = rows_sha256(after);
-    let changed = changed_row_count(before, after);
+    let diff_rows = symmetric_diff_rows(before, after);
     let before_summary = json!({
         "table": table,
         "before_count": before.len(),
         "after_count": after.len(),
         "before_sha256": before_digest,
         "after_sha256": after_digest,
-        "changed_row_count": changed,
+        "symmetric_diff_rows": diff_rows,
     });
     let after_summary = json!({
         "table": table,
@@ -106,22 +106,50 @@ pub fn summarize_table_diff(table: &str, before: &[String], after: &[String]) ->
         "after_count": after.len(),
         "before_sha256": after_digest,
         "after_sha256": after_digest,
-        "changed_row_count": 0,
+        "symmetric_diff_rows": 0,
     });
     (before_summary, after_summary)
 }
 
-/// Validate that `baskrel_access.audit` only appended rows (keeping every prior row intact).
-fn is_append_only_audit(before: &[String], after: &[String]) -> bool {
-    if after.len() < before.len() {
+/// Exact expected audit row and rate-limit actor for a durable authorization replay step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedAccessAudit {
+    pub store: u64,
+    pub actor_person: u64,
+    pub actor_profile: i64,
+    pub actor_client: u64,
+    pub stage: &'static str,
+    pub operation: String,
+    pub target: Option<u64>,
+    pub challenge_serial: Option<u64>,
+    pub outcome: String,
+}
+
+fn json_as_i64(val: Option<&Value>) -> Option<i64> {
+    match val? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Validate that `baskrel_access.audit` kept every prior row intact and appended
+/// exactly one row matching `expected` (actor, profile, client, stage, operation,
+/// target, challenge, and outcome).
+fn is_expected_audit_append(
+    before: &[String],
+    after: &[String],
+    expected: &ExpectedAccessAudit,
+) -> bool {
+    if after.len() != before.len() + 1 {
         return false;
     }
-    let mut after_counts = BTreeMap::<&str, usize>::new();
+    let mut added = BTreeMap::<&str, usize>::new();
     for row in after {
-        *after_counts.entry(row.as_str()).or_default() += 1;
+        *added.entry(row.as_str()).or_default() += 1;
     }
     for row in before {
-        let Some(count) = after_counts.get_mut(row.as_str()) else {
+        let Some(count) = added.get_mut(row.as_str()) else {
             return false;
         };
         if *count == 0 {
@@ -129,41 +157,76 @@ fn is_append_only_audit(before: &[String], after: &[String]) -> bool {
         }
         *count -= 1;
     }
-    true
-}
-
-/// Validate that `baskrel_access.authorities` only advanced `last_ms` monotonically.
-fn is_monotonic_authority_clock(before: &[String], after: &[String]) -> bool {
-    if before.len() != after.len() {
+    let mut new_rows = added.into_iter().filter(|(_, c)| *c > 0);
+    let Some((raw_new, 1)) = new_rows.next() else {
+        return false;
+    };
+    if new_rows.next().is_some() {
         return false;
     }
-    for (b_raw, a_raw) in before.iter().zip(after.iter()) {
-        let (Ok(mut b_val), Ok(mut a_val)) = (
-            serde_json::from_str::<Value>(b_raw),
-            serde_json::from_str::<Value>(a_raw),
-        ) else {
-            return false;
-        };
-        let (Some(b_obj), Some(a_obj)) = (b_val.as_object_mut(), a_val.as_object_mut()) else {
-            return false;
-        };
-        let (Some(b_ms), Some(a_ms)) = (
-            b_obj.remove("last_ms").and_then(|v| v.as_i64()),
-            a_obj.remove("last_ms").and_then(|v| v.as_i64()),
-        ) else {
-            return false;
-        };
-        if a_ms < b_ms || b_obj != a_obj {
-            return false;
-        }
-    }
-    true
+    let Ok(val) = serde_json::from_str::<Value>(raw_new) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let store_ok = json_as_i64(obj.get("store")) == i64::try_from(expected.store).ok();
+    let person_ok = json_as_i64(obj.get("person")) == i64::try_from(expected.actor_person).ok();
+    let profile_ok = json_as_i64(obj.get("profile")) == Some(expected.actor_profile);
+    let client_ok = json_as_i64(obj.get("client")) == i64::try_from(expected.actor_client).ok();
+    let stage_ok = obj.get("stage").and_then(Value::as_str) == Some(expected.stage);
+    let op_ok = obj.get("operation").and_then(Value::as_str) == Some(expected.operation.as_str());
+    let target_ok = match expected.target {
+        Some(t) => json_as_i64(obj.get("target")) == i64::try_from(t).ok(),
+        None => obj.get("target").is_none_or(Value::is_null),
+    };
+    let target_profile_ok = obj.get("target_profile").is_none_or(Value::is_null);
+    let challenge_ok = match expected.challenge_serial {
+        Some(c) => json_as_i64(obj.get("challenge")) == i64::try_from(c).ok(),
+        None => obj.get("challenge").is_none_or(Value::is_null),
+    };
+    let outcome_ok = obj.get("outcome").and_then(Value::as_str) == Some(expected.outcome.as_str());
+    store_ok
+        && person_ok
+        && profile_ok
+        && client_ok
+        && stage_ok
+        && op_ok
+        && target_ok
+        && target_profile_ok
+        && challenge_ok
+        && outcome_ok
 }
 
-/// Validate that `baskrel_access.attempts` only holds valid rate-limit rows for the same store.
-fn is_access_attempts_update(before: &[String], after: &[String]) -> bool {
-    let parse_store = |rows: &[String]| -> Option<BTreeSet<i64>> {
-        let mut stores = BTreeSet::new();
+/// Validate that `baskrel_access.authorities` only advanced `last_ms` monotonically
+/// and return `(before_last_ms, after_last_ms)` for minute-window attempt validation.
+fn monotonic_authority_clock_bounds(before: &[String], after: &[String]) -> Option<(i64, i64)> {
+    if before.len() != after.len() || before.len() != 1 {
+        return None;
+    }
+    let mut b_val = serde_json::from_str::<Value>(&before[0]).ok()?;
+    let mut a_val = serde_json::from_str::<Value>(&after[0]).ok()?;
+    let b_obj = b_val.as_object_mut()?;
+    let a_obj = a_val.as_object_mut()?;
+    let b_ms = b_obj.remove("last_ms").and_then(|v| v.as_i64())?;
+    let a_ms = a_obj.remove("last_ms").and_then(|v| v.as_i64())?;
+    if a_ms < b_ms || b_obj != a_obj {
+        return None;
+    }
+    Some((b_ms, a_ms))
+}
+
+/// Validate that `baskrel_access.attempts` updated strictly for `(expected.store, expected.actor_person)`
+/// by exact `+1` within the same minute bucket, or reset to exactly that single actor at `1`
+/// when `last_ms` crossed into a new minute bucket.
+fn is_expected_access_attempts_update(
+    before: &[String],
+    after: &[String],
+    expected: &ExpectedAccessAudit,
+    minute_rolled: bool,
+) -> bool {
+    let parse_map = |rows: &[String]| -> Option<BTreeMap<(i64, i64), i64>> {
+        let mut map = BTreeMap::new();
         for raw in rows {
             let val: Value = serde_json::from_str(raw).ok()?;
             let obj = val.as_object()?;
@@ -171,19 +234,33 @@ fn is_access_attempts_update(before: &[String], after: &[String]) -> bool {
                 return None;
             }
             let store = obj.get("store")?.as_i64()?;
-            let _person = obj.get("person")?.as_i64()?;
+            let person = obj.get("person")?.as_i64()?;
             let attempts = obj.get("attempts")?.as_i64()?;
-            if store <= 0 || attempts < 0 {
+            if store <= 0 || person <= 0 || attempts < 0 {
                 return None;
             }
-            stores.insert(store);
+            if map.insert((store, person), attempts).is_some() {
+                return None;
+            }
         }
-        Some(stores)
+        Some(map)
     };
-    let (Some(b_stores), Some(a_stores)) = (parse_store(before), parse_store(after)) else {
+    let (Some(mut b_map), Some(a_map)) = (parse_map(before), parse_map(after)) else {
         return false;
     };
-    a_stores.len() == 1 && (b_stores.is_empty() || b_stores == a_stores)
+    let (Ok(exp_store), Ok(exp_person)) = (
+        i64::try_from(expected.store),
+        i64::try_from(expected.actor_person),
+    ) else {
+        return false;
+    };
+    if minute_rolled {
+        return a_map.len() == 1 && a_map.get(&(exp_store, exp_person)) == Some(&1);
+    }
+    let prev = b_map.remove(&(exp_store, exp_person)).unwrap_or(0);
+    let mut a_rest = a_map;
+    let next = a_rest.remove(&(exp_store, exp_person));
+    next == Some(prev + 1) && b_map == a_rest
 }
 
 /// Snapshot every row in every `baskrel_*` table deterministically by table name.
@@ -240,26 +317,27 @@ impl<'a> StepRecorder<'a> {
         step: &str,
         command: impl AsyncFnOnce(&mut PgConnection) -> Outcome<Value>,
     ) -> Outcome<Option<Value>> {
-        self.run_inner(db, step, false, command).await
+        self.run_inner(db, step, None, command).await
     }
 
-    /// Execute a durable authorization replay step where strictly append-only
-    /// `baskrel_access.audit` rows and monotonic `baskrel_access.authorities.last_ms`
-    /// updates are isolated from business-effect comparisons.
+    /// Execute a durable authorization replay step verifying exact appended
+    /// `baskrel_access.audit` entry, monotonic `baskrel_access.authorities.last_ms`,
+    /// and exact per-person `baskrel_access.attempts` progression.
     pub async fn run_allowing_access_audit(
         &mut self,
         db: &mut PgConnection,
         step: &str,
+        expected: &ExpectedAccessAudit,
         command: impl AsyncFnOnce(&mut PgConnection) -> Outcome<Value>,
     ) -> Outcome<Option<Value>> {
-        self.run_inner(db, step, true, command).await
+        self.run_inner(db, step, Some(expected), command).await
     }
 
     async fn run_inner(
         &mut self,
         db: &mut PgConnection,
         step: &str,
-        allow_access_audit: bool,
+        expected_audit: Option<&ExpectedAccessAudit>,
         command: impl AsyncFnOnce(&mut PgConnection) -> Outcome<Value>,
     ) -> Outcome<Option<Value>> {
         let before_rows = stored_rows(db).await?;
@@ -278,32 +356,40 @@ impl<'a> StepRecorder<'a> {
         let mut after_diffs = Vec::new();
         let mut auth_audit_delta = serde_json::Map::new();
 
+        let clock_bounds = expected_audit.and_then(|_| {
+            let b = before_rows
+                .get(ACCESS_AUTHORITIES_TABLE)
+                .map_or(&[][..], Vec::as_slice);
+            let a = after_rows
+                .get(ACCESS_AUTHORITIES_TABLE)
+                .map_or(&[][..], Vec::as_slice);
+            monotonic_authority_clock_bounds(b, a)
+        });
+        let minute_rolled = clock_bounds.is_some_and(|(b_ms, a_ms)| a_ms / 60_000 > b_ms / 60_000);
+
         for table in all_tables {
             let b = before_rows.get(table).map_or(&[][..], Vec::as_slice);
             let a = after_rows.get(table).map_or(&[][..], Vec::as_slice);
             if b == a {
                 continue;
             }
-            if allow_access_audit && table == ACCESS_AUDIT_TABLE && is_append_only_audit(b, a) {
-                auth_audit_delta.insert(
-                    "audit_rows_appended".into(),
-                    json!(a.len().saturating_sub(b.len())),
-                );
-                continue;
-            }
-            if allow_access_audit
-                && table == ACCESS_AUTHORITIES_TABLE
-                && is_monotonic_authority_clock(b, a)
-            {
-                auth_audit_delta.insert("authority_clock_advanced".into(), json!(true));
-                continue;
-            }
-            if allow_access_audit
-                && table == ACCESS_ATTEMPTS_TABLE
-                && is_access_attempts_update(b, a)
-            {
-                auth_audit_delta.insert("attempts_updated".into(), json!(true));
-                continue;
+            if let Some(expected) = expected_audit {
+                if table == ACCESS_AUDIT_TABLE && is_expected_audit_append(b, a, expected) {
+                    auth_audit_delta.insert("audit_rows_appended".into(), json!(1));
+                    auth_audit_delta.insert("audit_outcome".into(), json!(expected.outcome));
+                    continue;
+                }
+                if table == ACCESS_AUTHORITIES_TABLE && clock_bounds.is_some() {
+                    auth_audit_delta.insert("authority_clock_advanced".into(), json!(true));
+                    continue;
+                }
+                if table == ACCESS_ATTEMPTS_TABLE
+                    && clock_bounds.is_some()
+                    && is_expected_access_attempts_update(b, a, expected, minute_rolled)
+                {
+                    auth_audit_delta.insert("attempts_updated_exact".into(), json!(true));
+                    continue;
+                }
             }
             let (b_sum, a_sum) = summarize_table_diff(table, b, a);
             before_diffs.push(b_sum);
@@ -481,31 +567,308 @@ async fn check_with_replays(
     Ok(seen)
 }
 
-fn check_replay_value(key: &str, value: &Value, violations: &mut Vec<String>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayShape {
+    BoolTrue,
+    InsertedFalse,
+    ReplayedTrue,
+    AppliedFalse,
+    SequenceReplayed,
+    GiftCardIssue,
+    ExpectedRejection,
+    MarketingEnqueuedReplay,
+    AnniversaryCleanup,
+    PaymentPoll,
+    WebMailDrain,
+    BoMailDrain,
+    CapturedReplayed,
+}
+
+const REQUIRED_REPLAY_STEPS: &[(&str, ReplayShape)] = &[
+    // Web workflows
+    ("web/order_accept_guest", ReplayShape::InsertedFalse),
+    ("web/b2b_coupon_and_stock", ReplayShape::ReplayedTrue),
+    ("web/gift_card_issue", ReplayShape::GiftCardIssue),
+    ("web/gift_card_mail_enqueue", ReplayShape::ReplayedTrue),
+    ("web/gift_card_multi_redeem", ReplayShape::ReplayedTrue),
+    ("web/over_capture_settled", ReplayShape::ReplayedTrue),
+    ("web/uncertain_capture_settled", ReplayShape::ReplayedTrue),
+    ("web/order_return_bundle", ReplayShape::ReplayedTrue),
+    (
+        "web/order_returns_and_refund_settled",
+        ReplayShape::ReplayedTrue,
+    ),
+    ("web/inventory_backorder_record", ReplayShape::ReplayedTrue),
+    (
+        "web/marketing_abandoned_cart",
+        ReplayShape::MarketingEnqueuedReplay,
+    ),
+    (
+        "web/marketing_winback",
+        ReplayShape::MarketingEnqueuedReplay,
+    ),
+    (
+        "web/marketing_unsubscribed",
+        ReplayShape::MarketingEnqueuedReplay,
+    ),
+    (
+        "web/marketing_anniversary_and_cleanup",
+        ReplayShape::AnniversaryCleanup,
+    ),
+    ("web/payments_poll_pending", ReplayShape::PaymentPoll),
+    ("web/mail_process_outbox", ReplayShape::WebMailDrain),
+    ("web/forms_submit_retry", ReplayShape::ReplayedTrue),
+    // Back-office workflows
+    ("bo/sequence_order", ReplayShape::SequenceReplayed),
+    ("bo/sequence_invoice", ReplayShape::SequenceReplayed),
+    ("bo/sequence_credit_note", ReplayShape::SequenceReplayed),
+    ("bo/order_accept_and_notes", ReplayShape::InsertedFalse),
+    ("bo/inventory_adjust", ReplayShape::ReplayedTrue),
+    ("bo/order_reduce", ReplayShape::ReplayedTrue),
+    ("bo/order_payment", ReplayShape::ReplayedTrue),
+    ("bo/order_complete", ReplayShape::ReplayedTrue),
+    ("bo/mail_invoice_enqueue", ReplayShape::ReplayedTrue),
+    ("bo/monthly_order_04", ReplayShape::ReplayedTrue),
+    ("bo/monthly_order_05", ReplayShape::ReplayedTrue),
+    ("bo/monthly_order_07", ReplayShape::ReplayedTrue),
+    ("bo/monthly_order_08", ReplayShape::ReplayedTrue),
+    ("bo/monthly_order_09", ReplayShape::ReplayedTrue),
+    ("bo/monthly_order_10", ReplayShape::ReplayedTrue),
+    ("bo/digest_daily_2024-02-29", ReplayShape::ReplayedTrue),
+    ("bo/digest_weekly_2024-W09", ReplayShape::ReplayedTrue),
+    ("bo/digest_daily_2024-03-10", ReplayShape::ReplayedTrue),
+    ("bo/digest_daily_2024-11-03", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-01", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-02", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-03", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-04", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-05", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-06", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-07", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-08", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-09", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-10", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-11", ReplayShape::ReplayedTrue),
+    ("bo/digest_monthly_2024-12", ReplayShape::ReplayedTrue),
+    ("bo/digest_audit", ReplayShape::ReplayedTrue),
+    ("bo/mail_process_outbox", ReplayShape::BoMailDrain),
+    // POS workflows
+    ("pos/register_device", ReplayShape::BoolTrue),
+    ("pos/open_session_1", ReplayShape::BoolTrue),
+    ("pos/shift_1_start", ReplayShape::BoolTrue),
+    ("pos/cash_movement_1", ReplayShape::BoolTrue),
+    ("pos/shift1_main_sale", ReplayShape::BoolTrue),
+    ("pos/shift2_shortfall_sale", ReplayShape::BoolTrue),
+    ("pos/shift2_partial_leg1", ReplayShape::BoolTrue),
+    ("pos/shift2_partial_leg2", ReplayShape::BoolTrue),
+    ("pos/auth_replay_abort_2", ReplayShape::ReplayedTrue),
+    ("pos/auth_replay_reclass_2", ReplayShape::ReplayedTrue),
+    ("pos/auth_replay_variance_2", ReplayShape::ReplayedTrue),
+    ("pos/auth_replay_return_single_3", ReplayShape::ReplayedTrue),
+    ("pos/auth_replay_return_bundle_3", ReplayShape::ReplayedTrue),
+    (
+        "pos/auth_revoked_operator_denied",
+        ReplayShape::ExpectedRejection,
+    ),
+    ("pos/direct_replay_abort_2", ReplayShape::ReplayedTrue),
+    ("pos/direct_replay_reclass_2", ReplayShape::AppliedFalse),
+    ("pos/evidence_immutability", ReplayShape::BoolTrue),
+    ("pos/archive_z_close_conflict", ReplayShape::BoolTrue),
+    // Explicit cross-domain capture replay
+    ("inventory_capture_replay", ReplayShape::CapturedReplayed),
+];
+
+const REQUIRED_TRUE_OBSERVATIONS: &[&str] = &[
+    "gift_cards/secret_audit_clean",
+    "gift_cards/audit_preview_redacted",
+    "backoffice/mail/invoice_chronology_valid",
+    "backoffice/digests/mail_chronology_valid",
+    "orders/bundle/return_deltas_verified",
+    "orders/returns_credit/stock_deltas_verified",
+    "pos/shift1/tenders_exact_verified",
+    "pos/shift2/reconcile_non_variance_balanced",
+    "pos/non_variance_all_days_balanced",
+];
+
+const NONZERO_ERROR_FIELDS: &[&str] = &[
+    "errors",
+    "auth_errors",
+    "failed",
+    "error_count",
+    "integrity_failed",
+    "dead_letter",
+];
+
+fn require_bool(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    field: &str,
+    expected: bool,
+    violations: &mut Vec<String>,
+) {
+    if map.get(field) != Some(&Value::Bool(expected)) {
+        violations.push(format!("{key}.{field}: expected boolean {expected}"));
+    }
+}
+
+fn require_u64(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    field: &str,
+    exact: Option<u64>,
+    violations: &mut Vec<String>,
+) {
+    match map.get(field).and_then(Value::as_u64) {
+        Some(n) if exact.is_none_or(|e| n == e) => {}
+        _ => match exact {
+            Some(e) => violations.push(format!("{key}.{field}: expected integer {e}")),
+            None => violations.push(format!("{key}.{field}: expected non-negative integer")),
+        },
+    }
+}
+
+fn require_nonempty_str(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    field: &str,
+    violations: &mut Vec<String>,
+) {
+    if !map
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        violations.push(format!("{key}.{field}: expected non-empty string"));
+    }
+}
+
+/// Strictly validate one replay-result value without ever echoing untrusted value contents.
+fn check_replay_value(
+    key: &str,
+    value: &Value,
+    expected_shape: Option<ReplayShape>,
+    violations: &mut Vec<String>,
+) {
+    // Reject nulls, bare strings, arrays, numbers, and empty objects unconditionally.
     match value {
         Value::Bool(flag) => {
+            if let Some(shape) = expected_shape
+                && shape != ReplayShape::BoolTrue
+            {
+                violations.push(format!("{key}: expected object matching required shape"));
+                return;
+            }
             if !flag {
-                violations.push(format!("{key}: expected true, got false"));
+                violations.push(format!("{key}: expected boolean true"));
             }
         }
-        Value::Object(map) => {
+        Value::Object(map) if !map.is_empty() => {
             if map.contains_key("refused") {
                 violations.push(format!("{key}: unexpected replay refusal"));
             }
             for (field, val) in map {
+                if NONZERO_ERROR_FIELDS.contains(&field.as_str()) && val.as_u64() != Some(0) {
+                    violations.push(format!("{key}.{field}: expected integer 0"));
+                }
                 match field.as_str() {
-                    "expected_rejection" => {}
                     "replayed" | "ok" if val != &Value::Bool(true) => {
-                        violations.push(format!("{key}.{field}: expected true, got {val}"));
+                        violations.push(format!("{key}.{field}: expected boolean true"));
                     }
-                    "inserted" | "created" if val != &Value::Bool(false) => {
-                        violations.push(format!("{key}.{field}: expected false, got {val}"));
+                    "inserted" | "created" | "applied" | "order_inserted"
+                        if val != &Value::Bool(false) =>
+                    {
+                        violations.push(format!("{key}.{field}: expected boolean false"));
                     }
                     _ => {}
                 }
             }
+            match expected_shape {
+                Some(ReplayShape::BoolTrue) => {
+                    violations.push(format!("{key}: expected boolean true"));
+                }
+                Some(ReplayShape::InsertedFalse) => {
+                    require_bool(map, key, "inserted", false, violations);
+                }
+                Some(ReplayShape::ReplayedTrue) => {
+                    require_bool(map, key, "replayed", true, violations);
+                }
+                Some(ReplayShape::AppliedFalse) => {
+                    require_bool(map, key, "applied", false, violations);
+                }
+                Some(ReplayShape::SequenceReplayed) => {
+                    require_bool(map, key, "created", false, violations);
+                    require_bool(map, key, "replayed", true, violations);
+                    require_nonempty_str(map, key, "formatted", violations);
+                }
+                Some(ReplayShape::GiftCardIssue) => {
+                    require_bool(map, key, "replayed", true, violations);
+                    require_bool(map, key, "order_inserted", false, violations);
+                    require_bool(map, key, "balances_checked", true, violations);
+                    require_u64(map, key, "issued_count", Some(2), violations);
+                }
+                Some(ReplayShape::ExpectedRejection) => {
+                    require_nonempty_str(map, key, "expected_rejection", violations);
+                }
+                Some(ReplayShape::MarketingEnqueuedReplay) => {
+                    require_bool(map, key, "replayed", true, violations);
+                    let enqueued = map
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("Enqueued"));
+                    if !enqueued {
+                        violations.push(format!("{key}.outcome: expected Enqueued replay outcome"));
+                    }
+                }
+                Some(ReplayShape::AnniversaryCleanup) => {
+                    require_bool(map, key, "replayed", true, violations);
+                    require_u64(map, key, "deleted", Some(0), violations);
+                    let enqueued = map
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("Enqueued"));
+                    if !enqueued {
+                        violations.push(format!("{key}.outcome: expected Enqueued replay outcome"));
+                    }
+                }
+                Some(ReplayShape::PaymentPoll) => {
+                    require_u64(map, key, "candidates", None, violations);
+                    require_u64(map, key, "approved", None, violations);
+                    require_u64(map, key, "auth_approved", None, violations);
+                    require_u64(map, key, "auth_errors", Some(0), violations);
+                }
+                Some(ReplayShape::WebMailDrain) => {
+                    require_u64(map, key, "sent", Some(0), violations);
+                    require_u64(map, key, "suppressed", Some(0), violations);
+                }
+                Some(ReplayShape::BoMailDrain) => {
+                    require_u64(map, key, "claimed", Some(0), violations);
+                    require_u64(map, key, "sent", Some(0), violations);
+                }
+                Some(ReplayShape::CapturedReplayed) => {
+                    require_bool(map, key, "replayed", true, violations);
+                    if map.get("state").and_then(Value::as_str) != Some("Captured") {
+                        violations.push(format!("{key}.state: expected string Captured"));
+                    }
+                }
+                None => {
+                    let recognized = map.contains_key("replayed")
+                        || map.contains_key("ok")
+                        || map.contains_key("inserted")
+                        || map.contains_key("created")
+                        || map.contains_key("applied")
+                        || map.contains_key("expected_rejection")
+                        || map.contains_key("refused");
+                    if !recognized {
+                        violations.push(format!("{key}: unrecognized replay result shape"));
+                    }
+                }
+            }
         }
-        _ => {}
+        _ => {
+            violations.push(format!(
+                "{key}: expected boolean true or non-empty replay result object"
+            ));
+        }
     }
 }
 
@@ -528,7 +891,15 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
             }
             None => violations.push(format!("{side}: missing invariant report {inv_key}")),
         }
+        for obs in REQUIRED_TRUE_OBSERVATIONS {
+            let obs_key = format!("{prefix}{obs}");
+            if seen.get(&obs_key) != Some(&Value::Bool(true)) {
+                violations.push(format!("{side}: {obs_key}: expected boolean true"));
+            }
+        }
     }
+
+    let required_map: BTreeMap<&str, ReplayShape> = REQUIRED_REPLAY_STEPS.iter().copied().collect();
 
     for base in [
         format!("new-data/{SHOP_PREFIX}"),
@@ -536,7 +907,7 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
     ] {
         let clean_key = format!("{base}effects/replay_clean");
         if seen.get(&clean_key) != Some(&Value::Bool(true)) {
-            violations.push(format!("{side}: {clean_key} must be true"));
+            violations.push(format!("{side}: {clean_key}: expected boolean true"));
         }
         let unexpected_key = format!("{base}effects/unexpected_new_effects");
         if seen
@@ -553,15 +924,23 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
         }
 
         let results_prefix = format!("{base}replay_results/");
-        let mut found_results = 0usize;
-        for (key, value) in seen {
-            if key.starts_with(&results_prefix) {
-                found_results += 1;
-                check_replay_value(&format!("{side}: {key}"), value, violations);
+        for (step, shape) in REQUIRED_REPLAY_STEPS {
+            let key = format!("{results_prefix}{step}");
+            match seen.get(&key) {
+                Some(value) => {
+                    check_replay_value(&format!("{side}: {key}"), value, Some(*shape), violations);
+                }
+                None => {
+                    violations.push(format!("{side}: missing required replay result {key}"));
+                }
             }
         }
-        if found_results == 0 {
-            violations.push(format!("{side}: missing {results_prefix}* entries"));
+        for (key, value) in seen {
+            if let Some(step) = key.strip_prefix(&results_prefix)
+                && !required_map.contains_key(step)
+            {
+                check_replay_value(&format!("{side}: {key}"), value, None, violations);
+            }
         }
     }
 }
@@ -714,6 +1093,40 @@ pub async fn run_probe(args: &[String]) -> Outcome<Seen> {
 mod tests {
     use super::*;
 
+    fn clean_replay_value(shape: ReplayShape) -> Value {
+        match shape {
+            ReplayShape::BoolTrue => json!(true),
+            ReplayShape::InsertedFalse => json!({ "inserted": false }),
+            ReplayShape::ReplayedTrue => json!({ "replayed": true }),
+            ReplayShape::AppliedFalse => json!({ "applied": false }),
+            ReplayShape::SequenceReplayed => {
+                json!({ "created": false, "replayed": true, "formatted": "ORD-000001" })
+            }
+            ReplayShape::GiftCardIssue => json!({
+                "replayed": true,
+                "order_inserted": false,
+                "balances_checked": true,
+                "issued_count": 2,
+            }),
+            ReplayShape::ExpectedRejection => json!({ "expected_rejection": "denied:Permission" }),
+            ReplayShape::MarketingEnqueuedReplay => {
+                json!({ "replayed": true, "outcome": "Enqueued { replayed: true }" })
+            }
+            ReplayShape::AnniversaryCleanup => {
+                json!({ "replayed": true, "deleted": 0, "outcome": "Enqueued { replayed: true }" })
+            }
+            ReplayShape::PaymentPoll => json!({
+                "candidates": 0,
+                "approved": 0,
+                "auth_approved": 0,
+                "auth_errors": 0,
+            }),
+            ReplayShape::WebMailDrain => json!({ "sent": 0, "suppressed": 0 }),
+            ReplayShape::BoMailDrain => json!({ "claimed": 0, "sent": 0 }),
+            ReplayShape::CapturedReplayed => json!({ "state": "Captured", "replayed": true }),
+        }
+    }
+
     fn clean_observations() -> Seen {
         let mut seen = Seen::new();
         for prefix in [
@@ -726,22 +1139,18 @@ mod tests {
                 format!("{prefix}invariants"),
                 json!({ "all_passed": true, "violations": [], "summary": {} }),
             );
+            for obs in REQUIRED_TRUE_OBSERVATIONS {
+                seen.insert(format!("{prefix}{obs}"), json!(true));
+            }
         }
         for base in ["new-data/boreal-pantry/", "existing-data/boreal-pantry/"] {
             seen.insert(format!("{base}effects/replay_clean"), json!(true));
-            seen.insert(
-                format!("{base}replay_results/order_accept"),
-                json!({ "inserted": false }),
-            );
-            seen.insert(
-                format!("{base}replay_results/order_complete"),
-                json!({ "replayed": true }),
-            );
-            seen.insert(
-                format!("{base}replay_results/negative_check"),
-                json!({ "expected_rejection": "denied" }),
-            );
-            seen.insert(format!("{base}replay_results/pos_ok"), json!(true));
+            for (step, shape) in REQUIRED_REPLAY_STEPS {
+                seen.insert(
+                    format!("{base}replay_results/{step}"),
+                    clean_replay_value(*shape),
+                );
+            }
         }
         seen
     }
@@ -770,7 +1179,7 @@ mod tests {
 
         let mut shared_refusal = clean.clone();
         shared_refusal.insert(
-            "existing-data/boreal-pantry/replay_results/order_complete".into(),
+            "existing-data/boreal-pantry/replay_results/bo/order_complete".into(),
             json!({ "refused": "boom" }),
         );
         let errs = verify_report(&shared_refusal, &shared_refusal).unwrap_err();
@@ -778,14 +1187,14 @@ mod tests {
 
         let mut false_flag = clean.clone();
         false_flag.insert(
-            "new-data/boreal-pantry/replay_results/order_complete".into(),
+            "new-data/boreal-pantry/replay_results/bo/order_complete".into(),
             json!({ "replayed": false }),
         );
         assert!(verify_report(&false_flag, &false_flag).is_err());
 
         let mut inserted_true = clean.clone();
         inserted_true.insert(
-            "new-data/boreal-pantry/replay_results/order_accept".into(),
+            "new-data/boreal-pantry/replay_results/web/order_accept_guest".into(),
             json!({ "inserted": true }),
         );
         assert!(verify_report(&inserted_true, &inserted_true).is_err());
@@ -807,6 +1216,81 @@ mod tests {
     }
 
     #[test]
+    fn verify_report_rejects_missing_null_malformed_skipped_and_error_results() {
+        let clean = clean_observations();
+
+        let mut missing = clean.clone();
+        missing.remove("existing-data/boreal-pantry/replay_results/web/over_capture_settled");
+        let errs = verify_report(&missing, &missing).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("missing required replay result")),
+            "{errs:?}"
+        );
+
+        let mut null_result = clean.clone();
+        null_result.insert(
+            "new-data/boreal-pantry/replay_results/web/over_capture_settled".into(),
+            Value::Null,
+        );
+        assert!(verify_report(&null_result, &null_result).is_err());
+
+        let mut empty_obj = clean.clone();
+        empty_obj.insert(
+            "new-data/boreal-pantry/replay_results/extra_empty".into(),
+            json!({}),
+        );
+        assert!(verify_report(&empty_obj, &empty_obj).is_err());
+
+        let mut bare_str = clean.clone();
+        bare_str.insert(
+            "new-data/boreal-pantry/replay_results/extra_str".into(),
+            json!("SENTINEL-RAW-STR"),
+        );
+        let errs = verify_report(&bare_str, &bare_str).unwrap_err();
+        assert!(errs.iter().all(|e| !e.contains("SENTINEL-RAW-STR")));
+
+        let mut auth_err = clean.clone();
+        auth_err.insert(
+            "existing-data/boreal-pantry/replay_results/web/payments_poll_pending".into(),
+            json!({ "candidates": 1, "approved": 0, "auth_approved": 0, "auth_errors": 1 }),
+        );
+        let errs = verify_report(&auth_err, &auth_err).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("auth_errors")), "{errs:?}");
+
+        let mut unredacted_gc = clean.clone();
+        unredacted_gc.insert(
+            "new-data/boreal-pantry/gift_cards/audit_preview_redacted".into(),
+            json!(false),
+        );
+        let errs = verify_report(&unredacted_gc, &unredacted_gc).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("audit_preview_redacted")),
+            "{errs:?}"
+        );
+
+        let mut skipped_mkt = clean.clone();
+        skipped_mkt.insert(
+            "new-data/boreal-pantry/replay_results/web/marketing_abandoned_cart".into(),
+            json!({ "replayed": true, "outcome": "Skipped(Converted)" }),
+        );
+        assert!(verify_report(&skipped_mkt, &skipped_mkt).is_err());
+
+        let sentinel = "SENTINEL-FLAG-VALUE-9988";
+        let mut malformed_flag = clean.clone();
+        malformed_flag.insert(
+            "new-data/boreal-pantry/replay_results/bo/order_complete".into(),
+            json!({ "replayed": sentinel }),
+        );
+        let errs = verify_report(&malformed_flag, &malformed_flag).unwrap_err();
+        assert!(!errs.is_empty());
+        assert!(
+            errs.iter().all(|e| !e.contains(sentinel)),
+            "sentinel echoed in verify_report errors: {errs:?}"
+        );
+    }
+
+    #[test]
     fn redacted_diagnostics_never_emit_sentinel_secrets() {
         let secret = "SENTINEL-SECRET-TOKEN-9942";
         let before = vec![format!(r#"{{"id":1,"body":"claim={secret}"}}"#)];
@@ -819,7 +1303,7 @@ mod tests {
         assert!(!rendered.contains(secret), "{rendered}");
         assert_eq!(b_sum["before_count"], 1);
         assert_eq!(b_sum["after_count"], 2);
-        assert_eq!(b_sum["changed_row_count"], 1);
+        assert_eq!(b_sum["symmetric_diff_rows"], 1);
         assert_eq!(b_sum["table"], "baskrel_mail.outbox");
 
         let sanitized = sanitize_text(
@@ -828,29 +1312,104 @@ mod tests {
         );
         assert!(!sanitized.contains(secret), "{sanitized}");
         assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        let mut cp = EffectsCheckpoint::default();
+        cp.mail.delivered_idempotency_keys.push(secret.to_owned());
+        cp.analytics.push(format!("evt:{secret}"));
+        let diff_str = cp.diff_json().to_string();
+        assert!(!diff_str.contains(secret), "{diff_str}");
+        assert_eq!(cp.diff_json()["mail_delivered_key_count"], 1);
+        assert_eq!(cp.diff_json()["analytics_event_count"], 1);
     }
 
     #[test]
     fn access_audit_and_authority_clock_helpers_stay_strict() {
-        assert!(is_append_only_audit(
-            &[r#"{"event":1}"#.into()],
-            &[r#"{"event":1}"#.into(), r#"{"event":2}"#.into()]
+        let expected = ExpectedAccessAudit {
+            store: 4201,
+            actor_person: 4,
+            actor_profile: 2,
+            actor_client: 3,
+            stage: "direct",
+            operation: "operation:10".to_owned(),
+            target: Some(3_040_005),
+            challenge_serial: Some(42),
+            outcome: "allowed".to_owned(),
+        };
+        let row_ok = json!({
+            "store": 4201, "person": 4, "profile": 2, "client": 3,
+            "stage": "direct", "operation": "operation:10",
+            "target": 3_040_005, "target_profile": null, "challenge": 42, "outcome": "allowed"
+        })
+        .to_string();
+        let row_wrong_target = json!({
+            "store": 4201, "person": 4, "profile": 2, "client": 3,
+            "stage": "direct", "operation": "operation:10",
+            "target": 999, "target_profile": null, "challenge": 42, "outcome": "allowed"
+        })
+        .to_string();
+        let prior = r#"{"event":1}"#.to_owned();
+        assert!(is_expected_audit_append(
+            std::slice::from_ref(&prior),
+            &[prior.clone(), row_ok.clone()],
+            &expected
         ));
-        assert!(!is_append_only_audit(
-            &[r#"{"event":1}"#.into(), r#"{"event":2}"#.into()],
-            &[r#"{"event":1}"#.into(), r#"{"event":3}"#.into()]
+        assert!(!is_expected_audit_append(
+            std::slice::from_ref(&prior),
+            &[prior.clone(), row_wrong_target],
+            &expected
         ));
-        assert!(is_monotonic_authority_clock(
-            &[r#"{"store":1,"last_ms":100}"#.into()],
-            &[r#"{"store":1,"last_ms":200}"#.into()]
+        assert!(!is_expected_audit_append(
+            std::slice::from_ref(&prior),
+            &[prior.clone(), row_ok.clone(), row_ok],
+            &expected
         ));
-        assert!(!is_monotonic_authority_clock(
-            &[r#"{"store":1,"last_ms":200}"#.into()],
-            &[r#"{"store":1,"last_ms":100}"#.into()]
+        assert_eq!(
+            monotonic_authority_clock_bounds(
+                &[r#"{"store":4201,"last_ms":100}"#.into()],
+                &[r#"{"store":4201,"last_ms":200}"#.into()]
+            ),
+            Some((100, 200))
+        );
+        assert_eq!(
+            monotonic_authority_clock_bounds(
+                &[r#"{"store":4201,"last_ms":200}"#.into()],
+                &[r#"{"store":4201,"last_ms":100}"#.into()]
+            ),
+            None
+        );
+        assert_eq!(
+            monotonic_authority_clock_bounds(
+                &[r#"{"store":4201,"epoch":1,"last_ms":100}"#.into()],
+                &[r#"{"store":4201,"epoch":2,"last_ms":200}"#.into()]
+            ),
+            None
+        );
+        assert!(is_expected_access_attempts_update(
+            &[r#"{"store":4201,"person":4,"attempts":2}"#.into()],
+            &[r#"{"store":4201,"person":4,"attempts":3}"#.into()],
+            &expected,
+            false
         ));
-        assert!(!is_monotonic_authority_clock(
-            &[r#"{"store":1,"epoch":1,"last_ms":100}"#.into()],
-            &[r#"{"store":1,"epoch":2,"last_ms":200}"#.into()]
+        assert!(!is_expected_access_attempts_update(
+            &[r#"{"store":4201,"person":4,"attempts":2}"#.into()],
+            &[r#"{"store":4201,"person":4,"attempts":5}"#.into()],
+            &expected,
+            false
+        ));
+        assert!(!is_expected_access_attempts_update(
+            &[r#"{"store":4201,"person":2,"attempts":1}"#.into()],
+            &[
+                r#"{"store":4201,"person":2,"attempts":2}"#.into(),
+                r#"{"store":4201,"person":4,"attempts":1}"#.into()
+            ],
+            &expected,
+            false
+        ));
+        assert!(is_expected_access_attempts_update(
+            &[r#"{"store":4201,"person":2,"attempts":7}"#.into()],
+            &[r#"{"store":4201,"person":4,"attempts":1}"#.into()],
+            &expected,
+            true
         ));
     }
 }
