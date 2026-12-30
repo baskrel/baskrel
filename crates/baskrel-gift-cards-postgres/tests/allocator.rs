@@ -1403,7 +1403,9 @@ async fn load_allocations_holds_consistent_snapshot_across_concurrent_release() 
         .unwrap();
     tx.commit().await.unwrap();
 
-    // Case 1: load_allocations acquires FOR SHARE so a concurrent release blocks until reader finishes.
+    // Case 1: load_allocations takes no FOR SHARE locks, so concurrent release completes
+    // without blocking or deadlocking even if reader subsequently calls capture_allocations
+    // in the same transaction (exact N3 interleaving).
     let mut reader = connect().await;
     let mut reader_tx = reader.begin().await.unwrap();
     let first = alloc
@@ -1415,7 +1417,7 @@ async fn load_allocations_holds_consistent_snapshot_across_concurrent_release() 
     assert_eq!(first.allocations[0].available_minor, 700);
     assert_eq!(first.allocations[1].available_minor, 600);
 
-    let releaser = tokio::spawn(async move {
+    let released = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut writer = connect().await;
         let mut writer_tx = writer.begin().await.unwrap();
         let out = PgGiftCardAllocator
@@ -1434,43 +1436,9 @@ async fn load_allocations_holds_consistent_snapshot_across_concurrent_release() 
             .unwrap();
         writer_tx.commit().await.unwrap();
         out
-    });
-
-    // Wait until the releaser is blocked waiting for reader's FOR SHARE lock (not silently completing).
-    let mut blocked = false;
-    for _ in 0..40 {
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM pg_stat_activity
-                  WHERE datname = current_database()
-                    AND wait_event_type = 'Lock'
-                    AND state = 'active'
-             )",
-        )
-        .fetch_one(&mut setup)
-        .await
-        .unwrap();
-        if waiting {
-            blocked = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(
-        blocked,
-        "expected release_allocations to block on load_allocations FOR SHARE"
-    );
-
-    // Second read in same READ COMMITTED tx still sees consistent Held snapshot.
-    let second = alloc
-        .load_allocations(&mut reader_tx, store, 70)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(second, first);
-    reader_tx.commit().await.unwrap();
-
-    let released = releaser.await.unwrap();
+    })
+    .await
+    .expect("release_allocations must not block or deadlock behind load_allocations");
     assert!(
         released
             .allocations
@@ -1478,15 +1446,94 @@ async fn load_allocations_holds_consistent_snapshot_across_concurrent_release() 
             .all(|a| a.state == State::Released)
     );
 
-    // After release commits, load_allocations sees uniform Released + restored available balance.
-    let mut verify_tx = setup.begin().await.unwrap();
+    // Reader's subsequent capture fails cleanly with Conflict (no 40P01 deadlock).
+    let cap_res = alloc
+        .capture_allocations(
+            &mut reader_tx,
+            &transition_req(
+                store,
+                70,
+                *b"CAD",
+                "cap-70",
+                vec![alloc_item(0x81, 300), alloc_item(0x82, 400)],
+                101_500,
+            ),
+        )
+        .await;
+    assert_eq!(cap_res, Err(AllocationError::Conflict));
+
+    // Fresh snapshot in the same READ COMMITTED tx observes uniform Released + restored available balance.
     let after = alloc
-        .load_allocations(&mut verify_tx, store, 70)
+        .load_allocations(&mut reader_tx, store, 70)
         .await
         .unwrap()
         .unwrap();
     assert!(after.allocations.iter().all(|a| a.state == State::Released));
     assert_eq!(after.allocations[0].available_minor, 1000);
     assert_eq!(after.allocations[1].available_minor, 1000);
-    verify_tx.commit().await.unwrap();
+    reader_tx.commit().await.unwrap();
+
+    // Case 2: concurrent load_allocations and reserve/release on a 2-card order never see torn state.
+    let mut tx = setup.begin().await.unwrap();
+    alloc
+        .reserve_allocations(
+            &mut tx,
+            &reserve_req(
+                store,
+                71,
+                *b"CAD",
+                "res-71",
+                vec![alloc_item(0x81, 200), alloc_item(0x82, 250)],
+                102_000,
+            ),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let reader_task = async {
+        let mut r = connect().await;
+        for _ in 0..40 {
+            let mut rtx = r.begin().await.unwrap();
+            let snap = PgGiftCardAllocator
+                .load_allocations(&mut rtx, store, 71)
+                .await
+                .unwrap()
+                .unwrap();
+            rtx.commit().await.unwrap();
+            let s0 = snap.allocations[0].state;
+            let s1 = snap.allocations[1].state;
+            assert_eq!(s0, s1, "mixed states observed: {snap:?}");
+            match s0 {
+                State::Held => {
+                    assert_eq!(snap.allocations[0].available_minor, 800);
+                    assert_eq!(snap.allocations[1].available_minor, 750);
+                }
+                State::Released => {
+                    assert_eq!(snap.allocations[0].available_minor, 1000);
+                    assert_eq!(snap.allocations[1].available_minor, 1000);
+                }
+                other => panic!("unexpected state {other:?}"),
+            }
+        }
+    };
+    let releaser_task = async {
+        let mut w = connect().await;
+        let mut wtx = w.begin().await.unwrap();
+        PgGiftCardAllocator
+            .release_allocations(
+                &mut wtx,
+                &transition_req(
+                    store,
+                    71,
+                    *b"CAD",
+                    "rel-71",
+                    vec![alloc_item(0x81, 200), alloc_item(0x82, 250)],
+                    102_500,
+                ),
+            )
+            .await
+            .unwrap();
+        wtx.commit().await.unwrap();
+    };
+    tokio::join!(reader_task, releaser_task);
 }

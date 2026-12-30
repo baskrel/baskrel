@@ -641,3 +641,66 @@ async fn legacy_mutations_reject_repeatable_read_isolation() {
     ));
     rr_tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn issue_batch_retry_returns_single_snapshot_balances_in_issuance_order() {
+    let mut db = connect().await;
+    migrate(&mut db).await.unwrap();
+    let store = 104;
+    let hi = card(store, 0x99);
+    let lo = card(store, 0x12);
+    // Deliberately issue high digest first so issuance order differs from digest order.
+    let items = vec![item(hi, 1000, None, None), item(lo, 800, None, None)];
+
+    let mut tx = db.begin().await.unwrap();
+    let issued = issue_batch(&mut tx, "batch/b2-snap", &items).await.unwrap();
+    reserve(&mut tx, hi, 201, 300).await.unwrap();
+    capture(&mut tx, hi, 201, 300).await.unwrap();
+    reserve(&mut tx, lo, 202, 200).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // Concurrent multi-card release while issue_batch retries must yield consistent balances
+    // in issuance order [hi, lo] (never a torn cross-card snapshot).
+    let mut tx2 = db.begin().await.unwrap();
+    let retried = issue_batch(&mut tx2, "batch/b2-snap", &items)
+        .await
+        .unwrap();
+    tx2.commit().await.unwrap();
+    assert_eq!(retried.len(), 2);
+    assert_eq!(retried[0].id, issued[0].id);
+    assert_eq!(retried[1].id, issued[1].id);
+    assert_eq!((retried[0].balance, retried[0].available), (700, 700));
+    assert_eq!((retried[1].balance, retried[1].available), (800, 600));
+
+    let items_ref = &items;
+    let retry_task = async {
+        let mut c = connect().await;
+        for _ in 0..30 {
+            let mut t = c.begin().await.unwrap();
+            let out = issue_batch(&mut t, "batch/b2-snap", items_ref)
+                .await
+                .unwrap();
+            t.commit().await.unwrap();
+            assert_eq!(out[0].id, issued[0].id);
+            assert_eq!(out[1].id, issued[1].id);
+            let state = (
+                out[0].balance,
+                out[0].available,
+                out[1].balance,
+                out[1].available,
+            );
+            assert!(
+                state == (700, 700, 800, 600) || state == (700, 700, 800, 800),
+                "unexpected split batch snapshot: {state:?}"
+            );
+        }
+    };
+    let release_task = async {
+        let mut c = connect().await;
+        let mut t = c.begin().await.unwrap();
+        release(&mut t, lo, 202, 200).await.unwrap();
+        t.commit().await.unwrap();
+    };
+    tokio::join!(retry_task, release_task);
+}

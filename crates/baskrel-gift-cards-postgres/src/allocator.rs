@@ -8,7 +8,10 @@ use baskrel_coupons::allocation::{
 use baskrel_values::Money;
 use sqlx::{Acquire, Postgres, Transaction};
 
-use crate::{Card, Error, State, Tx, lock_order, replay, state};
+use crate::{
+    Card, Error, LedgerEventRow, State, Tx, lock_order, push_optional_event, replay, replay_events,
+    state,
+};
 
 /// PostgreSQL adapter implementing multi-card gift-card allocations inside the caller's transaction.
 #[derive(Clone, Copy, Debug, Default)]
@@ -29,10 +32,14 @@ struct LoadAllocationRow {
     card_id: i64,
     digest: Vec<u8>,
     currency: Vec<u8>,
-    amount: i64,
-    captured: Option<bool>,
+    order_amount: i64,
+    order_captured: Option<bool>,
     issued: i64,
     expires_at: Option<i64>,
+    ev_order_id: Option<i64>,
+    ev_amount: Option<i64>,
+    ev_captured: Option<bool>,
+    ev_refund_id: Option<String>,
 }
 
 fn to_positive_i64(value: u64) -> Result<i64, AllocationError> {
@@ -577,33 +584,43 @@ impl GiftCardAllocator<Transaction<'_, Postgres>> for PgGiftCardAllocator {
     ) -> Result<Option<GiftCardAllocationReceipt>, AllocationError> {
         let store = to_positive_i64(store)?;
         let order_id = to_positive_i64(order_id)?;
-        // Acquire FOR SHARE on participating card rows in canonical ascending digest order
-        // (without taking the order advisory lock) before reading reservations, completions,
-        // and card ledgers so concurrent mutations cannot skew state vs balances.
-        let card_ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT a.id
-               FROM baskrel_gift_cards.reservations r
-               JOIN baskrel_gift_cards.cards a ON a.store = r.store AND a.id = r.card_id
-              WHERE r.store = $1 AND r.order_id = $2
-              ORDER BY a.digest ASC
-              FOR SHARE OF a",
-        )
-        .bind(store)
-        .bind(order_id)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(map_sqlx)?;
-        if card_ids.is_empty() {
-            return Ok(None);
-        }
+        // Single-statement MVCC snapshot with zero FOR SHARE locks: avoids deadlocks
+        // when the caller subsequently runs capture/release in the same transaction
+        // while another transaction releases concurrently, and never observes torn state.
         let rows: Vec<LoadAllocationRow> = sqlx::query_as(
-            "SELECT r.card_id, a.digest, a.currency, r.amount, c.captured, a.issued, a.expires_at
-               FROM baskrel_gift_cards.reservations r
-               JOIN baskrel_gift_cards.cards a ON a.store = r.store AND a.id = r.card_id
-               LEFT JOIN baskrel_gift_cards.completions c
-                 ON c.store = r.store AND c.order_id = r.order_id AND c.card_id = r.card_id
-              WHERE r.store = $1 AND r.order_id = $2
-              ORDER BY a.digest ASC",
+            "SELECT a.id AS card_id,
+                    a.digest,
+                    a.currency,
+                    r_ord.amount AS order_amount,
+                    c_ord.captured AS order_captured,
+                    a.issued,
+                    a.expires_at,
+                    ev.order_id AS ev_order_id,
+                    ev.amount AS ev_amount,
+                    ev.captured AS ev_captured,
+                    ev.refund_id AS ev_refund_id
+               FROM baskrel_gift_cards.reservations r_ord
+               JOIN baskrel_gift_cards.cards a
+                 ON a.store = r_ord.store AND a.id = r_ord.card_id
+               LEFT JOIN baskrel_gift_cards.completions c_ord
+                 ON c_ord.store = r_ord.store
+                AND c_ord.order_id = r_ord.order_id
+                AND c_ord.card_id = r_ord.card_id
+               LEFT JOIN LATERAL (
+                   SELECT r.order_id, r.amount, c.captured,
+                          coalesce(c.card_revision, 0) AS revision, NULL::text AS refund_id
+                     FROM baskrel_gift_cards.reservations r
+                     LEFT JOIN baskrel_gift_cards.completions c USING (store, order_id, card_id)
+                    WHERE r.store = a.store AND r.card_id = a.id
+                    UNION ALL
+                   SELECT r.order_id, f.amount, true,
+                          f.card_revision, f.refund_id::text AS refund_id
+                     FROM baskrel_gift_cards.reservations r
+                     JOIN baskrel_gift_cards.refunds f USING (store, order_id, card_id)
+                    WHERE r.store = a.store AND r.card_id = a.id
+               ) ev ON true
+              WHERE r_ord.store = $1 AND r_ord.order_id = $2
+              ORDER BY a.digest ASC, ev.captured ASC NULLS LAST, ev.revision ASC, ev.order_id ASC",
         )
         .bind(store)
         .bind(order_id)
@@ -613,23 +630,64 @@ impl GiftCardAllocator<Transaction<'_, Postgres>> for PgGiftCardAllocator {
         if rows.is_empty() {
             return Ok(None);
         }
-        let mut allocations = Vec::with_capacity(rows.len());
+        struct GroupedCard {
+            card_id: i64,
+            digest: [u8; 32],
+            currency: [u8; 3],
+            order_amount: i64,
+            order_captured: Option<bool>,
+            issued: i64,
+            expires_at: Option<i64>,
+            events: Vec<LedgerEventRow>,
+        }
+        let mut grouped: Vec<GroupedCard> = Vec::new();
         for row in rows {
-            let digest = decode_digest(&row.digest)?;
-            let currency = decode_currency(&row.currency)?;
+            if grouped
+                .last()
+                .is_none_or(|last| last.card_id != row.card_id)
+            {
+                grouped.push(GroupedCard {
+                    card_id: row.card_id,
+                    digest: decode_digest(&row.digest)?,
+                    currency: decode_currency(&row.currency)?,
+                    order_amount: row.order_amount,
+                    order_captured: row.order_captured,
+                    issued: row.issued,
+                    expires_at: row.expires_at,
+                    events: Vec::new(),
+                });
+            }
+            if let Some(entry) = grouped.last_mut() {
+                push_optional_event(
+                    &mut entry.events,
+                    row.ev_order_id,
+                    row.ev_amount,
+                    row.ev_captured,
+                    row.ev_refund_id,
+                )
+                .map_err(map_error)?;
+            }
+        }
+        let mut allocations = Vec::with_capacity(grouped.len());
+        for entry in grouped {
             let card = Card {
                 store,
-                currency,
-                digest,
+                currency: entry.currency,
+                digest: entry.digest,
             };
-            let ledger = replay(tx, card, row.card_id, row.issued, row.expires_at)
-                .await
-                .map_err(map_error)?;
+            let ledger = replay_events(
+                card,
+                entry.card_id,
+                entry.issued,
+                entry.expires_at,
+                &entry.events,
+            )
+            .map_err(map_error)?;
             allocations.push(item_receipt(
-                row.card_id,
-                digest,
-                row.amount,
-                state(row.captured),
+                entry.card_id,
+                entry.digest,
+                entry.order_amount,
+                state(entry.order_captured),
                 &ledger,
                 false,
             )?);

@@ -164,6 +164,21 @@ async fn lock_paid_reference(
 }
 
 #[derive(sqlx::FromRow)]
+struct IssuedLedgerRow {
+    id: i64,
+    digest: Vec<u8>,
+    currency: Vec<u8>,
+    issued: i64,
+    issuance_index: i32,
+    issued_count: i32,
+    expires_at: Option<i64>,
+    recipient_claim_ref: Option<String>,
+    ev_order_id: Option<i64>,
+    ev_amount: Option<i64>,
+    ev_captured: Option<bool>,
+    ev_refund_id: Option<String>,
+}
+
 struct IssuedRow {
     id: i64,
     digest: Vec<u8>,
@@ -173,6 +188,33 @@ struct IssuedRow {
     issued_count: i32,
     expires_at: Option<i64>,
     recipient_claim_ref: Option<String>,
+}
+
+pub(crate) struct LedgerEventRow {
+    pub(crate) order_id: i64,
+    pub(crate) amount: i64,
+    pub(crate) captured: Option<bool>,
+    pub(crate) refund_id: Option<String>,
+}
+
+pub(crate) fn push_optional_event(
+    events: &mut Vec<LedgerEventRow>,
+    ev_order_id: Option<i64>,
+    ev_amount: Option<i64>,
+    ev_captured: Option<bool>,
+    ev_refund_id: Option<String>,
+) -> Result<(), Error> {
+    match (ev_order_id, ev_amount) {
+        (Some(order_id), Some(amount)) => events.push(LedgerEventRow {
+            order_id,
+            amount,
+            captured: ev_captured,
+            refund_id: ev_refund_id,
+        }),
+        (None, None) if ev_captured.is_none() && ev_refund_id.is_none() => {}
+        _ => return Err(Error::Conflict),
+    }
+    Ok(())
 }
 
 fn validate_batch(paid_reference: &str, items: &[IssuanceItem]) -> Result<(i64, i32), Error> {
@@ -249,24 +291,69 @@ pub async fn issue_batch(
     let (store, count) = validate_batch(paid_reference, items)?;
     require_read_committed(tx).await?;
     lock_paid_reference(tx, store, paid_reference).await?;
-    let existing = sqlx::query_as::<_, IssuedRow>(
-        "SELECT id, digest, currency, issued, issuance_index, issued_count,
-                expires_at, recipient_claim_ref
-           FROM baskrel_gift_cards.cards
-          WHERE store = $1 AND paid_reference = $2
-          ORDER BY issuance_index ASC",
+    // Load existing batch metadata and all ledger events in ONE MVCC snapshot statement
+    // so retries never observe split balances across cards.
+    let existing_rows = sqlx::query_as::<_, IssuedLedgerRow>(
+        "SELECT a.id, a.digest, a.currency, a.issued, a.issuance_index, a.issued_count,
+                a.expires_at, a.recipient_claim_ref,
+                ev.order_id AS ev_order_id,
+                ev.amount AS ev_amount,
+                ev.captured AS ev_captured,
+                ev.refund_id AS ev_refund_id
+           FROM baskrel_gift_cards.cards a
+           LEFT JOIN LATERAL (
+               SELECT r.order_id, r.amount, c.captured,
+                      coalesce(c.card_revision, 0) AS revision, NULL::text AS refund_id
+                 FROM baskrel_gift_cards.reservations r
+                 LEFT JOIN baskrel_gift_cards.completions c USING (store, order_id, card_id)
+                WHERE r.store = a.store AND r.card_id = a.id
+                UNION ALL
+               SELECT r.order_id, f.amount, true,
+                      f.card_revision, f.refund_id::text AS refund_id
+                 FROM baskrel_gift_cards.reservations r
+                 JOIN baskrel_gift_cards.refunds f USING (store, order_id, card_id)
+                WHERE r.store = a.store AND r.card_id = a.id
+           ) ev ON true
+          WHERE a.store = $1 AND a.paid_reference = $2
+          ORDER BY a.issuance_index ASC, ev.captured ASC NULLS LAST, ev.revision ASC, ev.order_id ASC",
     )
     .bind(store)
     .bind(paid_reference)
     .fetch_all(&mut **tx)
     .await?;
-    if !existing.is_empty() {
+    if !existing_rows.is_empty() {
+        let mut existing: Vec<IssuedRow> = Vec::new();
+        let mut card_events: Vec<Vec<LedgerEventRow>> = Vec::new();
+        for row in existing_rows {
+            if existing.last().is_none_or(|last| last.id != row.id) {
+                existing.push(IssuedRow {
+                    id: row.id,
+                    digest: row.digest,
+                    currency: row.currency,
+                    issued: row.issued,
+                    issuance_index: row.issuance_index,
+                    issued_count: row.issued_count,
+                    expires_at: row.expires_at,
+                    recipient_claim_ref: row.recipient_claim_ref,
+                });
+                card_events.push(Vec::new());
+            }
+            if let Some(events) = card_events.last_mut() {
+                push_optional_event(
+                    events,
+                    row.ev_order_id,
+                    row.ev_amount,
+                    row.ev_captured,
+                    row.ev_refund_id,
+                )?;
+            }
+        }
         if !batch_matches(&existing, items, count) {
             return Err(Error::Conflict);
         }
         let mut balances = Vec::with_capacity(items.len());
-        for (row, item) in existing.iter().zip(items.iter()) {
-            let ledger = replay(tx, item.card, row.id, row.issued, row.expires_at).await?;
+        for ((row, events), item) in existing.iter().zip(card_events.iter()).zip(items.iter()) {
+            let ledger = replay_events(item.card, row.id, row.issued, row.expires_at, events)?;
             balances.push(receipt(&ledger, None));
         }
         return Ok(balances);
@@ -391,12 +478,12 @@ fn state(captured: Option<bool>) -> State {
     }
 }
 
-async fn replay(
-    db: &mut PgConnection,
+pub(crate) fn replay_events(
     card: Card,
     id: i64,
     issued: i64,
     expires_at: Option<i64>,
+    events: &[LedgerEventRow],
 ) -> Result<Ledger, Error> {
     let mut ledger = GiftCard::new(
         id as u64,
@@ -408,6 +495,39 @@ async fn replay(
     // Apply captures and credits in card lock order, then remaining holds.
     // Historical rows pass now = 0 (schema enforces expires_at > 0) so entries
     // accepted prior to expiry remain replayable after expiry passes.
+    for ev in events {
+        let amount = Money::from_minor(ev.amount, card.currency);
+        if let Some(key) = &ev.refund_id {
+            ledger
+                .refund(
+                    ev.order_id as u64,
+                    key.parse().map_err(|_| Error::Conflict)?,
+                    amount,
+                    0,
+                )
+                .map_err(|_| Error::Conflict)?;
+            continue;
+        }
+        ledger
+            .reserve(ev.order_id as u64, amount, 0)
+            .map_err(|_| Error::Conflict)?;
+        match state(ev.captured) {
+            State::Held => continue,
+            State::Captured => ledger.capture(ev.order_id as u64),
+            State::Released => ledger.release(ev.order_id as u64),
+        }
+        .map_err(|_| Error::Conflict)?;
+    }
+    Ok(ledger)
+}
+
+async fn replay(
+    db: &mut PgConnection,
+    card: Card,
+    id: i64,
+    issued: i64,
+    expires_at: Option<i64>,
+) -> Result<Ledger, Error> {
     let rows = sqlx::query_as::<_, (i64, i64, Option<bool>, i64, Option<String>)>(
         "SELECT r.order_id, r.amount, c.captured, coalesce(c.card_revision, 0) AS revision, NULL::text
            FROM baskrel_gift_cards.reservations r
@@ -424,30 +544,18 @@ async fn replay(
     .bind(id)
     .fetch_all(db)
     .await?;
-    for (order, cents, captured, _, refund) in rows {
-        let amount = Money::from_minor(cents, card.currency);
-        if let Some(key) = refund {
-            ledger
-                .refund(
-                    order as u64,
-                    key.parse().map_err(|_| Error::Conflict)?,
-                    amount,
-                    0,
-                )
-                .map_err(|_| Error::Conflict)?;
-            continue;
-        }
-        ledger
-            .reserve(order as u64, amount, 0)
-            .map_err(|_| Error::Conflict)?;
-        match state(captured) {
-            State::Held => continue,
-            State::Captured => ledger.capture(order as u64),
-            State::Released => ledger.release(order as u64),
-        }
-        .map_err(|_| Error::Conflict)?;
-    }
-    Ok(ledger)
+    let events: Vec<LedgerEventRow> = rows
+        .into_iter()
+        .map(
+            |(order_id, amount, captured, _, refund_id)| LedgerEventRow {
+                order_id,
+                amount,
+                captured,
+                refund_id,
+            },
+        )
+        .collect();
+    replay_events(card, id, issued, expires_at, &events)
 }
 
 /// A read is advisory. Only reserve authorizes a spend.
