@@ -31,7 +31,7 @@ If the count is off, recount, then check for a sale or refund also entered as a 
 
 ## A scan finds nothing
 
-`lookup` is your code. `Ok(None)` means your mapping has no entry for that code in this store. An error means the lookup itself failed. Check the store ID, leading zeros and whether the scanner adds a prefix. Core's catalogue has no barcode field, so a newly published product needs its barcode added to your mapping.
+`lookup` is your code. `Ok(None)` means your mapping has no entry for that code in this store. An error means the lookup itself failed. Check the store ID, leading zeros and whether the scanner adds a prefix. If you use the [PostgreSQL catalogue](../../reference/products/catalogue.md#barcodes), compare the scan with the code returned by `load_barcode` for the target product or variant. Publishing a product does not assign a barcode.
 
 ## A discount is refused
 

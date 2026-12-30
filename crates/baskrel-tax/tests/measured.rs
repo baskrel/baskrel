@@ -182,3 +182,62 @@ fn every_thousandth_of_a_unit_matches_an_independent_discount_and_tax_fraction()
         assert_eq!(result.tax, cash((numerator + 200000) / 400000));
     }
 }
+
+#[test]
+fn successive_measured_returns_reconcile_each_settled_compound_tax() {
+    for case in 1..=512_u32 {
+        let mut seed = case;
+        let mut draw = |limit| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % limit
+        };
+        let grams = 101 + i64::from(draw(899));
+        let rates = [
+            RATES[0],
+            Rate {
+                revision_id: 2,
+                ppm: 1 + draw(150_000),
+                compound: true,
+            },
+        ];
+        let item = ExactLine {
+            treatment: Treatment::Taxable(&rates),
+            ..line(measured(1 + i64::from(draw(5000)), grams), cash(0).into())
+        };
+        let bill = calculate_exact(&[item.clone(), item], RoundAt::Subtotal).unwrap();
+        for sale in &bill.lines {
+            let mut through = 0;
+            let mut refunded = [0; 3];
+            while through < grams {
+                let previous = through;
+                through = grams.min(previous + 1 + i64::from(draw(50)));
+                let credit = sale
+                    .credit(previous as u64, through as u64, grams as u64)
+                    .unwrap();
+                let parts = [&credit.components[0], &credit.components[1]];
+                assert_eq!(parts.map(|p| p.rate), rates, "case {case}");
+                assert_eq!(
+                    credit.tax.minor,
+                    parts[0].amount.minor + parts[1].amount.minor
+                );
+                assert_eq!(credit.gross.minor, credit.net.minor + credit.tax.minor);
+                for (i, (original, adjustment)) in [
+                    (sale.net, credit.net),
+                    (sale.components[0].amount, parts[0].amount),
+                    (sale.components[1].amount, parts[1].amount),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    refunded[i] -= adjustment.minor;
+                    // Each cumulative refund is within half a cent, with ties rounded up.
+                    let error = 2 * (refunded[i] * grams - original.minor * through);
+                    assert!(
+                        -grams < error && error <= grams,
+                        "case {case}, {through}g, part {i}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -181,6 +181,65 @@ async fn an_edit_replays_its_receipt_after_later_edits_and_rejects_a_changed_com
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn generated_edits_and_delayed_retries_reload_like_uninterrupted_orders() {
+    let mut writer = db().await;
+    let mut reader = db().await;
+    for id in 17900..17908 {
+        let mut seed = id as u32;
+        let mut draw = |limit: i64| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            i64::from(seed >> 8) % limit
+        };
+        let mut order = basket(1 + draw(5000));
+        transaction(&mut writer, async |tx| accept(tx, id, &order).await)
+            .await
+            .unwrap();
+        let mut remaining = [375, 1000];
+        let cancel = 3 + draw(4);
+        for step in 0..=cancel {
+            let action = if step == cancel {
+                Action::Cancel(Reason::CustomerRequest)
+            } else {
+                let i = draw(2) as usize;
+                let amount = 1 + draw(remaining[i] / 2);
+                remaining[i] -= amount;
+                Action::Reduce {
+                    line_id: 10 + i as u64,
+                    quantity: Quantity::from_thousandths(amount, 3),
+                    reason: Reason::OutOfStock,
+                }
+            };
+            order
+                .apply(step as usize, stamp(11 + step), action)
+                .unwrap();
+            for (rev, replay, db) in [
+                (step, false, &mut writer),
+                (draw(step + 1), true, &mut reader),
+            ] {
+                let action = order.history()[rev as usize].action.clone();
+                let cmd = command(rev + 1, rev as usize, action);
+                let receipt = transaction(db, async |tx| apply(tx, id, Cash::A, cmd).await)
+                    .await
+                    .unwrap();
+                assert_eq!(receipt.revision, rev + 1, "{id}/{step}");
+                assert_eq!(receipt.replayed, replay, "{id}/{step}");
+            }
+            let saved: Order<Cash, i64> =
+                transaction(&mut reader, async |tx| load(tx, id, Cash::A).await)
+                    .await
+                    .unwrap();
+            assert_eq!(saved.history().len(), order.history().len(), "{id}/{step}");
+            assert_eq!(saved.totals(), order.totals(), "{id}/{step}");
+            assert_eq!(saved.status(), order.status(), "{id}/{step}");
+            for line in [10, 11] {
+                assert_eq!(saved.remaining(line), order.remaining(line), "{id}/{step}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn a_substitution_restores_its_own_price_and_replay_checks_stored_totals() {
     let mut a = db().await;
     let mut extra = basket(500).original().clone();

@@ -1,8 +1,9 @@
 use crate::bundles::{StoredBundle, validate_bundle_definition};
 use crate::options_store::{StoredFeeOverride, StoredOptionGroup, validate_option_group};
 use crate::products::{
-    ProductInput, ProductStatus, StoredProduct, StoredVariant, VariantInput, VariantStatus,
-    validate_product_input, validate_variant_input,
+    DESCRIPTION_BYTES, PURCHASE_NOTE_BYTES, ProductInput, ProductStatus, SHORT_DESCRIPTION_BYTES,
+    StoredProduct, StoredVariant, VariantInput, VariantStatus, validate_product_input,
+    validate_variant_input,
 };
 use baskrel_access::{Actor, Operation, Permission, Protection};
 use baskrel_catalog::bundle::{AllowedChild, BundleDefinition};
@@ -180,6 +181,9 @@ const UPSERT_PRODUCT_INPUTS: &[Input] = &[
     Input::Positive("product_id"),
     Input::Text("slug", 128),
     Input::Text("title", 256),
+    Input::Text("description", DESCRIPTION_BYTES),
+    Input::Text("short_description", SHORT_DESCRIPTION_BYTES),
+    Input::Text("purchase_note", PURCHASE_NOTE_BYTES),
     Input::Text("status", 16),
     Input::Text("tax_class", 64),
     Input::Text("expected_revision", 20),
@@ -233,6 +237,7 @@ struct VariantDto {
     variant_id: i64,
     product_id: i64,
     sku: String,
+    description: String,
     currency: [u8; 3],
     regular_price_minor: i64,
     sale_price_minor: Option<i64>,
@@ -412,6 +417,9 @@ fn prepare_upsert_product(
         product_id: parse_positive_i64_arg(args, "product_id")?,
         slug: args.text("slug")?.to_string(),
         title: args.text("title")?.to_string(),
+        description: args.text("description")?.to_string(),
+        short_description: args.text("short_description")?.to_string(),
+        purchase_note: args.text("purchase_note")?.to_string(),
         status: parse_product_status(args.text("status")?)?,
         tax_class: args.text("tax_class")?.to_string(),
     };
@@ -486,6 +494,7 @@ fn prepare_upsert_variant(
         variant_id: dto.variant_id,
         product_id: dto.product_id,
         sku: dto.sku,
+        description: dto.description,
         currency: dto.currency,
         regular_price_minor: dto.regular_price_minor,
         sale_price_minor: dto.sale_price_minor,
@@ -820,7 +829,7 @@ pub fn tools() -> Vec<Tool<CatalogCommand, CatalogSnapshot>> {
         },
         Tool {
             name: "catalog.upsert_product",
-            description: "Insert or update a non-archived catalog product with optimistic revision checking.",
+            description: "Save a non-archived product at the expected revision. Supply both descriptions and the purchase note. Empty text clears a field.",
             permission: CatalogPermission::UpsertProduct,
             inputs: UPSERT_PRODUCT_INPUTS,
             prepare: prepare_upsert_product,
@@ -834,7 +843,7 @@ pub fn tools() -> Vec<Tool<CatalogCommand, CatalogSnapshot>> {
         },
         Tool {
             name: "catalog.upsert_variant",
-            description: "Insert or update a non-archived catalog variant with optimistic revision checking.",
+            description: "Save a non-archived variant at the expected revision. Include description in variant_json. Empty text clears it.",
             permission: CatalogPermission::UpsertVariant,
             inputs: UPSERT_VARIANT_INPUTS,
             prepare: prepare_upsert_variant,

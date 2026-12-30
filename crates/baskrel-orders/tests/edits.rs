@@ -766,3 +766,110 @@ fn a_return_after_completion_cannot_refund_more_than_the_selected_tender() {
         .unwrap();
     assert_eq!(order.status(), Status::Completed(at(5)));
 }
+
+#[test]
+fn generated_short_picks_cancellations_and_refunds_reconcile_after_each_command() {
+    for case in 1..=1024_u32 {
+        let mut seed = case;
+        let mut draw = |limit: i64| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            i64::from(seed >> 8) % limit
+        };
+        let mut order = sale();
+        let mut capture = confirmed();
+        capture.attempt.amount = cash(3019 - draw(395));
+        let mut pending_capture = true;
+        let mut pending_refund: Option<Attempt<u8>> = None;
+        let mut paid = 0;
+        let mut removed = 0;
+        let mut gross = 3019;
+        let mut revision = 0;
+        let mut replay = Action::ResolveCapture(capture.clone());
+        let cancel_at = 2 + draw(12);
+        // After cancellation allow a late result, then refund any remaining credit.
+        for step in 0..=cancel_at + 3 {
+            let context = format!("case={case}, step={step}");
+            let id = 92 + step as u64;
+            let (action, expected) = if step == 0 {
+                (Action::RequestCapture(capture.attempt.clone()), Ok(()))
+            } else if step == cancel_at {
+                gross = 0;
+                (Action::Cancel(Reason::CustomerRequest), Ok(()))
+            } else if gross > 0 && removed < 375 && (step == 1 || draw(3) == 0) {
+                let n = 1 + draw(375 - removed);
+                removed += n;
+                // The measured line carries 19 cents of settled tax across 375 thousandths.
+                gross = 3019 - removed - (19 * removed + 187) / 375;
+                (missing(n), Ok(()))
+            } else if pending_capture {
+                pending_capture = false;
+                paid = capture.attempt.amount.minor;
+                (replay.clone(), Ok(()))
+            } else if step < cancel_at && draw(5) == 0 {
+                let error = if pending_refund.is_some() {
+                    Error::Payment(PaymentError::Conflict)
+                } else {
+                    Error::State
+                };
+                (replay.clone(), Err(error))
+            } else if let Some(attempt) = pending_refund.take() {
+                replay = if step < cancel_at && draw(4) == 0 {
+                    Action::ResolveRefund {
+                        capture_id: 91,
+                        result: Resolution {
+                            attempt,
+                            occurred_ms: 5,
+                            outcome: Outcome::Declined,
+                        },
+                    }
+                } else {
+                    paid -= attempt.amount.minor;
+                    refunded(attempt, &format!("refund-{step}"))
+                };
+                (replay.clone(), Ok(()))
+            } else if paid == 0 && gross == 0 {
+                break;
+            } else if paid <= gross || (step < cancel_at && draw(4) == 0) {
+                let excess = (paid - gross).max(0) + 1;
+                (
+                    refund(refund_request(id, excess)),
+                    Err(Error::Payment(PaymentError::ExcessRefund)),
+                )
+            } else {
+                let credit = paid - gross;
+                let amount = if step > cancel_at {
+                    credit
+                } else {
+                    1 + draw(credit)
+                };
+                let attempt = refund_request(id, amount);
+                pending_refund = Some(attempt.clone());
+                (refund(attempt), Ok(()))
+            };
+            let result = order.apply(revision, at(2 + step), action);
+            assert_eq!(result, expected, "{context}");
+            revision += usize::from(expected.is_ok());
+            assert_eq!(order.history().len(), revision, "{context}");
+            assert_eq!(order.totals().gross, cash(gross), "{context}");
+            assert_eq!(order.net_captured(), cash(paid), "{context}");
+            assert_eq!(
+                order.pending_capture(),
+                pending_capture.then_some(&capture.attempt),
+                "{context}"
+            );
+            assert_eq!(
+                order.pending_refund(),
+                pending_refund.as_ref().map(|a| (91, a)),
+                "{context}"
+            );
+            let balance = match gross - paid {
+                0 => Balance::Settled,
+                n if n > 0 => Balance::Due(cash(n)),
+                n => Balance::Refund(cash(-n)),
+            };
+            assert_eq!(order.balance(), balance, "{context}");
+        }
+        assert_eq!(order.status(), Status::Cancelled, "case={case}");
+        assert_eq!(order.balance(), Balance::Settled, "case={case}");
+    }
+}

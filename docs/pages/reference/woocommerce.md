@@ -28,10 +28,10 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Downloadable products | None. [Tracked](https://github.com/baskrel/baskrel/issues/15) | Not included |
 | Subscriptions | None. WooCommerce sells this as an extension. | Not included |
 | Cost of goods sold | None. [Tracked](https://github.com/baskrel/baskrel/issues/16) | Not included |
-| Product descriptions | The starter reads a short description from its CSV. Core stores none. [Tracked](https://github.com/baskrel/baskrel/issues/19) | Starter |
+| Product descriptions and purchase notes | The starter reads a short description from its CSV. Core [saves short and long product descriptions, a purchase note and a description per variant](../how-to/products/publish.md#save-a-draft). | Starter, Core |
 | Attributes and variation choices | None. [Tracked](https://github.com/baskrel/baskrel/issues/20) | Not included |
 | Weight and dimensions | None. [Tracked](https://github.com/baskrel/baskrel/issues/21) | Not included |
-| GTIN and barcode | None. [Tracked](https://github.com/baskrel/baskrel/issues/22) | Not included |
+| GTIN and barcode | [Store and look up product and variant codes](products/catalogue.md#barcodes) | Core |
 | Scheduled sale prices | None. [Tracked](https://github.com/baskrel/baskrel/issues/28) | Not included |
 | Featured products | None. [Tracked](https://github.com/baskrel/baskrel/issues/26) | Not included |
 | On-sale product lists | None. [Tracked](https://github.com/baskrel/baskrel/issues/82) | Not included |
@@ -79,7 +79,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Order list and search | Core loads one order by its ID. [Tracked](https://github.com/baskrel/baskrel/issues/54) | Not included |
 | Payment link for an order | None. [Tracked](https://github.com/baskrel/baskrel/issues/52) | Not included |
 | Refund of any amount | Refunds follow a return, reduction or charge credit by design. | Not included |
-| Automatic cancellation of unpaid orders | None. [Tracked](https://github.com/baskrel/baskrel/issues/53) | Not included |
+| Automatic cancellation of unpaid orders | [Cancel unpaid orders after a timeout](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). Your store schedules the checks. | Core |
 | Order withdrawal requests | None. [Tracked](https://github.com/baskrel/baskrel/issues/56) | Not included |
 
 ## Customers, staff and marketing

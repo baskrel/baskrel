@@ -9,7 +9,7 @@ The starter **Storefront** accepts simple products with regular prices in a [cus
 With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can add a variant. It can't read an existing one, so to change one, give it every field and the current revision. Ask to see the values before it saves.
 
 ```text
-Prepare a new hidden variant 4102 for product 41: SKU TRUFFLE-1, currency TST, price 175 minor units, no sale, shipping class parcel, sold by the piece, 1 piece per unit, step 1, minimum 1, no maximum. Show it to me before saving.
+Prepare a new hidden variant 4102 for product 41. Use SKU TRUFFLE-1, description “One loose truffle.”, currency TST, price 175 minor units, no sale, shipping class parcel, sold by the piece, 1 piece per unit, step 1, minimum 1, no maximum. Show it to me before saving.
 ```
 
 ## Choose the stock unit first
@@ -22,6 +22,7 @@ Use the same store currency for both offers. In this two-decimal example, a loos
 | --- | --- | --- |
 | `variant_id` | 4102 | 4101 |
 | `sku` | `TRUFFLE-1` | `TRUFFLE-12` |
+| `description` | One loose truffle. | Twelve pieces in a gift box. |
 | `selling_unit` | `piece` | `box` |
 | `pieces_per_unit` | 1 | 12 |
 | `step_thousandths` | 1000 | 1000 |

@@ -8,8 +8,8 @@ This describes a custom Core integration. The starter Storefront has a flat list
 
 | Piece | What it holds | What it leaves to you |
 | --- | --- | --- |
-| Product | Title, slug, publication status and tax class | Descriptions and page content |
-| Variant | SKU, price, sale price, shipping class, selling unit and order limits | Choices such as size or colour |
+| Product | Title, slug, short and long descriptions, purchase note, publication status and tax class | Page layout and when to show the purchase note |
+| Variant | SKU, description, price, sale price, shipping class, selling unit and order limits | Choices such as size or colour |
 | Term | A category, tag, brand or other grouping linked to products | Nesting, order, pages and images |
 | Gallery | Ordered photo IDs, alternative text and an optional variant for each photo | Image addresses and resizing |
 | Option group | Extra choices with fees and customer files, for a product or a category | Stock for those extras |
@@ -17,6 +17,8 @@ This describes a custom Core integration. The starter Storefront has a flat list
 | Stock balance | Units of one variant at one location | Which variants share a balance |
 
 A product is what you show. A variant is what you sell. A balance is what you can run out of. A shopper can buy only when the product is `Published` and the variant is `Active`. Core stores the two separately, and neither one says anything about stock.
+
+The product description can explain what’s inside a truffle. The variant description can say how many come in a box. Your application chooses which text goes on the listing and where buyers see the purchase note after checkout. Saving the note alone sends no message.
 
 ## Where stock comes in
 
