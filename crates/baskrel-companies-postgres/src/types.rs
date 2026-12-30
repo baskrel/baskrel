@@ -506,3 +506,66 @@ impl TryFrom<MembershipRow> for StoredMembership {
         })
     }
 }
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct SnapshotRow {
+    c_store: i64,
+    c_company_id: i64,
+    c_revision: i64,
+    c_standing: String,
+    c_agreement_id: Option<i64>,
+    c_agreement_revision: Option<i64>,
+    c_agreement_from_ms: Option<i64>,
+    c_agreement_until_ms: Option<i64>,
+    c_updated_by: i64,
+    c_updated_at_ms: i64,
+    m_membership_id: Option<i64>,
+    m_buyer_person: Option<i64>,
+    m_revision: Option<i64>,
+    m_valid_from_ms: Option<i64>,
+    m_valid_until_ms: Option<i64>,
+    m_revoked_at_ms: Option<i64>,
+    m_permissions: Option<Vec<String>>,
+    m_approval_actor_person: Option<i64>,
+    m_approval_manager_id: Option<i64>,
+    m_approval_evidence: Option<i64>,
+    m_approval_at_ms: Option<i64>,
+}
+
+impl SnapshotRow {
+    pub(crate) fn into_parts(self) -> Result<(StoredCompany, Option<StoredMembership>), Error> {
+        let store = self.c_store;
+        let company_id = self.c_company_id;
+        let company = StoredCompany::try_from(CompanyRow {
+            store,
+            company_id,
+            revision: self.c_revision,
+            standing: self.c_standing,
+            agreement_id: self.c_agreement_id,
+            agreement_revision: self.c_agreement_revision,
+            agreement_from_ms: self.c_agreement_from_ms,
+            agreement_until_ms: self.c_agreement_until_ms,
+            updated_by: self.c_updated_by,
+            updated_at_ms: self.c_updated_at_ms,
+        })?;
+        let membership = match self.m_membership_id {
+            None => None,
+            Some(membership_id) => Some(StoredMembership::try_from(MembershipRow {
+                store,
+                membership_id,
+                company_id,
+                buyer_person: self.m_buyer_person.ok_or(Error::Invalid)?,
+                revision: self.m_revision.ok_or(Error::Invalid)?,
+                valid_from_ms: self.m_valid_from_ms.ok_or(Error::Invalid)?,
+                valid_until_ms: self.m_valid_until_ms,
+                revoked_at_ms: self.m_revoked_at_ms,
+                permissions: self.m_permissions.ok_or(Error::Invalid)?,
+                approval_actor_person: self.m_approval_actor_person.ok_or(Error::Invalid)?,
+                approval_manager_id: self.m_approval_manager_id.ok_or(Error::Invalid)?,
+                approval_evidence: self.m_approval_evidence.ok_or(Error::Invalid)?,
+                approval_at_ms: self.m_approval_at_ms.ok_or(Error::Invalid)?,
+            })?),
+        };
+        Ok((company, membership))
+    }
+}

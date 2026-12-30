@@ -11,8 +11,8 @@ pub type Tx<'a> = Transaction<'a, Postgres>;
 pub use store::{
     approve_request, authorize, bootstrap_initial_manager, cancel_request, checkout,
     create_request, list_memberships_for_buyer, list_requests_for_company, load_company,
-    load_company_snapshot, load_request, purchase, revoke_all_for_buyer, revoke_membership,
-    update_membership, upsert_company,
+    load_company_snapshot, load_request, lock_company_snapshot, purchase, revoke_all_for_buyer,
+    revoke_membership, update_membership, upsert_company,
 };
 pub use types::{
     BootstrapManagerInput, CompanyInput, CompanySnapshot, CreateRequestInput, Error, RequestStatus,

@@ -1348,3 +1348,250 @@ async fn mutating_calls_reject_non_read_committed_isolation() {
         ));
     }
 }
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn load_company_snapshot_handles_empty_company_and_checkout_holds_shared_locks() {
+    let pool = setup().await;
+    let mut tx = pool.begin().await.unwrap();
+    upsert_company(
+        &mut tx,
+        90,
+        CompanyInput {
+            company_id: 1,
+            standing: Standing::Active,
+            terms: Some(active_terms(910, 1)),
+        },
+        None,
+        99,
+        NOW,
+    )
+    .await
+    .unwrap();
+    let empty_snapshot = load_company_snapshot(&mut tx, 90, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty_snapshot.company.company.id, 1);
+    assert!(empty_snapshot.memberships.is_empty());
+
+    bootstrap_initial_manager(
+        &mut tx,
+        90,
+        BootstrapManagerInput {
+            company_id: 1,
+            membership_id: 100,
+            buyer_person: 50,
+            validity: open_period(),
+            permissions: vec![Permission::Buy, Permission::ManageMembers],
+        },
+        99,
+        9900,
+        NOW,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let buyer = Buyer {
+        store: 90,
+        person: 50,
+    };
+    let mut tx_review = pool.begin().await.unwrap();
+    let reviewed = purchase(&mut tx_review, 90, buyer, Choice::Company(1), NOW + 1)
+        .await
+        .unwrap();
+    tx_review.commit().await.unwrap();
+
+    let mut tx_checkout = pool.begin().await.unwrap();
+    assert_eq!(
+        checkout(
+            &mut tx_checkout,
+            90,
+            buyer,
+            Choice::Company(1),
+            reviewed,
+            NOW + 2
+        )
+        .await
+        .unwrap(),
+        reviewed
+    );
+
+    // Concurrent upsert_company must block on companies FOR SHARE (55P03 with lock_timeout).
+    let mut tx_company = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '150ms'")
+        .execute(&mut *tx_company)
+        .await
+        .unwrap();
+    assert!(matches!(
+        upsert_company(
+            &mut tx_company,
+            90,
+            CompanyInput {
+                company_id: 1,
+                standing: Standing::Suspended,
+                terms: None,
+            },
+            Some(1),
+            99,
+            NOW + 3,
+        )
+        .await,
+        Err(Error::Storage(sqlx::Error::Database(e))) if e.code().as_deref() == Some("55P03")
+    ));
+    tx_company.rollback().await.unwrap();
+
+    // Concurrent revoke_membership must block on companies FOR SHARE (55P03).
+    let mut tx_revoke = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '150ms'")
+        .execute(&mut *tx_revoke)
+        .await
+        .unwrap();
+    assert!(matches!(
+        revoke_membership(&mut tx_revoke, 90, 100, 1, 99, NOW + 3).await,
+        Err(Error::Storage(sqlx::Error::Database(e))) if e.code().as_deref() == Some("55P03")
+    ));
+    tx_revoke.rollback().await.unwrap();
+
+    // Membership row itself also holds FOR SHARE directly.
+    let mut tx_mem = pool.begin().await.unwrap();
+    let mem_lock = sqlx::query(
+        "SELECT 1 FROM baskrel_companies.memberships
+         WHERE store = $1 AND membership_id = $2
+         FOR UPDATE NOWAIT",
+    )
+    .bind(90i64)
+    .bind(100i64)
+    .execute(&mut *tx_mem)
+    .await;
+    assert!(matches!(
+        mem_lock,
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03")
+    ));
+    tx_mem.rollback().await.unwrap();
+
+    tx_checkout.commit().await.unwrap();
+
+    // Once checkout commits, mutations succeed immediately.
+    let mut tx_after = pool.begin().await.unwrap();
+    let revoked = revoke_membership(&mut tx_after, 90, 100, 1, 99, NOW + 4)
+        .await
+        .unwrap();
+    assert_eq!(revoked.revoked_at_ms, Some(NOW + 4));
+    let updated = upsert_company(
+        &mut tx_after,
+        90,
+        CompanyInput {
+            company_id: 1,
+            standing: Standing::Suspended,
+            terms: None,
+        },
+        Some(1),
+        99,
+        NOW + 4,
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.company.revision, 2);
+    tx_after.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn revoke_all_for_buyer_serializes_with_pending_request_approval() {
+    let pool = setup().await;
+    let mut tx = pool.begin().await.unwrap();
+    seed_company_with_manager(&mut tx, 95, 1, 100, 50, 99, 9950).await;
+    create_request(
+        &mut tx,
+        95,
+        CreateRequestInput {
+            request_id: 501,
+            company_id: 1,
+            buyer_person: 60,
+            channel: Channel::PrivateInvite,
+            validity: open_period(),
+            expires_ms: NOW + DAY_MS,
+            permissions: vec![Permission::Buy],
+        },
+        50,
+        NOW,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Connection 1 approves the pending request for buyer 60 (who has no prior
+    // membership in company 1) and holds the uncommitted company FOR UPDATE lock.
+    let mut tx_approve = pool.begin().await.unwrap();
+    let mut verifier = FixedVerifier::allow(9951);
+    let approved = approve_request(&mut tx_approve, 95, 501, 1, 1, 50, &mut verifier, NOW + 10)
+        .await
+        .unwrap();
+    assert_eq!(approved.membership_id, 501);
+
+    // Connection 2 calls revoke_all_for_buyer; because requests contains a
+    // pending row for buyer 60 in company 1, it must block on company 1's lock.
+    let pool_revoke = pool.clone();
+    let revoke_handle = tokio::spawn(async move {
+        let mut tx_revoke = pool_revoke.begin().await.unwrap();
+        let revoked = revoke_all_for_buyer(&mut tx_revoke, 95, 60, NOW + 20)
+            .await
+            .unwrap();
+        tx_revoke.commit().await.unwrap();
+        revoked
+    });
+
+    // Wait deterministically until revoke_all_for_buyer is blocked on the lock.
+    let mut waited = false;
+    for _ in 0..400 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE state = 'active'
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%baskrel_companies.requests%'
+             )",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked {
+            waited = true;
+            break;
+        }
+        sqlx::query("SELECT pg_sleep(0.005)")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert!(
+        waited,
+        "revoke_all_for_buyer did not block on company lock for pending request"
+    );
+
+    tx_approve.commit().await.unwrap();
+
+    let revoked = revoke_handle.await.unwrap();
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0].membership_id, 501);
+    assert_eq!(revoked[0].revision, 2);
+    assert_eq!(revoked[0].revoked_at_ms, Some(NOW + 20));
+
+    let mut tx_check = pool.begin().await.unwrap();
+    assert!(matches!(
+        purchase(
+            &mut tx_check,
+            95,
+            Buyer {
+                store: 95,
+                person: 60,
+            },
+            Choice::Company(1),
+            NOW + 30,
+        )
+        .await,
+        Err(Error::Denied(Denied::Access))
+    ));
+}

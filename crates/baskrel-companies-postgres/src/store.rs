@@ -1,8 +1,8 @@
 use crate::Tx;
 use crate::types::{
     BootstrapManagerInput, CompanyInput, CompanyRow, CompanySnapshot, CreateRequestInput, Error,
-    MembershipRow, RequestRow, RequestStatus, StoredCompany, StoredMembership, StoredRequest,
-    challenge_sha256, channel_to_str, normalize_permissions, request_status_to_str,
+    MembershipRow, RequestRow, RequestStatus, SnapshotRow, StoredCompany, StoredMembership,
+    StoredRequest, challenge_sha256, channel_to_str, normalize_permissions, request_status_to_str,
     standing_to_str, to_positive_i64, validate_agreement, validate_period, validate_timestamp,
 };
 use baskrel_companies::{
@@ -280,6 +280,12 @@ pub async fn load_company(
     row.map(StoredCompany::try_from).transpose()
 }
 
+/// Bootstrap the first manager membership for a company with no prior
+/// memberships.
+///
+/// Full cross-company exclusion against a concurrent [`revoke_all_for_buyer`]
+/// requires callers to hold a lock on the target **buyer** account row across
+/// both operations (and across [`approve_request`]).
 pub async fn bootstrap_initial_manager(
     tx: &mut Tx<'_>,
     store: u64,
@@ -568,6 +574,14 @@ pub async fn cancel_request(
     StoredRequest::try_from(row)
 }
 
+/// Approve a pending membership request under canonical lock order
+/// (`companies` -> `requests` -> `memberships`).
+///
+/// Because `approve_request` is invoked by a manager rather than the buyer,
+/// full cross-company exclusion against [`revoke_all_for_buyer`] (including
+/// concurrent `create_request` + `approve_request` and
+/// [`bootstrap_initial_manager`]) requires callers to hold a lock on the target
+/// **buyer** account row across those operations.
 #[allow(clippy::too_many_arguments)]
 pub async fn approve_request(
     tx: &mut Tx<'_>,
@@ -880,6 +894,17 @@ pub async fn revoke_membership(
     StoredMembership::try_from(updated)
 }
 
+/// Revoke every unrevoked membership for `buyer_person` in `store`.
+///
+/// Locks affected companies in ascending `company_id` order (covering both
+/// unrevoked memberships and pending requests for `buyer_person`), then locks
+/// unrevoked memberships in ascending `membership_id` order before bumping
+/// revisions and stamping `revoked_at_ms`.
+///
+/// For full cross-company exclusion covering [`bootstrap_initial_manager`] and
+/// concurrent `create_request` + [`approve_request`] (where `approve_request`
+/// is invoked by a manager, not the buyer), callers must hold a lock on the
+/// target **buyer** account row across all three operations.
 pub async fn revoke_all_for_buyer(
     tx: &mut Tx<'_>,
     store: u64,
@@ -892,14 +917,20 @@ pub async fn revoke_all_for_buyer(
     validate_timestamp(now_ms)?;
 
     // Canonical lock order: companies (asc company_id) -> memberships (asc membership_id).
+    // Include pending requests so a concurrent approve_request in a company
+    // without an existing membership serializes behind this lock.
     let company_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT company_id
          FROM baskrel_companies.companies
          WHERE store = $1
            AND company_id IN (
-               SELECT DISTINCT company_id
+               SELECT company_id
                FROM baskrel_companies.memberships
                WHERE store = $1 AND buyer_person = $2 AND revoked_at_ms IS NULL
+               UNION
+               SELECT company_id
+               FROM baskrel_companies.requests
+               WHERE store = $1 AND buyer_person = $2 AND status = 'pending'
            )
          ORDER BY company_id ASC
          FOR UPDATE",
@@ -974,6 +1005,8 @@ pub async fn list_memberships_for_buyer(
     rows.into_iter().map(StoredMembership::try_from).collect()
 }
 
+/// Load a consistent `(company, memberships)` snapshot in a single query so
+/// callers cannot observe a torn view across two `READ COMMITTED` statements.
 pub async fn load_company_snapshot(
     tx: &mut Tx<'_>,
     store: u64,
@@ -981,7 +1014,82 @@ pub async fn load_company_snapshot(
 ) -> Result<Option<CompanySnapshot>, Error> {
     let store_i = to_positive_i64(store)?;
     let company_i = to_positive_i64(company_id)?;
-    let Some(company) = load_company(tx, store, company_id).await? else {
+    let rows = sqlx::query_as::<_, SnapshotRow>(
+        "SELECT c.store AS c_store,
+                c.company_id AS c_company_id,
+                c.revision AS c_revision,
+                c.standing AS c_standing,
+                c.agreement_id AS c_agreement_id,
+                c.agreement_revision AS c_agreement_revision,
+                c.agreement_from_ms AS c_agreement_from_ms,
+                c.agreement_until_ms AS c_agreement_until_ms,
+                c.updated_by AS c_updated_by,
+                c.updated_at_ms AS c_updated_at_ms,
+                m.membership_id AS m_membership_id,
+                m.buyer_person AS m_buyer_person,
+                m.revision AS m_revision,
+                m.valid_from_ms AS m_valid_from_ms,
+                m.valid_until_ms AS m_valid_until_ms,
+                m.revoked_at_ms AS m_revoked_at_ms,
+                m.permissions AS m_permissions,
+                m.approval_actor_person AS m_approval_actor_person,
+                m.approval_manager_id AS m_approval_manager_id,
+                m.approval_evidence AS m_approval_evidence,
+                m.approval_at_ms AS m_approval_at_ms
+         FROM baskrel_companies.companies c
+         LEFT JOIN baskrel_companies.memberships m
+           ON m.store = c.store AND m.company_id = c.company_id
+         WHERE c.store = $1 AND c.company_id = $2
+         ORDER BY m.membership_id ASC",
+    )
+    .bind(store_i)
+    .bind(company_i)
+    .fetch_all(&mut **tx)
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut company = None;
+    let mut memberships = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (row_company, row_membership) = row.into_parts()?;
+        if company.is_none() {
+            company = Some(row_company);
+        }
+        if let Some(membership) = row_membership {
+            memberships.push(membership);
+        }
+    }
+    Ok(company.map(|company| CompanySnapshot {
+        company,
+        memberships,
+    }))
+}
+
+/// Lock and load a company snapshot using shared row locks in canonical order:
+/// `companies FOR SHARE`, then `memberships ORDER BY membership_id ASC FOR SHARE`.
+pub async fn lock_company_snapshot(
+    tx: &mut Tx<'_>,
+    store: u64,
+    company_id: u64,
+) -> Result<Option<CompanySnapshot>, Error> {
+    let store_i = to_positive_i64(store)?;
+    let company_i = to_positive_i64(company_id)?;
+    let Some(company) = sqlx::query_as::<_, CompanyRow>(
+        "SELECT store, company_id, revision, standing,
+                agreement_id, agreement_revision, agreement_from_ms, agreement_until_ms,
+                updated_by, updated_at_ms
+         FROM baskrel_companies.companies
+         WHERE store = $1 AND company_id = $2
+         FOR SHARE",
+    )
+    .bind(store_i)
+    .bind(company_i)
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(StoredCompany::try_from)
+    .transpose()?
+    else {
         return Ok(None);
     };
     let rows = sqlx::query_as::<_, MembershipRow>(
@@ -990,7 +1098,8 @@ pub async fn load_company_snapshot(
                 approval_actor_person, approval_manager_id, approval_evidence, approval_at_ms
          FROM baskrel_companies.memberships
          WHERE store = $1 AND company_id = $2
-         ORDER BY membership_id ASC",
+         ORDER BY membership_id ASC
+         FOR SHARE",
     )
     .bind(store_i)
     .bind(company_i)
@@ -1053,6 +1162,10 @@ pub async fn purchase(
     }
 }
 
+/// Re-verify a previously reviewed purchase against a shared-locked snapshot
+/// (`companies FOR SHARE` -> `memberships ORDER BY membership_id ASC FOR SHARE`)
+/// so concurrent company or membership mutations wait until the caller commits
+/// or rolls back.
 pub async fn checkout(
     tx: &mut Tx<'_>,
     store: u64,
@@ -1072,7 +1185,7 @@ pub async fn checkout(
             if company_id == 0 {
                 return Err(Error::Denied(Denied::Access));
             }
-            let Some(snapshot) = load_company_snapshot(tx, store, company_id).await? else {
+            let Some(snapshot) = lock_company_snapshot(tx, store, company_id).await? else {
                 return Err(Error::Denied(Denied::Access));
             };
             snapshot
