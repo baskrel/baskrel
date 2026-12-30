@@ -80,7 +80,7 @@ A shop keeps its last travel mug for walk-ins. With one mug left, the online off
 | Public page metadata | [Storefront SEO](crates/baskrel-seo) | Stable URLs, approved copy, guest prices and visibility |
 | Quotes | [Values](crates/baskrel-values), [pricing](crates/baskrel-pricing), [tax](crates/baskrel-tax), [cart](crates/baskrel-cart) | Eligible offers, taxes, shipping and promotions |
 | Order acceptance and corrections | [Inventory](crates/baskrel-inventory), [orders](crates/baskrel-orders), [PostgreSQL adapters](docs/decisions/0002-postgres.md) | Transaction boundaries, payment provider and reconciliation |
-| Point of sale | [Point of sale](crates/baskrel-pos), [POS PostgreSQL](crates/baskrel-pos-postgres) | Devices, staff shifts, tender catalogs, coupon/gift-card adapters and Z-close schedules |
+| Point of sale | [Point of sale](crates/baskrel-pos), [POS PostgreSQL](crates/baskrel-pos-postgres) | Devices, staff shifts, tender catalogs, coupon/gift-card adapters, and Z-close archival/reconciliation |
 | Customer and staff access | [Company membership](crates/baskrel-companies), [passkeys](crates/baskrel-passkeys), [oauth](crates/baskrel-oauth), [MCP](crates/baskrel-mcp) | Identity verification, grants, tools and browser flows |
 | Documents and reporting | [Invoices](crates/baskrel-invoices), [receipts](crates/baskrel-receipts), [email](crates/baskrel-emails), [mail](crates/baskrel-mail), [mail outbox](crates/baskrel-mail-postgres), [reports](crates/baskrel-reports) | Templates, delivery, datasets and close procedures |
 
