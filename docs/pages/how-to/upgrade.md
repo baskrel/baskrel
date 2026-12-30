@@ -24,6 +24,8 @@ git show "$target:docs/upgrades/${tag#v}.json"
 
 Stop if fetching or resolving the tag fails. Keep the full commit ID. For `v0.44.0`, it is `6d394cfef7931199990e864eaaa8e14f0d8ed193`.
 
+The historical `v0.44.0` tag is unsigned. For subsequent releases, run `git verify-tag "$tag"` and check the signer against the maintainer key you trust before updating Cargo. Stop if the signature is missing, invalid or from an unexpected key.
+
 ## Review every intervening note
 
 Follow each note’s `from` field back to the installed version. Read the notes at the target commit in oldest-first order. Stop if a note is missing, the chain breaks or the release status is unclear. **Never install a candidate.**

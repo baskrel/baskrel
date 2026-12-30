@@ -1,0 +1,22 @@
+[package]
+name = "baskrel-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+baskrel-tax = { path = "../crates/baskrel-tax" }
+baskrel-values = { path = "../crates/baskrel-values" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "credit_partition"
+path = "fuzz_targets/credit_partition.rs"
+test = false
+doc = false
+bench = false

@@ -1,6 +1,11 @@
 # Baskrel Core
 
+[![CI](https://github.com/baskrel/baskrel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baskrel/baskrel/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/baskrel/baskrel/badges/coverage.json)](https://github.com/baskrel/baskrel/actions/workflows/ci.yml)
+[![Latest release tag](https://img.shields.io/github/v/tag/baskrel/baskrel?sort=semver&label=release)](https://github.com/baskrel/baskrel/tags)
+[![Minimum Rust version](https://img.shields.io/badge/rust-1.101%2B-orange)](Cargo.toml)
+[![MIT license](https://img.shields.io/github/license/baskrel/baskrel)](LICENSE)
+[![Documentation](https://github.com/baskrel/baskrel/actions/workflows/pages.yml/badge.svg?branch=main)](https://baskrel.github.io/baskrel/)
 
 **Self-hosted Rust commerce. No `/wp-admin`. No passwords. Built for AI agents to customize, operate, and shop.**
 
@@ -115,6 +120,8 @@ python3 -I -B tools/guide-mcp/guide.py --export-public > /dev/null
 python3 -I -B tools/guide-mcp/guide.py --internal < /dev/null
 cargo +stable fmt --all -- --check
 cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+cargo +stable clippy --locked --lib -p baskrel-values -p baskrel-pricing -p baskrel-tax \
+  -p baskrel-cart -p baskrel-coupons -p baskrel-orders -- -D clippy::float_arithmetic -D clippy::float_cmp
 cargo +stable test --workspace --locked
 cargo +stable test --locked -p baskrel-catalog --example channel_availability
 cargo +stable test --locked -p baskrel-mcp --all-features
