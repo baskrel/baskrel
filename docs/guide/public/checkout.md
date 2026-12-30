@@ -14,6 +14,10 @@ Stores can save a customer’s selections and check current prices when the cust
 
 A lost connection after payment can leave a shopper unsure whether to try again. A store using Baskrel’s payment records can look up the original attempt and reconcile it with its payment provider before asking for another payment.
 
+## Which unpaid orders will be cancelled today?
+
+Your store can schedule a check for unpaid orders. With a 30-minute limit, an order accepted at 10:00 becomes eligible at 10:30. The store chooses which orders the policy covers. The check skips partial payments, unresolved payment attempts and open authorizations. Cancellation releases the remaining stock hold. An expired hold stays expired.
+
 ## Correct an order
 
 A replacement, quantity change or cancellation leaves a history of what changed. Staff can compare the revised order with confirmed payments and see whether a balance remains to collect or refund.
