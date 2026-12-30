@@ -394,7 +394,70 @@ pub async fn upsert_option_group(
         .await
         .map_err(map_opt_err)?,
         Some(expected) => {
-            let updated = sqlx::query_as::<_, OptionGroupRow>(
+            let locked: Option<(String, i64, i64)> = sqlx::query_as(
+                "SELECT scope_kind, scope_id, revision
+                 FROM baskrel_catalog.option_groups
+                 WHERE store = $1 AND group_id = $2
+                 FOR UPDATE",
+            )
+            .bind(store_i64)
+            .bind(group.id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((old_scope_kind, old_scope_id, current_rev)) = locked else {
+                return Err(Error::Missing);
+            };
+            if current_rev != expected {
+                return Err(Error::Conflict);
+            }
+            if old_scope_kind != scope_kind || old_scope_id != scope_id {
+                let incompatible: bool = match group.scope {
+                    OptionScope::Product(pid) => {
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(
+                                 SELECT 1
+                                 FROM baskrel_catalog.product_option_fee_overrides
+                                 WHERE store = $1 AND group_id = $2 AND product_id <> $3
+                             )",
+                        )
+                        .bind(store_i64)
+                        .bind(group.id)
+                        .bind(pid)
+                        .fetch_one(&mut **tx)
+                        .await?
+                    }
+                    OptionScope::Category(cat_id) => {
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(
+                                 SELECT 1
+                                 FROM baskrel_catalog.product_option_fee_overrides o
+                                 WHERE o.store = $1
+                                   AND o.group_id = $2
+                                   AND NOT EXISTS (
+                                       SELECT 1
+                                       FROM baskrel_catalog.product_terms pt
+                                       JOIN baskrel_catalog.taxonomy_terms tt
+                                         ON tt.store = pt.store AND tt.term_id = pt.term_id
+                                       WHERE pt.store = o.store
+                                         AND pt.product_id = o.product_id
+                                         AND tt.taxonomy = $4
+                                         AND tt.term_id = $3
+                                   )
+                             )",
+                        )
+                        .bind(store_i64)
+                        .bind(group.id)
+                        .bind(cat_id)
+                        .bind(CATEGORY_TAXONOMY)
+                        .fetch_one(&mut **tx)
+                        .await?
+                    }
+                };
+                if incompatible {
+                    return Err(Error::Conflict);
+                }
+            }
+            sqlx::query_as::<_, OptionGroupRow>(
                 "UPDATE baskrel_catalog.option_groups
                  SET scope_kind = $4,
                      scope_id = $5,
@@ -427,27 +490,8 @@ pub async fn upsert_option_group(
             .bind(now_ms)
             .fetch_optional(&mut **tx)
             .await
-            .map_err(map_opt_err)?;
-            match updated {
-                Some(row) => row,
-                None => {
-                    let exists: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM baskrel_catalog.option_groups
-                             WHERE store = $1 AND group_id = $2
-                         )",
-                    )
-                    .bind(store_i64)
-                    .bind(group.id)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                    return Err(if exists {
-                        Error::Conflict
-                    } else {
-                        Error::Missing
-                    });
-                }
-            }
+            .map_err(map_opt_err)?
+            .ok_or(Error::Conflict)?
         }
     };
 
@@ -515,7 +559,8 @@ pub async fn upsert_product_fee_override(
     let scope: Option<(String, i64)> = sqlx::query_as(
         "SELECT scope_kind, scope_id
          FROM baskrel_catalog.option_groups
-         WHERE store = $1 AND group_id = $2",
+         WHERE store = $1 AND group_id = $2
+         FOR SHARE",
     )
     .bind(store_i64)
     .bind(fee_override.group_id)
@@ -672,7 +717,8 @@ async fn load_applicable_groups_and_overrides(
                    WHERE pt.store = $1 AND pt.product_id = $2 AND tt.taxonomy = $3
                ))
            )
-         ORDER BY group_id ASC",
+         ORDER BY group_id ASC
+         FOR SHARE",
     )
     .bind(store_i64)
     .bind(product_id)

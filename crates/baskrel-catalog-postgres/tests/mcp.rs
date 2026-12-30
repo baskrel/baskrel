@@ -5,7 +5,7 @@ use baskrel_access::{
 };
 use baskrel_catalog::gallery::Photo;
 use baskrel_catalog_postgres::mcp::{
-    CatalogAction, CatalogCommand, CatalogPermission, CatalogSnapshot, tools,
+    CatalogAction, CatalogCommand, CatalogPermission, CatalogSnapshot, StoredGallery, tools,
 };
 use baskrel_catalog_postgres::{
     create_gallery, load_bundle, load_option_group, load_product, load_variant, migrate,
@@ -301,7 +301,7 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         ..CatalogSnapshot::default()
     };
 
-    // Routine upsert_variant rejects archiving directly.
+    // Routine upsert_variant rejects archiving directly and zero regular/sale prices.
     let archive_var_bypass = json!({
         "variant_json": json!({
             "variant_id": 10,
@@ -334,6 +334,40 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
             )),
         Err(McpError::InvalidArguments)
     ));
+    for (reg, sale) in [(0, json!(null)), (2500, json!(0))] {
+        let zero_price_var = json!({
+            "variant_json": json!({
+                "variant_id": 12,
+                "product_id": 1,
+                "sku": "FREE-VAR",
+                "currency": [67, 65, 68],
+                "regular_price_minor": reg,
+                "sale_price_minor": sale,
+                "shipping_class": "parcel",
+                "selling_unit": "unit",
+                "step_thousandths": 1000,
+                "pieces_per_unit": 1,
+                "min_thousandths": 1000,
+                "max_thousandths": null,
+                "status": "active"
+            }).to_string(),
+            "expected_revision": ""
+        })
+        .to_string();
+        assert!(matches!(
+            registry
+                .begin(
+                    staff(&mut access, admin),
+                    "catalog.upsert_variant",
+                    &zero_price_var
+                )
+                .unwrap()
+                .complete(100, &empty, |_| panic!(
+                    "must reject zero-price variant via Routine"
+                )),
+            Err(McpError::InvalidArguments)
+        ));
+    }
 
     // Gallery edit via MCP.
     let gallery = transaction(&mut db, async |tx| {
@@ -356,7 +390,18 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
     .unwrap();
     let gal_snapshot = CatalogSnapshot {
         store,
-        gallery: Some(gallery),
+        gallery: Some(StoredGallery {
+            store,
+            gallery: gallery.clone(),
+        }),
+        ..CatalogSnapshot::default()
+    };
+    let wrong_store_gal_snapshot = CatalogSnapshot {
+        store,
+        gallery: Some(StoredGallery {
+            store: store + 1,
+            gallery,
+        }),
         ..CatalogSnapshot::default()
     };
     let gal_args = json!({
@@ -366,6 +411,15 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         "allowed_photos_json": "[101]"
     })
     .to_string();
+    assert!(matches!(
+        registry
+            .begin(staff(&mut access, admin), "catalog.edit_gallery", &gal_args)
+            .unwrap()
+            .complete(100, &wrong_store_gal_snapshot, |_| panic!(
+                "must reject wrong-store StoredGallery"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
     let gal_reply = registry
         .begin(staff(&mut access, admin), "catalog.edit_gallery", &gal_args)
         .unwrap()
@@ -545,7 +599,8 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         ..CatalogSnapshot::default()
     };
 
-    // Routine upsert_option_group cannot deactivate an active option group.
+    // Routine upsert_option_group cannot deactivate an active option group, change its scope,
+    // relax required true -> false, or remove existing choices.
     assert!(matches!(
         registry
             .begin(
@@ -561,6 +616,61 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
             .unwrap()
             .complete(100, &group_snapshot, |_| panic!(
                 "must not deactivate group via Routine"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+    let mut widened_scope: serde_json::Value = serde_json::from_str(&group_json).unwrap();
+    widened_scope["scope"] = json!({ "Category": 99 });
+    let mut removed_choice: serde_json::Value = serde_json::from_str(&group_json).unwrap();
+    removed_choice["choices"] = json!([{
+        "id": 2,
+        "label": "Ribbon",
+        "default_fee_minor": 100,
+        "requires_attachment": false,
+        "allowed_media_types": []
+    }]);
+    for candidate in [widened_scope, removed_choice] {
+        assert!(matches!(
+            registry
+                .begin(
+                    staff(&mut access, admin),
+                    "catalog.upsert_option_group",
+                    &json!({
+                        "group_json": candidate.to_string(),
+                        "active": true,
+                        "expected_revision": "1"
+                    })
+                    .to_string()
+                )
+                .unwrap()
+                .complete(100, &group_snapshot, |_| panic!(
+                    "must reject scope change or choice removal via Routine"
+                )),
+            Err(McpError::InvalidArguments)
+        ));
+    }
+    let mut required_group_snapshot = group_snapshot.clone();
+    required_group_snapshot
+        .option_group
+        .as_mut()
+        .unwrap()
+        .group
+        .required = true;
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_option_group",
+                &json!({
+                    "group_json": group_json,
+                    "active": true,
+                    "expected_revision": "1"
+                })
+                .to_string()
+            )
+            .unwrap()
+            .complete(100, &required_group_snapshot, |_| panic!(
+                "must reject relaxing required true -> false via Routine"
             )),
         Err(McpError::InvalidArguments)
     ));

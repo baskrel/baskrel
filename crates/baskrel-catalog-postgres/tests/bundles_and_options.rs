@@ -390,15 +390,102 @@ async fn options_fee_overrides_and_conditional_attachment_idempotency() {
     .await;
     assert!(matches!(shrink_err, Err(Error::Conflict)));
 
+    // Scope changes incompatible with existing overrides are rejected with Conflict.
+    let mut to_product_1 = group.clone();
+    to_product_1.scope = OptionScope::Product(1);
+    assert!(matches!(
+        transaction(&mut db, async |tx| {
+            upsert_option_group(tx, store, &to_product_1, true, Some(1), 1, 2_050).await
+        })
+        .await,
+        Err(Error::Conflict)
+    ));
+    transaction(&mut db, async |tx| {
+        upsert_taxonomy_term(
+            tx,
+            store,
+            &TaxonomyTermInput {
+                term_id: 101,
+                taxonomy: CATEGORY_TAXONOMY.into(),
+                slug: "seasonal-cakes".into(),
+                label: "Seasonal Cakes".into(),
+            },
+            None,
+            1,
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let mut to_cat_101 = group.clone();
+    to_cat_101.scope = OptionScope::Category(101);
+    assert!(matches!(
+        transaction(&mut db, async |tx| {
+            upsert_option_group(tx, store, &to_cat_101, true, Some(1), 1, 2_060).await
+        })
+        .await,
+        Err(Error::Conflict)
+    ));
+
+    // Once both overridden products belong to category 101, scope move succeeds (and moving back works).
+    transaction(&mut db, async |tx| {
+        assign_product_term(tx, store, 1, 101).await?;
+        assign_product_term(tx, store, 2, 101).await?;
+        upsert_option_group(tx, store, &to_cat_101, true, Some(1), 1, 2_070).await?;
+        upsert_option_group(tx, store, &group, true, Some(2), 1, 2_080).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Product-scoped option group rejects fee override for a different product.
+    let product_only_group = OptionGroup {
+        id: 501,
+        scope: OptionScope::Product(1),
+        name: "Box Sleeve".into(),
+        required: false,
+        mode: SelectionMode::Single,
+        choices: vec![OptionChoice {
+            id: 1,
+            label: "Gold".into(),
+            default_fee_minor: 200,
+            requires_attachment: false,
+            allowed_media_types: vec![],
+        }],
+    };
+    let wrong_product_override = transaction(&mut db, async |tx| {
+        upsert_option_group(tx, store, &product_only_group, true, None, 1, 2_085).await?;
+        upsert_product_fee_override(
+            tx,
+            store,
+            ProductFeeOverride {
+                product_id: 2,
+                group_id: 501,
+                choice_id: 1,
+                fee_minor: 100,
+            },
+            None,
+            1,
+            2_090,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        wrong_product_override,
+        Err(Error::Catalog(CatalogError::InvalidOptionGroup))
+    ));
+
     // Reordering kept choices preserves overrides and satisfies position CHECK (>= 1).
     let mut reordered_group = group.clone();
     reordered_group.choices.reverse();
     let updated_group = transaction(&mut db, async |tx| {
-        upsert_option_group(tx, store, &reordered_group, true, Some(1), 1, 2_100).await
+        upsert_option_group(tx, store, &reordered_group, true, Some(3), 1, 2_100).await
     })
     .await
     .unwrap();
-    assert_eq!(updated_group.revision, 2);
+    assert_eq!(updated_group.revision, 4);
     let reloaded_group = transaction(&mut db, async |tx| load_option_group(tx, store, 500).await)
         .await
         .unwrap()

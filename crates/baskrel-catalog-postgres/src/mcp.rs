@@ -157,12 +157,18 @@ impl Operation for CatalogCommand {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredGallery {
+    pub store: u64,
+    pub gallery: Gallery,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogSnapshot {
     pub store: u64,
     pub product: Option<StoredProduct>,
     pub variant: Option<StoredVariant>,
-    pub gallery: Option<Gallery>,
+    pub gallery: Option<StoredGallery>,
     pub bundle: Option<StoredBundle>,
     pub option_group: Option<StoredOptionGroup>,
     pub fee_override: Option<StoredFeeOverride>,
@@ -503,6 +509,8 @@ fn prepare_upsert_variant(
             .map(|v| (v.store, v.variant_id, v.revision)),
     )?;
     if input.status == VariantStatus::Archived
+        || input.regular_price_minor == 0
+        || input.sale_price_minor == Some(0)
         || snapshot.variant.as_ref().is_some_and(|v| {
             v.status == VariantStatus::Archived || v.product_id != input.product_id
         })
@@ -559,10 +567,13 @@ fn prepare_edit_gallery(
     let expected_revision_u64 = parse_positive_u64(args.text("expected_revision")?)?;
     let expected_revision =
         i64::try_from(expected_revision_u64).map_err(|_| McpError::InvalidArguments)?;
-    let Some(gallery) = &snapshot.gallery else {
+    let Some(stored) = &snapshot.gallery else {
         return Err(McpError::InvalidArguments);
     };
-    if gallery.product != product_id || gallery.revision != expected_revision {
+    if stored.store != store
+        || stored.gallery.product != product_id
+        || stored.gallery.revision != expected_revision
+    {
         return Err(McpError::InvalidArguments);
     }
     let edit_dto: EditDto =
@@ -716,8 +727,20 @@ fn prepare_upsert_option_group(
             .as_ref()
             .map(|g| (g.store, g.group.id, g.revision)),
     )?;
-    if snapshot.option_group.as_ref().is_some_and(|g| g.active) && !active {
-        return Err(McpError::InvalidArguments);
+    if let Some(prev) = &snapshot.option_group {
+        let next_choice_ids: BTreeSet<i64> = group.choices.iter().map(|c| c.id).collect();
+        let removed_choice = prev
+            .group
+            .choices
+            .iter()
+            .any(|c| !next_choice_ids.contains(&c.id));
+        if (prev.active && !active)
+            || prev.group.scope != group.scope
+            || (prev.group.required && !group.required)
+            || removed_choice
+        {
+            return Err(McpError::InvalidArguments);
+        }
     }
     Ok(CatalogCommand {
         store,
