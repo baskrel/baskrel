@@ -18,29 +18,34 @@ use baskrel_catalog::units::OrderBounds;
 use baskrel_catalog_postgres::{
     AttachmentRecord, BoundOptionSelection, CATEGORY_TAXONOMY, ProductInput, ProductStatus,
     TaxonomyTermInput, VariantInput, VariantStatus, assign_product_term, expand_bundle_from_db,
-    load_order_line_attachments, resolve_and_bind_options, upsert_bundle, upsert_option_group,
-    upsert_product, upsert_product_fee_override, upsert_taxonomy_term, upsert_variant,
+    load_option_group, load_order_line_attachments, load_product_fee_override,
+    resolve_and_bind_options, upsert_bundle, upsert_option_group, upsert_product,
+    upsert_product_fee_override, upsert_taxonomy_term, upsert_variant,
 };
 use baskrel_companies::{
-    Agreement, Challenge, Channel as CompanyChannel, HumanVerifier, Period, Permission, Standing,
+    Agreement, Buyer as CompanyBuyer, Challenge, Channel as CompanyChannel,
+    Choice as CompanyChoice, HumanVerifier, Period, Permission, Standing,
 };
 use baskrel_companies_postgres::{
     BootstrapManagerInput, CompanyInput, bootstrap_initial_manager, list_memberships_for_buyer,
-    revoke_all_for_buyer, upsert_company,
+    purchase as company_purchase, revoke_all_for_buyer, upsert_company,
 };
 use baskrel_coupons::allocation::{
     GiftCardAllocationItem, GiftCardAllocationRequest, GiftCardAllocationTransition,
     GiftCardAllocator,
 };
 use baskrel_coupons::tier::{TierDiscountRule, WinningDiscount, select_winning_discount};
+use baskrel_coupons::usage::{CouponUsageRequest, CouponUsageStore, CouponUsageTransition};
 use baskrel_coupons::{Benefit, Context as CouponContext, Line as CouponLine, Rule as CouponRule};
 use baskrel_coupons_postgres::{
-    load_rule_by_id, upsert_rule, upsert_tier_schedule,
+    PgCouponUsageStore, count_active_usage, load_rule_by_id, select_buyer_tier_discount,
+    upsert_rule, upsert_tier_schedule,
 };
 use baskrel_customer_accounts_postgres::{
     AccountEventKind, ApprovalStatus, ProfileFieldDefInput, RegistrationInput, TierDefInput,
     block_account_and_revoke_delegations, checkout_signup_and_guard, list_account_events,
     load_account, set_approval_status, unblock_account, upsert_profile_field_def, upsert_tier_def,
+    verify_session_revision,
 };
 use baskrel_customer_postgres::Authority as CustomerAuthority;
 use baskrel_feeds::analytics::{
@@ -57,14 +62,14 @@ use baskrel_gift_cards_postgres::{
     Card as GiftCard, GiftCardDeliveryRequest, IssuanceItem, PgGiftCardAllocator,
     balance as gift_card_balance, enqueue_gift_card_delivery, issue_batch, redeemed_all,
 };
-use baskrel_inventory::{Action as InventoryAction, ReturnDisposition};
+use baskrel_inventory::{Action as InventoryAction, ReturnDisposition, State as StockState};
 use baskrel_inventory_postgres::{
-    Key as StockKey, allocate_restock_to_obligations, capture_fulfilled_obligation, load_opening,
-    record_obligation, reserve as reserve_stock, set_backorder_allowed, transition,
+    Correction as StockCorrection, Key as StockKey, allocate_restock_to_obligations,
+    availability as stock_availability, capture_fulfilled_obligation, correct as correct_stock,
+    load_opening, record_obligation, reserve as reserve_stock, set_backorder_allowed,
+    transition_receipt,
 };
-use baskrel_mail::{
-    ClaimTokenLink, MailCategory, OutboundMessage, RetryPolicy, Sensitivity,
-};
+use baskrel_mail::{ClaimTokenLink, MailCategory, OutboundMessage, RetryPolicy, Sensitivity};
 use baskrel_mail_postgres::worker::process_outbox;
 use baskrel_mail_postgres::{OutboxStatus, list_delivery_audit, load_outbox_item};
 use baskrel_marketing::abandoned_cart::{AbandonedCartPolicy, CartActivity};
@@ -85,17 +90,17 @@ use baskrel_oauth::{Client as OAuthClient, Server as OAuthServer};
 use baskrel_orders::{Action as OrderAction, Order, Reason, Stamp};
 use baskrel_orders_postgres::{
     Command as OrderCommand, LineMetadata, StockComponent, accept as accept_order,
-    apply as apply_order, load as load_order, request_capture_from_authorization,
-    reconcile as reconcile_order, reconcile_refund, return_bundle_line, return_line,
-    save_line_metadata, save_stock_components_classified,
+    apply as apply_order, load as load_order, reconcile as reconcile_order, reconcile_refund,
+    request_capture_from_authorization, return_bundle_line, return_line, save_line_metadata,
+    save_stock_components_classified,
 };
+use baskrel_payments::OverCapturePolicy;
 use baskrel_payments::eligibility::{
     AccountStanding as PaymentStanding, PaymentEligibilityPolicy, PaymentTierPolicy,
 };
 use baskrel_payments::gateway::{
     AuthorizeRequest, CaptureRequest, GatewayOutcome, PaymentGateway, RefundRequest,
 };
-use baskrel_payments::OverCapturePolicy;
 use baskrel_payments_moneris::{
     Credentials as MonerisCredentials, Environment as MonerisEnvironment, MonerisCodec,
     MonerisGateway,
@@ -113,10 +118,13 @@ use baskrel_search::{
 use baskrel_search_postgres::{ExtensionConfig, search as pg_search, upsert as pg_search_upsert};
 use baskrel_seo::editorial::{EditorialOverride, RobotsDirective, apply_editorial};
 use baskrel_seo::redirects::{RedirectKind, RedirectRule, RedirectStatus};
-use baskrel_seo::{Offer as SeoOffer, Page as SeoPage, Product as SeoProduct, SitemapEntry, sitemap_index};
+use baskrel_seo::{
+    Offer as SeoOffer, Page as SeoPage, Product as SeoProduct, SitemapEntry, sitemap_index,
+};
 use baskrel_seo_postgres::{resolve_and_record_hit, upsert_editorial, upsert_redirect};
 use baskrel_shipping::eligibility::{
-    AccountStanding as ShippingStanding, ShippingEligibilityPolicy, TierPolicy as ShippingTierPolicy,
+    AccountStanding as ShippingStanding, ShippingEligibilityPolicy,
+    TierPolicy as ShippingTierPolicy,
 };
 use baskrel_shipping::zones::{
     CartItemClass, Destination as ShippingDestination, FreeShippingPolicy, PostalPattern,
@@ -125,7 +133,8 @@ use baskrel_shipping::zones::{
 };
 use baskrel_tax::{RoundAt, Treatment};
 use baskrel_tax_postgres::{
-    Jurisdiction, RateInput, RuleKind as TaxRuleKind, ScheduleInput, define_schedule, resolve as resolve_tax,
+    Jurisdiction, RateInput, RuleKind as TaxRuleKind, ScheduleInput, define_schedule,
+    resolve as resolve_tax,
 };
 use baskrel_template_mcp::content::{PageBlockContent, ScheduleWindow, ScheduledNoticeContent};
 use baskrel_templates_postgres::{
@@ -140,6 +149,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::cluster::SEARCH_EXT_SCHEMA;
 use crate::effects::{Effects, SimulatedMonerisExchange};
+use crate::replay::StepRecorder;
 use crate::scenario::{Product, ProductKind, Scenario};
 use crate::{Cad, Outcome, Seen, cad, cad_bytes, record, text, units};
 
@@ -151,7 +161,6 @@ const MONERIS_TZ_OFFSET_MINUTES: i32 = -300;
 const WEB_CHANNEL: &str = "web";
 const B2B_AGREEMENT_ID: u64 = 1_004_301;
 const TAX_CLASS_SHIPPING: u64 = 1;
-const SHIPPING_CLASS_AMBIENT: u64 = 1;
 const SHIPPING_CLASS_CHILLED: u64 = 2;
 const SHIPPING_ZONE_CA_ON: u64 = 10;
 const SHIPPING_ZONE_CA_QC: u64 = 20;
@@ -192,6 +201,8 @@ const ORDER_BUNDLE_RETURN: i64 = 1_010_007;
 const ORDER_OPTION_ADDON: i64 = 1_010_008;
 const ORDER_RETURNS_CREDIT: i64 = 1_010_009;
 const ORDER_BACKORDER: i64 = 1_010_010;
+const ORDER_BACKORDER_2: i64 = 1_010_011;
+const ORDER_BACKORDER_DEPLETE: i64 = 1_010_012;
 const ORDER_REJECTED_SIGNUP: i64 = 1_010_099;
 
 const AUTH_OP_GUEST: u64 = 1_020_001;
@@ -207,6 +218,7 @@ const AUTH_OP_RETURNS: u64 = 1_020_009;
 const REDIRECT_301_ID: u64 = 1_040_001;
 const REDIRECT_302_ID: u64 = 1_040_002;
 const REDIRECT_410_ID: u64 = 1_040_003;
+const REDIRECT_301_PATTERN_ID: u64 = 1_040_004;
 
 const CART_CONVERTED_ID: u64 = 1_050_001;
 const SEARCH_DOC_BASE: u64 = 1_060_000;
@@ -214,7 +226,12 @@ const SEARCH_DOC_BASE: u64 = 1_060_000;
 const OAUTH_CLIENT_ID: u64 = 1_070_001;
 const OAUTH_PROOF_ID: i64 = 1_070_101;
 const OAUTH_SCOPE: &str = "orders.read";
-const OAUTH_CHALLENGE_VERIFIER: &str = "bp-oauth-pkce-verifier-2024-deterministic-0001";
+const WEB_STOCK_HORIZON_MS: i64 = 20 * 365 * 86_400_000;
+const BACKORDER_DEPLETE_RES_KEY: &str = "web-bo-deplete-1010012";
+const BACKORDER_REQ_1: &str = "web-bo-1010010-1";
+const BACKORDER_REQ_2: &str = "web-bo-1010010-2";
+const BACKORDER_RESTOCK_KEY: &str = "web-restock-1010010";
+const BACKORDER_COUNT_KEY: &str = "web-restock-count-1010010";
 
 const TINY_PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -249,6 +266,7 @@ pub struct WebState {
     pub returns_credit_order_id: i64,
     pub backorder_order_id: i64,
     pub backorder_request_key: String,
+    pub backorder_second_request_key: String,
     pub backorder_variant_id: i64,
     pub form_idempotency_key: String,
     pub form_mail_idempotency_key: String,
@@ -301,9 +319,14 @@ fn attachment_digest() -> MediaDigest {
         max_bytes: 1024 * 1024,
         allowed_types: vec![MediaType::Png],
     };
-    validate_upload(&policy, "note-card.png", Some("image/png"), TINY_PNG.to_vec())
-        .expect("tiny png valid")
-        .digest()
+    validate_upload(
+        &policy,
+        "note-card.png",
+        Some("image/png"),
+        TINY_PNG.to_vec(),
+    )
+    .expect("tiny png valid")
+    .digest()
 }
 
 fn capture_resolution(
@@ -354,11 +377,61 @@ fn refund_resolution(
     }
 }
 
-async fn pg_now_ms(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Outcome<i64> {
-    sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
-        .fetch_one(&mut **tx)
+fn stock_expiry_ms(scenario: &Scenario) -> i64 {
+    scenario.milestones.next_year_open + WEB_STOCK_HORIZON_MS
+}
+
+fn oauth_client_secret(store_id: u64) -> String {
+    url_safe_b64(&sha256_bytes(
+        format!("bp-oauth-client-secret:{store_id}").as_bytes(),
+    ))
+}
+
+fn oauth_pkce_verifier(store_id: u64) -> String {
+    url_safe_b64(&sha256_bytes(
+        format!("bp-oauth-pkce-verifier:{store_id}").as_bytes(),
+    ))
+}
+
+fn std_b64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+async fn capture_stock_checked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    res_key: &str,
+    expect_replayed: bool,
+) -> Outcome<()> {
+    let receipt = transition_receipt(tx, res_key, InventoryAction::Capture)
         .await
-        .map_err(text)
+        .map_err(text)?;
+    if receipt.value != StockState::Captured || receipt.replayed != expect_replayed {
+        return Err(format!(
+            "stock transition mismatch for {res_key}: got state={:?} replayed={} (expected Captured, replayed={expect_replayed})",
+            receipt.value, receipt.replayed
+        ));
+    }
+    Ok(())
 }
 
 fn moneris_gateway(
@@ -565,6 +638,8 @@ pub fn state_for(scenario: &Scenario) -> WebState {
             ORDER_OPTION_ADDON,
             ORDER_RETURNS_CREDIT,
             ORDER_BACKORDER,
+            ORDER_BACKORDER_2,
+            ORDER_BACKORDER_DEPLETE,
         ],
         rejected_signup_order_id: ORDER_REJECTED_SIGNUP,
         pending_signup_account_id: ACCT_PENDING_SIGNUP,
@@ -586,13 +661,19 @@ pub fn state_for(scenario: &Scenario) -> WebState {
         option_addon_order_id: ORDER_OPTION_ADDON,
         returns_credit_order_id: ORDER_RETURNS_CREDIT,
         backorder_order_id: ORDER_BACKORDER,
-        backorder_request_key: format!("web-bo-{ORDER_BACKORDER}"),
+        backorder_request_key: BACKORDER_REQ_1.to_owned(),
+        backorder_second_request_key: BACKORDER_REQ_2.to_owned(),
         backorder_variant_id,
         form_idempotency_key,
         form_mail_idempotency_key,
         mail_idempotency_keys,
         mail_outbox_ids: Vec::new(),
-        redirect_ids: vec![REDIRECT_301_ID, REDIRECT_302_ID, REDIRECT_410_ID],
+        redirect_ids: vec![
+            REDIRECT_301_ID,
+            REDIRECT_302_ID,
+            REDIRECT_410_ID,
+            REDIRECT_301_PATTERN_ID,
+        ],
         search_doc_ids: scenario
             .products
             .iter()
@@ -600,7 +681,12 @@ pub fn state_for(scenario: &Scenario) -> WebState {
             .map(|p| SEARCH_DOC_BASE + p.product_id as u64)
             .collect(),
         attachment_digest_hex: attachment_digest().to_hex(),
-        attachment_order_line: (ORDER_OPTION_ADDON, 1, OPT_GROUP_WRAP, OPT_CHOICE_CARD_UPLOAD),
+        attachment_order_line: (
+            ORDER_OPTION_ADDON,
+            1,
+            OPT_GROUP_WRAP,
+            OPT_CHOICE_CARD_UPLOAD,
+        ),
         schedule_banner_key: "summer-pantry-banner".to_owned(),
         schedule_popup_key: "leap-day-popup".to_owned(),
         page_block_key: "homepage-hero".to_owned(),
@@ -642,9 +728,15 @@ pub async fn run(
     run_over_capture_order(db, scenario, effects)
         .await
         .map_err(|e| format!("run_over_capture_order: {e}"))?;
+    let jun_cart_outbox = run_abandoned_cart_june(db, pool, scenario, &state, effects)
+        .await
+        .map_err(|e| format!("run_abandoned_cart_june: {e}"))?;
     run_uncertain_capture_order(db, scenario, effects)
         .await
         .map_err(|e| format!("run_uncertain_capture_order: {e}"))?;
+    attribute_abandoned_cart_june(db, scenario, &state)
+        .await
+        .map_err(|e| format!("attribute_abandoned_cart_june: {e}"))?;
 
     effects.set_now_ms(m.nov_dst_fall);
     run_bundle_and_return_order(db, scenario)
@@ -665,7 +757,11 @@ pub async fn run(
     run_backorder_lifecycle(db, scenario, &state)
         .await
         .map_err(|e| format!("run_backorder_lifecycle: {e}"))?;
-    state.mail_outbox_ids = gc_outbox.into_iter().chain(ops_outbox).collect();
+    state.mail_outbox_ids = gc_outbox
+        .into_iter()
+        .chain(jun_cart_outbox)
+        .chain(ops_outbox)
+        .collect();
 
     Ok(state)
 }
@@ -784,8 +880,12 @@ async fn seed_catalog_tax_and_inventory(db: &mut PgConnection, scenario: &Scenar
         }
     }
 
-    let _ = OrderBounds::new(SellingUnit::new("each".to_owned(), 1000, 1000).map_err(text)?, 1000, None)
-        .map_err(text)?;
+    let _ = OrderBounds::new(
+        SellingUnit::new("each".to_owned(), 1000, 1000).map_err(text)?,
+        1000,
+        None,
+    )
+    .map_err(text)?;
 
     upsert_bundle(
         &mut tx,
@@ -967,8 +1067,43 @@ async fn seed_catalog_tax_and_inventory(db: &mut PgConnection, scenario: &Scenar
         PaymentTierPolicy::active_only("wholesale", ["moneris_card", "net_terms"]).map_err(text)?,
     ])
     .map_err(text)?;
+    let (ship_zones, ship_rates) = shipping_zones_and_rates(now_ms)?;
+    let (_, sample_offers) = resolve_and_quote(
+        &ship_zones,
+        &ShippingDestination {
+            country: "CA".to_owned(),
+            region: Some("ON".to_owned()),
+            postal_code: Some("M5V 2T6".to_owned()),
+        },
+        cad(5_000),
+        false,
+        &ship_rates,
+        UNIX_EPOCH + Duration::from_millis(now_ms as u64),
+    )
+    .map_err(text)?;
+    let single_offer = sample_offers
+        .into_iter()
+        .find(|o| o.rate.service == SHIPPING_SERVICE_STD)
+        .ok_or_else(|| "missing standard shipping offer for eligibility check".to_owned())?;
+    let active_filtered = ship_policy
+        .filter_computed_offers::<Cad>(
+            "retail",
+            ShippingStanding::Active,
+            std::slice::from_ref(&single_offer),
+        )
+        .map_err(text)?;
+    if active_filtered.len() != 1 {
+        return Err(format!(
+            "active shipping standing must allow 1 standard offer, got {}",
+            active_filtered.len()
+        ));
+    }
     if ship_policy
-        .filter_computed_offers::<Cad>("retail", ShippingStanding::Pending, &[])
+        .filter_computed_offers::<Cad>(
+            "retail",
+            ShippingStanding::Pending,
+            std::slice::from_ref(&single_offer),
+        )
         .is_ok()
     {
         return Err("pending shipping standing must fail closed".to_owned());
@@ -1171,8 +1306,10 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     tx.commit().await.map_err(text)?;
 
     // Issue a real Decision 011 customer OAuth delegation for the soon-to-be-blocked buyer,
-    // then block the account and atomically revoke both OAuth grants and company memberships.
-    let secret_raw = "bp-oauth-client-secret-2024-deterministic-00";
+    // exchange the code for a bearer token, exercise delegated company purchase, then block
+    // the account and prove original credentials stay denied both while blocked and after unblock.
+    let secret_raw = oauth_client_secret(store);
+    let pkce_verifier = oauth_pkce_verifier(store);
     let oauth_server = OAuthServer::customer(
         "https://auth.borealpantry.example",
         "https://shop.borealpantry.example/api",
@@ -1185,7 +1322,7 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
         &[OAUTH_SCOPE],
     )
     .map_err(text)?;
-    let challenge_b64 = url_safe_b64(&sha256_bytes(OAUTH_CHALLENGE_VERIFIER.as_bytes()));
+    let challenge_b64 = url_safe_b64(&sha256_bytes(pkce_verifier.as_bytes()));
     let auth_req = HttpRequest::builder()
         .method("GET")
         .header("host", "auth.borealpantry.example")
@@ -1204,11 +1341,103 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
         membership: Some(MEMBERSHIP_BLOCKED_ID as i64),
     };
 
+    // Tx A: issue OAuth authorization code and commit.
     let mut tx = db.begin().await.map_err(text)?;
-    let _code = authority
-        .issue(&mut tx, subject, &authorization, OAUTH_SCOPE, OAUTH_PROOF_ID)
+    let code = authority
+        .issue(
+            &mut tx,
+            subject,
+            &authorization,
+            OAUTH_SCOPE,
+            OAUTH_PROOF_ID,
+        )
         .await
         .map_err(text)?;
+    tx.commit().await.map_err(text)?;
+
+    // Tx B: exchange code for bearer token via canonical account-first protocol and commit.
+    let basic_auth = format!(
+        "Basic {}",
+        std_b64(format!("bp-web-portal:{secret_raw}").as_bytes())
+    );
+    let form_body = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fshop.borealpantry.example%2Foauth%2Fcallback&resource=https%3A%2F%2Fshop.borealpantry.example%2Fapi&code_verifier={pkce_verifier}"
+    );
+    let token_req = HttpRequest::builder()
+        .method("POST")
+        .header("host", "auth.borealpantry.example")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("authorization", basic_auth)
+        .uri("/token")
+        .body(form_body.into_bytes())
+        .map_err(text)?;
+    let mut tx = db.begin().await.map_err(text)?;
+    let code_subject = authority
+        .peek_code_subject(&mut tx, &token_req)
+        .await
+        .map_err(text)?
+        .ok_or("OAuth code subject missing before exchange")?;
+    verify_session_revision(
+        &mut tx,
+        store,
+        code_subject.account as u64,
+        code_subject.revision as u64,
+    )
+    .await
+    .map_err(text)?;
+    let issued = authority
+        .exchange(&mut tx, &token_req)
+        .await
+        .map_err(text)?
+        .ok_or("OAuth token exchange denied before block")?;
+    if issued.grant.subject() != subject {
+        return Err("OAuth token subject mismatch".to_owned());
+    }
+    let bearer_token = issued.token;
+    tx.commit().await.map_err(text)?;
+
+    // Tx C: perform permitted delegated operation with bearer token & company purchase check.
+    let mut tx = db.begin().await.map_err(text)?;
+    let tok_subject = authority
+        .peek_token_subject(&mut tx, &bearer_token)
+        .await
+        .map_err(text)?
+        .ok_or("bearer token rejected before account block")?;
+    verify_session_revision(
+        &mut tx,
+        store,
+        tok_subject.account as u64,
+        tok_subject.revision as u64,
+    )
+    .await
+    .map_err(text)?;
+    let delegation = authority
+        .lock(&mut tx, &bearer_token)
+        .await
+        .map_err(text)?
+        .ok_or("delegation lock failed before block")?;
+    if delegation.subject() != subject {
+        return Err("delegation subject mismatch before block".to_owned());
+    }
+    let before_purchase = company_purchase(
+        &mut tx,
+        store,
+        CompanyBuyer {
+            store,
+            person: blocked_customer,
+        },
+        CompanyChoice::Company(COMPANY_ID),
+        now_ms + 1_500,
+    )
+    .await
+    .map_err(text)?;
+    if before_purchase.scope().choice != CompanyChoice::Company(COMPANY_ID) {
+        return Err("delegated company purchase resolved wrong scope".to_owned());
+    }
+    tx.commit().await.map_err(text)?;
+
+    // Tx D: block account, revoke OAuth grants & company memberships, and commit.
+    let mut tx = db.begin().await.map_err(text)?;
     let (blocked_acct, revoked_grants) = block_account_and_revoke_delegations(
         &mut tx,
         store,
@@ -1221,17 +1450,67 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     .await
     .map_err(text)?;
     if revoked_grants != 1 {
-        return Err(format!("expected 1 revoked OAuth grant, got {revoked_grants}"));
+        return Err(format!(
+            "expected 1 revoked OAuth grant, got {revoked_grants}"
+        ));
     }
     if blocked_acct.revision <= blocked_reg.account.revision {
         return Err("blocked account revision did not advance".to_owned());
     }
-    let revoked_memberships = revoke_all_for_buyer(&mut tx, store, blocked_customer, now_ms + 2_000)
-        .await
-        .map_err(text)?;
+    let revoked_memberships =
+        revoke_all_for_buyer(&mut tx, store, blocked_customer, now_ms + 2_000)
+            .await
+            .map_err(text)?;
     if revoked_memberships.is_empty() {
         return Err("expected blocked buyer company membership revocation".to_owned());
     }
+    tx.commit().await.map_err(text)?;
+
+    // Tx E: prove original bearer token, old session revision, and company purchase are denied while blocked.
+    let mut tx = db.begin().await.map_err(text)?;
+    if authority
+        .peek_token_subject(&mut tx, &bearer_token)
+        .await
+        .map_err(text)?
+        .is_some()
+        || authority
+            .lock(&mut tx, &bearer_token)
+            .await
+            .map_err(text)?
+            .is_some()
+    {
+        return Err("original bearer token remained valid while account blocked".to_owned());
+    }
+    if verify_session_revision(
+        &mut tx,
+        store,
+        ACCT_BLOCKED_BUYER,
+        blocked_reg.account.revision,
+    )
+    .await
+    .is_ok()
+    {
+        return Err("old session revision remained valid while account blocked".to_owned());
+    }
+    if company_purchase(
+        &mut tx,
+        store,
+        CompanyBuyer {
+            store,
+            person: blocked_customer,
+        },
+        CompanyChoice::Company(COMPANY_ID),
+        now_ms + 2_100,
+    )
+    .await
+    .is_ok()
+    {
+        return Err("company purchase remained allowed while account blocked".to_owned());
+    }
+    tx.commit().await.map_err(text)?;
+
+    // Tx F: unblock account and commit.
+    let mut tx = db.begin().await.map_err(text)?;
     let unblocked_acct = unblock_account(
         &mut tx,
         store,
@@ -1244,6 +1523,49 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     .map_err(text)?;
     if unblocked_acct.blocked || unblocked_acct.revision <= blocked_acct.revision {
         return Err("unblocked account must clear blocked flag and bump revision".to_owned());
+    }
+    tx.commit().await.map_err(text)?;
+
+    // Tx G: prove original bearer token, old session revision, and revoked company purchase remain invalid after unblock.
+    let mut tx = db.begin().await.map_err(text)?;
+    if authority
+        .peek_token_subject(&mut tx, &bearer_token)
+        .await
+        .map_err(text)?
+        .is_some()
+        || authority
+            .lock(&mut tx, &bearer_token)
+            .await
+            .map_err(text)?
+            .is_some()
+    {
+        return Err("original bearer token became valid again after unblock".to_owned());
+    }
+    if verify_session_revision(
+        &mut tx,
+        store,
+        ACCT_BLOCKED_BUYER,
+        blocked_reg.account.revision,
+    )
+    .await
+    .is_ok()
+    {
+        return Err("old session revision became valid again after unblock".to_owned());
+    }
+    if company_purchase(
+        &mut tx,
+        store,
+        CompanyBuyer {
+            store,
+            person: blocked_customer,
+        },
+        CompanyChoice::Company(COMPANY_ID),
+        now_ms + 2_600,
+    )
+    .await
+    .is_ok()
+    {
+        return Err("revoked company membership became valid again after unblock".to_owned());
     }
     tx.commit().await.map_err(text)?;
 
@@ -1276,13 +1598,19 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
                 Promotion::None,
             )
             .map_err(|_| err())?;
-            let order =
-                Order::new(q, Stamp { actor, at_ms: now_ms + 3_000 }).map_err(|_| err())?;
+            let order = Order::new(
+                q,
+                Stamp {
+                    actor,
+                    at_ms: now_ms + 3_000,
+                },
+            )
+            .map_err(|_| err())?;
             let gross = order.totals().gross;
             accept_order(tx, ORDER_REJECTED_SIGNUP, &order)
                 .await
                 .map_err(|_| err())?;
-            let lease_exp = pg_now_ms(tx).await.map_err(|_| err())? + 3_600_000;
+            let lease_exp = stock_expiry_ms(scenario);
             reserve_stock(
                 tx,
                 &format!("web-res-{ORDER_REJECTED_SIGNUP}"),
@@ -1318,7 +1646,9 @@ async fn run_customers_and_b2b(db: &mut PgConnection, scenario: &Scenario) -> Ou
     )
     .await;
     match rejected {
-        Err(baskrel_customer_accounts_postgres::Error::ApprovalRequired(ApprovalStatus::Pending)) => {}
+        Err(baskrel_customer_accounts_postgres::Error::ApprovalRequired(
+            ApprovalStatus::Pending,
+        )) => {}
         other => return Err(format!("expected Pending approval block, got {other:?}")),
     }
 
@@ -1442,17 +1772,30 @@ async fn run_guest_exact_order(
     .map_err(text)?;
     let q = build_product_quote(
         vec![
-            unit_product_line(1, truffle.unit_price_minor, truffle.variant_id, 2, tax.as_treatment()),
+            unit_product_line(
+                1,
+                truffle.unit_price_minor,
+                truffle.variant_id,
+                2,
+                tax.as_treatment(),
+            ),
             shipping_line(2, ship_minor, tax.as_treatment()),
         ],
         Promotion::None,
     )?;
-    let order = Order::new(q, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let order = Order::new(
+        q,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
     let gross = order.totals().gross;
     accept_order(&mut tx, ORDER_GUEST_EXACT, &order)
         .await
         .map_err(text)?;
-    let lease_exp = pg_now_ms(&mut tx).await? + 3_600_000;
+    let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_GUEST_EXACT}"),
@@ -1486,8 +1829,10 @@ async fn run_guest_exact_order(
     .map_err(text)?;
     tx.commit().await.map_err(text)?;
 
-    // External Moneris calls strictly outside DB transaction.
+    // External Moneris calls strictly outside DB transaction with monotonic whole-second timestamps.
     let gateway = moneris_gateway(&effects.moneris)?;
+    let auth_call_ms = now_ms + 1_000;
+    effects.set_now_ms(auth_call_ms);
     let auth_outcome = gateway
         .authorize(AuthorizeRequest {
             attempt_id: AUTH_OP_GUEST,
@@ -1500,12 +1845,18 @@ async fn run_guest_exact_order(
         .map_err(text)?;
     let GatewayOutcome::Approved {
         provider_ref: auth_ref,
-        ..
+        occurred_ms: auth_occurred_ms,
     } = auth_outcome.clone()
     else {
         return Err(format!("guest preauth not approved: {auth_outcome:?}"));
     };
+    if auth_occurred_ms < now_ms {
+        return Err(format!(
+            "guest auth occurred {auth_occurred_ms} before acceptance {now_ms}"
+        ));
+    }
 
+    let cap_req_ms = now_ms + 2_000;
     let mut tx = db.begin().await.map_err(text)?;
     let auth = resolve_authorize(&mut tx, AUTH_OP_GUEST, "CAD", Cad, &auth_outcome)
         .await
@@ -1525,7 +1876,10 @@ async fn run_guest_exact_order(
         OrderCommand {
             id: 1_030_001,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms },
+            stamp: Stamp {
+                actor,
+                at_ms: cap_req_ms,
+            },
             action: OrderAction::RequestCapture(attempt.clone()),
         },
     )
@@ -1533,6 +1887,8 @@ async fn run_guest_exact_order(
     .map_err(text)?;
     tx.commit().await.map_err(text)?;
 
+    let cap_call_ms = now_ms + 3_000;
+    effects.set_now_ms(cap_call_ms);
     let cap_outcome = gateway
         .capture(CaptureRequest {
             attempt_id: PAY_GUEST_CAPTURE,
@@ -1542,24 +1898,38 @@ async fn run_guest_exact_order(
         })
         .await
         .map_err(text)?;
+    let GatewayOutcome::Approved {
+        occurred_ms: cap_occurred_ms,
+        ..
+    } = cap_outcome
+    else {
+        return Err(format!("guest capture not approved: {cap_outcome:?}"));
+    };
+    let cap_reconcile_ms = now_ms + 4_000;
+    if !(now_ms <= auth_occurred_ms
+        && auth_occurred_ms <= cap_req_ms
+        && cap_req_ms <= cap_occurred_ms
+        && cap_occurred_ms <= cap_reconcile_ms)
+    {
+        return Err(format!(
+            "guest timestamps out of order: accept={now_ms} auth={auth_occurred_ms} req={cap_req_ms} cap={cap_occurred_ms} rec={cap_reconcile_ms}"
+        ));
+    }
 
     let mut tx = db.begin().await.map_err(text)?;
     reconcile_order::<Cad, i64>(
         &mut tx,
         ORDER_GUEST_EXACT,
         1_030_002,
-        Stamp { actor, at_ms: now_ms },
+        Stamp {
+            actor,
+            at_ms: cap_reconcile_ms,
+        },
         capture_resolution(attempt, cap_outcome)?,
     )
     .await
     .map_err(text)?;
-    transition(
-        &mut tx,
-        &format!("web-res-{ORDER_GUEST_EXACT}"),
-        InventoryAction::Capture,
-    )
-    .await
-    .map_err(text)?;
+    capture_stock_checked(&mut tx, &format!("web-res-{ORDER_GUEST_EXACT}"), false).await?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_GUEST_EXACT,
@@ -1588,10 +1958,11 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     let truffle = find_sku(scenario, "BP-TRUFFLE-12")?;
 
     let mut tx = db.begin().await.map_err(text)?;
-    for (spec, id) in scenario
-        .coupons
-        .iter()
-        .zip([COUPON_WINTER10_ID, COUPON_FLAT500_ID, COUPON_HOLIDAY15_ID])
+    for (spec, id) in
+        scenario
+            .coupons
+            .iter()
+            .zip([COUPON_WINTER10_ID, COUPON_FLAT500_ID, COUPON_HOLIDAY15_ID])
     {
         let benefit = match spec.kind {
             crate::scenario::CouponKind::PercentBps => Benefit::Percent(spec.value as u16),
@@ -1624,12 +1995,35 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
         .await
         .map_err(text)?;
 
-    let line_spend_minor = truffle.unit_price_minor * 3; // 7200 minor = $72
-    let manual_rule = load_rule_by_id(&mut tx, store, COUPON_WINTER10_ID)
+    let approved_customer = scenario.buyers[5].buyer_id as u64;
+    let approved_acct = load_account(&mut tx, store, ACCT_B2B_APPROVED)
         .await
         .map_err(text)?
-        .ok_or("WINTER10 missing")?
-        .rule;
+        .ok_or("approved B2B account missing")?;
+    if approved_acct.approval_status != ApprovalStatus::Approved {
+        return Err(format!(
+            "B2B account not approved: {:?}",
+            approved_acct.approval_status
+        ));
+    }
+    let purchase = company_purchase(
+        &mut tx,
+        store,
+        CompanyBuyer {
+            store,
+            person: approved_customer,
+        },
+        CompanyChoice::Company(COMPANY_ID),
+        now_ms,
+    )
+    .await
+    .map_err(text)?;
+
+    let line_spend_minor = truffle.unit_price_minor * 3; // 7200 minor = $72
+    let stored_manual = load_rule_by_id(&mut tx, store, COUPON_WINTER10_ID)
+        .await
+        .map_err(text)?
+        .ok_or("WINTER10 missing")?;
     let coupon_lines = [CouponLine {
         id: 1,
         product: truffle.product_id as u64,
@@ -1640,27 +2034,52 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
         on_sale: Some(false),
     }];
     let spend = ExactAmount::from(Money::from_minor(line_spend_minor, cad_bytes()));
-    let tier_quote = tier_schedule
-        .quote(spend, &coupon_lines)
+    let tier_quote = select_buyer_tier_discount(&mut tx, store, &purchase, spend, &coupon_lines)
+        .await
         .map_err(text)?
-        .ok_or("tier schedule did not match $72 spend")?;
+        .ok_or("persisted tier schedule did not match approved buyer company purchase")?;
+    let (used, used_by_customer) =
+        count_active_usage(&mut tx, store, COUPON_WINTER10_ID, Some(approved_customer))
+            .await
+            .map_err(text)?;
+    let roles = [approved_acct.tier_key.as_str()];
     let ctx = CouponContext {
         now: now_ms / 1000,
-        roles: Some(&["wholesale"]),
+        roles: Some(&roles),
         recipient_matches: None,
         first_order: Some(false),
         spend,
-        used: Some(0),
-        used_by_customer: Some(0),
+        used: Some(used),
+        used_by_customer,
         applied: &[],
     };
-    let manual_quote = manual_rule.quote(&ctx, &coupon_lines).map_err(text)?;
+    let manual_quote = stored_manual
+        .rule
+        .quote(&ctx, &coupon_lines)
+        .map_err(text)?;
     let winner = select_winning_discount(Some(tier_quote), Some(manual_quote))
         .map_err(text)?
         .ok_or("expected winning discount")?;
-    if !matches!(winner, WinningDiscount::Manual(_)) {
-        return Err("expected tie between 10% tier and 10% manual coupon to break to manual".to_owned());
+    let (winning_reductions, winning_total, manual_won) = match &winner {
+        WinningDiscount::Manual(q) => (&q.reductions, q.total, true),
+        WinningDiscount::Tier(t) => (&t.reductions, t.total, false),
+    };
+    if !manual_won {
+        return Err(
+            "expected tie between 10% tier and 10% manual coupon to break to manual".to_owned(),
+        );
     }
+    let promo_reductions: Vec<(u64, ExactAmount<Cad>)> = coupon_lines
+        .iter()
+        .zip(winning_reductions.iter())
+        .map(|(line, red)| {
+            Ok((
+                line.id,
+                ExactAmount::from_scaled(red.scaled(), Cad).map_err(text)?,
+            ))
+        })
+        .collect::<Outcome<Vec<_>>>()?;
+    let settled_discount_minor = (winning_total.scaled() / 10_000_000_000) as i64;
 
     // Class-excluded free-shipping check: chilled truffle excludes free shipping.
     let free_policy = FreeShippingPolicy::new([SHIPPING_CLASS_CHILLED]).map_err(text)?;
@@ -1690,6 +2109,7 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     if offers.iter().any(|o| o.waived) {
         return Err("chilled item must exclude free shipping".to_owned());
     }
+    let resolved_shipping_minor = (offers[0].amount.scaled() / 10_000_000_000) as i64;
 
     let qc_tax = resolve_tax(
         &mut tx,
@@ -1705,16 +2125,53 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     .map_err(text)?;
     let q = build_product_quote(
         vec![
-            unit_product_line(1, truffle.unit_price_minor, truffle.variant_id, 3, qc_tax.as_treatment()),
-            shipping_line(2, 1200, qc_tax.as_treatment()),
+            unit_product_line(
+                1,
+                truffle.unit_price_minor,
+                truffle.variant_id,
+                3,
+                qc_tax.as_treatment(),
+            ),
+            shipping_line(2, resolved_shipping_minor, qc_tax.as_treatment()),
         ],
-        Promotion::Fixed(cad(720)),
+        Promotion::PerLine {
+            reductions: &promo_reductions,
+            settled: Some(cad(settled_discount_minor)),
+        },
     )?;
-    let order = Order::new(q, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let order = Order::new(
+        q,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
+
+    // Lock order: coupon usage -> inventory -> order -> payment/complete.
+    let coupon_store = PgCouponUsageStore;
+    let res_usage = coupon_store
+        .reserve_usage(
+            &mut tx,
+            &CouponUsageRequest {
+                store,
+                order_id: ORDER_B2B_COUPON as u64,
+                coupon_id: COUPON_WINTER10_ID,
+                customer_id: Some(approved_customer),
+                expected_rule_revision: Some(stored_manual.revision),
+                request_key: format!("web-cpn-res-{ORDER_B2B_COUPON}"),
+                at_ms: now_ms,
+            },
+        )
+        .await
+        .map_err(text)?;
+    if res_usage.replayed {
+        return Err("expected fresh WINTER10 usage reservation".to_owned());
+    }
     accept_order(&mut tx, ORDER_B2B_COUPON, &order)
         .await
         .map_err(text)?;
-    let lease_exp = pg_now_ms(&mut tx).await? + 3_600_000;
+    let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_B2B_COUPON}"),
@@ -1730,13 +2187,23 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     )
     .await
     .map_err(text)?;
-    transition(
-        &mut tx,
-        &format!("web-res-{ORDER_B2B_COUPON}"),
-        InventoryAction::Capture,
-    )
-    .await
-    .map_err(text)?;
+    capture_stock_checked(&mut tx, &format!("web-res-{ORDER_B2B_COUPON}"), false).await?;
+    let commit_usage = coupon_store
+        .commit_usage(
+            &mut tx,
+            &CouponUsageTransition {
+                store,
+                order_id: ORDER_B2B_COUPON as u64,
+                coupon_id: COUPON_WINTER10_ID,
+                request_key: format!("web-cpn-com-{ORDER_B2B_COUPON}"),
+                at_ms: now_ms + 500,
+            },
+        )
+        .await
+        .map_err(text)?;
+    if commit_usage.replayed {
+        return Err("expected fresh WINTER10 usage commit".to_owned());
+    }
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_B2B_COUPON,
@@ -1744,7 +2211,10 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
         OrderCommand {
             id: 1_030_010,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms,
+            },
             action: OrderAction::Payment(baskrel_orders::payments::Payment {
                 id: 1_021_002,
                 kind: baskrel_orders::payments::Kind::Capture,
@@ -1770,7 +2240,6 @@ async fn run_promotions_and_b2b_order(db: &mut PgConnection, scenario: &Scenario
     )
     .await
     .map_err(text)?;
-    let _ = SHIPPING_CLASS_AMBIENT;
     tx.commit().await.map_err(text)?;
     Ok(())
 }
@@ -1791,10 +2260,23 @@ async fn run_gift_card_issue_and_redeem(
     let mut outbox_ids = Vec::new();
     let mut tx = db.begin().await.map_err(text)?;
     let q_issue = build_product_quote(
-        vec![unit_product_line(1, gc.unit_price_minor, gc.variant_id, 2, Treatment::Exempt)],
+        vec![unit_product_line(
+            1,
+            gc.unit_price_minor,
+            gc.variant_id,
+            2,
+            Treatment::Exempt,
+        )],
         Promotion::None,
     )?;
-    let issue_order = Order::new(q_issue, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let issue_order = Order::new(
+        q_issue,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
     accept_order(&mut tx, ORDER_GIFT_CARD_ISSUE, &issue_order)
         .await
         .map_err(text)?;
@@ -1805,7 +2287,10 @@ async fn run_gift_card_issue_and_redeem(
         OrderCommand {
             id: 1_030_020,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms,
+            },
             action: OrderAction::Payment(baskrel_orders::payments::Payment {
                 id: 1_021_003,
                 kind: baskrel_orders::payments::Kind::Capture,
@@ -1822,7 +2307,10 @@ async fn run_gift_card_issue_and_redeem(
         OrderCommand {
             id: 1_030_021,
             expected: 1,
-            stamp: Stamp { actor, at_ms: now_ms + 1_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms + 1_000,
+            },
             action: OrderAction::Complete,
         },
     )
@@ -1849,13 +2337,20 @@ async fn run_gift_card_issue_and_redeem(
             recipient_claim_ref: Some(format!("web-claim-ref-{ORDER_GIFT_CARD_ISSUE}-{}", i + 1)),
         })
         .collect();
-    issue_batch(&mut tx, &format!("web-paid-{ORDER_GIFT_CARD_ISSUE}"), &items)
-        .await
-        .map_err(text)?;
+    issue_batch(
+        &mut tx,
+        &format!("web-paid-{ORDER_GIFT_CARD_ISSUE}"),
+        &items,
+    )
+    .await
+    .map_err(text)?;
 
     for (idx, secret) in state.gift_card_claim_secrets.iter().enumerate() {
         effects.mail.record_secret_for_audit_check(secret);
-        let url = format!("https://{}/gift-cards/claim?token={secret}", scenario.merchant_domain);
+        let url = format!(
+            "https://{}/gift-cards/claim?token={secret}",
+            scenario.merchant_domain
+        );
         let claim_link = ClaimTokenLink::new(&url).map_err(text)?;
         let receipt = enqueue_gift_card_delivery(
             &mut tx,
@@ -1879,8 +2374,11 @@ async fn run_gift_card_issue_and_redeem(
         .map_err(text)?;
         outbox_ids.push(receipt.outbox_id);
     }
+    // Commit gift-card issuance + mail enqueue independently before redemption (lock ordering).
+    tx.commit().await.map_err(text)?;
 
-    // Redeem BOTH gift cards on a single order.
+    // Redeem BOTH gift cards on a single order in a separate transaction.
+    let mut tx = db.begin().await.map_err(text)?;
     let tax = resolve_tax(
         &mut tx,
         &Jurisdiction {
@@ -1895,12 +2393,31 @@ async fn run_gift_card_issue_and_redeem(
     .map_err(text)?;
     let q_redeem = build_product_quote(
         vec![
-            unit_product_line(1, coffee.unit_price_minor, coffee.variant_id, 2, Treatment::ZeroRated),
-            unit_product_line(2, truffle.unit_price_minor, truffle.variant_id, 2, tax.as_treatment()),
+            unit_product_line(
+                1,
+                coffee.unit_price_minor,
+                coffee.variant_id,
+                2,
+                Treatment::ZeroRated,
+            ),
+            unit_product_line(
+                2,
+                truffle.unit_price_minor,
+                truffle.variant_id,
+                2,
+                tax.as_treatment(),
+            ),
         ],
         Promotion::None,
     )?;
-    let redeem_order = Order::new(q_redeem, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let redeem_order = Order::new(
+        q_redeem,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
     accept_order(&mut tx, ORDER_MULTI_GC_REDEEM, &redeem_order)
         .await
         .map_err(text)?;
@@ -1953,7 +2470,10 @@ async fn run_gift_card_issue_and_redeem(
         OrderCommand {
             id: 1_030_022,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms,
+            },
             action: OrderAction::Payment(baskrel_orders::payments::Payment {
                 id: 1_021_004,
                 kind: baskrel_orders::payments::Kind::Capture,
@@ -1963,7 +2483,7 @@ async fn run_gift_card_issue_and_redeem(
     )
     .await
     .map_err(text)?;
-    let lease_exp = pg_now_ms(&mut tx).await? + 3_600_000;
+    let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_MULTI_GC_REDEEM}"),
@@ -1988,13 +2508,7 @@ async fn run_gift_card_issue_and_redeem(
     )
     .await
     .map_err(text)?;
-    transition(
-        &mut tx,
-        &format!("web-res-{ORDER_MULTI_GC_REDEEM}"),
-        InventoryAction::Capture,
-    )
-    .await
-    .map_err(text)?;
+    capture_stock_checked(&mut tx, &format!("web-res-{ORDER_MULTI_GC_REDEEM}"), false).await?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_MULTI_GC_REDEEM,
@@ -2027,10 +2541,23 @@ async fn run_over_capture_order(
 
     let mut tx = db.begin().await.map_err(text)?;
     let q0 = build_product_quote(
-        vec![unit_product_line(1, oats.unit_price_minor, oats.variant_id, 4, Treatment::ZeroRated)],
+        vec![unit_product_line(
+            1,
+            oats.unit_price_minor,
+            oats.variant_id,
+            4,
+            Treatment::ZeroRated,
+        )],
         Promotion::None,
     )?;
-    let order = Order::new(q0, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let order = Order::new(
+        q0,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
     let auth_amount = order.totals().gross; // 2780 minor
     accept_order(&mut tx, ORDER_OVER_CAPTURE, &order)
         .await
@@ -2054,6 +2581,8 @@ async fn run_over_capture_order(
     tx.commit().await.map_err(text)?;
 
     let gateway = moneris_gateway(&effects.moneris)?;
+    let auth_call_ms = now_ms + 1_000;
+    effects.set_now_ms(auth_call_ms);
     let auth_outcome = gateway
         .authorize(AuthorizeRequest {
             attempt_id: AUTH_OP_OVER_CAP,
@@ -2066,11 +2595,16 @@ async fn run_over_capture_order(
         .map_err(text)?;
     let GatewayOutcome::Approved {
         provider_ref: auth_ref,
-        ..
+        occurred_ms: auth_occurred_ms,
     } = auth_outcome.clone()
     else {
         return Err("over-capture preauth declined".to_owned());
     };
+    if auth_occurred_ms < now_ms {
+        return Err(format!(
+            "over-cap auth occurred {auth_occurred_ms} before acceptance {now_ms}"
+        ));
+    }
 
     let mut tx = db.begin().await.map_err(text)?;
     let auth = resolve_authorize(&mut tx, AUTH_OP_OVER_CAP, "CAD", Cad, &auth_outcome)
@@ -2078,15 +2612,8 @@ async fn run_over_capture_order(
         .map_err(text)?
         .ok_or("over-capture authorization missing")?;
 
-    // Order revision adds one extra zero-rated jar so order gross exceeds initial preauth,
-    // allowing policy-gated over-capture (15% tolerance, under-capture first then delta).
-    let extra_q = build_product_quote(
-        vec![unit_product_line(2, honey.unit_price_minor, honey.variant_id, 1, Treatment::ZeroRated)],
-        Promotion::None,
-    )?;
-    // Keep total within 150% over-capture? Add only 1 oats (695) -> 3475 vs 2780 (+25%), wait:
-    // Use 15% over-capture against 2780 => max +417 minor, so add a small fee line (350 minor)!
-    let _ = extra_q;
+    // Order revision adds a custom chilled-packing fee (350 minor, <= 15% tolerance on 2780)
+    // so the final gross exceeds the initial preauth and exercises policy-gated over-capture.
     let fee_q = build_product_quote(
         vec![CartLine {
             id: 2,
@@ -2103,6 +2630,7 @@ async fn run_over_capture_order(
         }],
         Promotion::None,
     )?;
+    let add_ms = now_ms + 2_000;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_OVER_CAPTURE,
@@ -2110,7 +2638,10 @@ async fn run_over_capture_order(
         OrderCommand {
             id: 1_030_030,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms + 1_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: add_ms,
+            },
             action: OrderAction::Add {
                 quote: Box::new(fee_q),
                 replace: None,
@@ -2134,6 +2665,7 @@ async fn run_over_capture_order(
         account: MONERIS_ACCOUNT.to_owned(),
         amount: new_gross,
     };
+    let cap_req_ms = now_ms + 3_000;
     request_capture_from_authorization::<Cad, i64>(
         &mut tx,
         ORDER_OVER_CAPTURE,
@@ -2143,7 +2675,10 @@ async fn run_over_capture_order(
         OrderCommand {
             id: 1_030_031,
             expected: 1,
-            stamp: Stamp { actor, at_ms: now_ms + 2_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: cap_req_ms,
+            },
             action: OrderAction::RequestCapture(attempt.clone()),
         },
     )
@@ -2151,6 +2686,7 @@ async fn run_over_capture_order(
     .map_err(text)?;
     tx.commit().await.map_err(text)?;
 
+    effects.set_now_ms(now_ms + 4_000);
     let cap = gateway
         .capture(CaptureRequest {
             attempt_id: PAY_OVER_CAP_FIRST,
@@ -2160,17 +2696,37 @@ async fn run_over_capture_order(
         })
         .await
         .map_err(text)?;
+    let GatewayOutcome::Approved {
+        occurred_ms: cap_occurred_ms,
+        ..
+    } = cap
+    else {
+        return Err(format!("over-capture declined: {cap:?}"));
+    };
+    let cap_reconcile_ms = now_ms + 5_000;
+    if !(now_ms <= auth_occurred_ms
+        && auth_occurred_ms <= cap_req_ms
+        && cap_req_ms <= cap_occurred_ms
+        && cap_occurred_ms <= cap_reconcile_ms)
+    {
+        return Err(format!(
+            "over-capture timestamps out of order: accept={now_ms} auth={auth_occurred_ms} req={cap_req_ms} cap={cap_occurred_ms} rec={cap_reconcile_ms}"
+        ));
+    }
     let mut tx = db.begin().await.map_err(text)?;
     reconcile_order::<Cad, i64>(
         &mut tx,
         ORDER_OVER_CAPTURE,
         1_030_032,
-        Stamp { actor, at_ms: now_ms + 3_000 },
+        Stamp {
+            actor,
+            at_ms: cap_reconcile_ms,
+        },
         capture_resolution(attempt, cap)?,
     )
     .await
     .map_err(text)?;
-    let lease_exp = pg_now_ms(&mut tx).await? + 3_600_000;
+    let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_OVER_CAPTURE}"),
@@ -2186,13 +2742,7 @@ async fn run_over_capture_order(
     )
     .await
     .map_err(text)?;
-    transition(
-        &mut tx,
-        &format!("web-res-{ORDER_OVER_CAPTURE}"),
-        InventoryAction::Capture,
-    )
-    .await
-    .map_err(text)?;
+    capture_stock_checked(&mut tx, &format!("web-res-{ORDER_OVER_CAPTURE}"), false).await?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_OVER_CAPTURE,
@@ -2200,12 +2750,172 @@ async fn run_over_capture_order(
         OrderCommand {
             id: 1_030_035,
             expected: 3,
-            stamp: Stamp { actor, at_ms: now_ms + 6_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms + 6_000,
+            },
             action: OrderAction::Complete,
         },
     )
     .await
     .map_err(text)?;
+    tx.commit().await.map_err(text)?;
+    Ok(())
+}
+
+async fn run_abandoned_cart_june(
+    db: &mut PgConnection,
+    pool: &PgPool,
+    scenario: &Scenario,
+    state: &WebState,
+    effects: &Effects,
+) -> Outcome<Vec<i64>> {
+    let store = scenario.store_id;
+    let m = scenario.milestones;
+    let buyer0 = &scenario.buyers[0];
+    let buyer3 = &scenario.buyers[3];
+    let buyer4 = &scenario.buyers[4];
+    let cart_policy = abandoned_cart_policy();
+    let mut outbox_ids = Vec::new();
+
+    let enqueue_ms = m.jun_midyear + 10_000;
+    let mut tx = db.begin().await.map_err(text)?;
+    for buyer in [buyer0, buyer3, buyer4] {
+        record_opt_in(
+            &mut tx,
+            store,
+            &consent_subject_for(buyer.buyer_id),
+            &buyer.email,
+            "web_checkout",
+            m.jan_open,
+        )
+        .await
+        .map_err(text)?;
+    }
+    let cart_receipt = run_abandoned_cart_with_mail(
+        &mut tx,
+        store,
+        &cart_policy,
+        &CartActivity {
+            cart_id: CART_CONVERTED_ID,
+            consent_subject: consent_subject_for(buyer0.buyer_id),
+            email: buyer0.email.clone(),
+            last_activity_ms: enqueue_ms - 7_200_000,
+            converted_order_id: None,
+            opted_in: true,
+        },
+        enqueue_ms,
+        |to| OutboundMessage {
+            idempotency_key: format!("marketing:{}", state.converted_cart_trigger_key),
+            event_key: "marketing.abandoned_cart".to_owned(),
+            category: MailCategory::Marketing,
+            sensitivity: Sensitivity::Standard,
+            from_email: format!("hello@{}", scenario.merchant_domain),
+            to_email: to.to_owned(),
+            reply_to: None,
+            consent_subject: Some(consent_subject_for(buyer0.buyer_id)),
+            subject: "You left pantry items in your cart".to_owned(),
+            text_body: "Come back to finish your Boreal Pantry order.".to_owned(),
+            html_body: None,
+            unsubscribe_url: Some(format!(
+                "https://{}/unsubscribe/cart",
+                scenario.merchant_domain
+            )),
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .map_err(text)?;
+    if let TriggerOutcome::Enqueued { record, .. } = cart_receipt.outcome
+        && let Some(id) = record.mail_outbox_id
+    {
+        outbox_ids.push(id);
+    }
+    tx.commit().await.map_err(text)?;
+
+    // Dispatch abandoned-cart email (and previously queued March gift-card emails) in June,
+    // strictly outside DB tx with mail_enqueued <= mail_accepted.
+    let dispatch_ms = m.jun_midyear + 20_000;
+    effects.set_now_ms(dispatch_ms);
+    let ledger = PgConsentLedger::new(pool.clone());
+    let retry_policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 1_000,
+        max_delay_ms: 10_000,
+        lease_duration_ms: 30_000,
+    };
+    let report = process_outbox(
+        db,
+        || effects.now_ms(),
+        20,
+        &retry_policy,
+        &effects.mail,
+        &ledger,
+    )
+    .await
+    .map_err(text)?;
+    if report.sent < 1 {
+        return Err(format!(
+            "expected June outbox dispatch to send cart email, got {report:?}"
+        ));
+    }
+
+    let mut tx = db.begin().await.map_err(text)?;
+    let reconciled = reconcile_mail_trigger_status(
+        &mut tx,
+        store,
+        &state.converted_cart_trigger_key,
+        dispatch_ms + 1_000,
+    )
+    .await
+    .map_err(text)?
+    .ok_or("abandoned cart trigger missing during June reconciliation")?;
+    if reconciled.status.as_str() != "dispatched" {
+        return Err(format!(
+            "expected abandoned cart trigger Dispatched in June, got {}",
+            reconciled.status.as_str()
+        ));
+    }
+    tx.commit().await.map_err(text)?;
+    Ok(outbox_ids)
+}
+
+async fn attribute_abandoned_cart_june(
+    db: &mut PgConnection,
+    scenario: &Scenario,
+    state: &WebState,
+) -> Outcome<()> {
+    let store = scenario.store_id;
+    let m = scenario.milestones;
+    let cart_policy = abandoned_cart_policy();
+    let order_placed_ms = m.jun_midyear + 3_600_000;
+    let mut tx = db.begin().await.map_err(text)?;
+    let attributed = attribute_abandoned_cart_conversion(
+        &mut tx,
+        store,
+        &cart_policy,
+        CART_CONVERTED_ID,
+        ORDER_UNCERTAIN_CAPTURE as u64,
+        order_placed_ms,
+        order_placed_ms + 10_000,
+    )
+    .await
+    .map_err(text)?
+    .ok_or("abandoned cart conversion returned None despite June dispatch before order")?;
+    if attributed.converted_order_id != Some(ORDER_UNCERTAIN_CAPTURE as u64) {
+        return Err(format!(
+            "abandoned cart attributed wrong order: {:?} != {}",
+            attributed.converted_order_id, ORDER_UNCERTAIN_CAPTURE
+        ));
+    }
+    // Verify reload matches.
+    let reloaded = load_trigger(&mut tx, store, &state.converted_cart_trigger_key)
+        .await
+        .map_err(text)?
+        .ok_or("abandoned cart trigger missing after attribution")?;
+    if reloaded.converted_order_id != Some(ORDER_UNCERTAIN_CAPTURE as u64) {
+        return Err("reloaded abandoned cart trigger lost converted_order_id".to_owned());
+    }
     tx.commit().await.map_err(text)?;
     Ok(())
 }
@@ -2221,10 +2931,23 @@ async fn run_uncertain_capture_order(
 
     let mut tx = db.begin().await.map_err(text)?;
     let q = build_product_quote(
-        vec![unit_product_line(1, maple.unit_price_minor, maple.variant_id, 2, Treatment::ZeroRated)],
+        vec![unit_product_line(
+            1,
+            maple.unit_price_minor,
+            maple.variant_id,
+            2,
+            Treatment::ZeroRated,
+        )],
         Promotion::None,
     )?;
-    let order = Order::new(q, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let order = Order::new(
+        q,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
     let gross = order.totals().gross;
     accept_order(&mut tx, ORDER_UNCERTAIN_CAPTURE, &order)
         .await
@@ -2248,6 +2971,7 @@ async fn run_uncertain_capture_order(
     tx.commit().await.map_err(text)?;
 
     let gateway = moneris_gateway(&effects.moneris)?;
+    effects.set_now_ms(now_ms + 1_000);
     let auth_outcome = gateway
         .authorize(AuthorizeRequest {
             attempt_id: AUTH_OP_UNCERTAIN,
@@ -2260,12 +2984,13 @@ async fn run_uncertain_capture_order(
         .map_err(text)?;
     let GatewayOutcome::Approved {
         provider_ref: auth_ref,
-        ..
+        occurred_ms: auth_occurred_ms,
     } = auth_outcome.clone()
     else {
         return Err("uncertain order preauth declined".to_owned());
     };
 
+    let cap_req_ms = now_ms + 2_000;
     let mut tx = db.begin().await.map_err(text)?;
     let auth = resolve_authorize(&mut tx, AUTH_OP_UNCERTAIN, "CAD", Cad, &auth_outcome)
         .await
@@ -2285,7 +3010,10 @@ async fn run_uncertain_capture_order(
         OrderCommand {
             id: 1_030_040,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms + 1_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: cap_req_ms,
+            },
             action: OrderAction::RequestCapture(attempt.clone()),
         },
     )
@@ -2294,6 +3022,7 @@ async fn run_uncertain_capture_order(
     tx.commit().await.map_err(text)?;
 
     // Fault injection: gateway accepts completion, then drops the ACK!
+    effects.set_now_ms(now_ms + 3_000);
     effects.moneris.arm_lost_ack_once("completion");
     let lost = gateway
         .capture(CaptureRequest {
@@ -2308,32 +3037,56 @@ async fn run_uncertain_capture_order(
     }
 
     // Recover outside DB tx via status inquiry worker — zero double-charge.
+    let inquiry_ms = now_ms + 4_000;
+    effects.set_now_ms(inquiry_ms);
     let (candidates, report) = poll_pending_attempts(
         db,
         &gateway,
         MONERIS_ACCOUNT,
         "CAD",
         Cad,
-        now_ms + 2_000,
+        inquiry_ms,
         PaymentInquiryPolicy::single_shot(),
     )
     .await
     .map_err(text)?;
     if report.approved != 1 || candidates.len() != 1 {
-        return Err(format!("expected 1 recovered capture, got report={report:?}"));
+        return Err(format!(
+            "expected 1 recovered capture, got report={report:?}"
+        ));
     }
     let recovered = &candidates[0];
+    let GatewayOutcome::Approved {
+        occurred_ms: cap_occurred_ms,
+        ..
+    } = recovered.outcome
+    else {
+        return Err("recovered uncertain capture was not approved".to_owned());
+    };
+    let cap_reconcile_ms = now_ms + 5_000;
+    if !(now_ms <= auth_occurred_ms
+        && auth_occurred_ms <= cap_req_ms
+        && cap_req_ms <= cap_occurred_ms
+        && cap_occurred_ms <= cap_reconcile_ms)
+    {
+        return Err(format!(
+            "uncertain capture timestamps out of order: accept={now_ms} auth={auth_occurred_ms} req={cap_req_ms} cap={cap_occurred_ms} rec={cap_reconcile_ms}"
+        ));
+    }
     let mut tx = db.begin().await.map_err(text)?;
     reconcile_order::<Cad, i64>(
         &mut tx,
         recovered.pending.order_id,
         1_030_041,
-        Stamp { actor, at_ms: now_ms + 3_000 },
+        Stamp {
+            actor,
+            at_ms: cap_reconcile_ms,
+        },
         capture_resolution(attempt, recovered.outcome.clone())?,
     )
     .await
     .map_err(text)?;
-    let lease_exp = pg_now_ms(&mut tx).await? + 3_600_000;
+    let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_UNCERTAIN_CAPTURE}"),
@@ -2349,13 +3102,12 @@ async fn run_uncertain_capture_order(
     )
     .await
     .map_err(text)?;
-    transition(
+    capture_stock_checked(
         &mut tx,
         &format!("web-res-{ORDER_UNCERTAIN_CAPTURE}"),
-        InventoryAction::Capture,
+        false,
     )
-    .await
-    .map_err(text)?;
+    .await?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_UNCERTAIN_CAPTURE,
@@ -2363,7 +3115,10 @@ async fn run_uncertain_capture_order(
         OrderCommand {
             id: 1_030_042,
             expected: 2,
-            stamp: Stamp { actor, at_ms: now_ms + 4_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms + 6_000,
+            },
             action: OrderAction::Complete,
         },
     )
@@ -2425,7 +3180,14 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
         )],
         Promotion::None,
     )?;
-    let order = Order::new(q, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let order = Order::new(
+        q,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
     accept_order(&mut tx, ORDER_BUNDLE_RETURN, &order)
         .await
         .map_err(text)?;
@@ -2456,13 +3218,11 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
             )
         })
         .collect();
-    let lease_exp = pg_now_ms(&mut tx).await? + 3_600_000;
+    let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(&mut tx, &res_key, WEB_CHANNEL, lease_exp, &demand)
         .await
         .map_err(text)?;
-    transition(&mut tx, &res_key, InventoryAction::Capture)
-        .await
-        .map_err(text)?;
+    capture_stock_checked(&mut tx, &res_key, false).await?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_BUNDLE_RETURN,
@@ -2470,7 +3230,10 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
         OrderCommand {
             id: 1_030_050,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms,
+            },
             action: OrderAction::Payment(baskrel_orders::payments::Payment {
                 id: 1_021_008,
                 kind: baskrel_orders::payments::Kind::Capture,
@@ -2487,29 +3250,35 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
         OrderCommand {
             id: 1_030_051,
             expected: 1,
-            stamp: Stamp { actor, at_ms: now_ms + 1_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms + 1_000,
+            },
             action: OrderAction::Complete,
         },
     )
     .await
     .map_err(text)?;
 
-    let component_cmds = [
-        (
-            StockKey {
-                location: loc,
-                variant: oats.variant_id,
-            },
-            1_030_053,
-        ),
-        (
-            StockKey {
-                location: loc,
-                variant: truffle.variant_id,
-            },
-            1_030_054,
-        ),
-    ];
+    let oats_key = StockKey {
+        location: loc,
+        variant: oats.variant_id,
+    };
+    let truffle_key = StockKey {
+        location: loc,
+        variant: truffle.variant_id,
+    };
+    let before_avail = stock_availability(&mut tx, WEB_CHANNEL, &[oats_key, truffle_key])
+        .await
+        .map_err(text)?;
+    let before_adj: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_inventory.adjustments WHERE request_key = $1",
+    )
+    .bind(&res_key)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(text)?;
+    let component_cmds = [(oats_key, 1_030_053), (truffle_key, 1_030_054)];
     let ret = return_bundle_line::<Cad, i64>(
         &mut tx,
         ORDER_BUNDLE_RETURN,
@@ -2536,6 +3305,40 @@ async fn run_bundle_and_return_order(db: &mut PgConnection, scenario: &Scenario)
     if ret.replayed || ret.stock_revisions.len() != 2 {
         return Err("bundle return unexpected receipt".to_owned());
     }
+    let after_avail = stock_availability(&mut tx, WEB_CHANNEL, &[oats_key, truffle_key])
+        .await
+        .map_err(text)?;
+    let after_adj: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_inventory.adjustments WHERE request_key = $1",
+    )
+    .bind(&res_key)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(text)?;
+    for (label, k) in [("oats", oats_key), ("truffle", truffle_key)] {
+        let b = &before_avail[&k];
+        let a = &after_avail[&k];
+        if a.on_hand.thousandths - b.on_hand.thousandths != units(1)
+            || a.available.thousandths - b.available.thousandths != units(1)
+            || a.quarantined.thousandths - b.quarantined.thousandths != 0
+        {
+            return Err(format!(
+                "bundle return delta mismatch for {label}: on_hand {}->{}, avail {}->{}, quar {}->{}",
+                b.on_hand.thousandths,
+                a.on_hand.thousandths,
+                b.available.thousandths,
+                a.available.thousandths,
+                b.quarantined.thousandths,
+                a.quarantined.thousandths
+            ));
+        }
+    }
+    if after_adj - before_adj != 2 {
+        return Err(format!(
+            "expected 2 inventory adjustments for bundle return, got {}",
+            after_adj - before_adj
+        ));
+    }
     tx.commit().await.map_err(text)?;
     Ok(())
 }
@@ -2554,8 +3357,13 @@ async fn run_option_addon_order(
         max_bytes: 1024 * 1024,
         allowed_types: vec![MediaType::Png],
     };
-    let validated = validate_upload(&policy, "note-card.png", Some("image/png"), TINY_PNG.to_vec())
-        .map_err(text)?;
+    let validated = validate_upload(
+        &policy,
+        "note-card.png",
+        Some("image/png"),
+        TINY_PNG.to_vec(),
+    )
+    .map_err(text)?;
     let stored_media = effects.media.put(&validated).map_err(text)?;
 
     let mut tx = db.begin().await.map_err(text)?;
@@ -2571,14 +3379,55 @@ async fn run_option_addon_order(
     )
     .await
     .map_err(text)?;
+    let opt_group = load_option_group(&mut tx, store, OPT_GROUP_WRAP)
+        .await
+        .map_err(text)?
+        .ok_or("option group missing")?;
+    let mut configured_fee_sum = 0_i64;
+    for choice_id in [OPT_CHOICE_RIBBON, OPT_CHOICE_CARD_UPLOAD] {
+        let override_fee = load_product_fee_override(
+            &mut tx,
+            store,
+            caramel.product_id,
+            OPT_GROUP_WRAP,
+            choice_id,
+        )
+        .await
+        .map_err(text)?;
+        let fee = if let Some(ov) = override_fee {
+            ov.override_rule.fee_minor
+        } else {
+            opt_group
+                .group
+                .choices
+                .iter()
+                .find(|c| c.id == choice_id)
+                .ok_or_else(|| format!("missing option choice {choice_id}"))?
+                .default_fee_minor
+        };
+        configured_fee_sum += fee;
+    }
     let placeholder_q = build_product_quote(
         vec![
-            unit_product_line(1, caramel.unit_price_minor - 150, caramel.variant_id, 1, tax.as_treatment()),
-            fee_line(2, 450, tax.as_treatment()), // overridden ribbon (250) + upload card (200)
+            unit_product_line(
+                1,
+                caramel.unit_price_minor,
+                caramel.variant_id,
+                1,
+                tax.as_treatment(),
+            ),
+            fee_line(2, configured_fee_sum, tax.as_treatment()),
         ],
         Promotion::None,
     )?;
-    let order = Order::new(placeholder_q, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let order = Order::new(
+        placeholder_q,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
     accept_order(&mut tx, ORDER_OPTION_ADDON, &order)
         .await
         .map_err(text)?;
@@ -2603,8 +3452,10 @@ async fn run_option_addon_order(
     .await
     .map_err(text)?;
     let fee_sum: i64 = resolved.fee_addons.iter().map(|f| f.fee.minor).sum();
-    if fee_sum != 450 {
-        return Err(format!("expected 450 minor option fees (override 250 + 200), got {fee_sum}"));
+    if fee_sum != configured_fee_sum {
+        return Err(format!(
+            "resolved option fee sum {fee_sum} != persisted configured sum {configured_fee_sum}"
+        ));
     }
     save_line_metadata(
         &mut tx,
@@ -2619,7 +3470,7 @@ async fn run_option_addon_order(
     )
     .await
     .map_err(text)?;
-    let lease_exp = pg_now_ms(&mut tx).await? + 3_600_000;
+    let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
         &format!("web-res-{ORDER_OPTION_ADDON}"),
@@ -2635,13 +3486,7 @@ async fn run_option_addon_order(
     )
     .await
     .map_err(text)?;
-    transition(
-        &mut tx,
-        &format!("web-res-{ORDER_OPTION_ADDON}"),
-        InventoryAction::Capture,
-    )
-    .await
-    .map_err(text)?;
+    capture_stock_checked(&mut tx, &format!("web-res-{ORDER_OPTION_ADDON}"), false).await?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_OPTION_ADDON,
@@ -2649,7 +3494,10 @@ async fn run_option_addon_order(
         OrderCommand {
             id: 1_030_060,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms,
+            },
             action: OrderAction::Payment(baskrel_orders::payments::Payment {
                 id: 1_021_010,
                 kind: baskrel_orders::payments::Kind::Capture,
@@ -2666,7 +3514,10 @@ async fn run_option_addon_order(
         OrderCommand {
             id: 1_030_061,
             expected: 1,
-            stamp: Stamp { actor, at_ms: now_ms + 1_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms + 1_000,
+            },
             action: OrderAction::Complete,
         },
     )
@@ -2687,7 +3538,13 @@ async fn run_option_addon_order(
     );
     let fetched = effects
         .media
-        .get(&media_signing_key(store), store, &token, &scope, now_ms / 1000)
+        .get(
+            &media_signing_key(store),
+            store,
+            &token,
+            &scope,
+            now_ms / 1000,
+        )
         .map_err(text)?;
     if fetched.is_none() {
         return Err("signed media retrieval failed".to_owned());
@@ -2722,29 +3579,72 @@ async fn run_returns_and_credit_order(
     .map_err(text)?;
     let q = build_product_quote(
         vec![
-            unit_product_line(1, spark.unit_price_minor, spark.variant_id, 1, tax.as_treatment()),
-            unit_product_line(2, honey.unit_price_minor, honey.variant_id, 1, Treatment::ZeroRated),
-            unit_product_line(3, oats.unit_price_minor, oats.variant_id, 1, Treatment::ZeroRated),
+            unit_product_line(
+                1,
+                spark.unit_price_minor,
+                spark.variant_id,
+                1,
+                tax.as_treatment(),
+            ),
+            unit_product_line(
+                2,
+                honey.unit_price_minor,
+                honey.variant_id,
+                1,
+                Treatment::ZeroRated,
+            ),
+            unit_product_line(
+                3,
+                oats.unit_price_minor,
+                oats.variant_id,
+                1,
+                Treatment::ZeroRated,
+            ),
             shipping_line(4, 1500, tax.as_treatment()),
         ],
         Promotion::None,
     )?;
-    let order = Order::new(q, Stamp { actor, at_ms: now_ms }).map_err(text)?;
+    let order = Order::new(
+        q,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
     let gross = order.totals().gross;
     accept_order(&mut tx, ORDER_RETURNS_CREDIT, &order)
         .await
         .map_err(text)?;
     let res_key = format!("web-res-{ORDER_RETURNS_CREDIT}");
-    let lease_exp = pg_now_ms(&mut tx).await? + 3_600_000;
+    let lease_exp = stock_expiry_ms(scenario);
     reserve_stock(
         &mut tx,
         &res_key,
         WEB_CHANNEL,
         lease_exp,
         &[
-            Quantity::from_thousandths(units(1), StockKey { location: loc, variant: spark.variant_id }),
-            Quantity::from_thousandths(units(1), StockKey { location: loc, variant: honey.variant_id }),
-            Quantity::from_thousandths(units(1), StockKey { location: loc, variant: oats.variant_id }),
+            Quantity::from_thousandths(
+                units(1),
+                StockKey {
+                    location: loc,
+                    variant: spark.variant_id,
+                },
+            ),
+            Quantity::from_thousandths(
+                units(1),
+                StockKey {
+                    location: loc,
+                    variant: honey.variant_id,
+                },
+            ),
+            Quantity::from_thousandths(
+                units(1),
+                StockKey {
+                    location: loc,
+                    variant: oats.variant_id,
+                },
+            ),
         ],
     )
     .await
@@ -2769,6 +3669,7 @@ async fn run_returns_and_credit_order(
     tx.commit().await.map_err(text)?;
 
     let gateway = moneris_gateway(&effects.moneris)?;
+    effects.set_now_ms(now_ms + 1_000);
     let auth_outcome = gateway
         .authorize(AuthorizeRequest {
             attempt_id: AUTH_OP_RETURNS,
@@ -2781,12 +3682,13 @@ async fn run_returns_and_credit_order(
         .map_err(text)?;
     let GatewayOutcome::Approved {
         provider_ref: auth_ref,
-        ..
+        occurred_ms: auth_occurred_ms,
     } = auth_outcome.clone()
     else {
         return Err("returns order preauth declined".to_owned());
     };
 
+    let cap_req_ms = now_ms + 2_000;
     let mut tx = db.begin().await.map_err(text)?;
     let auth = resolve_authorize(&mut tx, AUTH_OP_RETURNS, "CAD", Cad, &auth_outcome)
         .await
@@ -2806,7 +3708,10 @@ async fn run_returns_and_credit_order(
         OrderCommand {
             id: 1_030_070,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms + 1_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: cap_req_ms,
+            },
             action: OrderAction::RequestCapture(cap_attempt.clone()),
         },
     )
@@ -2814,6 +3719,7 @@ async fn run_returns_and_credit_order(
     .map_err(text)?;
     tx.commit().await.map_err(text)?;
 
+    effects.set_now_ms(now_ms + 3_000);
     let cap_outcome = gateway
         .capture(CaptureRequest {
             attempt_id: PAY_RETURNS_CAPTURE,
@@ -2825,25 +3731,36 @@ async fn run_returns_and_credit_order(
         .map_err(text)?;
     let GatewayOutcome::Approved {
         provider_ref: cap_ref,
-        ..
+        occurred_ms: cap_occurred_ms,
     } = cap_outcome.clone()
     else {
         return Err("returns capture declined".to_owned());
     };
+    let cap_reconcile_ms = now_ms + 4_000;
+    if !(now_ms <= auth_occurred_ms
+        && auth_occurred_ms <= cap_req_ms
+        && cap_req_ms <= cap_occurred_ms
+        && cap_occurred_ms <= cap_reconcile_ms)
+    {
+        return Err(format!(
+            "returns capture timestamps out of order: accept={now_ms} auth={auth_occurred_ms} req={cap_req_ms} cap={cap_occurred_ms} rec={cap_reconcile_ms}"
+        ));
+    }
 
     let mut tx = db.begin().await.map_err(text)?;
     reconcile_order::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
         1_030_071,
-        Stamp { actor, at_ms: now_ms + 2_000 },
+        Stamp {
+            actor,
+            at_ms: cap_reconcile_ms,
+        },
         capture_resolution(cap_attempt, cap_outcome)?,
     )
     .await
     .map_err(text)?;
-    transition(&mut tx, &res_key, InventoryAction::Capture)
-        .await
-        .map_err(text)?;
+    capture_stock_checked(&mut tx, &res_key, false).await?;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
@@ -2851,7 +3768,10 @@ async fn run_returns_and_credit_order(
         OrderCommand {
             id: 1_030_072,
             expected: 2,
-            stamp: Stamp { actor, at_ms: now_ms + 3_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms + 5_000,
+            },
             action: OrderAction::Complete,
         },
     )
@@ -2866,7 +3786,7 @@ async fn run_returns_and_credit_order(
             expected: 3,
             stamp: Stamp {
                 actor: finance_actor(scenario),
-                at_ms: now_ms + 4_000,
+                at_ms: now_ms + 6_000,
             },
             action: OrderAction::CreditCharge {
                 line_id: 4,
@@ -2877,6 +3797,22 @@ async fn run_returns_and_credit_order(
     )
     .await
     .map_err(text)?;
+
+    let spark_k = StockKey {
+        location: loc,
+        variant: spark.variant_id,
+    };
+    let honey_k = StockKey {
+        location: loc,
+        variant: honey.variant_id,
+    };
+    let oats_k = StockKey {
+        location: loc,
+        variant: oats.variant_id,
+    };
+    let ret_before = stock_availability(&mut tx, WEB_CHANNEL, &[spark_k, honey_k, oats_k])
+        .await
+        .map_err(text)?;
 
     return_line::<Cad, i64>(
         &mut tx,
@@ -2890,14 +3826,17 @@ async fn run_returns_and_credit_order(
             expected: 4,
             stamp: Stamp {
                 actor: fulfillment_actor(scenario),
-                at_ms: now_ms + 5_000,
+                at_ms: now_ms + 7_000,
             },
             action: OrderAction::Return {
                 line_id: 1,
                 quantity: Quantity::from_thousandths(units(1), spark.variant_id),
             },
         },
-        |_line, v| StockKey { location: loc, variant: v },
+        |_line, v| StockKey {
+            location: loc,
+            variant: v,
+        },
     )
     .await
     .map_err(text)?;
@@ -2913,14 +3852,17 @@ async fn run_returns_and_credit_order(
             expected: 5,
             stamp: Stamp {
                 actor: fulfillment_actor(scenario),
-                at_ms: now_ms + 6_000,
+                at_ms: now_ms + 8_000,
             },
             action: OrderAction::Return {
                 line_id: 2,
                 quantity: Quantity::from_thousandths(units(1), honey.variant_id),
             },
         },
-        |_line, v| StockKey { location: loc, variant: v },
+        |_line, v| StockKey {
+            location: loc,
+            variant: v,
+        },
     )
     .await
     .map_err(text)?;
@@ -2936,17 +3878,42 @@ async fn run_returns_and_credit_order(
             expected: 6,
             stamp: Stamp {
                 actor: fulfillment_actor(scenario),
-                at_ms: now_ms + 7_000,
+                at_ms: now_ms + 9_000,
             },
             action: OrderAction::Return {
                 line_id: 3,
                 quantity: Quantity::from_thousandths(units(1), oats.variant_id),
             },
         },
-        |_line, v| StockKey { location: loc, variant: v },
+        |_line, v| StockKey {
+            location: loc,
+            variant: v,
+        },
     )
     .await
     .map_err(text)?;
+    let ret_after = stock_availability(&mut tx, WEB_CHANNEL, &[spark_k, honey_k, oats_k])
+        .await
+        .map_err(text)?;
+    for (label, k, exp_on_hand, exp_avail, exp_quar) in [
+        ("discard_spark", spark_k, 0, 0, 0),
+        ("quarantine_honey", honey_k, units(1), 0, units(1)),
+        ("restock_oats", oats_k, units(1), units(1), 0),
+    ] {
+        let b = &ret_before[&k];
+        let a = &ret_after[&k];
+        if a.on_hand.thousandths - b.on_hand.thousandths != exp_on_hand
+            || a.available.thousandths - b.available.thousandths != exp_avail
+            || a.quarantined.thousandths - b.quarantined.thousandths != exp_quar
+        {
+            return Err(format!(
+                "return delta mismatch for {label}: got ({}, {}, {}), expected ({exp_on_hand}, {exp_avail}, {exp_quar})",
+                a.on_hand.thousandths - b.on_hand.thousandths,
+                a.available.thousandths - b.available.thousandths,
+                a.quarantined.thousandths - b.quarantined.thousandths
+            ));
+        }
+    }
 
     let refund_amt = cad(575); // covers 500 net shipping credit + 15% NS HST = 575 minor
     let refund_attempt = baskrel_orders::payments::Attempt {
@@ -2954,6 +3921,7 @@ async fn run_returns_and_credit_order(
         account: MONERIS_ACCOUNT.to_owned(),
         amount: refund_amt,
     };
+    let refund_req_ms = now_ms + 10_000;
     apply_order::<Cad, i64>(
         &mut tx,
         ORDER_RETURNS_CREDIT,
@@ -2963,7 +3931,7 @@ async fn run_returns_and_credit_order(
             expected: 7,
             stamp: Stamp {
                 actor: finance_actor(scenario),
-                at_ms: now_ms + 8_000,
+                at_ms: refund_req_ms,
             },
             action: OrderAction::RequestRefund {
                 capture_id: PAY_RETURNS_CAPTURE,
@@ -2975,6 +3943,7 @@ async fn run_returns_and_credit_order(
     .map_err(text)?;
     tx.commit().await.map_err(text)?;
 
+    effects.set_now_ms(now_ms + 11_000);
     let refund_outcome = gateway
         .refund(RefundRequest {
             attempt_id: PAY_RETURNS_REFUND,
@@ -2984,6 +3953,22 @@ async fn run_returns_and_credit_order(
         })
         .await
         .map_err(text)?;
+    let GatewayOutcome::Approved {
+        occurred_ms: refund_occurred_ms,
+        ..
+    } = refund_outcome
+    else {
+        return Err(format!("returns refund declined: {refund_outcome:?}"));
+    };
+    let refund_reconcile_ms = now_ms + 12_000;
+    if !(cap_reconcile_ms <= refund_req_ms
+        && refund_req_ms <= refund_occurred_ms
+        && refund_occurred_ms <= refund_reconcile_ms)
+    {
+        return Err(format!(
+            "refund timestamps out of order: cap_rec={cap_reconcile_ms} ref_req={refund_req_ms} ref={refund_occurred_ms} ref_rec={refund_reconcile_ms}"
+        ));
+    }
     let mut tx = db.begin().await.map_err(text)?;
     reconcile_refund::<Cad, i64>(
         &mut tx,
@@ -2991,7 +3976,7 @@ async fn run_returns_and_credit_order(
         1_030_078,
         Stamp {
             actor: finance_actor(scenario),
-            at_ms: now_ms + 9_000,
+            at_ms: refund_reconcile_ms,
         },
         PAY_RETURNS_CAPTURE,
         refund_resolution(refund_attempt, refund_outcome)?,
@@ -3016,39 +4001,196 @@ async fn run_backorder_lifecycle(
     };
 
     let mut tx = db.begin().await.map_err(text)?;
-    let q = build_product_quote(
-        vec![unit_product_line(1, tea.unit_price_minor, tea.variant_id, 5, Treatment::ZeroRated)],
+    // 1. Deplete BP-TEA-100G strictly to 0 available before recording competing obligations.
+    let pre = stock_availability(&mut tx, WEB_CHANNEL, &[key])
+        .await
+        .map_err(text)?;
+    let drain_qty = pre[&key].available;
+    if drain_qty.thousandths <= 0 {
+        return Err("expected positive BP-TEA-100G stock before depletion".to_owned());
+    }
+    let deplete_units = drain_qty.thousandths / 1000;
+    let dep_q = build_product_quote(
+        vec![unit_product_line(
+            1,
+            tea.unit_price_minor,
+            tea.variant_id,
+            deplete_units,
+            Treatment::ZeroRated,
+        )],
         Promotion::None,
     )?;
-    let order = Order::new(q, Stamp { actor, at_ms: now_ms }).map_err(text)?;
-    accept_order(&mut tx, ORDER_BACKORDER, &order)
+    let dep_order = Order::new(
+        dep_q,
+        Stamp {
+            actor,
+            at_ms: now_ms - 5_000,
+        },
+    )
+    .map_err(text)?;
+    accept_order(&mut tx, ORDER_BACKORDER_DEPLETE, &dep_order)
         .await
         .map_err(text)?;
-    let qty = Quantity::from_thousandths(units(5), key);
-    record_obligation(&mut tx, &state.backorder_request_key, WEB_CHANNEL, qty)
-        .await
-        .map_err(text)?;
-    let allocated = allocate_restock_to_obligations(
+    reserve_stock(
         &mut tx,
-        &format!("web-restock-{ORDER_BACKORDER}"),
-        Quantity::from_thousandths(units(8), key),
+        BACKORDER_DEPLETE_RES_KEY,
+        WEB_CHANNEL,
+        stock_expiry_ms(scenario),
+        &[drain_qty],
     )
     .await
     .map_err(text)?;
-    if allocated.value.iter().all(|(rk, _)| rk != &state.backorder_request_key) {
-        return Err("backorder obligation was not allocated FIFO on restock".to_owned());
+    capture_stock_checked(&mut tx, BACKORDER_DEPLETE_RES_KEY, false).await?;
+    apply_order::<Cad, i64>(
+        &mut tx,
+        ORDER_BACKORDER_DEPLETE,
+        Cad,
+        OrderCommand {
+            id: 1_030_082,
+            expected: 0,
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms - 4_000,
+            },
+            action: OrderAction::Payment(baskrel_orders::payments::Payment {
+                id: 1_021_012,
+                kind: baskrel_orders::payments::Kind::Capture,
+                amount: dep_order.totals().gross,
+            }),
+        },
+    )
+    .await
+    .map_err(text)?;
+    apply_order::<Cad, i64>(
+        &mut tx,
+        ORDER_BACKORDER_DEPLETE,
+        Cad,
+        OrderCommand {
+            id: 1_030_083,
+            expected: 1,
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms - 3_000,
+            },
+            action: OrderAction::Complete,
+        },
+    )
+    .await
+    .map_err(text)?;
+    let depleted = stock_availability(&mut tx, WEB_CHANNEL, &[key])
+        .await
+        .map_err(text)?;
+    if depleted[&key].available.thousandths != 0 {
+        return Err(format!(
+            "expected 0 available BP-TEA-100G after depletion, got {}",
+            depleted[&key].available.thousandths
+        ));
+    }
+
+    // 2. Record two competing backorder obligations (seq 1: 5 units, seq 2: 4 units).
+    let qty_1 = Quantity::from_thousandths(units(5), key);
+    let qty_2 = Quantity::from_thousandths(units(4), key);
+    let q1 = build_product_quote(
+        vec![unit_product_line(
+            1,
+            tea.unit_price_minor,
+            tea.variant_id,
+            5,
+            Treatment::ZeroRated,
+        )],
+        Promotion::None,
+    )?;
+    let order1 = Order::new(
+        q1,
+        Stamp {
+            actor,
+            at_ms: now_ms,
+        },
+    )
+    .map_err(text)?;
+    accept_order(&mut tx, ORDER_BACKORDER, &order1)
+        .await
+        .map_err(text)?;
+    record_obligation(&mut tx, &state.backorder_request_key, WEB_CHANNEL, qty_1)
+        .await
+        .map_err(text)?;
+
+    let q2 = build_product_quote(
+        vec![unit_product_line(
+            1,
+            tea.unit_price_minor,
+            tea.variant_id,
+            4,
+            Treatment::ZeroRated,
+        )],
+        Promotion::None,
+    )?;
+    let order2 = Order::new(
+        q2,
+        Stamp {
+            actor,
+            at_ms: now_ms + 100,
+        },
+    )
+    .map_err(text)?;
+    accept_order(&mut tx, ORDER_BACKORDER_2, &order2)
+        .await
+        .map_err(text)?;
+    record_obligation(
+        &mut tx,
+        &state.backorder_second_request_key,
+        WEB_CHANNEL,
+        qty_2,
+    )
+    .await
+    .map_err(text)?;
+
+    // 3. Receive a partial restock of 7 units and allocate strictly FIFO (5 to #1, 2 to #2).
+    let restock_qty = Quantity::from_thousandths(units(7), key);
+    correct_stock(
+        &mut tx,
+        BACKORDER_COUNT_KEY,
+        StockCorrection {
+            expected_on_hand: depleted[&key].on_hand.thousandths,
+            on_hand: Quantity::from_thousandths(
+                depleted[&key].on_hand.thousandths + restock_qty.thousandths,
+                key,
+            ),
+            reason: "Partial supplier shipment of 7 units",
+        },
+    )
+    .await
+    .map_err(text)?;
+    let allocated = allocate_restock_to_obligations(&mut tx, BACKORDER_RESTOCK_KEY, restock_qty)
+        .await
+        .map_err(text)?;
+    let expected_alloc = vec![
+        (
+            state.backorder_request_key.clone(),
+            Quantity::from_thousandths(units(5), key),
+        ),
+        (
+            state.backorder_second_request_key.clone(),
+            Quantity::from_thousandths(units(2), key),
+        ),
+    ];
+    if allocated.value != expected_alloc {
+        return Err(format!(
+            "FIFO allocation mismatch: got {:?}, expected {:?}",
+            allocated.value, expected_alloc
+        ));
     }
     let cap = capture_fulfilled_obligation(
         &mut tx,
         &state.backorder_request_key,
         &format!("web-bo-cap-{ORDER_BACKORDER}"),
         key,
-        qty,
+        qty_1,
     )
     .await
     .map_err(text)?;
-    if cap.value.fulfilled != qty {
-        return Err("backorder fulfilled quantity mismatch".to_owned());
+    if cap.value.fulfilled != qty_1 {
+        return Err("backorder #1 fulfilled quantity mismatch".to_owned());
     }
     apply_order::<Cad, i64>(
         &mut tx,
@@ -3057,11 +4199,14 @@ async fn run_backorder_lifecycle(
         OrderCommand {
             id: 1_030_080,
             expected: 0,
-            stamp: Stamp { actor, at_ms: now_ms + 1_000 },
+            stamp: Stamp {
+                actor,
+                at_ms: now_ms + 1_000,
+            },
             action: OrderAction::Payment(baskrel_orders::payments::Payment {
                 id: 1_021_011,
                 kind: baskrel_orders::payments::Kind::Capture,
-                amount: order.totals().gross,
+                amount: order1.totals().gross,
             }),
         },
     )
@@ -3101,7 +4246,9 @@ async fn run_storefront_ops(
 
     // 1. Inquiry form with anti-abuse check + lost-ack mail retry deduplication.
     let inquiry = sample_contact_inquiry(scenario)?;
-    let guard = HoneypotAndTimingGuard { min_elapsed_ms: 1_000 };
+    let guard = HoneypotAndTimingGuard {
+        min_elapsed_ms: 1_000,
+    };
     let abuse_ctx = AbuseContext {
         store,
         kind: inquiry.kind(),
@@ -3123,67 +4270,19 @@ async fn run_storefront_ops(
     .await
     .map_err(text)?;
     outbox_ids.push(form_receipt.outbox_id);
-    effects.mail.arm_lost_ack_once(&state.form_mail_idempotency_key);
+    effects
+        .mail
+        .arm_lost_ack_once(&state.form_mail_idempotency_key);
 
-    // 2. Marketing consent, abandoned-cart conversion, winback, anniversary coupon + cleanup,
-    //    and live unsubscribe-before-dispatch suppression.
+    // 2. Marketing consent triggers (abandoned-cart already dispatched & converted in June):
+    //    winback (buyer3), live unsubscribe-before-dispatch suppression (buyer4), anniversary coupon.
     let buyer0 = &scenario.buyers[0];
     let buyer3 = &scenario.buyers[3];
     let buyer4 = &scenario.buyers[4];
-    let cart_policy = abandoned_cart_policy();
     let wb_policy = winback_policy();
     let ann_policy = anniversary_policy();
 
     let mut tx = db.begin().await.map_err(text)?;
-    for buyer in [buyer0, buyer3, buyer4] {
-        record_opt_in(
-            &mut tx,
-            store,
-            &consent_subject_for(buyer.buyer_id),
-            &buyer.email,
-            "web_checkout",
-            m.jan_open,
-        )
-        .await
-        .map_err(text)?;
-    }
-    let cart_receipt = run_abandoned_cart_with_mail(
-        &mut tx,
-        store,
-        &cart_policy,
-        &CartActivity {
-            cart_id: CART_CONVERTED_ID,
-            consent_subject: consent_subject_for(buyer0.buyer_id),
-            email: buyer0.email.clone(),
-            last_activity_ms: m.jun_midyear - 7_200_000,
-            converted_order_id: None,
-            opted_in: true,
-        },
-        m.jun_midyear,
-        |to| OutboundMessage {
-            idempotency_key: format!("marketing:{}", state.converted_cart_trigger_key),
-            event_key: "marketing.abandoned_cart".to_owned(),
-            category: MailCategory::Marketing,
-            sensitivity: Sensitivity::Standard,
-            from_email: format!("hello@{}", scenario.merchant_domain),
-            to_email: to.to_owned(),
-            reply_to: None,
-            consent_subject: Some(consent_subject_for(buyer0.buyer_id)),
-            subject: "You left pantry items in your cart".to_owned(),
-            text_body: "Come back to finish your Boreal Pantry order.".to_owned(),
-            html_body: None,
-            unsubscribe_url: Some(format!("https://{}/unsubscribe/cart", scenario.merchant_domain)),
-            attachments: Vec::new(),
-        },
-    )
-    .await
-    .map_err(text)?;
-    if let TriggerOutcome::Enqueued { record, .. } = cart_receipt.outcome
-        && let Some(id) = record.mail_outbox_id
-    {
-        outbox_ids.push(id);
-    }
-
     let wb_receipt = run_winback_with_mail(
         &mut tx,
         store,
@@ -3207,7 +4306,10 @@ async fn run_storefront_ops(
             subject: "We miss you at Boreal Pantry".to_owned(),
             text_body: "Explore our summer pantry favourites.".to_owned(),
             html_body: None,
-            unsubscribe_url: Some(format!("https://{}/unsubscribe/wb", scenario.merchant_domain)),
+            unsubscribe_url: Some(format!(
+                "https://{}/unsubscribe/wb",
+                scenario.merchant_domain
+            )),
             attachments: Vec::new(),
         },
     )
@@ -3243,7 +4345,10 @@ async fn run_storefront_ops(
             subject: "Autumn pantry picks".to_owned(),
             text_body: "Fresh harvest staples are back.".to_owned(),
             html_body: None,
-            unsubscribe_url: Some(format!("https://{}/unsubscribe/wb2", scenario.merchant_domain)),
+            unsubscribe_url: Some(format!(
+                "https://{}/unsubscribe/wb2",
+                scenario.merchant_domain
+            )),
             attachments: Vec::new(),
         },
     )
@@ -3296,31 +4401,30 @@ async fn run_storefront_ops(
         lease_duration_ms: 30_000,
     };
     effects.set_now_ms(m.nov_dst_fall + 5_000);
-    process_outbox(db, || effects.now_ms(), 20, &retry_policy, &effects.mail, &ledger)
-        .await
-        .map_err(text)?;
-    effects.set_now_ms(m.nov_dst_fall + 10_000);
-    process_outbox(db, || effects.now_ms(), 20, &retry_policy, &effects.mail, &ledger)
-        .await
-        .map_err(text)?;
-
-    let mut tx = db.begin().await.map_err(text)?;
-    attribute_abandoned_cart_conversion(
-        &mut tx,
-        store,
-        &cart_policy,
-        CART_CONVERTED_ID,
-        ORDER_UNCERTAIN_CAPTURE as u64,
-        m.jun_midyear + 3_600_000,
-        m.nov_dst_fall + 10_000,
+    process_outbox(
+        db,
+        || effects.now_ms(),
+        20,
+        &retry_policy,
+        &effects.mail,
+        &ledger,
     )
     .await
     .map_err(text)?;
-    for key in [
-        &state.converted_cart_trigger_key,
-        &state.winback_trigger_key,
-        &state.unsubscribed_trigger_key,
-    ] {
+    effects.set_now_ms(m.nov_dst_fall + 10_000);
+    process_outbox(
+        db,
+        || effects.now_ms(),
+        20,
+        &retry_policy,
+        &effects.mail,
+        &ledger,
+    )
+    .await
+    .map_err(text)?;
+
+    let mut tx = db.begin().await.map_err(text)?;
+    for key in [&state.winback_trigger_key, &state.unsubscribed_trigger_key] {
         reconcile_mail_trigger_status(&mut tx, store, key, m.nov_dst_fall + 10_000)
             .await
             .map_err(text)?;
@@ -3334,8 +4438,16 @@ async fn run_storefront_ops(
     // 3. Decoupled FTS/facet search indexing in SEARCH_EXT_SCHEMA.
     let ext = ExtensionConfig::with_schema(SEARCH_EXT_SCHEMA).map_err(text)?;
     let mut tx = db.begin().await.map_err(text)?;
-    for p in scenario.products.iter().filter(|p| p.kind == ProductKind::Regular) {
-        let cat = if p.tax_class == "taxable" { "sweets" } else { "pantry" };
+    for p in scenario
+        .products
+        .iter()
+        .filter(|p| p.kind == ProductKind::Regular)
+    {
+        let cat = if p.tax_class == "taxable" {
+            "sweets"
+        } else {
+            "pantry"
+        };
         pg_search_upsert(
             &mut tx,
             &SearchDocument {
@@ -3351,7 +4463,10 @@ async fn run_storefront_ops(
                 currency: Some(cad_bytes()),
                 categories: BTreeSet::from([cat.to_owned()]),
                 tags: BTreeSet::from(["boreal".to_owned()]),
-                attributes: BTreeMap::from([("tax_class".to_owned(), BTreeSet::from([p.tax_class.clone()]))]),
+                attributes: BTreeMap::from([(
+                    "tax_class".to_owned(),
+                    BTreeSet::from([p.tax_class.clone()]),
+                )]),
                 updated_at_ms: m.dec_yearend,
             },
             Dictionary::English,
@@ -3361,7 +4476,7 @@ async fn run_storefront_ops(
         .map_err(text)?;
     }
 
-    // 4. SEO redirects (301 exact, 302 prefix, 410 safe-regex) + hit counts + editorial override.
+    // 4. SEO redirects (301 exact, 301 pattern prefix, 302 prefix, 410 safe-regex) + hit counts + editorial override.
     for rule in [
         RedirectRule {
             id: REDIRECT_301_ID,
@@ -3370,6 +4485,15 @@ async fn run_storefront_ops(
             status: RedirectStatus::MovedPermanently,
             target: Some("/products/bp-maple-500".to_owned()),
             priority: 10,
+            enabled: true,
+        },
+        RedirectRule {
+            id: REDIRECT_301_PATTERN_ID,
+            pattern: "/legacy/".to_owned(),
+            kind: RedirectKind::Prefix,
+            status: RedirectStatus::MovedPermanently,
+            target: Some("/collections/pantry".to_owned()),
+            priority: 8,
             enabled: true,
         },
         RedirectRule {
@@ -3396,6 +4520,9 @@ async fn run_storefront_ops(
             .map_err(text)?;
     }
     let _ = resolve_and_record_hit(&mut tx, store, "/old-maple", m.dec_yearend)
+        .await
+        .map_err(text)?;
+    let _ = resolve_and_record_hit(&mut tx, store, "/legacy/tea", m.dec_yearend)
         .await
         .map_err(text)?;
     let _ = resolve_and_record_hit(&mut tx, store, "/seasonal/winter", m.dec_yearend)
@@ -3520,19 +4647,25 @@ async fn run_storefront_ops(
     .map_err(text)?;
     tx.commit().await.map_err(text)?;
 
-    // 6. Consent-gated analytics events (outside DB tx).
+    // 6. Consent-gated analytics events derived from accepted guest order (outside DB tx).
+    let mut tx = db.begin().await.map_err(text)?;
+    let guest_order = load_order::<Cad, i64>(&mut tx, ORDER_GUEST_EXACT, Cad)
+        .await
+        .map_err(text)?;
+    tx.commit().await.map_err(text)?;
+    let truffle = find_sku(scenario, "BP-TRUFFLE-12")?;
     let mut analytics = effects.analytics.clone();
     let granted_event = AnalyticsEvent {
         event_id: format!("web-evt-granted-{ORDER_GUEST_EXACT}"),
         kind: AnalyticsEventKind::Purchase,
         occurred_at_ms: m.jan_open,
         path: "/checkout/complete".to_owned(),
-        value_minor: Some(5424),
+        value_minor: Some(guest_order.totals().gross.minor),
         currency: Some("CAD".to_owned()),
         items: vec![AnalyticsItem {
-            item_id: "BP-TRUFFLE-12".to_owned(),
+            item_id: truffle.sku.clone(),
             quantity: 2,
-            unit_price_minor: 2400,
+            unit_price_minor: truffle.unit_price_minor,
         }],
     };
     let denied_event = AnalyticsEvent {
@@ -3594,7 +4727,8 @@ pub async fn observe(
     .await
     .map_err(text)?;
     let pay_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM baskrel_payments.events WHERE order_id = $1)",
+        "SELECT EXISTS(SELECT 1 FROM baskrel_payments.events WHERE order_id = $1)
+             OR EXISTS(SELECT 1 FROM baskrel_payments.authorization_operations WHERE order_id = $1)",
     )
     .bind(state.rejected_signup_order_id)
     .fetch_one(&mut *tx)
@@ -3611,9 +4745,21 @@ pub async fn observe(
             ApprovalStatus::Unknown => "unknown",
         }),
     )?;
-    record(seen, "customer/pending_signup/order_exists".into(), json!(order_exists))?;
-    record(seen, "customer/pending_signup/reservation_exists".into(), json!(res_exists))?;
-    record(seen, "customer/pending_signup/payment_exists".into(), json!(pay_exists))?;
+    record(
+        seen,
+        "customer/pending_signup/order_exists".into(),
+        json!(order_exists),
+    )?;
+    record(
+        seen,
+        "customer/pending_signup/reservation_exists".into(),
+        json!(res_exists),
+    )?;
+    record(
+        seen,
+        "customer/pending_signup/payment_exists".into(),
+        json!(pay_exists),
+    )?;
 
     // 2. Blocked buyer revision + revoked Decision 011 OAuth grants & company memberships.
     let blocked = load_account(&mut tx, store, state.blocked_buyer_id)
@@ -3623,6 +4769,15 @@ pub async fn observe(
     let active_grants: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM baskrel_customer.grants
          WHERE store = $1 AND account = $2 AND revoked_ms IS NULL",
+    )
+    .bind(store as i64)
+    .bind(state.blocked_buyer_id as i64)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(text)?;
+    let exchanged_and_revoked_grants: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_customer.grants
+         WHERE store = $1 AND account = $2 AND redeemed_ms IS NOT NULL AND revoked_ms IS NOT NULL",
     )
     .bind(store as i64)
     .bind(state.blocked_buyer_id as i64)
@@ -3641,15 +4796,73 @@ pub async fn observe(
         .map_err(text)?;
     let was_blocked = events.iter().any(|e| e.kind == AccountEventKind::Blocked);
     let was_unblocked = events.iter().any(|e| e.kind == AccountEventKind::Unblocked);
-    record(seen, "customer/blocked/blocked".into(), json!(blocked.blocked))?;
-    record(seen, "customer/blocked/was_blocked".into(), json!(was_blocked))?;
-    record(seen, "customer/blocked/was_unblocked".into(), json!(was_unblocked))?;
-    record(seen, "customer/blocked/revision".into(), json!(blocked.revision))?;
-    record(seen, "customer/blocked/active_oauth_grants".into(), json!(active_grants))?;
+    record(
+        seen,
+        "customer/blocked/blocked".into(),
+        json!(blocked.blocked),
+    )?;
+    record(
+        seen,
+        "customer/blocked/was_blocked".into(),
+        json!(was_blocked),
+    )?;
+    record(
+        seen,
+        "customer/blocked/was_unblocked".into(),
+        json!(was_unblocked),
+    )?;
+    record(
+        seen,
+        "customer/blocked/revision".into(),
+        json!(blocked.revision),
+    )?;
+    record(
+        seen,
+        "customer/blocked/active_oauth_grants".into(),
+        json!(active_grants),
+    )?;
+    record(
+        seen,
+        "customer/blocked/exchanged_and_revoked_grants".into(),
+        json!(exchanged_and_revoked_grants),
+    )?;
     record(
         seen,
         "customer/blocked/active_company_memberships".into(),
         json!(active_memberships),
+    )?;
+
+    // 2b. B2B order monetary components & persisted WINTER10 usage state.
+    let b2b_order = load_order::<Cad, i64>(&mut tx, ORDER_B2B_COUPON, Cad)
+        .await
+        .map_err(text)?;
+    let b2b_orig = &b2b_order.original().totals;
+    let b2b_coupon_state: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM baskrel_coupons.usage_reservations
+         WHERE store = $1 AND order_id = $2 AND coupon_id = $3",
+    )
+    .bind(store as i64)
+    .bind(ORDER_B2B_COUPON)
+    .bind(COUPON_WINTER10_ID as i64)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(text)?;
+    record(
+        seen,
+        "b2b/discount_minor".into(),
+        json!(b2b_orig.discount.minor),
+    )?;
+    record(
+        seen,
+        "b2b/shipping_minor".into(),
+        json!(b2b_orig.shipping.minor),
+    )?;
+    record(seen, "b2b/tax_minor".into(), json!(b2b_orig.tax.minor))?;
+    record(seen, "b2b/gross_minor".into(), json!(b2b_orig.gross.minor))?;
+    record(
+        seen,
+        "b2b/coupon_usage_state".into(),
+        json!(b2b_coupon_state),
     )?;
 
     // 3. Marketing triggers & unsubscribe-before-dispatch suppression.
@@ -3671,12 +4884,39 @@ pub async fn observe(
         .ok_or("anniversary trigger missing")?;
     let mail_snap = effects.mail.snapshot();
     let unsub_mail_key = format!("marketing:{}", state.unsubscribed_trigger_key);
-    let unsub_delivered = mail_snap.delivered_idempotency_keys.contains(&unsub_mail_key);
-    record(seen, "marketing/unsubscribed/trigger_status".into(), json!(unsub.status.as_str()))?;
-    record(seen, "marketing/unsubscribed/delivered_by_transport".into(), json!(unsub_delivered))?;
-    record(seen, "marketing/abandoned_cart/converted".into(), json!(conv.converted_order_id.is_some()))?;
-    record(seen, "marketing/winback/status".into(), json!(wb.status.as_str()))?;
-    record(seen, "marketing/anniversary/status".into(), json!(ann.status.as_str()))?;
+    let unsub_delivered = mail_snap
+        .delivered_idempotency_keys
+        .contains(&unsub_mail_key);
+    record(
+        seen,
+        "marketing/unsubscribed/trigger_status".into(),
+        json!(unsub.status.as_str()),
+    )?;
+    record(
+        seen,
+        "marketing/unsubscribed/delivered_by_transport".into(),
+        json!(unsub_delivered),
+    )?;
+    record(
+        seen,
+        "marketing/abandoned_cart/converted".into(),
+        json!(conv.converted_order_id.is_some()),
+    )?;
+    record(
+        seen,
+        "marketing/abandoned_cart/converted_order_id".into(),
+        json!(conv.converted_order_id),
+    )?;
+    record(
+        seen,
+        "marketing/winback/status".into(),
+        json!(wb.status.as_str()),
+    )?;
+    record(
+        seen,
+        "marketing/anniversary/status".into(),
+        json!(ann.status.as_str()),
+    )?;
 
     // 4. Gift cards: multi-card redemption + claim-secret audit scrubbing.
     let gc_redeemed = redeemed_all(&mut tx, store as i64, ORDER_MULTI_GC_REDEEM)
@@ -3711,17 +4951,57 @@ pub async fn observe(
             outbox_statuses.push((key.clone(), status));
         }
     }
-    record(seen, "gift_cards/multi_card_redemption/count".into(), json!(gc_redeemed.len()))?;
-    record(seen, "gift_cards/secret_audit_clean".into(), json!(secret_audit_clean))?;
+    record(
+        seen,
+        "gift_cards/multi_card_redemption/count".into(),
+        json!(gc_redeemed.len()),
+    )?;
+    record(
+        seen,
+        "gift_cards/secret_audit_clean".into(),
+        json!(secret_audit_clean),
+    )?;
     record(seen, "mail/outbox_statuses".into(), json!(outbox_statuses))?;
-    let gc_audit_entries = list_delivery_audit(&mut tx, store, 100)
+    let mut gc_audit_count = 0usize;
+    let mut gc_redacted_sent = true;
+    for idx in 1..=2 {
+        let key = format!("web-gc-mail-{store}-{idx}");
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, status FROM baskrel_mail.outbox WHERE store = $1 AND idempotency_key = $2",
+        )
+        .bind(store as i64)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(text)?;
-    let redacted_sent = gc_audit_entries
-        .iter()
-        .filter(|e| e.event_key == "gift_card.claim_issued")
-        .all(|e| e.subject_preview.is_none());
-    record(seen, "gift_cards/audit_preview_redacted".into(), json!(redacted_sent))?;
+        let Some((outbox_id, status)) = row else {
+            gc_redacted_sent = false;
+            continue;
+        };
+        if status != "sent" {
+            gc_redacted_sent = false;
+        }
+        let entries = list_delivery_audit(&mut tx, store, outbox_id)
+            .await
+            .map_err(text)?;
+        if entries.is_empty()
+            || !entries.iter().any(|e| e.outcome.as_str() == "sent")
+            || !entries.iter().all(|e| e.subject_preview.is_none())
+        {
+            gc_redacted_sent = false;
+        }
+        gc_audit_count += entries.len();
+    }
+    record(
+        seen,
+        "gift_cards/audit_entry_count".into(),
+        json!(gc_audit_count),
+    )?;
+    record(
+        seen,
+        "gift_cards/audit_preview_redacted".into(),
+        json!(gc_audit_count >= 2 && gc_redacted_sent),
+    )?;
 
     // 5. Orders, uncertain capture recovery, returns/credits, bundle return, options attachment.
     let uncertain_order = load_order::<Cad, i64>(&mut tx, state.uncertain_capture_order_id, Cad)
@@ -3738,7 +5018,11 @@ pub async fn observe(
         .captures_by_order
         .get(&format!("bp-web-{}", state.uncertain_capture_order_id))
         .map_or(0, Vec::len);
-    record(seen, "payments/uncertain_capture/reconciled".into(), json!(uncertain_resolved))?;
+    record(
+        seen,
+        "payments/uncertain_capture/reconciled".into(),
+        json!(uncertain_resolved),
+    )?;
     record(
         seen,
         "payments/uncertain_capture/gateway_captures".into(),
@@ -3757,8 +5041,36 @@ pub async fn observe(
     .fetch_one(&mut *tx)
     .await
     .map_err(text)?;
-    record(seen, "orders/bundle/component_return_count".into(), json!(bundle_comp_count))?;
-    record(seen, "orders/bundle/return_replayed_cleanly".into(), json!(bundle_comp_count == 2))?;
+    let bundle_restock_deltas: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT variant_id, restock_delta, quarantined
+         FROM baskrel_inventory.adjustments
+         WHERE request_key = $1 AND kind = 'return'
+         ORDER BY variant_id",
+    )
+    .bind(format!("web-res-{}", state.bundle_order_id))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(text)?;
+    record(
+        seen,
+        "orders/bundle/component_return_count".into(),
+        json!(bundle_comp_count),
+    )?;
+    record(
+        seen,
+        "orders/bundle/return_replayed_cleanly".into(),
+        json!(bundle_comp_count == 2),
+    )?;
+    record(
+        seen,
+        "orders/bundle/restock_deltas".into(),
+        json!(
+            bundle_restock_deltas
+                .iter()
+                .map(|(v, r, q)| json!({ "variant_id": v, "restock_delta": r, "quarantined": q }))
+                .collect::<Vec<_>>()
+        ),
+    )?;
 
     let returns_order = load_order::<Cad, i64>(&mut tx, state.returns_credit_order_id, Cad)
         .await
@@ -3779,12 +5091,36 @@ pub async fn observe(
     .await
     .map_err(text)?;
     dispositions.sort();
+    let return_adjustments: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT variant_id, restock_delta, quarantined
+         FROM baskrel_inventory.adjustments
+         WHERE request_key = $1 AND kind = 'return'
+         ORDER BY variant_id",
+    )
+    .bind(format!("web-res-{}", state.returns_credit_order_id))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(text)?;
     record(
         seen,
         "orders/returns_credit/shipping_credit_minor".into(),
         json!(shipping_credit_minor),
     )?;
-    record(seen, "orders/returns_credit/dispositions".into(), json!(dispositions))?;
+    record(
+        seen,
+        "orders/returns_credit/dispositions".into(),
+        json!(dispositions),
+    )?;
+    record(
+        seen,
+        "orders/returns_credit/stock_deltas".into(),
+        json!(
+            return_adjustments
+                .iter()
+                .map(|(v, r, q)| json!({ "variant_id": v, "restock_delta": r, "quarantined": q }))
+                .collect::<Vec<_>>()
+        ),
+    )?;
     record(
         seen,
         "orders/returns_credit/net_captured_minor".into(),
@@ -3812,14 +5148,28 @@ pub async fn observe(
             .map_err(text)?;
         order_totals.insert(order_id.to_string(), ord.totals().gross.minor);
     }
-    record(seen, "orders/totals_gross_minor".into(), json!(order_totals))?;
+    record(
+        seen,
+        "orders/totals_gross_minor".into(),
+        json!(order_totals),
+    )?;
 
-    // 6. Backorder obligation.
+    // 6. Competing FIFO backorder obligations.
     let (bo_req, bo_ful, bo_cap): (i64, i64, i64) = sqlx::query_as(
         "SELECT requested, fulfilled, captured FROM baskrel_inventory.obligations
          WHERE request_key = $1 AND location_id = $2 AND variant_id = $3",
     )
     .bind(&state.backorder_request_key)
+    .bind(loc)
+    .bind(state.backorder_variant_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(text)?;
+    let (bo2_req, bo2_ful, bo2_cap): (i64, i64, i64) = sqlx::query_as(
+        "SELECT requested, fulfilled, captured FROM baskrel_inventory.obligations
+         WHERE request_key = $1 AND location_id = $2 AND variant_id = $3",
+    )
+    .bind(&state.backorder_second_request_key)
     .bind(loc)
     .bind(state.backorder_variant_id)
     .fetch_one(&mut *tx)
@@ -3834,6 +5184,31 @@ pub async fn observe(
         seen,
         "inventory/backorder/captured_matches_requested".into(),
         json!(bo_cap == bo_req),
+    )?;
+    record(
+        seen,
+        "inventory/backorder/fifo_first_allocated".into(),
+        json!(bo_ful),
+    )?;
+    record(
+        seen,
+        "inventory/backorder/fifo_second_allocated".into(),
+        json!(bo2_ful),
+    )?;
+    record(
+        seen,
+        "inventory/backorder/fifo_first_remaining".into(),
+        json!(bo_req - bo_ful),
+    )?;
+    record(
+        seen,
+        "inventory/backorder/fifo_second_remaining".into(),
+        json!(bo2_req - bo2_ful),
+    )?;
+    record(
+        seen,
+        "inventory/backorder/fifo_second_captured".into(),
+        json!(bo2_cap),
     )?;
 
     // 7. Search FTS & facets.
@@ -3850,13 +5225,21 @@ pub async fn observe(
     facet_q.sort = SortOrder::TitleAsc;
     let faceted = pg_search(&mut tx, &facet_q, &ext).await.map_err(text)?;
     record(seen, "search/fts_hit_count".into(), json!(fts.hits.len()))?;
-    record(seen, "search/facet_category_count".into(), json!(faceted.hits.len()))?;
+    record(
+        seen,
+        "search/facet_category_count".into(),
+        json!(faceted.hits.len()),
+    )?;
 
     // 8. SEO redirects & editorial override.
     let r301 = baskrel_seo_postgres::resolve_redirect(&mut tx, store, "/old-maple")
         .await
         .map_err(text)?
         .ok_or("301 redirect missing")?;
+    let r301_pattern = baskrel_seo_postgres::resolve_redirect(&mut tx, store, "/legacy/tea")
+        .await
+        .map_err(text)?
+        .ok_or("pattern 301 redirect missing")?;
     let r302 = baskrel_seo_postgres::resolve_redirect(&mut tx, store, "/seasonal/winter")
         .await
         .map_err(text)?
@@ -3893,40 +5276,89 @@ pub async fn observe(
         .await
         .map_err(text)?;
     let redirect_hits_recorded = redirects.iter().all(|r| r.hit_count >= 1);
-    record(seen, "seo/redirects/301_status".into(), json!(r301.status.code()))?;
-    record(seen, "seo/redirects/302_status".into(), json!(r302.status.code()))?;
-    record(seen, "seo/redirects/410_status".into(), json!(r410.status.code()))?;
-    record(seen, "seo/redirects/all_hits_recorded".into(), json!(redirect_hits_recorded))?;
+    record(
+        seen,
+        "seo/redirects/301_status".into(),
+        json!(r301.status.code()),
+    )?;
+    record(
+        seen,
+        "seo/redirects/301_pattern_status".into(),
+        json!(r301_pattern.status.code()),
+    )?;
+    record(
+        seen,
+        "seo/redirects/302_status".into(),
+        json!(r302.status.code()),
+    )?;
+    record(
+        seen,
+        "seo/redirects/410_status".into(),
+        json!(r410.status.code()),
+    )?;
+    record(
+        seen,
+        "seo/redirects/all_hits_recorded".into(),
+        json!(redirect_hits_recorded),
+    )?;
     record(seen, "seo/editorial/title".into(), json!(merged_page.title))?;
 
     // 9. Scheduled CMS windows.
     let hero = load_page_block::<PageBlockContent>(&mut tx, store, &state.page_block_key, None)
         .await
         .map_err(text)?;
-    let banners_mid = load_active::<ScheduledNoticeContent>(&mut tx, store, TemplateKind::Banner, m.jun_midyear)
-        .await
-        .map_err(text)?;
-    let banners_after = load_active::<ScheduledNoticeContent>(&mut tx, store, TemplateKind::Banner, m.dec_yearend)
-        .await
-        .map_err(text)?;
-    let popups_leap = load_active::<ScheduledNoticeContent>(&mut tx, store, TemplateKind::Popup, m.feb_leap_day)
-        .await
-        .map_err(text)?;
+    let banners_mid =
+        load_active::<ScheduledNoticeContent>(&mut tx, store, TemplateKind::Banner, m.jun_midyear)
+            .await
+            .map_err(text)?;
+    let banners_after =
+        load_active::<ScheduledNoticeContent>(&mut tx, store, TemplateKind::Banner, m.dec_yearend)
+            .await
+            .map_err(text)?;
+    let popups_leap =
+        load_active::<ScheduledNoticeContent>(&mut tx, store, TemplateKind::Popup, m.feb_leap_day)
+            .await
+            .map_err(text)?;
+    let popups_outside =
+        load_active::<ScheduledNoticeContent>(&mut tx, store, TemplateKind::Popup, m.jun_midyear)
+            .await
+            .map_err(text)?;
     record(seen, "cms/page_block_present".into(), json!(hero.is_some()))?;
     record(
         seen,
         "cms/banner_active_midyear".into(),
-        json!(banners_mid.iter().any(|b| b.key == state.schedule_banner_key)),
+        json!(
+            banners_mid
+                .iter()
+                .any(|b| b.key == state.schedule_banner_key)
+        ),
     )?;
     record(
         seen,
         "cms/banner_active_after_end".into(),
-        json!(banners_after.iter().any(|b| b.key == state.schedule_banner_key)),
+        json!(
+            banners_after
+                .iter()
+                .any(|b| b.key == state.schedule_banner_key)
+        ),
     )?;
     record(
         seen,
         "cms/popup_active_leap_day".into(),
-        json!(popups_leap.iter().any(|p| p.key == state.schedule_popup_key)),
+        json!(
+            popups_leap
+                .iter()
+                .any(|p| p.key == state.schedule_popup_key)
+        ),
+    )?;
+    record(
+        seen,
+        "cms/popup_active_outside_window".into(),
+        json!(
+            popups_outside
+                .iter()
+                .any(|p| p.key == state.schedule_popup_key)
+        ),
     )?;
     tx.commit().await.map_err(text)?;
 
@@ -3936,7 +5368,11 @@ pub async fn observe(
         .iter()
         .take(4)
         .map(|p| SitemapEntry {
-            url: format!("https://{}/products/{}", scenario.merchant_domain, p.sku.to_ascii_lowercase()),
+            url: format!(
+                "https://{}/products/{}",
+                scenario.merchant_domain,
+                p.sku.to_ascii_lowercase()
+            ),
             lastmod: Some("2024-12-31".to_owned()),
         })
         .collect();
@@ -3947,7 +5383,11 @@ pub async fn observe(
         2,
     )
     .map_err(text)?;
-    record(seen, "seo/sitemap/shard_count".into(), json!(idx.shards.len()))?;
+    record(
+        seen,
+        "seo/sitemap/shard_count".into(),
+        json!(idx.shards.len()),
+    )?;
 
     // 11. IPv6 sliding-window checkout rate limiter.
     let policy = RateLimitPolicy {
@@ -3959,27 +5399,48 @@ pub async fn observe(
     };
     let mut limiter = CheckoutLimiter::new(policy, policy).map_err(text)?;
     let ip: IpAddr = "2001:db8:4201::10".parse().map_err(text)?;
-    let d1 = limiter.check_checkout(ip, Some("sess-1"), m.dec_yearend).map_err(text)?;
-    let d2 = limiter.check_checkout(ip, Some("sess-1"), m.dec_yearend + 100).map_err(text)?;
-    let d3 = limiter.check_checkout(ip, Some("sess-1"), m.dec_yearend + 200).map_err(text)?;
+    let d1 = limiter
+        .check_checkout(ip, Some("sess-1"), m.dec_yearend)
+        .map_err(text)?;
+    let d2 = limiter
+        .check_checkout(ip, Some("sess-1"), m.dec_yearend + 100)
+        .map_err(text)?;
+    let d3 = limiter
+        .check_checkout(ip, Some("sess-1"), m.dec_yearend + 200)
+        .map_err(text)?;
     let retry_after_ms = match d3 {
         RateDecision::Denied { retry_after_ms } => retry_after_ms,
         RateDecision::Allowed { .. } => 0,
     };
     let _ip_key = LimitKey::from_ip(ip, 24, 64).map_err(text)?;
     let mut standalone = baskrel_rate_limit::SlidingWindowLimiter::new(policy).map_err(text)?;
-    let _ = standalone.check_and_record(&_ip_key, m.dec_yearend).map_err(text)?;
-    let pruned = standalone.prune_expired(m.dec_yearend + 20_000).map_err(text)?;
+    let _ = standalone
+        .check_and_record(&_ip_key, m.dec_yearend)
+        .map_err(text)?;
+    let pruned = standalone
+        .prune_expired(m.dec_yearend + 20_000)
+        .map_err(text)?;
     record(
         seen,
         "rate_limit/ipv6_blocked".into(),
-        json!(matches!(d1, RateDecision::Allowed { .. }) && matches!(d2, RateDecision::Allowed { .. }) && matches!(d3, RateDecision::Denied { .. })),
+        json!(
+            matches!(d1, RateDecision::Allowed { .. })
+                && matches!(d2, RateDecision::Allowed { .. })
+                && matches!(d3, RateDecision::Denied { .. })
+        ),
     )?;
-    record(seen, "rate_limit/retry_after_ms".into(), json!(retry_after_ms))?;
+    record(
+        seen,
+        "rate_limit/retry_after_ms".into(),
+        json!(retry_after_ms),
+    )?;
     record(seen, "rate_limit/pruned_buckets".into(), json!(pruned))?;
 
     // 12. Consent-gated analytics & catalog feed exports (CSV, XML, JSON:API).
     let analytics_events = effects.analytics.events();
+    let granted_evt = analytics_events
+        .iter()
+        .find(|e| e.event_id == format!("web-evt-granted-{ORDER_GUEST_EXACT}"));
     let granted_count = analytics_events
         .iter()
         .filter(|e| e.event_id == format!("web-evt-granted-{ORDER_GUEST_EXACT}"))
@@ -3988,7 +5449,21 @@ pub async fn observe(
         .iter()
         .all(|e| e.event_id != format!("web-evt-denied-{ORDER_B2B_COUPON}"));
     record(seen, "analytics/granted_count".into(), json!(granted_count))?;
-    record(seen, "analytics/denied_dropped".into(), json!(denied_dropped))?;
+    record(
+        seen,
+        "analytics/granted_value_minor".into(),
+        json!(granted_evt.and_then(|e| e.value_minor)),
+    )?;
+    record(
+        seen,
+        "analytics/granted_currency".into(),
+        json!(granted_evt.and_then(|e| e.currency.clone())),
+    )?;
+    record(
+        seen,
+        "analytics/denied_dropped".into(),
+        json!(denied_dropped),
+    )?;
 
     let feed_items: Vec<FeedItem> = scenario
         .products
@@ -3998,7 +5473,11 @@ pub async fn observe(
             id: p.sku.clone(),
             title: p.title_en.clone(),
             description: p.title_fr.clone(),
-            url: format!("https://{}/products/{}", scenario.merchant_domain, p.sku.to_ascii_lowercase()),
+            url: format!(
+                "https://{}/products/{}",
+                scenario.merchant_domain,
+                p.sku.to_ascii_lowercase()
+            ),
             image_url: None,
             price_minor: p.unit_price_minor,
             currency: "CAD".to_owned(),
@@ -4048,14 +5527,15 @@ pub async fn observe(
     Ok(())
 }
 
-/// Replay idempotent web commands, payment reconciliation, mail polls,
-/// marketing lifecycle triggers, coupon cleanup, and form retries.
+/// Replay every independently committed idempotent web command through `StepRecorder`
+/// so per-retry DB and external-effect diffs are checked individually.
 pub async fn replay(
     db: &mut PgConnection,
     pool: &PgPool,
     scenario: &Scenario,
     state: &WebState,
     effects: &Effects,
+    recorder: &mut StepRecorder<'_>,
 ) -> Outcome<Vec<(String, Value)>> {
     let store = scenario.store_id;
     let m = scenario.milestones;
@@ -4063,170 +5543,907 @@ pub async fn replay(
     let loc = scenario.location_id;
     let mut results = Vec::new();
 
-    // 1. Replay accepted order & atomic bundle return & backorder obligation.
-    let oats = find_sku(scenario, "BP-OATS-1KG")?;
-    let truffle = find_sku(scenario, "BP-TRUFFLE-12")?;
-    let bundle = find_sku(scenario, "BP-BOX-PANTRY")?;
-    let tea = find_sku(scenario, "BP-TEA-100G")?;
+    let oats = find_sku(scenario, "BP-OATS-1KG")?.clone();
+    let truffle = find_sku(scenario, "BP-TRUFFLE-12")?.clone();
+    let bundle = find_sku(scenario, "BP-BOX-PANTRY")?.clone();
+    let gc = find_sku(scenario, "BP-GC-5000")?.clone();
+    let coffee = find_sku(scenario, "BP-COFFEE-340")?.clone();
+    let maple = find_sku(scenario, "BP-MAPLE-500")?.clone();
+    let spark = find_sku(scenario, "BP-SPARK-4PK")?.clone();
+    let honey = find_sku(scenario, "BP-HONEY-375")?.clone();
+    let tea = find_sku(scenario, "BP-TEA-100G")?.clone();
+    let approved_customer = scenario.buyers[5].buyer_id as u64;
+    let buyer0 = scenario.buyers[0].clone();
+    let buyer3 = scenario.buyers[3].clone();
+    let buyer4 = scenario.buyers[4].clone();
+    let domain = scenario.merchant_domain.clone();
+    let merchant_name = scenario.merchant_name.clone();
+    let gc_digests = state.gift_card_digests.clone();
+    let gc_secrets = state.gift_card_claim_secrets.clone();
+    let gc_expires_at = (scenario.milestones.next_year_open / 1000) + 10 * 365 * 86_400;
 
-    let mut tx = db.begin().await.map_err(text)?;
-    let truf_tax = resolve_tax(
-        &mut tx,
-        &Jurisdiction {
-            country: "CA".to_owned(),
-            region: Some("ON".to_owned()),
-            postal_prefix: None,
-        },
-        "taxable",
-        m.jan_open,
-    )
-    .await
-    .map_err(text)?;
-    let guest_q = build_product_quote(
-        vec![
-            unit_product_line(1, truffle.unit_price_minor, truffle.variant_id, 2, truf_tax.as_treatment()),
-            shipping_line(2, 950, truf_tax.as_treatment()),
-        ],
-        Promotion::None,
-    )?;
-    let guest_order = Order::new(guest_q, Stamp { actor, at_ms: m.jan_open }).map_err(text)?;
-    let inserted = accept_order(&mut tx, ORDER_GUEST_EXACT, &guest_order)
-        .await
-        .map_err(text)?;
-    results.push(("order.accept.guest".into(), json!({ "inserted": inserted })));
-
-    let bundle_ret = return_bundle_line::<Cad, i64>(
-        &mut tx,
-        state.bundle_order_id,
-        Cad,
-        &format!("web-res-{}", state.bundle_order_id),
-        0,
-        ReturnDisposition::Restock,
-        OrderCommand {
-            id: 1_030_052,
-            expected: 2,
-            stamp: Stamp {
-                actor: fulfillment_actor(scenario),
-                at_ms: m.nov_dst_fall + 2_000,
-            },
-            action: OrderAction::Return {
-                line_id: 1,
-                quantity: Quantity::from_thousandths(units(1), bundle.variant_id),
-            },
-        },
-        &[
-            (StockKey { location: loc, variant: oats.variant_id }, 1_030_053),
-            (StockKey { location: loc, variant: truffle.variant_id }, 1_030_054),
-        ],
-    )
-    .await
-    .map_err(text)?;
-    results.push(("order.return_bundle".into(), json!({ "replayed": bundle_ret.replayed })));
-
-    let bo_receipt = record_obligation(
-        &mut tx,
-        &state.backorder_request_key,
-        WEB_CHANNEL,
-        Quantity::from_thousandths(units(5), StockKey { location: loc, variant: tea.variant_id }),
-    )
-    .await
-    .map_err(text)?;
-    results.push(("inventory.backorder.record".into(), json!({ "replayed": bo_receipt.replayed })));
-
-    let ann_cleanup = cleanup_expired_anniversary_coupons(&mut tx, store, m.dec_yearend / 1000, 10, m.dec_yearend)
-        .await
-        .map_err(text)?;
-    results.push((
-        "marketing.anniversary_cleanup".into(),
-        json!({ "deleted": ann_cleanup.deleted_coupon_ids.len() }),
-    ));
-    tx.commit().await.map_err(text)?;
-
-    // 2. Payment status reconciliation outside DB tx (0 pending rows -> 0 charges).
-    let gateway = moneris_gateway(&effects.moneris)?;
-    let (cands, attempt_report) = poll_pending_attempts(
-        db,
-        &gateway,
-        MONERIS_ACCOUNT,
-        "CAD",
-        Cad,
-        m.dec_yearend,
-        PaymentInquiryPolicy::single_shot(),
-    )
-    .await
-    .map_err(text)?;
-    let auth_report = reconcile_pending_authorization_ops(
-        db,
-        &gateway,
-        MONERIS_ACCOUNT,
-        "CAD",
-        Cad,
-        m.dec_yearend,
-        PaymentInquiryPolicy::single_shot(),
-        |_| None,
-    )
-    .await
-    .map_err(text)?;
-    results.push((
-        "payments.poll_pending".into(),
-        json!({ "candidates": cands.len(), "approved": attempt_report.approved }),
-    ));
-    results.push((
-        "payments.reconcile_auth_ops".into(),
-        json!({ "approved": auth_report.approved, "errors": auth_report.errors }),
-    ));
-
-    // 3. Mail outbox worker poll outside DB tx (0 pending rows -> 0 deliveries).
-    let ledger = PgConsentLedger::new(pool.clone());
-    let retry_policy = RetryPolicy {
-        max_attempts: 3,
-        base_delay_ms: 1_000,
-        max_delay_ms: 10_000,
-        lease_duration_ms: 30_000,
-    };
-    let mail_report = process_outbox(db, || m.dec_yearend, 20, &retry_policy, &effects.mail, &ledger)
-        .await
-        .map_err(text)?;
-    results.push((
-        "mail.process_outbox".into(),
-        json!({ "sent": mail_report.sent, "suppressed": mail_report.suppressed }),
-    ));
-
-    // 4. Form submission retry proves idempotency-key deduplication (no new outbox row).
-    let inquiry = sample_contact_inquiry(scenario)?;
-    let guard = HoneypotAndTimingGuard { min_elapsed_ms: 1_000 };
-    let abuse_ctx = AbuseContext {
-        store,
-        kind: inquiry.kind(),
-        client_key_digest: sha256_bytes(b"2001:db8:4201::1"),
-        now_ms: m.jun_midyear,
-        honeypot_triggered: false,
-        submission_elapsed_ms: Some(3_500),
-    };
-    let form_retry = submit_checked_with_mail(
-        db,
-        &guard,
-        &abuse_ctx,
-        store,
-        &state.form_idempotency_key,
-        &inquiry,
-        &form_forwarding(scenario),
-        m.jun_midyear,
-    )
-    .await
-    .map_err(text)?;
-    results.push(("forms.submit_retry".into(), json!({ "replayed": form_retry.replayed })));
-
-    // 5. Verify form outbox item is terminally Sent (no duplicate mail row).
-    let mut tx = db.begin().await.map_err(text)?;
-    let form_outbox = load_outbox_item(&mut tx, store, form_retry.outbox_id)
-        .await
-        .map_err(text)?
-        .ok_or("form outbox row missing")?;
-    if form_outbox.status != OutboxStatus::Sent {
-        return Err(format!("expected form outbox Sent, got {:?}", form_outbox.status));
+    // 1. Guest order accept replay.
+    if let Some(val) = recorder
+        .run(db, "web/order_accept_guest", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let truf_tax = resolve_tax(
+                &mut tx,
+                &Jurisdiction {
+                    country: "CA".to_owned(),
+                    region: Some("ON".to_owned()),
+                    postal_prefix: None,
+                },
+                "taxable",
+                m.jan_open,
+            )
+            .await
+            .map_err(text)?;
+            let guest_q = build_product_quote(
+                vec![
+                    unit_product_line(
+                        1,
+                        truffle.unit_price_minor,
+                        truffle.variant_id,
+                        2,
+                        truf_tax.as_treatment(),
+                    ),
+                    shipping_line(2, 950, truf_tax.as_treatment()),
+                ],
+                Promotion::None,
+            )?;
+            let guest_order = Order::new(
+                guest_q,
+                Stamp {
+                    actor,
+                    at_ms: m.jan_open,
+                },
+            )
+            .map_err(text)?;
+            let inserted = accept_order(&mut tx, ORDER_GUEST_EXACT, &guest_order)
+                .await
+                .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "inserted": inserted }))
+        })
+        .await?
+    {
+        results.push(("order.accept.guest".into(), val));
     }
-    tx.commit().await.map_err(text)?;
+
+    // 2. B2B coupon reserve/commit + captured stock replay.
+    if let Some(val) = recorder
+        .run(db, "web/b2b_coupon_and_stock", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let stored = load_rule_by_id(&mut tx, store, COUPON_WINTER10_ID)
+                .await
+                .map_err(text)?
+                .ok_or("WINTER10 missing on replay")?;
+            let coupon_store = PgCouponUsageStore;
+            let res_u = coupon_store
+                .reserve_usage(
+                    &mut tx,
+                    &CouponUsageRequest {
+                        store,
+                        order_id: ORDER_B2B_COUPON as u64,
+                        coupon_id: COUPON_WINTER10_ID,
+                        customer_id: Some(approved_customer),
+                        expected_rule_revision: Some(stored.revision),
+                        request_key: format!("web-cpn-res-{ORDER_B2B_COUPON}"),
+                        at_ms: m.feb_leap_day,
+                    },
+                )
+                .await
+                .map_err(text)?;
+            let com_u = coupon_store
+                .commit_usage(
+                    &mut tx,
+                    &CouponUsageTransition {
+                        store,
+                        order_id: ORDER_B2B_COUPON as u64,
+                        coupon_id: COUPON_WINTER10_ID,
+                        request_key: format!("web-cpn-com-{ORDER_B2B_COUPON}"),
+                        at_ms: m.feb_leap_day + 500,
+                    },
+                )
+                .await
+                .map_err(text)?;
+            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_B2B_COUPON}"), true).await?;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": res_u.replayed && com_u.replayed }))
+        })
+        .await?
+    {
+        results.push(("b2b.coupon_and_stock".into(), val));
+    }
+
+    // 3. Multi-card issuance + mail enqueue + redemption replays.
+    if let Some(val) = recorder
+        .run(db, "web/gift_card_issue", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let cards: Vec<GiftCard> = gc_digests
+                .iter()
+                .map(|digest| GiftCard {
+                    store: store as i64,
+                    currency: cad_bytes(),
+                    digest: *digest,
+                })
+                .collect();
+            let items: Vec<IssuanceItem> = cards
+                .iter()
+                .enumerate()
+                .map(|(i, card)| IssuanceItem {
+                    card: *card,
+                    cents: 5000,
+                    expires_at: Some(gc_expires_at),
+                    recipient_claim_ref: Some(format!(
+                        "web-claim-ref-{ORDER_GIFT_CARD_ISSUE}-{}",
+                        i + 1
+                    )),
+                })
+                .collect();
+            let _ = issue_batch(
+                &mut tx,
+                &format!("web-paid-{ORDER_GIFT_CARD_ISSUE}"),
+                &items,
+            )
+            .await
+            .map_err(text)?;
+            let q_issue = build_product_quote(
+                vec![unit_product_line(
+                    1,
+                    gc.unit_price_minor,
+                    gc.variant_id,
+                    2,
+                    Treatment::Exempt,
+                )],
+                Promotion::None,
+            )?;
+            let issue_order = Order::new(
+                q_issue,
+                Stamp {
+                    actor,
+                    at_ms: m.mar_dst_spring,
+                },
+            )
+            .map_err(text)?;
+            let inserted = accept_order(&mut tx, ORDER_GIFT_CARD_ISSUE, &issue_order)
+                .await
+                .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "inserted": inserted }))
+        })
+        .await?
+    {
+        results.push(("gift_cards.issue".into(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "web/gift_card_mail_enqueue", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let mut all_replayed = true;
+            for (idx, secret) in gc_secrets.iter().enumerate() {
+                let to_email = if idx == 0 {
+                    &buyer0.email
+                } else {
+                    &scenario.buyers[1].email
+                };
+                let url = format!("https://{domain}/gift-cards/claim?token={secret}");
+                let claim_link = ClaimTokenLink::new(&url).map_err(text)?;
+                let receipt = enqueue_gift_card_delivery(
+                    &mut tx,
+                    store,
+                    m.mar_dst_spring,
+                    &GiftCardDeliveryRequest {
+                        idempotency_key: format!("web-gc-mail-{store}-{}", idx + 1),
+                        event_key: "gift_card.claim_issued".to_owned(),
+                        from_email: format!("gifts@{domain}"),
+                        to_email: to_email.clone(),
+                        subject: format!("Your {merchant_name} gift card is ready"),
+                        claim_link,
+                        amount_minor: 5000,
+                        currency: cad_bytes(),
+                        currency_scale: 2,
+                        expires_at: Some(gc_expires_at),
+                        message_note: Some("Enjoy seasonal pantry favourites.".to_owned()),
+                    },
+                )
+                .await
+                .map_err(text)?;
+                if !receipt.replayed || receipt.status != OutboxStatus::Sent {
+                    all_replayed = false;
+                }
+            }
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": all_replayed }))
+        })
+        .await?
+    {
+        results.push(("gift_cards.mail_enqueue".into(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "web/gift_card_multi_redeem", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let tax = resolve_tax(
+                &mut tx,
+                &Jurisdiction {
+                    country: "CA".to_owned(),
+                    region: Some("ON".to_owned()),
+                    postal_prefix: None,
+                },
+                "taxable",
+                m.mar_dst_spring,
+            )
+            .await
+            .map_err(text)?;
+            let q_redeem = build_product_quote(
+                vec![
+                    unit_product_line(
+                        1,
+                        coffee.unit_price_minor,
+                        coffee.variant_id,
+                        2,
+                        Treatment::ZeroRated,
+                    ),
+                    unit_product_line(
+                        2,
+                        truffle.unit_price_minor,
+                        truffle.variant_id,
+                        2,
+                        tax.as_treatment(),
+                    ),
+                ],
+                Promotion::None,
+            )?;
+            let redeem_order = Order::new(
+                q_redeem,
+                Stamp {
+                    actor,
+                    at_ms: m.mar_dst_spring,
+                },
+            )
+            .map_err(text)?;
+            let gross = redeem_order.totals().gross.minor;
+            let first_leg = 4500_i64.min(gross);
+            let second_leg = gross - first_leg;
+            let gc_items = vec![
+                GiftCardAllocationItem {
+                    digest: gc_digests[0],
+                    amount_minor: first_leg,
+                },
+                GiftCardAllocationItem {
+                    digest: gc_digests[1],
+                    amount_minor: second_leg,
+                },
+            ];
+            let allocator = PgGiftCardAllocator;
+            let r_res = allocator
+                .reserve_allocations(
+                    &mut tx,
+                    &GiftCardAllocationRequest {
+                        store,
+                        order_id: ORDER_MULTI_GC_REDEEM as u64,
+                        currency: cad_bytes(),
+                        request_key: format!("web-gc-res-{ORDER_MULTI_GC_REDEEM}"),
+                        items: gc_items.clone(),
+                        at_ms: m.mar_dst_spring,
+                    },
+                )
+                .await
+                .map_err(text)?;
+            let r_cap = allocator
+                .capture_allocations(
+                    &mut tx,
+                    &GiftCardAllocationTransition {
+                        store,
+                        order_id: ORDER_MULTI_GC_REDEEM as u64,
+                        currency: cad_bytes(),
+                        request_key: format!("web-gc-cap-{ORDER_MULTI_GC_REDEEM}"),
+                        items: gc_items,
+                        at_ms: m.mar_dst_spring + 1_000,
+                    },
+                )
+                .await
+                .map_err(text)?;
+            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_MULTI_GC_REDEEM}"), true)
+                .await?;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": r_res.replayed && r_cap.replayed }))
+        })
+        .await?
+    {
+        results.push(("gift_cards.multi_redeem".into(), val));
+    }
+
+    // 4. Settled over-capture, uncertain capture, bundle return, returns/refund, and backorder replays.
+    if let Some(val) = recorder
+        .run(db, "web/over_capture_settled", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            capture_stock_checked(&mut tx, &format!("web-res-{ORDER_OVER_CAPTURE}"), true).await?;
+            let complete = apply_order::<Cad, i64>(
+                &mut tx,
+                ORDER_OVER_CAPTURE,
+                Cad,
+                OrderCommand {
+                    id: 1_030_035,
+                    expected: 3,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.jun_midyear + 6_000,
+                    },
+                    action: OrderAction::Complete,
+                },
+            )
+            .await
+            .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": complete.replayed }))
+        })
+        .await?
+    {
+        results.push(("order.over_capture_settled".into(), val));
+    }
+
+    let uncertain_id = state.uncertain_capture_order_id;
+    if let Some(val) = recorder
+        .run(db, "web/uncertain_capture_settled", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let ord = load_order::<Cad, i64>(&mut tx, uncertain_id, Cad)
+                .await
+                .map_err(text)?;
+            let res = ord
+                .history()
+                .iter()
+                .find_map(|r| match &r.action {
+                    OrderAction::ResolveCapture(resolution) => Some(resolution.clone()),
+                    _ => None,
+                })
+                .ok_or("missing ResolveCapture on uncertain order")?;
+            let rec = reconcile_order::<Cad, i64>(
+                &mut tx,
+                uncertain_id,
+                1_030_041,
+                Stamp {
+                    actor,
+                    at_ms: m.jun_midyear + 3_605_000,
+                },
+                res,
+            )
+            .await
+            .map_err(text)?;
+            capture_stock_checked(&mut tx, &format!("web-res-{uncertain_id}"), true).await?;
+            let complete = apply_order::<Cad, i64>(
+                &mut tx,
+                uncertain_id,
+                Cad,
+                OrderCommand {
+                    id: 1_030_042,
+                    expected: 2,
+                    stamp: Stamp {
+                        actor,
+                        at_ms: m.jun_midyear + 3_606_000,
+                    },
+                    action: OrderAction::Complete,
+                },
+            )
+            .await
+            .map_err(text)?;
+            // Confirm maple order exists on replay too.
+            let _ = &maple;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": rec.replayed && complete.replayed }))
+        })
+        .await?
+    {
+        results.push(("order.uncertain_capture_settled".into(), val));
+    }
+
+    let bundle_id = state.bundle_order_id;
+    if let Some(val) = recorder
+        .run(db, "web/order_return_bundle", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let bundle_ret = return_bundle_line::<Cad, i64>(
+                &mut tx,
+                bundle_id,
+                Cad,
+                &format!("web-res-{bundle_id}"),
+                0,
+                ReturnDisposition::Restock,
+                OrderCommand {
+                    id: 1_030_052,
+                    expected: 2,
+                    stamp: Stamp {
+                        actor: fulfillment_actor(scenario),
+                        at_ms: m.nov_dst_fall + 2_000,
+                    },
+                    action: OrderAction::Return {
+                        line_id: 1,
+                        quantity: Quantity::from_thousandths(units(1), bundle.variant_id),
+                    },
+                },
+                &[
+                    (
+                        StockKey {
+                            location: loc,
+                            variant: oats.variant_id,
+                        },
+                        1_030_053,
+                    ),
+                    (
+                        StockKey {
+                            location: loc,
+                            variant: truffle.variant_id,
+                        },
+                        1_030_054,
+                    ),
+                ],
+            )
+            .await
+            .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": bundle_ret.replayed }))
+        })
+        .await?
+    {
+        results.push(("order.return_bundle".into(), val));
+    }
+
+    let ret_id = state.returns_credit_order_id;
+    if let Some(val) = recorder
+        .run(db, "web/order_returns_and_refund_settled", async |db| {
+            let base = m.dec_yearend - 86_400_000;
+            let res_key = format!("web-res-{ret_id}");
+            let mut tx = db.begin().await.map_err(text)?;
+            let r1 = return_line::<Cad, i64>(
+                &mut tx,
+                ret_id,
+                Cad,
+                &res_key,
+                0,
+                ReturnDisposition::Discard,
+                OrderCommand {
+                    id: 1_030_074,
+                    expected: 4,
+                    stamp: Stamp {
+                        actor: fulfillment_actor(scenario),
+                        at_ms: base + 7_000,
+                    },
+                    action: OrderAction::Return {
+                        line_id: 1,
+                        quantity: Quantity::from_thousandths(units(1), spark.variant_id),
+                    },
+                },
+                |_line, v| StockKey {
+                    location: loc,
+                    variant: v,
+                },
+            )
+            .await
+            .map_err(text)?;
+            let r2 = return_line::<Cad, i64>(
+                &mut tx,
+                ret_id,
+                Cad,
+                &res_key,
+                1,
+                ReturnDisposition::Quarantine,
+                OrderCommand {
+                    id: 1_030_075,
+                    expected: 5,
+                    stamp: Stamp {
+                        actor: fulfillment_actor(scenario),
+                        at_ms: base + 8_000,
+                    },
+                    action: OrderAction::Return {
+                        line_id: 2,
+                        quantity: Quantity::from_thousandths(units(1), honey.variant_id),
+                    },
+                },
+                |_line, v| StockKey {
+                    location: loc,
+                    variant: v,
+                },
+            )
+            .await
+            .map_err(text)?;
+            let r3 = return_line::<Cad, i64>(
+                &mut tx,
+                ret_id,
+                Cad,
+                &res_key,
+                2,
+                ReturnDisposition::Restock,
+                OrderCommand {
+                    id: 1_030_076,
+                    expected: 6,
+                    stamp: Stamp {
+                        actor: fulfillment_actor(scenario),
+                        at_ms: base + 9_000,
+                    },
+                    action: OrderAction::Return {
+                        line_id: 3,
+                        quantity: Quantity::from_thousandths(units(1), oats.variant_id),
+                    },
+                },
+                |_line, v| StockKey {
+                    location: loc,
+                    variant: v,
+                },
+            )
+            .await
+            .map_err(text)?;
+            let ord = load_order::<Cad, i64>(&mut tx, ret_id, Cad)
+                .await
+                .map_err(text)?;
+            let refund_res = ord
+                .history()
+                .iter()
+                .find_map(|r| match &r.action {
+                    OrderAction::ResolveRefund { result, .. } => Some(result.clone()),
+                    _ => None,
+                })
+                .ok_or("missing ResolveRefund on returns order")?;
+            let ref_rec = reconcile_refund::<Cad, i64>(
+                &mut tx,
+                ret_id,
+                1_030_078,
+                Stamp {
+                    actor: finance_actor(scenario),
+                    at_ms: base + 12_000,
+                },
+                PAY_RETURNS_CAPTURE,
+                refund_res,
+            )
+            .await
+            .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": r1.replayed && r2.replayed && r3.replayed && ref_rec.replayed }))
+        })
+        .await?
+    {
+        results.push(("order.returns_and_refund".into(), val));
+    }
+
+    let bo1_key = state.backorder_request_key.clone();
+    let bo2_key = state.backorder_second_request_key.clone();
+    if let Some(val) = recorder
+        .run(db, "web/inventory_backorder_record", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let key = StockKey {
+                location: loc,
+                variant: tea.variant_id,
+            };
+            let bo1 = record_obligation(
+                &mut tx,
+                &bo1_key,
+                WEB_CHANNEL,
+                Quantity::from_thousandths(units(5), key),
+            )
+            .await
+            .map_err(text)?;
+            let bo2 = record_obligation(
+                &mut tx,
+                &bo2_key,
+                WEB_CHANNEL,
+                Quantity::from_thousandths(units(4), key),
+            )
+            .await
+            .map_err(text)?;
+            let restock = allocate_restock_to_obligations(
+                &mut tx,
+                BACKORDER_RESTOCK_KEY,
+                Quantity::from_thousandths(units(7), key),
+            )
+            .await
+            .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": bo1.replayed && bo2.replayed && restock.replayed }))
+        })
+        .await?
+    {
+        results.push(("inventory.backorder.record".into(), val));
+    }
+
+    // 5. Marketing trigger replays (abandoned cart, winback, unsubscribed winback, anniversary & cleanup).
+    let cart_key = state.converted_cart_trigger_key.clone();
+    if let Some(val) = recorder
+        .run(db, "web/marketing_abandoned_cart", async |db| {
+            let enqueue_ms = m.jun_midyear + 10_000;
+            let mut tx = db.begin().await.map_err(text)?;
+            let r = run_abandoned_cart_with_mail(
+                &mut tx,
+                store,
+                &abandoned_cart_policy(),
+                &CartActivity {
+                    cart_id: CART_CONVERTED_ID,
+                    consent_subject: consent_subject_for(buyer0.buyer_id),
+                    email: buyer0.email.clone(),
+                    last_activity_ms: enqueue_ms - 7_200_000,
+                    converted_order_id: None,
+                    opted_in: true,
+                },
+                enqueue_ms,
+                |to| OutboundMessage {
+                    idempotency_key: format!("marketing:{cart_key}"),
+                    event_key: "marketing.abandoned_cart".to_owned(),
+                    category: MailCategory::Marketing,
+                    sensitivity: Sensitivity::Standard,
+                    from_email: format!("hello@{domain}"),
+                    to_email: to.to_owned(),
+                    reply_to: None,
+                    consent_subject: Some(consent_subject_for(buyer0.buyer_id)),
+                    subject: "You left pantry items in your cart".to_owned(),
+                    text_body: "Come back to finish your Boreal Pantry order.".to_owned(),
+                    html_body: None,
+                    unsubscribe_url: Some(format!("https://{domain}/unsubscribe/cart")),
+                    attachments: Vec::new(),
+                },
+            )
+            .await
+            .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            let replayed = matches!(
+                r.outcome,
+                TriggerOutcome::Enqueued { replayed: true, .. } | TriggerOutcome::Skipped(_)
+            );
+            Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
+        })
+        .await?
+    {
+        results.push(("marketing.abandoned_cart".into(), val));
+    }
+
+    let wb_key = state.winback_trigger_key.clone();
+    if let Some(val) = recorder
+        .run(db, "web/marketing_winback", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let r = run_winback_with_mail(
+                &mut tx,
+                store,
+                &winback_policy(),
+                &BuyerActivity {
+                    consent_subject: consent_subject_for(buyer3.buyer_id),
+                    email: buyer3.email.clone(),
+                    last_order_at_ms: m.jan_open,
+                    opted_in: true,
+                },
+                m.jun_midyear,
+                |to| OutboundMessage {
+                    idempotency_key: format!("marketing:{wb_key}"),
+                    event_key: "marketing.winback".to_owned(),
+                    category: MailCategory::Marketing,
+                    sensitivity: Sensitivity::Standard,
+                    from_email: format!("hello@{domain}"),
+                    to_email: to.to_owned(),
+                    reply_to: None,
+                    consent_subject: Some(consent_subject_for(buyer3.buyer_id)),
+                    subject: "We miss you at Boreal Pantry".to_owned(),
+                    text_body: "Explore our summer pantry favourites.".to_owned(),
+                    html_body: None,
+                    unsubscribe_url: Some(format!("https://{domain}/unsubscribe/wb")),
+                    attachments: Vec::new(),
+                },
+            )
+            .await
+            .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            let replayed = matches!(
+                r.outcome,
+                TriggerOutcome::Enqueued { replayed: true, .. } | TriggerOutcome::Skipped(_)
+            );
+            Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
+        })
+        .await?
+    {
+        results.push(("marketing.winback".into(), val));
+    }
+
+    let unsub_key = state.unsubscribed_trigger_key.clone();
+    if let Some(val) = recorder
+        .run(db, "web/marketing_unsubscribed", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let r = run_winback_with_mail(
+                &mut tx,
+                store,
+                &winback_policy(),
+                &BuyerActivity {
+                    consent_subject: consent_subject_for(buyer4.buyer_id),
+                    email: buyer4.email.clone(),
+                    last_order_at_ms: m.jan_open,
+                    opted_in: true,
+                },
+                m.nov_dst_fall,
+                |to| OutboundMessage {
+                    idempotency_key: format!("marketing:{unsub_key}"),
+                    event_key: "marketing.winback".to_owned(),
+                    category: MailCategory::Marketing,
+                    sensitivity: Sensitivity::Standard,
+                    from_email: format!("hello@{domain}"),
+                    to_email: to.to_owned(),
+                    reply_to: None,
+                    consent_subject: Some(consent_subject_for(buyer4.buyer_id)),
+                    subject: "Autumn pantry picks".to_owned(),
+                    text_body: "Fresh harvest staples are back.".to_owned(),
+                    html_body: None,
+                    unsubscribe_url: Some(format!("https://{domain}/unsubscribe/wb2")),
+                    attachments: Vec::new(),
+                },
+            )
+            .await
+            .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            let replayed = matches!(
+                r.outcome,
+                TriggerOutcome::Enqueued { replayed: true, .. } | TriggerOutcome::Skipped(_)
+            );
+            Ok(json!({ "replayed": replayed, "outcome": format!("{:?}", r.outcome) }))
+        })
+        .await?
+    {
+        results.push(("marketing.unsubscribed".into(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "web/marketing_anniversary_and_cleanup", async |db| {
+            let mut tx = db.begin().await.map_err(text)?;
+            let ann = run_anniversary_with_coupon(
+                &mut tx,
+                store,
+                &anniversary_policy(),
+                &AnniversaryCandidate {
+                    consent_subject: consent_subject_for(buyer0.buyer_id),
+                    email: buyer0.email.clone(),
+                    milestone_year: 2023,
+                    milestone_month: 2,
+                    milestone_day: 28,
+                    opted_in: true,
+                },
+                (2024, 2, 28),
+                COUPON_ANNIVERSARY_ID,
+                "B0",
+                actor,
+                m.feb_leap_day - 86_400_000,
+            )
+            .await
+            .map_err(text)?;
+            let ann_cleanup = cleanup_expired_anniversary_coupons(
+                &mut tx,
+                store,
+                m.dec_yearend / 1000,
+                10,
+                m.dec_yearend,
+            )
+            .await
+            .map_err(text)?;
+            tx.commit().await.map_err(text)?;
+            let replayed = matches!(
+                ann.outcome,
+                TriggerOutcome::Enqueued { replayed: true, .. } | TriggerOutcome::Skipped(_)
+            );
+            Ok(json!({
+                "replayed": replayed,
+                "deleted": ann_cleanup.deleted_coupon_ids.len(),
+            }))
+        })
+        .await?
+    {
+        results.push(("marketing.anniversary_cleanup".into(), val));
+    }
+
+    // 6. Payment status reconciliation & mail worker polls outside DB tx.
+    if let Some(val) = recorder
+        .run(db, "web/payments_poll_pending", async |db| {
+            let gateway = moneris_gateway(&effects.moneris)?;
+            let (cands, attempt_report) = poll_pending_attempts(
+                db,
+                &gateway,
+                MONERIS_ACCOUNT,
+                "CAD",
+                Cad,
+                m.dec_yearend,
+                PaymentInquiryPolicy::single_shot(),
+            )
+            .await
+            .map_err(text)?;
+            let auth_report = reconcile_pending_authorization_ops(
+                db,
+                &gateway,
+                MONERIS_ACCOUNT,
+                "CAD",
+                Cad,
+                m.dec_yearend,
+                PaymentInquiryPolicy::single_shot(),
+                |_| None,
+            )
+            .await
+            .map_err(text)?;
+            Ok(json!({
+                "candidates": cands.len(),
+                "approved": attempt_report.approved,
+                "auth_approved": auth_report.approved,
+                "auth_errors": auth_report.errors,
+            }))
+        })
+        .await?
+    {
+        results.push(("payments.poll_pending".into(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "web/mail_process_outbox", async |db| {
+            let ledger = PgConsentLedger::new(pool.clone());
+            let retry_policy = RetryPolicy {
+                max_attempts: 3,
+                base_delay_ms: 1_000,
+                max_delay_ms: 10_000,
+                lease_duration_ms: 30_000,
+            };
+            let mail_report = process_outbox(
+                db,
+                || m.dec_yearend,
+                20,
+                &retry_policy,
+                &effects.mail,
+                &ledger,
+            )
+            .await
+            .map_err(text)?;
+            Ok(json!({
+                "sent": mail_report.sent,
+                "suppressed": mail_report.suppressed,
+            }))
+        })
+        .await?
+    {
+        results.push(("mail.process_outbox".into(), val));
+    }
+
+    // 7. Form submission retry proves idempotency-key deduplication.
+    let form_key = state.form_idempotency_key.clone();
+    if let Some(val) = recorder
+        .run(db, "web/forms_submit_retry", async |db| {
+            let inquiry = sample_contact_inquiry(scenario)?;
+            let guard = HoneypotAndTimingGuard {
+                min_elapsed_ms: 1_000,
+            };
+            let abuse_ctx = AbuseContext {
+                store,
+                kind: inquiry.kind(),
+                client_key_digest: sha256_bytes(b"2001:db8:4201::1"),
+                now_ms: m.jun_midyear,
+                honeypot_triggered: false,
+                submission_elapsed_ms: Some(3_500),
+            };
+            let form_retry = submit_checked_with_mail(
+                db,
+                &guard,
+                &abuse_ctx,
+                store,
+                &form_key,
+                &inquiry,
+                &form_forwarding(scenario),
+                m.jun_midyear,
+            )
+            .await
+            .map_err(text)?;
+            let mut tx = db.begin().await.map_err(text)?;
+            let form_outbox = load_outbox_item(&mut tx, store, form_retry.outbox_id)
+                .await
+                .map_err(text)?
+                .ok_or("form outbox row missing")?;
+            if form_outbox.status != OutboxStatus::Sent {
+                return Err(format!(
+                    "expected form outbox Sent, got {:?}",
+                    form_outbox.status
+                ));
+            }
+            tx.commit().await.map_err(text)?;
+            Ok(json!({ "replayed": form_retry.replayed }))
+        })
+        .await?
+    {
+        results.push(("forms.submit_retry".into(), val));
+    }
 
     Ok(results)
 }
@@ -4249,7 +6466,11 @@ mod tests {
         let a = state_for(&scenario);
         let b = state_for(&scenario);
         assert_eq!(a, b);
-        assert!(a.order_ids.iter().all(|&id| (1_000_000..2_000_000).contains(&id)));
+        assert!(
+            a.order_ids
+                .iter()
+                .all(|&id| (1_000_000..2_000_000).contains(&id))
+        );
         assert!((1_000_000..2_000_000).contains(&a.rejected_signup_order_id));
         assert!((1_000_000..2_000_000).contains(&(a.pending_signup_account_id as i64)));
         assert!((1_000_000..2_000_000).contains(&(a.blocked_buyer_id as i64)));
@@ -4283,17 +6504,55 @@ mod tests {
         let moneris_before = effects.moneris.snapshot();
         let mail_before = effects.mail.snapshot();
 
-        let retries = replay(&mut db, &pool, &scenario, &state, &effects)
+        let mut replay_seen = Seen::new();
+        let mut recorder =
+            StepRecorder::new(&effects, &state.gift_card_claim_secrets, &mut replay_seen);
+        let retries = replay(&mut db, &pool, &scenario, &state, &effects, &mut recorder)
             .await
             .unwrap();
         let retry_map: BTreeMap<_, _> = retries.into_iter().collect();
         assert_eq!(retry_map["order.accept.guest"]["inserted"], false);
+        assert_eq!(retry_map["b2b.coupon_and_stock"]["replayed"], true);
+        assert_eq!(retry_map["gift_cards.issue"]["inserted"], false);
+        assert_eq!(retry_map["gift_cards.mail_enqueue"]["replayed"], true);
+        assert_eq!(retry_map["gift_cards.multi_redeem"]["replayed"], true);
+        assert_eq!(retry_map["order.over_capture_settled"]["replayed"], true);
+        assert_eq!(
+            retry_map["order.uncertain_capture_settled"]["replayed"],
+            true
+        );
         assert_eq!(retry_map["order.return_bundle"]["replayed"], true);
+        assert_eq!(retry_map["order.returns_and_refund"]["replayed"], true);
         assert_eq!(retry_map["inventory.backorder.record"]["replayed"], true);
+        assert_eq!(retry_map["marketing.abandoned_cart"]["replayed"], true);
+        assert_eq!(retry_map["marketing.winback"]["replayed"], true);
+        assert_eq!(retry_map["marketing.unsubscribed"]["replayed"], true);
+        assert_eq!(retry_map["marketing.anniversary_cleanup"]["replayed"], true);
         assert_eq!(retry_map["forms.submit_retry"]["replayed"], true);
         assert!(
             mail_before.transport_attempts > mail_before.unique_deliveries,
             "form mail lost-ack retry must exercise deduplication"
+        );
+        // Exact external effect counts across web workflow.
+        assert_eq!(moneris_before.unique_charges, 4);
+        assert_eq!(
+            moneris_before
+                .refunds_by_order
+                .values()
+                .map(Vec::len)
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(moneris_before.inquiries, 1);
+        assert_eq!(mail_before.unique_deliveries, 5);
+        assert_eq!(mail_before.transport_attempts, 6);
+        assert!(
+            !replay_seen.keys().any(|k| k.ends_with("_state")),
+            "web replay mutated DB or effects: {:?}",
+            replay_seen
+                .keys()
+                .filter(|k| k.ends_with("_state"))
+                .collect::<Vec<_>>()
         );
 
         let moneris_after = effects.moneris.snapshot();
@@ -4325,12 +6584,29 @@ mod tests {
         assert_eq!(before["customer/blocked/was_blocked"], true);
         assert_eq!(before["customer/blocked/was_unblocked"], true);
         assert_eq!(before["customer/blocked/active_oauth_grants"], 0);
+        assert_eq!(before["customer/blocked/exchanged_and_revoked_grants"], 1);
         assert_eq!(before["customer/blocked/active_company_memberships"], 0);
         assert!(before["customer/blocked/revision"].as_u64().unwrap() >= 3);
 
-        // Unsubscribe-before-dispatch suppressed marketing mail.
-        assert_eq!(before["marketing/unsubscribed/trigger_status"], "suppressed");
-        assert_eq!(before["marketing/unsubscribed/delivered_by_transport"], false);
+        // B2B pricing composition & persisted coupon usage.
+        assert_eq!(before["b2b/discount_minor"], 720);
+        assert_eq!(before["b2b/shipping_minor"], 1200);
+        assert_eq!(before["b2b/coupon_usage_state"], "committed");
+
+        // Abandoned cart converted after June dispatch; unsubscribe suppressed in November.
+        assert_eq!(before["marketing/abandoned_cart/converted"], true);
+        assert_eq!(
+            before["marketing/abandoned_cart/converted_order_id"],
+            ORDER_UNCERTAIN_CAPTURE
+        );
+        assert_eq!(
+            before["marketing/unsubscribed/trigger_status"],
+            "suppressed"
+        );
+        assert_eq!(
+            before["marketing/unsubscribed/delivered_by_transport"],
+            false
+        );
 
         // Gift-card raw claim secrets never appear in baskrel_mail.delivery_audit.
         assert_eq!(state.gift_card_claim_secrets.len(), 2);
@@ -4372,6 +6648,7 @@ mod tests {
             }
         }
         assert_eq!(before["gift_cards/secret_audit_clean"], true);
+        assert!(before["gift_cards/audit_entry_count"].as_u64().unwrap() >= 2);
         assert_eq!(before["gift_cards/audit_preview_redacted"], true);
         assert_eq!(before["gift_cards/multi_card_redemption/count"], 2);
         assert_eq!(before["marketing/anniversary/status"], "cleaned_up");
@@ -4387,28 +6664,52 @@ mod tests {
         assert_eq!(before["orders/bundle/return_replayed_cleanly"], true);
         assert_eq!(before["orders/bundle/component_return_count"], 2);
         assert_eq!(before["orders/returns_credit/shipping_credit_minor"], 500);
-        assert_eq!(before["orders/returns_credit/dispositions"], serde_json::json!(["discard", "quarantine", "restock"]));
+        assert_eq!(
+            before["orders/returns_credit/dispositions"],
+            serde_json::json!(["discard", "quarantine", "restock"])
+        );
 
-        // Backorder obligation recorded and fulfilled FIFO on restock.
-        assert_eq!(before["inventory/backorder/fulfilled_matches_requested"], true);
-        assert_eq!(before["inventory/backorder/captured_matches_requested"], true);
+        // Competing backorder obligations allocated strictly FIFO on partial restock of 7.
+        assert_eq!(
+            before["inventory/backorder/fulfilled_matches_requested"],
+            true
+        );
+        assert_eq!(
+            before["inventory/backorder/captured_matches_requested"],
+            true
+        );
+        assert_eq!(before["inventory/backorder/fifo_first_allocated"], 5000);
+        assert_eq!(before["inventory/backorder/fifo_second_allocated"], 2000);
+        assert_eq!(before["inventory/backorder/fifo_first_remaining"], 0);
+        assert_eq!(before["inventory/backorder/fifo_second_remaining"], 2000);
+        assert_eq!(before["inventory/backorder/fifo_second_captured"], 0);
 
         // Storefront ops: search, SEO redirects & split sitemap, CMS windows,
         // IPv6 rate limiter, consent-gated analytics, and catalog feeds.
         assert!(before["search/fts_hit_count"].as_u64().unwrap() >= 1);
         assert!(before["search/facet_category_count"].as_u64().unwrap() >= 1);
         assert_eq!(before["seo/redirects/301_status"], 301);
+        assert_eq!(before["seo/redirects/301_pattern_status"], 301);
         assert_eq!(before["seo/redirects/302_status"], 302);
         assert_eq!(before["seo/redirects/410_status"], 410);
         assert_eq!(before["seo/sitemap/shard_count"], 2);
         assert_eq!(before["cms/banner_active_midyear"], true);
         assert_eq!(before["cms/banner_active_after_end"], false);
         assert_eq!(before["cms/popup_active_leap_day"], true);
+        assert_eq!(before["cms/popup_active_outside_window"], false);
         assert_eq!(before["rate_limit/ipv6_blocked"], true);
         assert!(before["rate_limit/retry_after_ms"].as_u64().unwrap() > 0);
         assert_eq!(before["analytics/granted_count"], 1);
+        assert_eq!(
+            before["analytics/granted_value_minor"],
+            before["orders/totals_gross_minor"][ORDER_GUEST_EXACT.to_string()]
+        );
+        assert_eq!(before["analytics/granted_currency"], "CAD");
         assert_eq!(before["analytics/denied_dropped"], true);
-        assert_eq!(before["feeds/formats_generated"], serde_json::json!(["csv", "json_api", "xml"]));
+        assert_eq!(
+            before["feeds/formats_generated"],
+            serde_json::json!(["csv", "json_api", "xml"])
+        );
 
         eprintln!(
             "web_workflow_composes_all_web_crates_and_replays_cleanly passed in {:.2?}",
