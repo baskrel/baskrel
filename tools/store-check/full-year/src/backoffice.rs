@@ -1255,9 +1255,12 @@ pub async fn run(
     .await
     .map_err(text)?;
 
-    accept_order(&mut tx, BO_ORDER_ID, &order_initial)
+    let inserted = accept_order(&mut tx, BO_ORDER_ID, &order_initial)
         .await
         .map_err(text)?;
+    if !inserted {
+        return Err("expected fresh back-office order insert".to_owned());
+    }
     save_line_metadata(&mut tx, BO_ORDER_ID, 0, &metadata)
         .await
         .map_err(text)?;
@@ -1265,9 +1268,12 @@ pub async fn run(
         .await
         .map_err(text)?;
     for note in &notes {
-        append_note(&mut tx, BO_ORDER_ID, note)
+        if !append_note(&mut tx, BO_ORDER_ID, note)
             .await
-            .map_err(text)?;
+            .map_err(text)?
+        {
+            return Err(format!("expected fresh back-office note {}", note.id));
+        }
     }
 
     reserve_stock(
@@ -1278,9 +1284,18 @@ pub async fn run(
         &[Quantity::from_thousandths(units(BO_PRODUCT_QTY), stock_key)],
     )
     .await
-    .map_err(text)?;
+    .map_err(text)
+    .and_then(|r| {
+        if r.value == StockState::Held && !r.replayed {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected fresh Held back-office reservation, got {r:?}"
+            ))
+        }
+    })?;
 
-    apply_order(
+    let reduce_receipt = apply_order(
         &mut tx,
         BO_ORDER_ID,
         Cad,
@@ -1300,8 +1315,11 @@ pub async fn run(
     )
     .await
     .map_err(text)?;
+    if reduce_receipt.replayed {
+        return Err("expected fresh back-office reduce command".to_owned());
+    }
 
-    adjust_stock(
+    let adj_receipt = adjust_stock(
         &mut tx,
         &res_key,
         StockEdit {
@@ -1314,6 +1332,9 @@ pub async fn run(
     )
     .await
     .map_err(text)?;
+    if adj_receipt.replayed {
+        return Err("expected fresh back-office stock adjustment".to_owned());
+    }
 
     let cap_receipt = transition_receipt(&mut tx, &res_key, InventoryAction::Capture)
         .await
@@ -1332,10 +1353,9 @@ pub async fn run(
     )
     .await
     .map_err(text)?;
-    if order_alloc.formatted != state.allocated_numbers[0] {
+    if order_alloc.replayed || order_alloc.formatted != state.allocated_numbers[0] {
         return Err(format!(
-            "unexpected order sequence {}",
-            order_alloc.formatted
+            "unexpected order sequence receipt: {order_alloc:?}"
         ));
     }
     tx.commit().await.map_err(text)?;
@@ -1405,7 +1425,7 @@ pub async fn run(
     if !dup_transfer.replayed {
         return Err("duplicate deferred bank transfer must replay idempotently".to_owned());
     }
-    apply_order(
+    let complete_receipt = apply_order(
         &mut tx,
         BO_ORDER_ID,
         Cad,
@@ -1421,6 +1441,9 @@ pub async fn run(
     )
     .await
     .map_err(text)?;
+    if complete_receipt.replayed {
+        return Err("expected fresh back-office order completion".to_owned());
+    }
 
     let invoice_alloc = allocate_seq(
         &mut tx,
@@ -1438,12 +1461,13 @@ pub async fn run(
     )
     .await
     .map_err(text)?;
-    if invoice_alloc.formatted != state.allocated_numbers[1]
+    if invoice_alloc.replayed
+        || credit_alloc.replayed
+        || invoice_alloc.formatted != state.allocated_numbers[1]
         || credit_alloc.formatted != state.allocated_numbers[2]
     {
         return Err(format!(
-            "unexpected invoice/credit sequence numbers: {}, {}",
-            invoice_alloc.formatted, credit_alloc.formatted
+            "unexpected invoice/credit sequence receipts: {invoice_alloc:?}, {credit_alloc:?}"
         ));
     }
 
@@ -1938,10 +1962,18 @@ pub async fn observe(
         .find(|a| a.outcome.as_str() == "sent")
         .map(|a| a.attachment_sha256s.iter().map(|d| hex_encode(d)).collect())
         .unwrap_or_default();
+    let inv_chronology_valid = inv_record
+        .provider_accepted_at_ms
+        .is_some_and(|acc| acc >= inv_record.created_at_ms);
     record(
         seen,
         "backoffice/mail/invoice_status".into(),
         json!(inv_record.status.as_str()),
+    )?;
+    record(
+        seen,
+        "backoffice/mail/invoice_chronology_valid".into(),
+        json!(inv_chronology_valid),
     )?;
     record(
         seen,
@@ -1955,6 +1987,7 @@ pub async fn observe(
     )?;
 
     let mut digest_statuses = Vec::new();
+    let mut digest_chronology_valid = true;
     for key in &state.digest_mail_idempotency_keys {
         let outbox_id = lookup_outbox_id_by_key(db, store, key).await?;
         let mut tx = db.begin().await.map_err(text)?;
@@ -1963,11 +1996,22 @@ pub async fn observe(
             .map_err(text)?
             .ok_or_else(|| format!("digest outbox row missing for {key}"))?;
         tx.commit().await.map_err(text)?;
+        if !rec
+            .provider_accepted_at_ms
+            .is_some_and(|acc| acc >= rec.created_at_ms)
+        {
+            digest_chronology_valid = false;
+        }
         digest_statuses.push(json!({
             "key": key,
             "status": rec.status.as_str(),
         }));
     }
+    record(
+        seen,
+        "backoffice/digests/mail_chronology_valid".into(),
+        json!(digest_chronology_valid),
+    )?;
     record(
         seen,
         "backoffice/digests/runs".into(),
@@ -2094,6 +2138,11 @@ pub async fn replay(
                 }
             }
             tx.commit().await.map_err(text)?;
+            if inserted || notes_inserted {
+                return Err(format!(
+                    "back-office accept/notes replay disagreed: inserted={inserted}, notes_inserted={notes_inserted}"
+                ));
+            }
             Ok(json!({ "inserted": inserted || notes_inserted }))
         })
         .await?
@@ -2247,6 +2296,90 @@ pub async fn replay(
         .await?
     {
         results.push(("mail.invoice_enqueue".into(), val));
+    }
+
+    let product = find_truffle_product(scenario)?;
+    let monthly_rates = ontario_rates(scenario)?;
+    for (idx, &month) in BO_MONTHLY_ORDER_MONTHS.iter().enumerate() {
+        let ord_id = monthly_order_id(idx);
+        let at_ms = monthly_order_at_ms(month);
+        let step_name = format!("bo/monthly_order_{month:02}");
+        if let Some(val) = recorder
+            .run(db, &step_name, async |db| {
+                let q = quote_cart(
+                    &[CartLine {
+                        id: 1,
+                        kind: CartKind::Custom {
+                            unit_price: cad(product.unit_price_minor).per(1_i64),
+                            quantity: Quantity::from_thousandths(units(1), 1_i64),
+                            discountable: false,
+                            returnable: false,
+                        },
+                        treatment: Treatment::Taxable(&monthly_rates),
+                    }],
+                    Promotion::None,
+                    RoundAt::Line,
+                )
+                .map_err(text)?;
+                let m_order = Order::new(
+                    q,
+                    Stamp {
+                        actor: owner,
+                        at_ms,
+                    },
+                )
+                .map_err(text)?;
+                let gross = m_order.totals().gross;
+                let mut tx = db.begin().await.map_err(text)?;
+                let inserted = accept_order(&mut tx, ord_id, &m_order)
+                    .await
+                    .map_err(text)?;
+                let pay = apply_order(
+                    &mut tx,
+                    ord_id,
+                    Cad,
+                    OrderCommand {
+                        id: 1,
+                        expected: 0,
+                        stamp: Stamp {
+                            actor: finance,
+                            at_ms: at_ms + 1_000,
+                        },
+                        action: OrderAction::<Cad, i64>::Payment(Payment {
+                            id: BO_MONTHLY_PAYMENT_BASE + idx as u64,
+                            kind: TenderKind::Capture,
+                            amount: gross,
+                        }),
+                    },
+                )
+                .await
+                .map_err(text)?;
+                let complete = apply_order(
+                    &mut tx,
+                    ord_id,
+                    Cad,
+                    OrderCommand {
+                        id: 2,
+                        expected: 1,
+                        stamp: Stamp {
+                            actor: owner,
+                            at_ms: at_ms + 2_000,
+                        },
+                        action: OrderAction::<Cad, i64>::Complete,
+                    },
+                )
+                .await
+                .map_err(text)?;
+                tx.commit().await.map_err(text)?;
+                Ok(json!({
+                    "replayed": !inserted && pay.replayed && complete.replayed,
+                    "inserted": inserted,
+                }))
+            })
+            .await?
+        {
+            results.push((format!("order.monthly_{month:02}"), val));
+        }
     }
 
     let mut schedule_revs = BTreeMap::new();
@@ -2428,6 +2561,16 @@ mod tests {
         assert_eq!(retry_map["order.payment"]["replayed"], true);
         assert_eq!(retry_map["order.complete"]["replayed"], true);
         assert_eq!(retry_map["mail.invoice_enqueue"]["replayed"], true);
+        for month in BO_MONTHLY_ORDER_MONTHS {
+            assert_eq!(
+                retry_map[&format!("order.monthly_{month:02}")]["replayed"],
+                true
+            );
+            assert_eq!(
+                retry_map[&format!("order.monthly_{month:02}")]["inserted"],
+                false
+            );
+        }
         assert_eq!(retry_map["digest.daily:2024-02-29"]["replayed"], true);
         assert_eq!(retry_map["digest.weekly:2024-W09"]["replayed"], true);
         assert_eq!(retry_map["digest.daily:2024-03-10"]["replayed"], true);
@@ -2513,6 +2656,8 @@ mod tests {
         assert_eq!(before["backoffice/invoice/reconciles"], true);
         assert_eq!(before["backoffice/packing_slip/price_free"], true);
         assert_eq!(before["backoffice/mail/invoice_status"], "sent");
+        assert_eq!(before["backoffice/mail/invoice_chronology_valid"], true);
+        assert_eq!(before["backoffice/digests/mail_chronology_valid"], true);
         assert_eq!(
             before["backoffice/mail/invoice_audit_outcomes"],
             json!(["enqueued", "sent"])
