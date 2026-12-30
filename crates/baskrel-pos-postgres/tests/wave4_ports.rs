@@ -6079,6 +6079,579 @@ async fn c2_settlement_guards_reject_cap_overflow_and_sub_100_free_baskets() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn c2_settlement_guards_reject_sub_100_free_merchandise_with_ineligible_or_tax() {
+    let mut db = connect_wave4().await;
+    let store = 4914;
+    let location = 494;
+    let reg = 1;
+    let sess = 914;
+    let actor = 7;
+    let company_id = 795_u64;
+    let now_ms = db_now_ms(&mut db).await;
+    let now_sec = now_ms.div_euclid(1_000);
+    let catalog = tender_catalog_gc_first();
+    let coupon_store = PgCouponUsageStore;
+    let gift_cards = PgGiftCardAllocator;
+    let stamp = Stamp {
+        actor,
+        at_ms: now_ms,
+    };
+
+    let variants: Vec<i64> = (494_001..=494_012).collect();
+    transaction(&mut db, async |tx| {
+        let loads: Vec<_> = variants
+            .iter()
+            .map(|&variant| Quantity::from_thousandths(10_000, StockKey { location, variant }))
+            .collect();
+        stock::load_opening(tx, &loads).await.unwrap();
+        Ok::<_, sqlx::Error>(())
+    })
+    .await
+    .unwrap();
+    setup_register_and_session(
+        &mut db,
+        store,
+        reg,
+        location,
+        sess,
+        actor,
+        now_ms,
+        "w4-c2-merch-s1",
+    )
+    .await;
+
+    let pct60_bytes = Rule::new(4914, *b"CAD", Benefit::Percent(6_000));
+    let stored_rule = transaction(&mut db, async |tx| {
+        upsert_rule(
+            tx,
+            store,
+            "PCT60NOCAP",
+            &pct60_bytes,
+            true,
+            None,
+            actor,
+            now_ms,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let pct60_cad = to_cad_rule(&stored_rule.rule);
+
+    let sched_60 = TierDiscountRule {
+        id: 894,
+        revision: 1,
+        company_id,
+        currency: *b"CAD",
+        priority: 10,
+        tiers: vec![Tier::new(0, 6_000)],
+        exclude_sale_items: false,
+    };
+    transaction(&mut db, async |tx| {
+        upsert_tier_schedule(tx, store, &sched_60, true, None, actor, now_ms).await
+    })
+    .await
+    .unwrap();
+
+    let validity = Period {
+        from_ms: now_ms - 60_000,
+        until_ms: Some(now_ms + 3_600_000),
+    };
+    let companies = [Company {
+        store,
+        id: company_id,
+        revision: 1,
+        standing: Standing::Active,
+        terms: Some(Agreement {
+            id: 995,
+            revision: 1,
+            validity,
+        }),
+    }];
+    let buyer = Buyer { store, person: 95 };
+    let approver = Buyer { store, person: 1 };
+    let buy_perms = [CompanyPermission::Buy];
+    let memberships = [Membership {
+        approval: Approval {
+            actor: approver,
+            manager: 1,
+            evidence: 595,
+            at_ms: now_ms - 1_000,
+        },
+        id: 395,
+        revision: 1,
+        buyer,
+        company: company_id,
+        validity,
+        revoked_at_ms: None,
+        permissions: &buy_perms,
+    }];
+    let purchase = Directory::new(&companies, &memberships, now_ms)
+        .purchase(buyer, PurchaseChoice::Company(company_id))
+        .unwrap();
+
+    let rates = rate_std();
+    let stock_for = |count: usize| -> Vec<StockLine> {
+        (0..count)
+            .map(|i| StockLine {
+                line_id: i as u64 + 1,
+                stock: Quantity::from_thousandths(
+                    1_000,
+                    StockKey {
+                        location,
+                        variant: variants[i],
+                    },
+                ),
+            })
+            .collect()
+    };
+
+    // (1) 3 x 1 eligible + 1 x 1 ineligible: manual Percent(6_000) and 60% tier -> Err(Invalid).
+    for (label, basket_id, order_id, payment_id, base_cmd, req_key, is_tier) in [
+        (
+            "inelig-manual",
+            401_u64,
+            494_101_i64,
+            494_201_u64,
+            1_i64,
+            "w4-c2-inelig-manual",
+            false,
+        ),
+        (
+            "inelig-tier",
+            402_u64,
+            494_102_i64,
+            494_202_u64,
+            10_i64,
+            "w4-c2-inelig-tier",
+            true,
+        ),
+    ] {
+        let mut basket = CounterBasket::new(basket_id, store, reg).unwrap();
+        for (i, &variant) in variants.iter().enumerate().take(3) {
+            basket
+                .add_line(catalog_line(i as u64 + 1, variant as u64, 1, 1))
+                .unwrap();
+        }
+        let mut inelig = catalog_line(4, variants[3] as u64, 1, 1);
+        if let BasketLineKind::Catalog { eligible, .. } = &mut inelig.kind {
+            *eligible = false;
+        }
+        basket.add_line(inelig).unwrap();
+        if is_tier {
+            basket
+                .set_customer(Some(buyer.person), Some(vec![]))
+                .unwrap();
+        } else {
+            basket.set_coupon(4914).unwrap();
+        }
+        transaction(&mut db, async |tx| save_basket(tx, &basket, None).await)
+            .await
+            .unwrap();
+        let ctx = Context {
+            now: now_sec,
+            roles: Some(&[]),
+            recipient_matches: None,
+            first_order: None,
+            spend: ExactAmount::from(Money::from_minor(3, Cad)),
+            used: Some(0),
+            used_by_customer: Some(0),
+            applied: &[],
+        };
+        let (ord, meta) = if is_tier {
+            let tq = sched_60
+                .quote(
+                    ExactAmount::from(Money::from_minor(3, *b"CAD")),
+                    &(0..3)
+                        .map(|i| CouponLine {
+                            id: i as u64 + 1,
+                            product: variants[i] as u64,
+                            variant: variants[i] as u64,
+                            categories: Some(&[]),
+                            on_sale: Some(false),
+                            quantity_thousandths: 1_000,
+                            amount: ExactAmount::from(Money::from_minor(1, *b"CAD")),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap()
+                .unwrap();
+            let reds: Vec<_> = tq
+                .reductions
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    (
+                        i as u64 + 1,
+                        ExactAmount::from_scaled(r.scaled(), Cad).unwrap(),
+                    )
+                })
+                .collect();
+            let cart_lines: Vec<_> = (0..4)
+                .map(|i| CartLine {
+                    id: i as u64 + 1,
+                    kind: CartKind::Product {
+                        unit_price: Money::from_minor(1, Cad).per(1_i64),
+                        quantity: Quantity::from_thousandths(1_000, 1_i64),
+                        eligible: i < 3,
+                    },
+                    treatment: Treatment::Exempt,
+                })
+                .collect();
+            let q = baskrel_cart::quote(
+                &cart_lines,
+                Promotion::PerLine {
+                    reductions: &reds,
+                    settled: None,
+                },
+                RoundAt::Line,
+            )
+            .unwrap();
+            assert_eq!(q.totals.discount.minor, 3, "{label}");
+            assert_eq!(q.totals.gross.minor, 1, "{label}");
+            let meta: Vec<_> = (0..4)
+                .map(|i| LineMetadata {
+                    line_id: i as u64 + 1,
+                    description: format!("Item {}", i + 1),
+                    sku: Some(format!("SYN-C2-{}", i + 1)),
+                    label: Some(format!("Item {}", i + 1)),
+                })
+                .collect();
+            (Order::new(q, stamp).unwrap(), meta)
+        } else {
+            let q = quote_basket::<Cad, i64>(
+                &basket,
+                Cad,
+                RoundAt::Line,
+                |_| Ok(Treatment::Exempt),
+                Some((&pct60_cad, &ctx)),
+            )
+            .unwrap();
+            assert_eq!(q.cart_quote.totals.discount.minor, 3, "{label}");
+            assert_eq!(q.cart_quote.totals.gross.minor, 1, "{label}");
+            (
+                Order::new(q.cart_quote, stamp).unwrap(),
+                metadata_from_quote(&q.line_metadata),
+            )
+        };
+        let pay = [TenderSplitEntry {
+            tender_code: "card".into(),
+            amount_minor: 1,
+            external_ref: Some(format!("TERM-{label}")),
+            gift_card_digest: None,
+            payment_id,
+        }];
+        let err = transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id: reg,
+                    session_id: sess,
+                    basket_id: Some(basket_id),
+                    expected_basket_revision: Some(basket.revision()),
+                    order_id,
+                    order: &ord,
+                    line_metadata: &meta,
+                    channel: "pos",
+                    stock_lines: &stock_for(4),
+                    bundle_lines: &[],
+                    stock_expires_ms: now_ms + 600_000,
+                    shortfall_overrides: &[],
+                    coupon: (!is_tier).then_some(CouponCommitSpec {
+                        coupon_id: 4914,
+                        customer_id: None,
+                        expected_rule_revision: Some(stored_rule.revision),
+                    }),
+                    coupon_rule: (!is_tier).then_some((&pct60_cad, &ctx)),
+                    tier_purchase: is_tier.then_some(&purchase),
+                    entries: &pay,
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: base_cmd,
+                    stamp,
+                    request_key: req_key,
+                },
+                &coupon_store,
+                &gift_cards,
+                &PgBundleCatalog,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid),
+            "expected Invalid for {label}, got {err:?}"
+        );
+    }
+
+    // (2) 9 x 1 eligible + 15% exclusive tax with RoundAt::Subtotal -> gross = 1, still rejected.
+    for (label, basket_id, order_id, payment_id, base_cmd, req_key, is_tier) in [
+        (
+            "tax-manual",
+            403_u64,
+            494_103_i64,
+            494_203_u64,
+            20_i64,
+            "w4-c2-tax-manual",
+            false,
+        ),
+        (
+            "tax-tier",
+            404_u64,
+            494_104_i64,
+            494_204_u64,
+            30_i64,
+            "w4-c2-tax-tier",
+            true,
+        ),
+    ] {
+        let mut basket = CounterBasket::new(basket_id, store, reg).unwrap();
+        for (i, &variant) in variants.iter().enumerate().take(9) {
+            basket
+                .add_line(catalog_line(i as u64 + 1, variant as u64, 1, 1))
+                .unwrap();
+        }
+        if is_tier {
+            basket
+                .set_customer(Some(buyer.person), Some(vec![]))
+                .unwrap();
+        } else {
+            basket.set_coupon(4914).unwrap();
+        }
+        transaction(&mut db, async |tx| save_basket(tx, &basket, None).await)
+            .await
+            .unwrap();
+        let ctx = Context {
+            now: now_sec,
+            roles: Some(&[]),
+            recipient_matches: None,
+            first_order: None,
+            spend: ExactAmount::from(Money::from_minor(9, Cad)),
+            used: Some(0),
+            used_by_customer: Some(0),
+            applied: &[],
+        };
+        let (ord, meta) = if is_tier {
+            let tq = sched_60
+                .quote(
+                    ExactAmount::from(Money::from_minor(9, *b"CAD")),
+                    &(0..9)
+                        .map(|i| CouponLine {
+                            id: i as u64 + 1,
+                            product: variants[i] as u64,
+                            variant: variants[i] as u64,
+                            categories: Some(&[]),
+                            on_sale: Some(false),
+                            quantity_thousandths: 1_000,
+                            amount: ExactAmount::from(Money::from_minor(1, *b"CAD")),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap()
+                .unwrap();
+            let reds: Vec<_> = tq
+                .reductions
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    (
+                        i as u64 + 1,
+                        ExactAmount::from_scaled(r.scaled(), Cad).unwrap(),
+                    )
+                })
+                .collect();
+            let cart_lines: Vec<_> = (0..9)
+                .map(|i| CartLine {
+                    id: i as u64 + 1,
+                    kind: CartKind::Product {
+                        unit_price: Money::from_minor(1, Cad).per(1_i64),
+                        quantity: Quantity::from_thousandths(1_000, 1_i64),
+                        eligible: true,
+                    },
+                    treatment: Treatment::Taxable(&rates),
+                })
+                .collect();
+            let q = baskrel_cart::quote(
+                &cart_lines,
+                Promotion::PerLine {
+                    reductions: &reds,
+                    settled: None,
+                },
+                RoundAt::Subtotal,
+            )
+            .unwrap();
+            assert_eq!(q.totals.discount.minor, 9, "{label}");
+            assert_eq!(q.totals.tax.minor, 1, "{label}");
+            assert_eq!(q.totals.gross.minor, 1, "{label}");
+            let meta: Vec<_> = (0..9)
+                .map(|i| LineMetadata {
+                    line_id: i as u64 + 1,
+                    description: format!("Tax Item {}", i + 1),
+                    sku: Some(format!("SYN-TAX-{}", i + 1)),
+                    label: Some(format!("Tax Item {}", i + 1)),
+                })
+                .collect();
+            (Order::new(q, stamp).unwrap(), meta)
+        } else {
+            let q = quote_basket::<Cad, i64>(
+                &basket,
+                Cad,
+                RoundAt::Subtotal,
+                |_| Ok(Treatment::Taxable(&rates)),
+                Some((&pct60_cad, &ctx)),
+            )
+            .unwrap();
+            assert_eq!(q.cart_quote.totals.discount.minor, 9, "{label}");
+            assert_eq!(q.cart_quote.totals.tax.minor, 1, "{label}");
+            assert_eq!(q.cart_quote.totals.gross.minor, 1, "{label}");
+            (
+                Order::new(q.cart_quote, stamp).unwrap(),
+                metadata_from_quote(&q.line_metadata),
+            )
+        };
+        let pay = [TenderSplitEntry {
+            tender_code: "card".into(),
+            amount_minor: 1,
+            external_ref: Some(format!("TERM-{label}")),
+            gift_card_digest: None,
+            payment_id,
+        }];
+        let err = transaction(&mut db, async |tx| {
+            commit_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id: reg,
+                    session_id: sess,
+                    basket_id: Some(basket_id),
+                    expected_basket_revision: Some(basket.revision()),
+                    order_id,
+                    order: &ord,
+                    line_metadata: &meta,
+                    channel: "pos",
+                    stock_lines: &stock_for(9),
+                    bundle_lines: &[],
+                    stock_expires_ms: now_ms + 600_000,
+                    shortfall_overrides: &[],
+                    coupon: (!is_tier).then_some(CouponCommitSpec {
+                        coupon_id: 4914,
+                        customer_id: None,
+                        expected_rule_revision: Some(stored_rule.revision),
+                    }),
+                    coupon_rule: (!is_tier).then_some((&pct60_cad, &ctx)),
+                    tier_purchase: is_tier.then_some(&purchase),
+                    entries: &pay,
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: base_cmd,
+                    stamp,
+                    request_key: req_key,
+                },
+                &coupon_store,
+                &gift_cards,
+                &PgBundleCatalog,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid),
+            "expected Invalid for {label}, got {err:?}"
+        );
+    }
+
+    // (3) Sanity: 1 x 1 eligible + 1 x 100 eligible under Percent(6_000) still succeeds.
+    let mut basket_ok = CounterBasket::new(405, store, reg).unwrap();
+    basket_ok
+        .add_line(catalog_line(1, variants[0] as u64, 1, 1))
+        .unwrap();
+    basket_ok
+        .add_line(catalog_line(2, variants[1] as u64, 100, 1))
+        .unwrap();
+    basket_ok.set_coupon(4914).unwrap();
+    transaction(&mut db, async |tx| save_basket(tx, &basket_ok, None).await)
+        .await
+        .unwrap();
+    let ctx_ok = Context {
+        now: now_sec,
+        roles: Some(&[]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(101, Cad)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    let q_ok = quote_basket::<Cad, i64>(
+        &basket_ok,
+        Cad,
+        RoundAt::Line,
+        |_| Ok(Treatment::Exempt),
+        Some((&pct60_cad, &ctx_ok)),
+    )
+    .unwrap();
+    assert_eq!(q_ok.cart_quote.totals.merchandise.minor, 101);
+    assert_eq!(q_ok.cart_quote.totals.discount.minor, 61);
+    assert_eq!(q_ok.cart_quote.totals.gross.minor, 40);
+    let ord_ok = Order::new(q_ok.cart_quote, stamp).unwrap();
+    let meta_ok = metadata_from_quote(&q_ok.line_metadata);
+    let pay_ok = [TenderSplitEntry {
+        tender_code: "card".into(),
+        amount_minor: 40,
+        external_ref: Some("TERM-c2-ok".into()),
+        gift_card_digest: None,
+        payment_id: 494_205,
+    }];
+    let receipt = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id: reg,
+                session_id: sess,
+                basket_id: Some(405),
+                expected_basket_revision: Some(basket_ok.revision()),
+                order_id: 494_105,
+                order: &ord_ok,
+                line_metadata: &meta_ok,
+                channel: "pos",
+                stock_lines: &stock_for(2),
+                bundle_lines: &[],
+                stock_expires_ms: now_ms + 600_000,
+                shortfall_overrides: &[],
+                coupon: Some(CouponCommitSpec {
+                    coupon_id: 4914,
+                    customer_id: None,
+                    expected_rule_revision: Some(stored_rule.revision),
+                }),
+                coupon_rule: Some((&pct60_cad, &ctx_ok)),
+                tier_purchase: None,
+                entries: &pay_ok,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 40,
+                stamp,
+                request_key: "w4-c2-partial-ok",
+            },
+            &coupon_store,
+            &gift_cards,
+            &PgBundleCatalog,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.state, SaleState::Completed);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn l1_replay_accepts_historical_unsettled_whole_minor_coupon_order() {
     let mut db = connect_wave4().await;
     let store = 4912;

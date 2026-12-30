@@ -2315,8 +2315,27 @@ fn validate_settlement_guards<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>
     order: &Order<C, U>,
     outcome: &DiscountOutcome<'_, C>,
 ) -> Result<(), Error> {
-    let free_from_positive =
-        order.original().totals.merchandise.minor > 0 && order.totals().gross.minor == 0;
+    let mut merchandise_discount_minor = 0_i128;
+    let mut discounted_positive = 0_usize;
+    let mut settled_to_zero = 0_usize;
+    for line in &order.original().lines {
+        if matches!(
+            line.kind,
+            CartKind::Product { .. } | CartKind::Custom { .. }
+        ) {
+            merchandise_discount_minor += i128::from(line.discount.minor);
+            if line.base.scaled() > 0 && line.reduction.scaled() > 0 {
+                discounted_positive += 1;
+                if line.assessment.net.minor == 0 {
+                    settled_to_zero += 1;
+                }
+            }
+        }
+    }
+    let merchandise_full = order.original().totals.merchandise.minor > 0
+        && merchandise_discount_minor >= i128::from(order.original().totals.merchandise.minor);
+    let all_discounted_free = discounted_positive > 0 && settled_to_zero == discounted_positive;
+    let free_from_positive = merchandise_full || all_discounted_free;
     match outcome {
         DiscountOutcome::Manual { rule, .. } => {
             if let Some(cap) = rule.cap
@@ -5661,5 +5680,99 @@ mod tests {
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("order-1:987654-0_1"));
         assert!(!rendered.contains("171, 171"));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TestCad;
+
+    impl Currency for TestCad {
+        fn code(self) -> &'static str {
+            "CAD"
+        }
+    }
+
+    #[test]
+    fn settlement_guards_ignore_shipping_and_fee_lines_when_all_merchandise_is_free() {
+        let stamp = Stamp {
+            actor: 7,
+            at_ms: 1_000,
+        };
+        let rule =
+            baskrel_coupons::Rule::new(77, TestCad, baskrel_coupons::Benefit::Percent(6_000));
+        let spec = CouponCommitSpec {
+            coupon_id: 77,
+            customer_id: None,
+            expected_rule_revision: Some(1),
+        };
+        let one_pct60_scaled = ExactAmount::<TestCad>::SCALE * 6 / 10;
+        let tier = PersistedSaleTier {
+            schedule_id: 88,
+            schedule_revision: 1,
+            company_id: 99,
+            priority: 10,
+            total_scaled: one_pct60_scaled * 3,
+            losing_coupon: None,
+        };
+        let red_60pct = ExactAmount::from_scaled(one_pct60_scaled, TestCad).unwrap();
+        let reds = [(1, red_60pct), (2, red_60pct), (3, red_60pct)];
+
+        for (label, charge_kind) in [
+            (
+                "shipping",
+                CartKind::Shipping(Money::from_minor(1, TestCad)),
+            ),
+            ("fee", CartKind::Fee(Money::from_minor(1, TestCad))),
+        ] {
+            let mut lines: Vec<baskrel_cart::Line<'_, TestCad, i64>> = (1..=3)
+                .map(|id| baskrel_cart::Line {
+                    id,
+                    kind: CartKind::Product {
+                        unit_price: Money::from_minor(1, TestCad).per(1_i64),
+                        quantity: Quantity::from_thousandths(1_000, 1_i64),
+                        eligible: true,
+                    },
+                    treatment: baskrel_tax::Treatment::Exempt,
+                })
+                .collect();
+            lines.push(baskrel_cart::Line {
+                id: 4,
+                kind: charge_kind,
+                treatment: baskrel_tax::Treatment::Exempt,
+            });
+            let quote = baskrel_cart::quote(
+                &lines,
+                baskrel_cart::Promotion::PerLine {
+                    reductions: &reds,
+                    settled: None,
+                },
+                baskrel_tax::RoundAt::Line,
+            )
+            .unwrap();
+            assert_eq!(quote.totals.merchandise.minor, 3, "{label}");
+            assert_eq!(quote.totals.discount.minor, 3, "{label}");
+            assert_eq!(quote.totals.gross.minor, 1, "{label}");
+            let order = Order::new(quote, stamp).unwrap();
+
+            let manual_err =
+                validate_settlement_guards(&order, &DiscountOutcome::Manual { spec, rule: &rule })
+                    .unwrap_err();
+            assert!(
+                matches!(manual_err, Error::Invalid),
+                "expected Invalid for manual {label}, got {manual_err:?}"
+            );
+
+            let tier_err = validate_settlement_guards(
+                &order,
+                &DiscountOutcome::Tier {
+                    tier: tier.clone(),
+                    applied_basis_points: Some(6_000),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(tier_err, Error::Invalid),
+                "expected Invalid for tier {label}, got {tier_err:?}"
+            );
+        }
     }
 }
