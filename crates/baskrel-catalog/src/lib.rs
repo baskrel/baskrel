@@ -1,4 +1,28 @@
 //! Resolve a catalogue offer for one sales channel.
+#![forbid(unsafe_code)]
+
+/// Errors returned by catalogue pricing, unit-bound, bundle, and option validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatalogError {
+    InvalidPrice,
+    CurrencyMismatch,
+    InvalidBounds,
+    InvalidQuantity,
+    InvalidOverride,
+    InvalidBundle,
+    BundleSlotCount,
+    DisallowedChild,
+    ChildLimitExceeded,
+    PartialBundleReturn,
+    InvalidOptionGroup,
+    MissingRequiredOption,
+    InvalidOptionSelection,
+    MissingAttachment,
+    UnexpectedAttachment,
+    DisallowedMediaType,
+    Arithmetic,
+}
 
 /// The inventory source's assessment for an item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,5 +51,13 @@ impl<Reason> Availability<Reason> {
     }
 }
 
+pub(crate) fn is_clean_label(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+pub mod bundle;
 pub mod gallery;
+pub mod options;
+pub mod pricing;
 pub mod recommendations;
+pub mod units;

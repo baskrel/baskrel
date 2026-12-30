@@ -36,7 +36,23 @@ impl<U> SellingUnit<U> {
         })
     }
 
-    fn allows(&self, thousandths: i64) -> bool {
+    /// The unit identifier for this selling format.
+    pub const fn unit(&self) -> &U {
+        &self.unit
+    }
+
+    /// The minimum ordering increment in thousandths of a selling unit.
+    pub const fn step_thousandths(&self) -> i64 {
+        self.step_thousandths
+    }
+
+    /// Number of base units contained in one whole selling unit.
+    pub const fn pieces_per_unit(&self) -> i64 {
+        self.pieces_per_unit
+    }
+
+    /// Whether `thousandths` is strictly positive and aligned to `step_thousandths`.
+    pub const fn allows(&self, thousandths: i64) -> bool {
         thousandths > 0 && thousandths % self.step_thousandths == 0
     }
 }

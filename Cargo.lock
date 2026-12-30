@@ -227,6 +227,10 @@ dependencies = [
 [[package]]
 name = "baskrel-catalog"
 version = "0.44.0"
+dependencies = [
+ "baskrel-pricing",
+ "baskrel-values",
+]
 
 [[package]]
 name = "baskrel-checkout-postgres"

@@ -7,3 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+baskrel-pricing = { path = "../baskrel-pricing" }
+baskrel-values = { path = "../baskrel-values" }
