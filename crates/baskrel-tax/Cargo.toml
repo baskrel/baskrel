@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 baskrel-values = { path = "../baskrel-values" }
-num-bigint = "0.4"
+num-bigint = "0.5"
 
 [dev-dependencies]
 baskrel-pricing = { path = "../baskrel-pricing" }

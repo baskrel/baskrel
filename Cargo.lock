@@ -303,7 +303,7 @@ dependencies = [
 name = "baskrel-customer-accounts-postgres"
 version = "0.45.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "baskrel-access",
  "baskrel-companies",
  "baskrel-companies-postgres",
@@ -322,7 +322,7 @@ dependencies = [
 name = "baskrel-customer-postgres"
 version = "0.45.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "baskrel-oauth",
  "getrandom",
  "http",
@@ -495,7 +495,7 @@ dependencies = [
 name = "baskrel-mcp-http"
 version = "0.45.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "baskrel-mcp",
  "http",
  "serde",
@@ -519,7 +519,7 @@ dependencies = [
 name = "baskrel-oauth"
 version = "0.45.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "http",
  "serde_json",
  "sha2",
@@ -531,7 +531,7 @@ dependencies = [
 name = "baskrel-oauth-postgres"
 version = "0.45.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "baskrel-access",
  "baskrel-access-postgres",
  "getrandom",
@@ -816,7 +816,7 @@ dependencies = [
 name = "baskrel-staff-postgres"
 version = "0.45.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "baskrel-access",
  "baskrel-access-postgres",
  "baskrel-mcp",
@@ -2150,9 +2150,9 @@ dependencies = [
 
 [[package]]
 name = "num-bigint"
-version = "0.4.8"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
