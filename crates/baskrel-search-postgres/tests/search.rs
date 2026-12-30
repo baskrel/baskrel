@@ -156,6 +156,189 @@ async fn only_an_admin_can_change_live_limits() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn admission_is_global_and_reentrant() {
+    let (url, mut admin) = connect_isolated("search_admission").await;
+    let mut a = PgConnection::connect(&url).await.unwrap();
+    let mut b = PgConnection::connect(&url).await.unwrap();
+    let mut c = PgConnection::connect(&url).await.unwrap();
+    let ext = ExtensionConfig::default();
+    let query = SearchQuery::storefront_default(1);
+    let mut staff = query.clone();
+    staff.include_hidden = true;
+
+    let mut first = a.begin().await.unwrap();
+    let mut repeat = b.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = 50")
+        .execute(&mut *repeat)
+        .await
+        .unwrap();
+    assert_eq!(search(&mut first, &query, &ext).await.unwrap().total, 0);
+    search(&mut repeat, &staff, &ext).await.unwrap();
+    let mut other = c.begin().await.unwrap();
+    let invalid = SearchQuery {
+        limit: 0,
+        ..query.clone()
+    };
+    assert!(matches!(
+        search(&mut other, &invalid, &ext).await,
+        Err(Error::Invalid(_))
+    ));
+    // A different resource in the same namespace cannot stand in for a valid slot.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, 99)")
+        .bind(i32::from_be_bytes(*b"BSKL"))
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let third = search(&mut other, &staff, &ext).await;
+    assert!(matches!(third, Err(Error::Busy)));
+    other.rollback().await.unwrap();
+
+    first.rollback().await.unwrap();
+    search(&mut repeat, &query, &ext).await.unwrap();
+    let held_by_repeat_caller: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid()
+         AND locktype = 'advisory' AND objsubid = 2 AND objid > 0 AND granted",
+    )
+    .fetch_one(&mut *repeat)
+    .await
+    .unwrap();
+    assert_eq!(held_by_repeat_caller, 1);
+    let restored_timeout_ms: i32 =
+        sqlx::query_scalar("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
+            .fetch_one(&mut *repeat)
+            .await
+            .unwrap();
+    assert_eq!(restored_timeout_ms, 50);
+    let mut other = c.begin().await.unwrap();
+    search(&mut other, &query, &ext).await.unwrap();
+
+    let mut edit = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = 50")
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    assert!(matches!(
+        set_search_limits(&mut edit, 1, 1, 250).await,
+        Err(Error::Timeout)
+    ));
+    edit.rollback().await.unwrap();
+    other.rollback().await.unwrap();
+    repeat.commit().await.unwrap();
+
+    let mut edit = admin.begin().await.unwrap();
+    let after_drain = set_search_limits(&mut edit, 1, 1, 250).await.unwrap();
+    assert_eq!(after_drain.max_concurrent, 1);
+    let mut other = c.begin().await.unwrap();
+    assert!(matches!(
+        search(&mut other, &query, &ext).await,
+        Err(Error::Busy)
+    ));
+    other.rollback().await.unwrap();
+    edit.commit().await.unwrap();
+
+    let mut holder = a.begin().await.unwrap();
+    search(&mut holder, &staff, &ext).await.unwrap();
+    let mut other = c.begin().await.unwrap();
+    assert!(matches!(
+        search(&mut other, &query, &ext).await,
+        Err(Error::Busy)
+    ));
+    other.rollback().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1, 2000)")
+            .bind(pid)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+    );
+    let mut fresh = PgConnection::connect(&url).await.unwrap();
+    let mut tx = fresh.begin().await.unwrap();
+    let after_disconnect = search(&mut tx, &query, &ext).await;
+    assert!(after_disconnect.is_ok());
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn policy_edits_require_a_fresh_transaction_without_a_search_slot() {
+    let (_, mut db) = connect_isolated("search_transactions").await;
+    let query = SearchQuery::storefront_default(1);
+    let ext = ExtensionConfig::default();
+
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        search(&mut tx, &query, &ext).await,
+        Err(Error::InvalidState)
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        set_search_limits(&mut tx, 1, 1, 100).await,
+        Err(Error::InvalidState)
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    search(&mut tx, &query, &ext).await.unwrap();
+    assert!(matches!(
+        set_search_limits(&mut tx, 1, 1, 100).await,
+        Err(Error::Busy)
+    ));
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn blocked_search_obeys_the_stricter_statement_timeout() {
+    let (url, mut admin) = connect_isolated("search_timeout").await;
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    let query = SearchQuery::storefront_default(1);
+    let ext = ExtensionConfig::default();
+
+    for (revision, policy, caller) in [(1, 2000, 50), (2, 50, 0)] {
+        let mut edit = admin.begin().await.unwrap();
+        set_search_limits(&mut edit, revision, 1, policy)
+            .await
+            .unwrap();
+        edit.commit().await.unwrap();
+        let mut blocker = admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE baskrel_search.documents IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(caller.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            search(&mut tx, &query, &ext),
+        )
+        .await
+        .expect("the database should cancel the blocked statement first");
+        assert!(matches!(result, Err(Error::Timeout)));
+        tx.rollback().await.unwrap();
+        blocker.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn extension_free_fts_trigram_facets_visibility_and_revision_monotonicity() {
     let (_, mut db) = connect_isolated("search_ext_free").await;
     let ext = ExtensionConfig::default();
@@ -649,6 +832,10 @@ async fn custom_extension_schema_works_for_non_superuser_with_empty_search_path(
     .await
     .unwrap();
 
+    sqlx::query("GRANT SELECT ON baskrel_search.search_limits TO search_reader")
+        .execute(&mut admin)
+        .await
+        .unwrap();
     let reader_url = db_url.replace("postgresql://postgres@", "postgresql://search_reader@");
     let mut reader = PgConnection::connect(&reader_url).await.unwrap();
     let ext = ExtensionConfig::with_schema("search_ext").unwrap();

@@ -6,7 +6,7 @@ The [search domain](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-
 
 ## Store search limits
 
-Migration `0002_search_limits.sql` creates one policy per store database at revision 1. The following example shows its defaults in a host configuration file. Core stores these settings but does not yet enforce them during search. It reads no configuration file.
+Migration `0002_search_limits.sql` creates one policy per store database at revision 1. The following example shows its defaults in a host configuration file. Core enforces the database policy on each search. It reads no configuration file.
 
 ```toml
 [search]
@@ -17,6 +17,12 @@ statement_timeout_ms = 250
 Give workers and the dedicated administrator role `USAGE` on `baskrel_search` and `SELECT` on `baskrel_search.search_limits`. Reserve `UPDATE` on that table for the administrator role. Check existing blanket grants. Never write settings on worker startup.
 
 Read `search_limits(tx).await?` to show the administrator both values and the current revision. After authorizing the edit in the host, call `set_search_limits(tx, expected, max_concurrent, statement_timeout_ms).await?` using the revision the administrator saw. Each limit must be between 1 and 2,147,483,647. Commit the transaction to save both values at the returned revision. A missing row on read returns `Error::InvalidState`.
+
+Use a short `READ COMMITTED` transaction for `search`, separate from checkout and business writes. Staff and storefront queries share the same slots across all workers. Repeated searches reuse one slot until commit, rollback or disconnect. Reserve PostgreSQL two-key advisory locks with first key `1112755020` for this adapter. Key zero protects policy changes and positive keys identify slots.
+
+Admission tries slots without waiting, up to the smaller of the configured cap and PostgreSQL’s connection limit. The adapter bounds admission probes to 300 ms. Extension probes and the search statement use the lower of the policy timeout and any nonzero caller statement timeout. Success restores the caller’s setting. The host owns the overall deadline and connection isolation for borrowed transactions.
+
+Use a separate `READ COMMITTED` transaction for policy edits. The administrator waits up to 300 ms for active search transactions to finish, subject to stricter caller timeouts. The adapter then checks the revision. Commit promptly to admit searches under the new policy. **Roll back on every error** from either operation. Never turn overload or a timeout into an empty result or automatically retry.
 
 ## Indexed fields
 
@@ -99,16 +105,18 @@ For the [1200-cent dessert in the test currency `TST`](../../how-to/products/sea
 | `probe_extensions(tx, Some(name))` | Requires both extensions in the named schema. |
 | `install_extensions(db, name)` | Checks placement, creates the schema and missing extensions if needed, then verifies placement. Separate from migrations. |
 
-Extension schemas and custom dictionary names use `validate_sql_ident`. Names contain 1–63 ASCII bytes, start with a lowercase letter or underscore, and then allow lowercase letters, underscores and digits. The [runtime role fixture](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/tests/search.rs) grants a non-superuser `USAGE` on `baskrel_search` and `search_ext` plus `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `documents`, `document_attributes` and `document_revisions` in `baskrel_search`. This role both reads and writes.
+Extension schemas and custom dictionary names use `validate_sql_ident`. Names contain 1–63 ASCII bytes, start with a lowercase letter or underscore, and then allow lowercase letters, underscores and digits. The [runtime role fixture](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/tests/search.rs) grants a non-superuser `USAGE` on `baskrel_search` and `search_ext`, `SELECT` on `baskrel_search.search_limits` plus `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `documents`, `document_attributes` and `document_revisions` in `baskrel_search`. This role both reads and writes.
 
 | Adapter error | Meaning and response |
 | --- | --- |
+| `Busy` | All slots are occupied or a policy edit blocks admission. Offer a retryable response. A policy edit also returns this error if its transaction holds a search slot. |
+| `Timeout` | Admission ran out of time or PostgreSQL cancelled a statement or timed out waiting for a lock. Check long transactions and query costs. |
 | `Conflict` | No policy row matched the expected revision. Roll back, reload the policy and review the change before submitting again. |
 | `Invalid` | Wraps the domain error. For example, price sorting without a currency gives `Invalid(InvalidFacet)`. Correct the input before retrying. |
 | `ExtensionSchemaMismatch` | At least one extension is elsewhere. This check takes precedence over a missing extension. Inspect both locations. |
 | `MissingExtension` | One or both extensions are absent with no placement conflict. See [degraded operation](../../how-to/products/search.md#keep-browsing-during-a-failure). |
 | `Database` | A database operation failed. Roll back and check connectivity, grants and configuration names. |
-| `InvalidState` | A stored result failed a consistency check or the revision write loop exhausted its 16 attempts. Investigate before replaying. |
+| `InvalidState` | Check transaction isolation and the policy row. A stored result may also have failed a consistency check or the revision write loop exhausted its 16 attempts. Investigate before replaying. |
 
 ## Revision outcomes
 

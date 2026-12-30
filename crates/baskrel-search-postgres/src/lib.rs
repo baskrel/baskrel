@@ -33,6 +33,8 @@ pub enum Error {
     Invalid(baskrel_search::Error),
     InvalidState,
     Conflict,
+    Busy,
+    Timeout,
     MissingExtension,
     ExtensionSchemaMismatch,
 }
@@ -42,6 +44,8 @@ impl fmt::Display for Error {
         match self {
             Self::Database(err) => write!(f, "search database error: {err}"),
             Self::Invalid(err) => write!(f, "invalid search input: {err}"),
+            Self::Busy => f.write_str("search capacity is occupied"),
+            Self::Timeout => f.write_str("search timed out"),
             Self::Conflict => f.write_str("search limits revision conflict"),
             Self::InvalidState => f.write_str("invalid persisted search state"),
             Self::MissingExtension => f.write_str("required search extension is not installed"),
@@ -57,7 +61,9 @@ impl std::error::Error for Error {
         match self {
             Self::Database(err) => Some(err),
             Self::Invalid(err) => Some(err),
-            Self::Conflict
+            Self::Busy
+            | Self::Timeout
+            | Self::Conflict
             | Self::InvalidState
             | Self::MissingExtension
             | Self::ExtensionSchemaMismatch => None,
@@ -451,6 +457,9 @@ pub async fn delete(
 
 /// Execute a store-scoped search returning hits, total count, and exact facet buckets
 /// from a single statement snapshot.
+///
+/// Use a short READ COMMITTED transaction. Repeated searches share a slot
+/// until transaction end. Roll back on any error, including busy or timeout.
 pub async fn search(
     tx: &mut Tx<'_>,
     query: &SearchQuery,
@@ -459,8 +468,23 @@ pub async fn search(
     query.validate()?;
     let store = positive_i64(query.store)?;
     let regconfig = regconfig_sql(&query.dictionary)?;
-    let ext_schema = validated_and_probed_schema(tx, extensions).await?;
+    let ext_schema = extensions.validated_schema()?;
+    limits::with_admission(tx, async |tx| {
+        if let Some(schema) = ext_schema {
+            probe_extensions(tx, Some(schema)).await?;
+        }
+        search_documents(tx, query, store, &regconfig, ext_schema).await
+    })
+    .await
+}
 
+async fn search_documents(
+    tx: &mut Tx<'_>,
+    query: &SearchQuery,
+    store: i64,
+    regconfig: &str,
+    ext_schema: Option<&str>,
+) -> Result<SearchResult, Error> {
     let has_non_empty_text = query
         .text
         .as_deref()
@@ -503,7 +527,7 @@ pub async fn search(
             store,
             &visibilities,
             query,
-            &regconfig,
+            regconfig,
             ext_schema,
             &tsquery_expr,
             &norm_q,
