@@ -2,6 +2,10 @@
 //! The caller supplies confirmed prices and eligibility, resolves tax classes,
 //! and checks current cart contents, stock and authorization before ordering.
 
+#![forbid(unsafe_code)]
+
+pub mod eligibility;
+
 use baskrel_values::{ExactAmount, Money};
 use std::time::SystemTime;
 

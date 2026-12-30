@@ -15,6 +15,7 @@ pub enum Error {
     OverCaptureLimit,
     ExcessCapture,
     Overflow,
+    Unavailable,
 }
 
 impl fmt::Display for Error {
@@ -27,6 +28,7 @@ impl fmt::Display for Error {
             Self::OverCaptureLimit => "capture exceeds authorization over-capture policy",
             Self::ExcessCapture => "capture exceeds remaining order gross total",
             Self::Overflow => "arithmetic overflow",
+            Self::Unavailable => "payment method unavailable for account tier or standing",
         };
         f.write_str(msg)
     }
