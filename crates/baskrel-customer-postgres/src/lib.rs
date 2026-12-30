@@ -334,12 +334,25 @@ impl<'a> Authority<'a> {
     }
 
     /// Authenticate the client and perform an unlocked read-only lookup of the
-    /// live subject bound to an authorization code in `request`.
+    /// subject bound to an unrevoked authorization code in `request`.
     ///
-    /// Returns `Ok(None)` for `Grant::RejectCode`, missing, unredeemed-expired,
-    /// or revoked codes. Already-redeemed grants that have not expired or been
-    /// revoked still return `Ok(Some(subject))` so callers can acquire the
-    /// account lock before [`Self::exchange`] revokes the replayed grant.
+    /// Matches both `Grant::Code` and `Grant::RejectCode` (still returning
+    /// `Err(Error::Invalid)` for `Grant::Refresh` or unknown clients, matching
+    /// [`Self::exchange`]) and queries the exact same `WHERE` clause as
+    /// [`Self::exchange`] without row locks or `live(...)` filtering. Returns
+    /// `Ok(Some(subject))` for `Grant::RejectCode`, expired, and
+    /// already-redeemed grants as long as `revoked_ms IS NULL`, so account-first
+    /// callers still lock `accounts FOR SHARE`, call [`Self::exchange`], and
+    /// commit `exchange`'s mandatory denial/revocation (`Ok(None)`). Returning
+    /// `subject` for those cases is safe because the client was already
+    /// authenticated by `self.server.token(request)` and the `registration`
+    /// binding matches.
+    ///
+    /// Returns `Ok(None)` only when no unrevoked matching grant exists, so
+    /// returning `None` skips nothing. If `verify_session_revision` fails (for
+    /// example, because the account is blocked or revoked) or `subject`
+    /// mismatches, the grant is already invalidated by `account.revision` (or
+    /// revoked by `block_account_and_revoke_delegations`).
     ///
     /// # Canonical account-first token-exchange protocol
     ///
@@ -352,15 +365,15 @@ impl<'a> Authority<'a> {
     ///    (`accounts FOR SHARE`).
     /// 3. Call [`Self::exchange`] (`grants FOR UPDATE`) and verify
     ///    `issued.grant.subject() == subject` before committing or releasing the
-    ///    token (rolling back or denying on mismatch).
+    ///    token (rolling back or denying on mismatch; still committing
+    ///    `Ok(None)` denials so mandatory revocations persist).
     pub async fn peek_code_subject(
         &self,
         tx: &mut Tx<'_>,
         request: &Request<Vec<u8>>,
     ) -> Result<Option<Subject>> {
         let (client, code) = match self.server.token(request).map_err(Error::Protocol)? {
-            Grant::Code { client, code, .. } => (client, code),
-            Grant::RejectCode { .. } => return Ok(None),
+            Grant::Code { client, code, .. } | Grant::RejectCode { client, code } => (client, code),
             Grant::Refresh { .. } => return Err(Error::Invalid),
         };
         let binding = self
@@ -376,10 +389,7 @@ impl<'a> Authority<'a> {
         .bind(binding.as_slice())
         .fetch_optional(&mut **tx)
         .await?;
-        let at = now(tx).await?;
-        Ok(grant
-            .filter(|g| g.live(self.server, at))
-            .map(|g| g.subject()))
+        Ok(grant.map(|g| g.subject()))
     }
 
     /// Perform an unlocked read-only lookup of the live subject bound to `token`.

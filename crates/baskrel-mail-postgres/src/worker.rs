@@ -87,7 +87,7 @@ struct ClaimedItem {
 enum OutcomeDecision {
     Sent {
         provider_message_id: Option<String>,
-        provider_accepted_at_ms: i64,
+        provider_accepted_at_ms: Option<i64>,
     },
     Retried {
         next_available_at_ms: i64,
@@ -149,6 +149,13 @@ impl OutcomeDecision {
 /// invoking `transport.send` strictly outside any database transaction, then
 /// commits the fenced outcome and scrubs `RedactedAudit` and `IntegrityFailed`
 /// payloads atomically on terminal states.
+///
+/// Negative `DeliveryReceipt.accepted_ms` values are stored as `None` rather
+/// than failing the post-send commit, so an already-delivered message never
+/// remains `in_flight` and terminal `Sent` status, delivery audit, and
+/// `RedactedAudit` payload scrubbing always commit. Downstream consumers such
+/// as `reconcile_mail_trigger_status` fall back to `outbox.updated_at_ms` when
+/// `provider_accepted_at_ms` is `None`.
 ///
 /// Note: because external transport delivery occurs strictly outside database
 /// transactions, a residual interval remains between the final consent check
@@ -556,7 +563,7 @@ async fn dispatch_with_transport<T: MailTransport>(
                 claimed.sensitivity,
                 Some(&receipt.provider_message_id),
             ),
-            provider_accepted_at_ms: non_negative_timestamp(receipt.accepted_ms)?,
+            provider_accepted_at_ms: (receipt.accepted_ms >= 0).then_some(receipt.accepted_ms),
         }),
         Err(TransportError::Permanent { code }) => Ok(OutcomeDecision::DeadLetter {
             audit_outcome: AuditOutcome::DeadLetter,
@@ -687,7 +694,7 @@ async fn commit_outcome(
         OutcomeDecision::Sent {
             provider_accepted_at_ms,
             ..
-        } => Some(*provider_accepted_at_ms),
+        } => *provider_accepted_at_ms,
         _ => None,
     };
     let error_code = match decision {

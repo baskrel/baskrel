@@ -1679,6 +1679,7 @@ async fn peek_code_subject_is_unlocked_and_account_first_exchange_contends_clean
     let code_expired = make_code(2).await;
     let code_revoked = make_code(3).await;
     let code_redeemed = make_code(4).await;
+    let code_reject = make_code(5).await;
     sqlx::query(
         "UPDATE baskrel_customer.grants SET code_until_ms = 0 WHERE proof = 2 AND store = $1",
     )
@@ -1728,10 +1729,25 @@ async fn peek_code_subject_is_unlocked_and_account_first_exchange_contends_clean
     );
     assert_eq!(
         authority
-            .peek_code_subject(&mut tx, &token_req(2, wrong_callback, &code_valid))
+            .peek_code_subject(&mut tx, &token_req(2, wrong_callback, &code_reject))
             .await
             .unwrap(),
-        None
+        Some(subject)
+    );
+    let strong_locks_after_reject: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks
+         WHERE pid = pg_backend_pid()
+           AND (
+               locktype = 'tuple'
+               OR (relation = 'baskrel_customer.grants'::regclass AND mode <> 'AccessShareLock')
+           )",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        strong_locks_after_reject, 0,
+        "peek_code_subject must hold no row locks on RejectCode"
     );
     assert_eq!(
         authority
@@ -1745,7 +1761,7 @@ async fn peek_code_subject_is_unlocked_and_account_first_exchange_contends_clean
             .peek_code_subject(&mut tx, &token_req(2, callback, &code_expired))
             .await
             .unwrap(),
-        None
+        Some(subject)
     );
     assert_eq!(
         authority
@@ -1760,6 +1776,66 @@ async fn peek_code_subject_is_unlocked_and_account_first_exchange_contends_clean
             .await
             .unwrap(),
         Some(subject)
+    );
+    tx.rollback().await.unwrap();
+
+    // Account-first RejectCode (wrong redirect_uri) and expired unredeemed code both
+    // return Some(subject), lock accounts FOR SHARE, call exchange, and durably revoke.
+    for (req, proof) in [
+        (token_req(2, wrong_callback, &code_reject), 5_i64),
+        (token_req(2, callback, &code_expired), 2_i64),
+    ] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let peeked = authority.peek_code_subject(&mut tx, &req).await.unwrap();
+        assert_eq!(peeked, Some(subject), "proof={proof}");
+        let subj = peeked.unwrap();
+        verify_session_revision(&mut tx, store, subj.account as u64, subj.revision as u64)
+            .await
+            .unwrap();
+        assert!(
+            authority.exchange(&mut tx, &req).await.unwrap().is_none(),
+            "proof={proof} must be denied by exchange"
+        );
+        tx.commit().await.unwrap();
+
+        let revoked_ms: Option<i64> = sqlx::query_scalar(
+            "SELECT revoked_ms FROM baskrel_customer.grants WHERE store = $1 AND proof = $2",
+        )
+        .bind(store as i64)
+        .bind(proof)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            revoked_ms.is_some(),
+            "proof={proof} must be durably revoked"
+        );
+    }
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        authority
+            .exchange(&mut tx, &token_req(2, callback, &code_reject))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(2, callback, &code_reject))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authority
+            .peek_code_subject(&mut tx, &token_req(2, callback, &code_expired))
+            .await
+            .unwrap(),
+        None
     );
     tx.rollback().await.unwrap();
 
@@ -1863,8 +1939,8 @@ async fn peek_code_subject_is_unlocked_and_account_first_exchange_contends_clean
     let (writer_res, exchanger_res) = tokio::join!(writer, exchanger);
     let (blocked, revoked) = writer_res.unwrap();
     assert!(blocked.blocked);
-    // code_valid, code_expired (still revoked_ms IS NULL), and code_redeemed are revoked.
-    assert_eq!(revoked, 3);
+    // code_valid and code_redeemed remain unrevoked (code_reject and code_expired were already revoked above).
+    assert_eq!(revoked, 2);
     assert_eq!(exchanger_res.unwrap(), None);
 
     let mut tx = pool.begin().await.unwrap();

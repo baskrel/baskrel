@@ -2283,3 +2283,83 @@ async fn worker_persists_provider_accepted_at_and_enforces_status_check() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn negative_provider_accepted_ms_commits_sent_scrubs_redacted_and_never_redelivers() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 320;
+    let policy = default_policy();
+
+    let mut msg = base_message("key-n5-neg-accepted", Sensitivity::RedactedAudit);
+    msg.subject = "Sensitive neg accepted".to_owned();
+    msg.text_body = "Plain SECRET_NEG_ACCEPTED".to_owned();
+    msg.html_body = Some("<p>HTML SECRET_NEG_ACCEPTED</p>".to_owned());
+    msg.unsubscribe_url = Some("https://example.test/unsub/SECRET_NEG_ACCEPTED".to_owned());
+    msg.attachments.push(
+        MailAttachment::new(
+            "secret-neg.txt",
+            "text/plain",
+            b"Attachment SECRET_NEG_ACCEPTED".to_vec(),
+        )
+        .unwrap(),
+    );
+
+    let outbox_id = transaction(&mut db, async |tx| enqueue(tx, store, NOW_MS, &msg).await)
+        .await
+        .unwrap()
+        .outbox_id;
+
+    let transport = RecordingTransport::new([Ok(DeliveryReceipt {
+        provider_message_id: "msg-neg".into(),
+        accepted_ms: -1,
+    })]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+
+    let first = process_outbox(&mut db, || NOW_MS, 10, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!(first.claimed, 1);
+    assert_eq!(first.sent, 1);
+    assert_eq!(transport.calls().len(), 1);
+
+    let record = transaction(&mut db, async |tx| {
+        load_outbox_item(tx, store, outbox_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(record.status, OutboxStatus::Sent);
+    assert_eq!(record.provider_accepted_at_ms, None);
+    assert_eq!(record.subject, "[redacted]");
+    assert!(record.text_body.is_none());
+    assert!(record.html_body.is_none());
+    assert!(record.unsubscribe_url.is_none());
+    assert!(record.scrubbed_at_ms.is_some());
+
+    let (att_filename, att_content, att_scrubbed): (String, Option<Vec<u8>>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT filename, content, scrubbed_at_ms FROM baskrel_mail.attachments WHERE outbox_id = $1",
+        )
+        .bind(outbox_id)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(att_filename, "redacted-attachment-0");
+    assert!(att_content.is_none());
+    assert!(att_scrubbed.is_some());
+
+    let retry = process_outbox(
+        &mut db,
+        || NOW_MS + policy.lease_duration_ms + 1_000,
+        10,
+        &policy,
+        &transport,
+        &consent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry.claimed, 0);
+    assert_eq!(retry.sent, 0);
+    assert_eq!(transport.calls().len(), 1);
+}
