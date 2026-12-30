@@ -89,6 +89,10 @@ fn parse_tender_kind(name: &str) -> Result<TenderKind, Error> {
 }
 
 /// Explicit counter-shortfall authorization for one stock line.
+///
+/// Only a single stock-bearing line (plus any non-stock `Kind::Custom` lines) may use
+/// shortfall overrides per order because `baskrel-orders-postgres` binds one stock
+/// reservation `request_key` per order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortfallOverride {
     pub line_id: u64,
@@ -208,6 +212,8 @@ pub struct SaleReceipt {
     pub order_id: i64,
     pub state: SaleState,
     pub order_revision: i64,
+    /// Authoritative for checkout/partial/abort transitions; always `None` for
+    /// [`return_pos_line`] where `baskrel_orders_postgres::ReturnReceipt` is authoritative.
     pub stock_state: Option<StockState>,
     pub settlement: Option<SplitSettlementPlan>,
     pub order_replayed: bool,
@@ -218,14 +224,19 @@ pub struct SaleReceipt {
     pub post_close_variances: Vec<PostCloseVariance>,
 }
 
-struct SaleRow {
+#[derive(sqlx::FromRow)]
+struct SaleDbRow {
     register_id: i64,
     opened_session_id: i64,
+    completed_session_id: Option<i64>,
+    basket_id: Option<i64>,
     currency: String,
-    state: SaleState,
+    state: String,
+    channel: String,
     stock_reservation_key: Option<String>,
-    shortfall_keys: Vec<(u64, String)>,
+    shortfall_keys_json: String,
     coupon_id: Option<i64>,
+    gift_card_request_key: Option<String>,
     order_gross_minor: i64,
     cash_rounding_delta_minor: i64,
     request_key: String,
@@ -233,31 +244,36 @@ struct SaleRow {
     abort_request_key: Option<String>,
 }
 
-type SaleTuple = (
-    i64,
-    i64,
-    String,
-    String,
-    Option<String>,
-    String,
-    Option<i64>,
-    i64,
-    i64,
-    String,
-    Option<String>,
-    Option<String>,
-);
+struct SaleRow {
+    register_id: i64,
+    opened_session_id: i64,
+    completed_session_id: Option<i64>,
+    basket_id: Option<i64>,
+    currency: String,
+    state: SaleState,
+    channel: String,
+    stock_reservation_key: Option<String>,
+    shortfall_keys: Vec<(u64, String)>,
+    coupon_id: Option<i64>,
+    gift_card_request_key: Option<String>,
+    order_gross_minor: i64,
+    cash_rounding_delta_minor: i64,
+    request_key: String,
+    complete_request_key: Option<String>,
+    abort_request_key: Option<String>,
+}
 
 async fn lock_sale_row<'t>(
     tx: &mut Transaction<'t, Postgres>,
     store_id: i64,
     order_id: i64,
 ) -> Result<Option<SaleRow>, Error> {
-    let row: Option<SaleTuple> = sqlx::query_as(
-        "SELECT register_id, opened_session_id, currency, state, stock_reservation_key,
-                shortfall_keys_json::text, coupon_id,
-                order_gross_minor, cash_rounding_delta_minor, request_key,
-                complete_request_key, abort_request_key
+    let row: Option<SaleDbRow> = sqlx::query_as(
+        "SELECT register_id, opened_session_id, completed_session_id, basket_id,
+                currency, state, channel, stock_reservation_key,
+                shortfall_keys_json::text AS shortfall_keys_json, coupon_id,
+                gift_card_request_key, order_gross_minor, cash_rounding_delta_minor,
+                request_key, complete_request_key, abort_request_key
          FROM baskrel_pos.sales
          WHERE store_id = $1 AND order_id = $2
          FOR UPDATE",
@@ -270,25 +286,30 @@ async fn lock_sale_row<'t>(
         return Ok(None);
     };
     let shortfall_keys: Vec<(u64, String)> =
-        serde_json::from_str(&t.5).map_err(|_| Error::Invalid)?;
+        serde_json::from_str(&t.shortfall_keys_json).map_err(|_| Error::Invalid)?;
     Ok(Some(SaleRow {
-        register_id: t.0,
-        opened_session_id: t.1,
-        currency: t.2,
-        state: SaleState::parse(&t.3)?,
-        stock_reservation_key: t.4,
+        register_id: t.register_id,
+        opened_session_id: t.opened_session_id,
+        completed_session_id: t.completed_session_id,
+        basket_id: t.basket_id,
+        currency: t.currency,
+        state: SaleState::parse(&t.state)?,
+        channel: t.channel,
+        stock_reservation_key: t.stock_reservation_key,
         shortfall_keys,
-        coupon_id: t.6,
-        order_gross_minor: t.7,
-        cash_rounding_delta_minor: t.8,
-        request_key: t.9,
-        complete_request_key: t.10,
-        abort_request_key: t.11,
+        coupon_id: t.coupon_id,
+        gift_card_request_key: t.gift_card_request_key,
+        order_gross_minor: t.order_gross_minor,
+        cash_rounding_delta_minor: t.cash_rounding_delta_minor,
+        request_key: t.request_key,
+        complete_request_key: t.complete_request_key,
+        abort_request_key: t.abort_request_key,
     }))
 }
 
 #[derive(Clone)]
 struct TenderDbRow {
+    session_id: i64,
     payment_id: u64,
     parent_payment_id: Option<u64>,
     direction: String,
@@ -306,6 +327,7 @@ async fn lock_sale_tenders<'t>(
     order_id: i64,
 ) -> Result<Vec<TenderDbRow>, Error> {
     type Raw = (
+        i64,
         String,
         Option<String>,
         String,
@@ -317,7 +339,7 @@ async fn lock_sale_tenders<'t>(
         String,
     );
     let rows: Vec<Raw> = sqlx::query_as(
-        "SELECT payment_id::text, parent_payment_id::text, direction, status,
+        "SELECT session_id, payment_id::text, parent_payment_id::text, direction, status,
                 tender_code, tender_kind, applied_minor, gift_card_digest, request_key
          FROM baskrel_pos.sale_tenders
          WHERE store_id = $1 AND order_id = $2
@@ -330,20 +352,21 @@ async fn lock_sale_tenders<'t>(
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let digest = match r.7 {
+        let digest = match r.8 {
             Some(bytes) => Some(bytes.try_into().map_err(|_| Error::Invalid)?),
             None => None,
         };
         out.push(TenderDbRow {
-            payment_id: parse_u64_text(&r.0)?,
-            parent_payment_id: r.1.as_deref().map(parse_u64_text).transpose()?,
-            direction: r.2,
-            status: r.3,
-            tender_code: r.4,
-            tender_kind: parse_tender_kind(&r.5)?,
-            applied_minor: r.6,
+            session_id: r.0,
+            payment_id: parse_u64_text(&r.1)?,
+            parent_payment_id: r.2.as_deref().map(parse_u64_text).transpose()?,
+            direction: r.3,
+            status: r.4,
+            tender_code: r.5,
+            tender_kind: parse_tender_kind(&r.6)?,
+            applied_minor: r.7,
             gift_card_digest: digest,
-            request_key: r.8,
+            request_key: r.9,
         });
     }
     Ok(out)
@@ -499,7 +522,7 @@ async fn reserve_or_shortfall<'t, C, U>(
         });
     }
 
-    if !is_full_settlement {
+    if !is_full_settlement || req.stock_lines.len() > 1 {
         return Err(Error::Invalid);
     }
     let mut override_map: BTreeMap<u64, &str> = BTreeMap::new();
@@ -756,14 +779,42 @@ where
 
     let existing_sale = lock_sale_row(tx, store_id, req.order_id).await?;
     check_replay_parity(order_replayed, existing_sale.is_some())?;
-    if let Some(sale) = &existing_sale
-        && (sale.request_key != req.request_key
+    let expected_basket_id = req.basket_id.map(positive_i64).transpose()?;
+    let expected_coupon_id = req.coupon.map(|c| positive_i64(c.coupon_id)).transpose()?;
+    let expected_gc_key = (!gc_items.is_empty()).then(|| format!("{}:gc:reserve", req.request_key));
+    if let Some(sale) = &existing_sale {
+        if sale.request_key != req.request_key
             || sale.register_id != register_id
             || sale.opened_session_id != session_id
+            || sale.basket_id != expected_basket_id
+            || sale.channel != req.channel
+            || sale.coupon_id != expected_coupon_id
+            || sale.stock_reservation_key != prepared_stock.reservation_key
+            || sale.shortfall_keys != prepared_stock.shortfall_keys
+            || sale.gift_card_request_key != expected_gc_key
             || sale.order_gross_minor != plan.order_gross_minor
-            || sale.cash_rounding_delta_minor != plan.cash_rounding_delta_minor)
-    {
-        return Err(Error::Conflict);
+            || sale.cash_rounding_delta_minor != plan.cash_rounding_delta_minor
+        {
+            return Err(Error::Conflict);
+        }
+        let persisted_tenders = lock_sale_tenders(tx, store_id, req.order_id).await?;
+        let mut persisted_gc: Vec<([u8; 32], i64)> = persisted_tenders
+            .iter()
+            .filter(|t| {
+                t.direction == "capture"
+                    && t.tender_kind == TenderKind::GiftCard
+                    && t.request_key == sale.request_key
+            })
+            .map(|t| Ok((t.gift_card_digest.ok_or(Error::Invalid)?, t.applied_minor)))
+            .collect::<Result<_, Error>>()?;
+        persisted_gc.sort_by_key(|(dig, _)| *dig);
+        let requested_gc: Vec<([u8; 32], i64)> = gc_items
+            .iter()
+            .map(|item| (item.digest, item.amount_minor))
+            .collect();
+        if persisted_gc != requested_gc {
+            return Err(Error::Conflict);
+        }
     }
 
     let basket_rev = if let Some(bid) = req.basket_id {
@@ -953,7 +1004,7 @@ where
         })?;
 
         for (entry, alloc) in req.entries.iter().zip(&plan.entries) {
-            if alloc.tendered_minor == 0 {
+            if alloc.applied_minor == 0 {
                 continue;
             }
             let status = if !plan.is_fully_settled && alloc.kind == TenderKind::GiftCard {
@@ -1007,6 +1058,10 @@ where
 
 /// Complete an `open_partial` POS sale in the currently open register session
 /// without mutating an earlier closed session.
+///
+/// New gift cards cannot be added on leg 2 when leg 1 already holds gift cards
+/// (rejected with [`Error::Invalid`]) to preserve ascending digest lock ordering
+/// without AB-BA deadlocks across concurrent settlements.
 pub async fn complete_partial_sale<'t, C, U, Coupon, Cards>(
     tx: &mut Transaction<'t, Postgres>,
     req: &CompletePartialRequest<'_, C, U>,
@@ -1040,6 +1095,9 @@ where
     let expected_replayed = match sale.state {
         SaleState::OpenPartial => false,
         SaleState::Completed if sale.complete_request_key.as_deref() == Some(req.request_key) => {
+            if sale.completed_session_id != Some(session_id) {
+                return Err(Error::Conflict);
+            }
             true
         }
         _ => return Err(Error::Conflict),
@@ -1083,10 +1141,12 @@ where
     if !expected_replayed && order.status() != OrderStatus::Open {
         return Err(Error::Pos(baskrel_pos::Error::InvalidState));
     }
-    let remaining_due = order
-        .totals()
-        .gross
-        .minor
+    let base_gross_minor = if expected_replayed {
+        sale.order_gross_minor
+    } else {
+        order.totals().gross.minor
+    };
+    let remaining_due = base_gross_minor
         .checked_sub(prior_captured_minor)
         .and_then(|v| v.checked_sub(held_gc_minor))
         .filter(|&v| v >= 0)
@@ -1101,6 +1161,9 @@ where
         return Err(Error::Pos(baskrel_pos::Error::InsufficientTender));
     }
     let new_gc_items = sorted_gift_card_items(req.remaining_entries, &plan)?;
+    if !held_gc_rows.is_empty() && !new_gc_items.is_empty() {
+        return Err(Error::Invalid);
+    }
     let currency_bytes = parse_currency_bytes(req.currency.code())?;
 
     // 2. Lock & capture inventory hold and sorted balances BEFORE locking pos.sessions.
@@ -1273,7 +1336,7 @@ where
             .await?;
         }
         for (entry, alloc) in req.remaining_entries.iter().zip(&plan.entries) {
-            if alloc.tendered_minor == 0 {
+            if alloc.applied_minor == 0 {
                 continue;
             }
             insert_tender_row(
@@ -1377,6 +1440,15 @@ where
     };
 
     let tenders = lock_sale_tenders(tx, store_id, req.order_id).await?;
+    if expected_replayed
+        && tenders.iter().any(|t| {
+            t.direction == "refund"
+                && t.request_key == req.request_key
+                && t.session_id != session_id
+        })
+    {
+        return Err(Error::Conflict);
+    }
     let mut captured: Vec<TenderDbRow> = tenders
         .iter()
         .filter(|t| t.direction == "capture" && t.status == "captured")
@@ -1637,6 +1709,9 @@ where
 
 /// Execute a Decision 006 return against a completed POS sale, updating either
 /// the active open session drawer or appending an immutable `post_close_variances` row.
+///
+/// Returned [`SaleReceipt::stock_state`] is always `None`; `baskrel_orders_postgres::ReturnReceipt`
+/// is authoritative for return stock outcomes.
 pub async fn return_pos_line<'t, C, U, Cards>(
     tx: &mut Transaction<'t, Postgres>,
     req: &PosReturnRequest<'_, C, U>,
@@ -1710,6 +1785,15 @@ where
         return Err(Error::Conflict);
     }
     let tenders = lock_sale_tenders(tx, store_id, req.order_id).await?;
+    if ret_receipt.replayed
+        && tenders.iter().any(|t| {
+            t.direction == "refund"
+                && t.request_key == req.request_key
+                && t.session_id != session_id
+        })
+    {
+        return Err(Error::Conflict);
+    }
     let capture_map: BTreeMap<u64, &TenderDbRow> = tenders
         .iter()
         .filter(|t| t.direction == "capture" && t.status == "captured")
@@ -1742,26 +1826,86 @@ where
             .collect();
         plan_refund_tenders(&settled, refund_amount_minor, req.catalog)?
     } else {
-        tenders
+        let mut replayed_rows: Vec<(u16, u64, u64, RefundAllocation)> = tenders
             .iter()
             .filter(|t| t.direction == "refund" && t.request_key == req.request_key)
             .map(|t| {
-                Ok(RefundAllocation {
-                    capture_payment_id: t.parent_payment_id.ok_or(Error::Invalid)?,
-                    tender_code: t.tender_code.clone(),
-                    amount_minor: t.applied_minor,
-                })
+                let parent = t.parent_payment_id.ok_or(Error::Invalid)?;
+                let priority = req
+                    .catalog
+                    .get(&t.tender_code)
+                    .ok_or(Error::Pos(baskrel_pos::Error::InvalidTender))?
+                    .refund_priority;
+                Ok((
+                    priority,
+                    parent,
+                    t.payment_id,
+                    RefundAllocation {
+                        capture_payment_id: parent,
+                        tender_code: t.tender_code.clone(),
+                        amount_minor: t.applied_minor,
+                    },
+                ))
             })
-            .collect::<Result<_, Error>>()?
+            .collect::<Result<_, Error>>()?;
+        replayed_rows.sort_by_key(|(priority, parent, _, _)| (*priority, *parent));
+        if req.refund_payment_ids.len() != replayed_rows.len() {
+            return Err(Error::Invalid);
+        }
+        for ((_, _, persisted_id, _), &passed_id) in
+            replayed_rows.iter().zip(req.refund_payment_ids)
+        {
+            if *persisted_id != passed_id {
+                return Err(Error::Conflict);
+            }
+        }
+        replayed_rows
+            .into_iter()
+            .map(|(_, _, _, alloc)| alloc)
+            .collect()
     };
 
     if req.refund_payment_ids.len() != allocations.len() {
         return Err(Error::Invalid);
     }
 
-    // 4. Execute gift-card refunds before payment events to preserve canonical lock order.
-    let mut last_order_rev = ret_receipt.order_revision;
+    // 4. Execute ALL gift-card refunds sorted ascending by digest before any payment events.
+    let mut gc_refunds: Vec<([u8; 32], u64, i64)> = Vec::new();
+    for (alloc, &refund_payment_id) in allocations.iter().zip(req.refund_payment_ids) {
+        let capture = capture_map
+            .get(&alloc.capture_payment_id)
+            .ok_or(Error::NotFound)?;
+        if capture.tender_kind == TenderKind::GiftCard {
+            let dig = capture.gift_card_digest.ok_or(Error::Invalid)?;
+            gc_refunds.push((dig, refund_payment_id, alloc.amount_minor));
+        }
+    }
+    gc_refunds.sort_by_key(|(dig, _, _)| *dig);
     let mut gc_replayed = None;
+    for (dig, refund_payment_id, amount_minor) in gc_refunds {
+        let gc_ref = gift_cards
+            .refund_allocation(
+                tx,
+                &GiftCardRefundRequest {
+                    store: req.store,
+                    order_id: order_id_u64,
+                    currency: currency_bytes,
+                    request_key: format!("{}:gc:refund:{refund_payment_id}", req.request_key),
+                    item: GiftCardRefundItem {
+                        digest: dig,
+                        refund_id: refund_payment_id,
+                        amount_minor,
+                    },
+                    at_ms: req.stamp.at_ms.max(1),
+                },
+            )
+            .await?;
+        check_replay_parity(ret_receipt.replayed, gc_ref.replayed)?;
+        gc_replayed = Some(gc_ref.replayed);
+    }
+
+    // 5. Execute all order payment refunds after gift-card locks are acquired.
+    let mut last_order_rev = ret_receipt.order_revision;
     let mut total_cash_refund = 0_i64;
     for (expected_rev, (alloc, &refund_payment_id)) in
         (req.expected_order_revision + 1..).zip(allocations.iter().zip(req.refund_payment_ids))
@@ -1769,28 +1913,6 @@ where
         let capture = capture_map
             .get(&alloc.capture_payment_id)
             .ok_or(Error::NotFound)?;
-        if capture.tender_kind == TenderKind::GiftCard {
-            let dig = capture.gift_card_digest.ok_or(Error::Invalid)?;
-            let gc_ref = gift_cards
-                .refund_allocation(
-                    tx,
-                    &GiftCardRefundRequest {
-                        store: req.store,
-                        order_id: order_id_u64,
-                        currency: currency_bytes,
-                        request_key: format!("{}:gc:refund:{refund_payment_id}", req.request_key),
-                        item: GiftCardRefundItem {
-                            digest: dig,
-                            refund_id: refund_payment_id,
-                            amount_minor: alloc.amount_minor,
-                        },
-                        at_ms: req.stamp.at_ms.max(1),
-                    },
-                )
-                .await?;
-            check_replay_parity(ret_receipt.replayed, gc_ref.replayed)?;
-            gc_replayed = Some(gc_ref.replayed);
-        }
 
         let pay_cmd_id = next_cmd(&mut cmd_id)?;
         let receipt = orders::apply(
@@ -1871,16 +1993,11 @@ where
         }
     }
 
-    let stock_state = match req.disposition {
-        ReturnDisposition::Restock => Some(StockState::Restocked),
-        ReturnDisposition::Discard | ReturnDisposition::Quarantine => Some(StockState::Captured),
-    };
-
     Ok(SaleReceipt {
         order_id: req.order_id,
         state: SaleState::Completed,
         order_revision: last_order_rev,
-        stock_state,
+        stock_state: None,
         settlement: None,
         order_replayed: ret_receipt.replayed,
         stock_replayed: Some(ret_receipt.replayed),

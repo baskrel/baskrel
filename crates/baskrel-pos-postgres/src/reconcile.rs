@@ -52,6 +52,11 @@ fn checked_add_assign(total: &mut i64, value: i64) -> Result<(), Error> {
 /// Build `RegisterCloseSummary` from the locked closed session and its exact-penny
 /// captured `sale_tenders`, archive frozen facts/document under `Key::RegisterClose`,
 /// and link it in `baskrel_pos.z_close_links`.
+///
+/// When both `expected_cash_minor` and `counted_cash_minor` are `None` (no float tracked),
+/// `RegisterCloseSummary.expected_cash_minor` is recorded as `0` with `None` count and
+/// variance. Passing `counted_cash_minor: Some(_)` without `expected_cash_minor` is
+/// rejected with [`Error::Invalid`].
 pub async fn archive_z_close<'t>(
     tx: &mut Transaction<'t, Postgres>,
     req: &ArchiveZCloseRequest<'_>,
@@ -158,6 +163,9 @@ pub async fn archive_z_close<'t>(
     .fetch_one(&mut **tx)
     .await?;
 
+    if row.counted_cash_minor.is_some() && row.expected_cash_minor.is_none() {
+        return Err(Error::Invalid);
+    }
     let mut summary = RegisterCloseSummary {
         store: req.store,
         register_id: req.register_id,
@@ -307,26 +315,28 @@ pub async fn append_variance_evidence<'t>(
     Ok(())
 }
 
-/// Load archived session summaries for `(store, day)`, incorporate the current
+/// Load archived session summaries for `(store, report, day)`, incorporate the current
 /// sum of immutable `post_close_variances`, and reconcile against `daily`.
 pub async fn build_reconciliation<'t>(
     tx: &mut Transaction<'t, Postgres>,
     store: u64,
+    report: &str,
     day: &str,
     daily: &DailyCompletionSummary,
 ) -> Result<ReconciliationDataset, Error> {
     require_read_committed(tx).await?;
     let store_id = positive_i64(store)?;
-    if day.trim().is_empty() {
+    if report.trim().is_empty() || day.trim().is_empty() {
         return Err(Error::Invalid);
     }
     let rows: Vec<(i64, Vec<u8>, String)> = sqlx::query_as(
         "SELECT session_id, fingerprint, summary_json::text
          FROM baskrel_pos.z_close_links
-         WHERE store_id = $1 AND local_day = $2
+         WHERE store_id = $1 AND report = $2 AND local_day = $3
          ORDER BY session_id",
     )
     .bind(store_id)
+    .bind(report)
     .bind(day)
     .fetch_all(&mut **tx)
     .await?;

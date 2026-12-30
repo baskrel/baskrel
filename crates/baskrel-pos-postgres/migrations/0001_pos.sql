@@ -210,7 +210,7 @@ CREATE TABLE baskrel_pos.sale_tenders (
     status text NOT NULL CHECK (status IN ('held', 'captured', 'released')),
     tender_code text NOT NULL CHECK (tender_code ~ '^[a-z0-9_-]{1,32}$'),
     tender_kind text NOT NULL CHECK (tender_kind IN ('cash', 'external_terminal', 'gift_card', 'promo', 'manual_other')),
-    tendered_minor bigint NOT NULL CHECK (tendered_minor > 0),
+    tendered_minor bigint NOT NULL CHECK (tendered_minor >= 0),
     applied_minor bigint NOT NULL CHECK (applied_minor > 0),
     change_minor bigint NOT NULL DEFAULT 0 CHECK (change_minor >= 0),
     rounding_delta_minor bigint NOT NULL DEFAULT 0,
@@ -222,6 +222,16 @@ CREATE TABLE baskrel_pos.sale_tenders (
     PRIMARY KEY (store_id, payment_id),
     FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales,
     FOREIGN KEY (store_id, session_id) REFERENCES baskrel_pos.sessions,
+    CHECK (
+        tendered_minor > 0
+        OR (
+            direction = 'capture'
+            AND tender_kind = 'cash'
+            AND applied_minor > 0
+            AND change_minor = 0
+            AND rounding_delta_minor = -applied_minor
+        )
+    ),
     CHECK (
         (direction = 'capture' AND parent_payment_id IS NULL)
         OR (
