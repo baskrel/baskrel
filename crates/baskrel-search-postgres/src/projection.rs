@@ -296,10 +296,9 @@ async fn refresh_summary(tx: &mut Tx<'_>, p: &Projection, build: i64) -> Result<
             WHERE (store,channel,currency,build,product)=($1,$2,$3,$4,$5)
          ), buckets AS (
             SELECT a.key, jsonb_agg(DISTINCT v) AS vals
-            FROM offers o JOIN baskrel_search.offer_groups g USING (variant)
-            CROSS JOIN LATERAL jsonb_each(o.attributes || g.attributes) a
+            FROM offers o
+            CROSS JOIN LATERAL jsonb_each(o.attributes) a
             CROSS JOIN LATERAL jsonb_array_elements_text(a.value) v
-            WHERE (g.store,g.channel,g.currency,g.build,g.product)=($1,$2,$3,$4,$5)
             GROUP BY a.key
          )
          UPDATE baskrel_search.products SET generation=$6,
@@ -330,7 +329,7 @@ struct OfferRow<'a> {
     price_cents: Option<i64>,
     availability: &'static str,
     updated_at_ms: i64,
-    attributes: &'a Group,
+    attributes: Group,
     choice_text: BTreeMap<&'a str, String>,
     ordinary: Option<String>,
     ordinary_text: String,
@@ -345,13 +344,18 @@ impl<'a> OfferRow<'a> {
         let doc = offer.document();
         let ordinary = format!("{shared} {}", doc.combined_text());
         let mut candidate = ordinary.clone();
-        let values: BTreeSet<_> = offer
-            .groups()
-            .iter()
-            .flatten()
-            .filter(|(key, _)| !doc.attributes.contains_key(*key))
-            .flat_map(|(_, values)| values)
-            .collect();
+        // Index each reachable value once per offer, keeping ordinary fields out of repeated groups.
+        let mut attributes = doc.attributes.clone();
+        let mut values = BTreeSet::new();
+        for (key, axis) in offer.groups().iter().flatten() {
+            if !doc.attributes.contains_key(key) {
+                attributes
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(axis.iter().cloned());
+                values.extend(axis.iter());
+            }
+        }
         let mut choice_text = BTreeMap::new();
         let mut candidate_trigrams = (!extensions).then(|| trigrams(&ordinary));
         for value in values {
@@ -371,7 +375,7 @@ impl<'a> OfferRow<'a> {
             price_cents: doc.price_cents,
             availability: doc.availability.as_str(),
             updated_at_ms: doc.updated_at_ms,
-            attributes: &doc.attributes,
+            attributes,
             groups: offer.groups(),
             ordinary_text: normalize_text(&ordinary),
             ordinary: extensions.then_some(ordinary),

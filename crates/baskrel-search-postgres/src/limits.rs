@@ -1,7 +1,7 @@
 use std::time::Duration;
 use tokio::time::Instant;
 
-use super::{Error, Tx};
+use super::{Error, SearchPool, Tx};
 
 // Two-key advisory namespace "BSKL". Zero protects the policy, positive keys are slots.
 const SEARCH: i32 = i32::from_be_bytes(*b"BSKL");
@@ -163,12 +163,13 @@ async fn refresh_timeout(
 
 pub(super) async fn with_admission<T>(
     tx: &mut Tx<'_>,
-    deadline: Option<Instant>,
+    managed: Option<(Instant, &SearchPool)>,
     extensions: Option<&str>,
     work: impl AsyncFnOnce(&mut Tx<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
+    let deadline = managed.map(|(deadline, _)| deadline);
     with_budget(tx, deadline, async |tx, original, admission| {
-        let limits = admit(tx, admission, deadline).await?;
+        let limits = admit(tx, admission, managed).await?;
         let ms = limits.statement_timeout_ms as i32;
         let mut timeout = limit_timeout(original, ms, deadline)?;
         set_timeout(tx, timeout).await?;
@@ -184,8 +185,9 @@ pub(super) async fn with_admission<T>(
 async fn admit(
     tx: &mut Tx<'_>,
     mut timeout: i32,
-    deadline: Option<Instant>,
+    managed: Option<(Instant, &SearchPool)>,
 ) -> Result<SearchLimits, Error> {
+    let deadline = managed.map(|(deadline, _)| deadline);
     let probe_deadline =
         deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(ADMISSION_MS as u64));
     let (stable, capacity): (bool, i32) = sqlx::query_as(
@@ -203,6 +205,10 @@ async fn admit(
     refresh_timeout(tx, &mut timeout, deadline).await?;
     let limits = search_limits(tx).await?;
     let cap = capacity.min(limits.max_concurrent as i32);
+    // The shared policy lock prevents an older observation racing a newer revision.
+    if let Some((_, pool)) = managed {
+        pool.observe_cap(cap as usize);
+    }
     refresh_timeout(tx, &mut timeout, deadline).await?;
     if owns_slot(tx, cap).await? {
         return Ok(limits);

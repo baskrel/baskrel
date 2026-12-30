@@ -87,11 +87,11 @@ fn push_candidates(
     fields: &'static str,
 ) {
     let facets = &q.query.facets;
-    sql.push("candidates AS NOT MATERIALIZED (SELECT ");
+    sql.push("candidates AS NOT MATERIALIZED (SELECT p.categories, p.tags, ");
     if summary {
         sql.push(
             "p.product AS doc_id, p.product, p.representative_variant AS variant,
-                NULL::int AS ordinal, p.price_cents, p.availability, p.updated_at_ms, ",
+                p.price_cents, p.availability, p.updated_at_ms, p.availability_buckets, p.attributes, ",
         )
         .push(fields)
         .push(" FROM products p");
@@ -101,8 +101,9 @@ fn push_candidates(
             Mode::Variant => "o.variant",
         });
         sql.push(
-            " AS doc_id, o.product, o.variant, g.ordinal, o.price_cents, o.availability,
-                o.updated_at_ms, ",
+            " AS doc_id, o.product, o.variant, o.price_cents, o.availability,
+                o.updated_at_ms, ARRAY[o.availability] AS availability_buckets,
+                o.attributes || g.attributes AS attributes, ",
         )
         .push(fields)
         .push(
@@ -110,11 +111,13 @@ fn push_candidates(
                 JOIN groups g USING (product,variant)",
         );
     }
-    sql.push(
-        " CROSS JOIN filters f CROSS JOIN params t
-         WHERE (cardinality(f.categories)=0 OR p.categories && f.categories)
-           AND (cardinality(f.tags)=0 OR p.tags && f.tags)",
-    );
+    sql.push(" CROSS JOIN filters f CROSS JOIN params t WHERE TRUE");
+    if !facets.categories.is_empty() {
+        sql.push(" AND p.categories && f.categories");
+    }
+    if !facets.tags.is_empty() {
+        sql.push(" AND p.tags && f.tags");
+    }
     if !facets.availability.is_empty() {
         sql.push(" AND o.availability = ANY(")
             .push_bind(
@@ -135,6 +138,13 @@ fn push_candidates(
     if let Some(max) = facets.max_price_cents {
         sql.push(" AND o.price_cents <= ").push_bind(max);
     }
+    if !facets.attributes.is_empty() && facets.attributes.values().all(|values| values.len() == 1) {
+        // The GIN candidate may span groups. A group replaces every choice key at once.
+        sql.push(
+            " AND o.attributes @> f.attributes AND (o.attributes || g.attributes) @> f.attributes",
+        );
+        return;
+    }
     for (key, allowed) in &facets.attributes {
         sql.push(" AND ((o.attributes || g.attributes) -> ")
             .push_bind(key)
@@ -154,12 +164,7 @@ fn push_choice_text(
     let tokens = query_tokens(raw)?;
     if tokens.is_empty() {
         sql.push("params AS (SELECT 1), ");
-        push_candidates(
-            sql,
-            q,
-            summary,
-            "0.0::float8 AS score, NULL::jsonb AS eligible",
-        );
+        push_candidates(sql, q, summary, "0.0::float8 AS score");
         sql.push("), matched AS MATERIALIZED (SELECT * FROM candidates");
         if !raw.trim().is_empty() {
             sql.push(" WHERE FALSE");
@@ -222,12 +227,12 @@ fn push_choice_text(
         }
     }
     sql.push(
-        ")), verified AS (SELECT c.doc_id, c.product, c.variant, c.ordinal, c.price_cents,
+        ")), verified AS (SELECT c.doc_id, c.product, c.variant, c.categories, c.tags, c.availability_buckets, c.price_cents,
         c.availability, c.updated_at_ms, ",
     );
     if shared {
         sql.push(
-            "NULL::jsonb AS eligible, c.search_vector @@ t.tsq AS exact,
+            "c.attributes, c.search_vector @@ t.tsq AS exact,
             c.search_vector, c.normalized_text,
             ARRAY(SELECT x FROM unnest(c.trigrams) x ORDER BY x COLLATE \"C\" LIMIT 512) AS trigrams
             FROM candidates c CROSS JOIN params t",
@@ -240,8 +245,8 @@ fn push_choice_text(
 }
 
 fn push_scores(sql: &mut QueryBuilder<Postgres>, schema: Option<&str>, fuzzy: bool, shared: bool) {
-    sql.push("), scored AS (SELECT d.doc_id, d.product, d.variant, d.ordinal, d.price_cents,
-        d.availability, d.updated_at_ms, d.eligible, d.exact,
+    sql.push("), scored AS (SELECT d.doc_id, d.product, d.variant, d.categories, d.tags,
+        d.availability_buckets, d.price_cents, d.availability, d.updated_at_ms, d.attributes, d.exact,
         CASE WHEN d.exact THEN pg_catalog.ts_rank_cd(d.search_vector, p.tsq)::float8 ELSE 0 END AS rank");
     if !fuzzy {
         sql.push(
@@ -279,7 +284,7 @@ fn push_compatible_values(sql: &mut QueryBuilder<Postgres>, schema: Option<&str>
     let vector = upsert_vector_sql("c.dictionary", schema, value);
     let eligible = upsert_vector_sql("c.dictionary", schema, "e.content");
     sql.push(format!(
-        "e.eligible, e.exact, c.ordinary_vector || {eligible} AS search_vector"
+        "c.attributes || coalesce(e.eligible,'{{}}') AS attributes, e.exact, c.ordinary_vector || {eligible} AS search_vector"
     ));
     if fuzzy {
         sql.push(
@@ -396,39 +401,27 @@ fn push_page(sql: &mut QueryBuilder<Postgres>, q: &CatalogueQuery, summary: bool
 }
 
 fn push_buckets(sql: &mut QueryBuilder<Postgres>, summary: bool) {
-    let (count, joins, availability, attributes) = if summary {
-        (
-            "count(*)",
-            "",
-            "unnest(p.availability_buckets)",
-            "p.attributes",
-        )
+    let count = if summary {
+        "count(*)"
     } else {
-        (
-            "count(DISTINCT m.doc_id)",
-            "JOIN offers o USING (product,variant) JOIN groups g USING (product,variant,ordinal)",
-            "m.availability",
-            "o.attributes || coalesce(m.eligible,g.attributes)",
-        )
+        "count(DISTINCT m.doc_id)"
     };
     sql.push(format!(
         " UNION ALL
          SELECT b.kind, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
                 b.key, b.value, {count}
          FROM matched m
-         JOIN products p USING (product)
-         {joins}
          CROSS JOIN filters f
          CROSS JOIN LATERAL (
-            SELECT 'availability', NULL::text, {availability}
+            SELECT 'availability', NULL::text, unnest(m.availability_buckets)
             UNION ALL
-            SELECT 'category', NULL, v FROM unnest(p.categories) v
+            SELECT 'category', NULL, v FROM unnest(m.categories) v
             WHERE cardinality(f.categories)=0 OR v=ANY(f.categories)
             UNION ALL
-            SELECT 'tag', NULL, v FROM unnest(p.tags) v
+            SELECT 'tag', NULL, v FROM unnest(m.tags) v
             WHERE cardinality(f.tags)=0 OR v=ANY(f.tags)
             UNION ALL
-            SELECT 'attribute', a.key, v FROM jsonb_each({attributes}) a
+            SELECT 'attribute', a.key, v FROM jsonb_each(m.attributes) a
             CROSS JOIN LATERAL jsonb_array_elements_text(a.value) v
             WHERE NOT (f.attributes ? a.key) OR (f.attributes -> a.key) ? v
          ) b(kind,key,value)

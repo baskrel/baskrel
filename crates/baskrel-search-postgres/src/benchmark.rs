@@ -65,6 +65,24 @@ fn saturation_needs_an_in_window_success_in_every_class() {
     assert_eq!(mixed.search[3][0].outcome, "tail");
 }
 
+#[tokio::test]
+async fn saturated_clients_record_local_misses_without_spinning() {
+    let pool = SearchPool::new(PgPoolOptions::new().connect_lazy_with(Default::default()));
+    pool.observe_cap(0);
+    let start = Instant::now() - Duration::from_millis(900);
+    let samples = tokio::task::LocalSet::new()
+        .run_until(search_load(pool, start, &Run::new(1, 4), "pair"))
+        .await;
+    assert!((4..=4 * 101).contains(&samples.len()));
+    assert!(
+        samples
+            .iter()
+            .filter(|(_, _, sample)| sample.outcome == "busy")
+            .count()
+            >= 4
+    );
+}
+
 const MIX: [usize; 4] = [8, 4, 5, 3];
 
 #[derive(Clone, Copy)]
@@ -549,6 +567,10 @@ async fn search_load(
                         us: arrival.elapsed().as_micros() as u64,
                     },
                 ));
+                // Model client turnaround after recording a refusal, outside request latency.
+                if clients != 0 && outcome == "busy" {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
             }
             samples
         });

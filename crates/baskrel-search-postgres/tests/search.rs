@@ -219,6 +219,58 @@ async fn cancelled_search_never_holds_checkout_capacity() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn managed_clones_shed_excess_before_reading_a_blocked_policy() {
+    let (url, mut admin) = connect_isolated("search_local_cap").await;
+    let pool = SearchPool::new(
+        PgPoolOptions::new()
+            .max_connections(3)
+            .connect(&url)
+            .await
+            .unwrap(),
+    );
+    let clone = pool.clone();
+    let query = SearchQuery::storefront_default(1);
+    let catalogue = CatalogueQuery::storefront(shirt().0);
+    let ext = ExtensionConfig::default();
+
+    for (revision, cap) in [(1, 1), (2, 2), (3, 1)] {
+        let mut edit = admin.begin().await.unwrap();
+        set_search_limits(&mut edit, revision, cap, 250)
+            .await
+            .unwrap();
+        edit.commit().await.unwrap();
+        clone.catalogue(&catalogue, &ext).await.unwrap();
+
+        let mut lock = admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE baskrel_search.search_limits IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let mut first = Box::pin(pool.documents(&query, &ext));
+        let mut second = Box::pin(clone.documents(&query, &ext));
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            let result = second.as_mut().poll(cx);
+            if cap == 1 {
+                assert!(matches!(result, std::task::Poll::Ready(Err(Error::Busy))));
+            } else {
+                assert!(result.is_pending());
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(pool.active(), cap as usize);
+        lock.rollback().await.unwrap();
+        first.await.unwrap();
+        if cap == 2 {
+            second.await.unwrap();
+        }
+        assert_eq!(pool.active(), 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn delayed_policy_read_leaves_only_remaining_time_for_admission() {
     let (url, mut admin) = connect_isolated("search_delayed_admission").await;
     sqlx::raw_sql(
@@ -2271,6 +2323,59 @@ async fn filters_observe_one_winning_group() {
     assert!(past_end.hits.is_empty());
     assert_eq!(past_end.total, 2);
     assert_eq!(past_end.facets, first_page.facets);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn indexed_offer_values_are_candidates_until_one_group_matches() {
+    let (url, mut db) = connect_isolated("search_candidate_values").await;
+    let (context, mut shared, mut variants, choices) = shirt();
+    shared.attributes = attrs(&[("trim", &["red", "gold"])]);
+    variants[0].attributes = shared.attributes.clone();
+    // The exact winner is hidden. Red and XL remain individually reachable.
+    variants.truncate(1);
+    index_product(
+        &mut db,
+        Projection::from_catalogue(context.clone(), 1, shared, variants, Some(&choices)).unwrap(),
+    )
+    .await;
+    let mut q = CatalogueQuery::storefront(context);
+    q.query.facets.attributes =
+        attrs(&[("trim", &["red"]), ("colour", &["red"]), ("size", &["XL"])]);
+    let candidates: Vec<i64> =
+        sqlx::query_scalar("SELECT variant FROM baskrel_search.offers WHERE attributes @> $1")
+            .bind(sqlx::types::Json(&q.query.facets.attributes))
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(candidates, [4101]);
+
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    let ext = ExtensionConfig::default();
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().total, 0);
+    q.query
+        .facets
+        .attributes
+        .insert("colour".into(), set(&["blue"]));
+    let blue = pool.catalogue(&q, &ext).await.unwrap();
+    assert_eq!(blue.total, 1);
+    assert_eq!(
+        blue.facets.attributes["trim"],
+        [FacetCount {
+            value: "red".into(),
+            count: 1
+        }]
+    );
+    assert_eq!(blue.facets.attributes["colour"][0].value, "blue");
+    q.query.text = Some("red".into());
+    // Ordinary text can match the trim without reviving the hidden colour.
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().facets, blue.facets);
+    q.text_scope = TextScope::Shared;
+    q.query
+        .facets
+        .attributes
+        .insert("colour".into(), set(&["blue", "red"]));
+    assert_eq!(pool.catalogue(&q, &ext).await.unwrap().facets, blue.facets);
 }
 
 #[tokio::test]

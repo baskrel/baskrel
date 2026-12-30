@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use baskrel_search::{
@@ -16,6 +16,7 @@ use super::{DocumentQuery, Error, ExtensionConfig, Tx, catalogue, limits};
 pub struct SearchPool {
     pool: PgPool,
     permits: Arc<Semaphore>,
+    observed_cap: Arc<Mutex<usize>>,
     #[cfg(test)]
     pub(super) grouped: bool,
 }
@@ -30,12 +31,17 @@ impl SearchPool {
             #[cfg(test)]
             grouped: false,
             permits: Arc::new(Semaphore::new(capacity)),
+            observed_cap: Arc::new(Mutex::new(capacity)),
         }
     }
 
     /// Local requests holding a permit, including connection acquisition.
     pub fn active(&self) -> usize {
         self.pool.options().get_max_connections() as usize - self.permits.available_permits()
+    }
+
+    pub(super) fn observe_cap(&self, cap: usize) {
+        *self.observed_cap.lock().unwrap() = cap;
     }
 
     /// Search in a read-only transaction with a 300 ms end-to-end deadline.
@@ -47,7 +53,7 @@ impl SearchPool {
         let deadline = Instant::now() + Duration::from_millis(300);
         let documents = DocumentQuery::new(query, extensions)?;
         self.managed(deadline, async |tx| {
-            documents.execute(tx, Some(deadline)).await
+            documents.execute(tx, Some((deadline, self))).await
         })
         .await
     }
@@ -62,7 +68,7 @@ impl SearchPool {
         q.validate()?;
         let schema = ext.validated_schema()?;
         self.managed(deadline, async |tx| {
-            limits::with_admission(tx, Some(deadline), schema, async |tx| {
+            limits::with_admission(tx, Some((deadline, self)), schema, async |tx| {
                 let summary = q.uses_summary();
                 #[cfg(test)]
                 let summary = summary && !self.grouped;
@@ -78,7 +84,13 @@ impl SearchPool {
         deadline: Instant,
         work: impl AsyncFnOnce(&mut Tx<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let _permit = self.permits.try_acquire().map_err(|_| Error::Busy)?;
+        let _permit = {
+            let cap = self.observed_cap.lock().unwrap();
+            if self.active() >= *cap {
+                return Err(Error::Busy);
+            }
+            self.permits.try_acquire().map_err(|_| Error::Busy)?
+        };
         timeout_at(deadline, async {
             let conn = self.pool.acquire().await.map_err(|error| match error {
                 sqlx::Error::PoolTimedOut => Error::Timeout,

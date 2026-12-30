@@ -503,9 +503,9 @@ impl<'a> DocumentQuery<'a> {
     async fn execute(
         self,
         tx: &mut Tx<'_>,
-        deadline: Option<tokio::time::Instant>,
+        managed: Option<(tokio::time::Instant, &SearchPool)>,
     ) -> Result<SearchResult, Error> {
-        limits::with_admission(tx, deadline, self.ext_schema, async |tx| {
+        limits::with_admission(tx, managed, self.ext_schema, async |tx| {
             search_documents(tx, self.query, self.store, &self.regconfig, self.ext_schema).await
         })
         .await
