@@ -116,7 +116,9 @@ for r in rows("updates"):
     updates[key(r)].append(r)
 
 groups = defaultdict(list)
+search_rates = defaultdict(list)
 stalls = []
+search_stalls = []
 with (root / "metrics.csv").open("w") as out:
     report = csv.writer(out)
     fields = ["reads", "hits", "temp_bytes", "temp_files", "read_ms", "write_ms", "wal"]
@@ -138,12 +140,19 @@ with (root / "rates.csv").open("w") as out:
         throughput = int(r["completed"]) / int(r["seconds"])
         if n:
             report.writerow([*key(r),r["class"],throughput,100*int(r["busy"])/n,100*int(r["within_300ms"])/n])
+        group = r["products"], r["cap"], r["clients"], r["route"]
         if r["class"] != "checkout":
+            if n and r["route"] != "control":
+                timely = int(r["within_300ms"])
+                if not timely:
+                    search_stalls.append("/".join([*key(r), r["class"]]))
+                if r["phase"] == "pair":
+                    search_rates[(*group, r["class"])].append(100 * timely / n)
             continue
         if not throughput or int(r["error"]) or int(r["unfinished"]):
             stalls.append("/".join(key(r)))
         if r["phase"] == "pair":
-            groups[r["products"],r["cap"],r["clients"],r["route"]].append(r)
+            groups[group].append(r)
 
 scores = list(rows("pairs"))
 qualifying = []
@@ -158,21 +167,32 @@ text = [
     "Rollout remains gated. No summary cap qualified across the full matrix." if mode == "full" else
     "Diagnostic windows only. Rollout remains gated pending a dedicated full run.",
     "", "Checkout passes with a failure, unfinished arrival or no completions (products/pass) — " + (", ".join(stalls) or "none"),
+    "", "Scheduled search classes without a timely success (products/pass/class) — " + (", ".join(search_stalls) or "none"),
     "", "## Paired checkout results", "",
     "Means and population standard deviations across windows. See pairs.csv for the control and qualification checks per window. Both steady checkout runs must complete all 400 scheduled checkouts per second without failures. Each steady search class must complete at least 95% of its scheduled requests within 300 ms. Checkout p95 and p99 may rise at most 10% and 20% over control. Saturation requires at least 95% of control checkout throughput, no extra checkout failures and at least one successful search within 300 ms per class.", "",
     "|Products|Cap|Busy clients (0 steady)|Route|Windows|Checkout/s|p95 ms|p99 ms|",
     "|---:|---:|---:|---|---:|---:|---:|---:|"
 ]
+def summary(xs):
+    return f"{statistics.mean(xs):.2f} ± {statistics.pstdev(xs):.2f}"
+
 for k, values in groups.items():
-    def summary(name, divisor):
-        xs = [int(v[name])/float(v[divisor] if divisor == "seconds" else 1000) for v in values]
-        return f"{statistics.mean(xs):.2f} ± {statistics.pstdev(xs):.2f}"
-    text.append("|" + "|".join([*k,str(len(values)),summary("completed","seconds"),summary("p95_us",1000),summary("p99_us",1000)]) + "|")
+    rate = summary([int(v["completed"]) / int(v["seconds"]) for v in values])
+    latency = [summary([int(v[name]) / 1000 for v in values]) for name in ("p95_us", "p99_us")]
+    text.append("|" + "|".join([*k, str(len(values)), rate, *latency]) + "|")
+text += [
+    "", "## Paired search results", "",
+    "Each window contributes its percentage of scheduled searches completed within 300 ms. The table gives the mean and population standard deviation in percentage points.", "",
+    "|Products|Cap|Busy clients (0 steady)|Route|Class|Windows|Timely success (%)|",
+    "|---:|---:|---:|---|---|---:|---:|"
+]
+for k, rates in search_rates.items():
+    text.append("|" + "|".join([*k, str(len(rates)), summary(rates)]) + "|")
 text += [
     "", "## Reading the evidence", "",
     "Seed 20. Each 500-product block repeats a 50/30/15/5% mix of 4/8/20/52 variants. The separate shirt checkout fixture adds one product and two variants. Steady arrivals are 400 checkouts/s and 200 searches/s (40% category, 20% shared text, 25% filtered products and 15% variants). Saturation uses four checkout clients and continuous search. Each cap and load shares a checkout-only control across both routes. Even pairs run in reverse.",
     "", "The first window has cold client statements. Database and OS caches may already be warm from seeding and parity checks. Each pass starts with 5,000 closed holds and fresh checkout sessions. The clients release each hold after commit. Throughput includes release work and checkout latency excludes it. The reader pool has 16 slots. Live policy stress adds eight clients in another process and changes the cap from 2 to 8 and back.",
-    "", "runs.csv and rates.csv retain per-pass class counts, successful latency and rates. samples.csv holds raw arrivals and outcomes, including waits, misses and release cost. Saturation checkout commits after the window are marked tail. Steady work still waiting at the end or over 300 ms behind is unfinished. The stress.csv file counts live edits, killed benchmark connections, stock events and staged products. Plans and equality checks ran outside timing under a temporary 120 s statement budget. Timed traffic used 250 ms statements and a 300 ms search deadline.",
+    "", "runs.csv and rates.csv retain per-pass class counts, successful latency and rates. samples.csv holds raw arrivals and outcomes, including waits, misses and release cost. Under saturation, only successful searches and checkout commits finishing after the window are marked tail and excluded from successful counts. Late timeouts, refusals and errors keep their original outcomes. Steady work still waiting at the end or over 300 ms behind is unfinished. The stress.csv file counts live edits, killed benchmark connections, stock events and staged products. Plans and equality checks ran outside timing under a temporary 120 s statement budget. Timed traffic used 250 ms statements and a 300 ms search deadline.",
     "", "metrics.csv derives CPU seconds from process snapshots, database block and temporary-file counters, WAL bytes, search index bytes and refresh timings. Short windows can straddle PostgreSQL statistics flushes. CPU excludes processes that exited between snapshots and the extra live-change client. updates.csv records coalesced checkout events and oldest-event lag per maintenance batch. complexity.csv covers 4,096 exact rows and rejection by row, pair and byte limits.",
     "", "## Host and PostgreSQL settings", "", "```", (root / "host.txt").read_text().strip(),
     (root / "settings-1000.txt").read_text().strip(), "```"

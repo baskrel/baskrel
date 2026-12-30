@@ -47,6 +47,24 @@ fn rejections_are_misses() {
     mixed.search[3].fill(busy);
     assert!(!qualifies(&control, &mixed));
 }
+
+#[test]
+fn saturation_needs_an_in_window_success_in_every_class() {
+    let mut control = Run::new(1, 4);
+    let ok = Sample {
+        outcome: "ok",
+        us: 1_000,
+    };
+    control.checkout.push(ok);
+    let mut mixed = control.clone();
+    mixed.search = std::array::from_fn(|_| vec![ok]);
+    mixed.search[3][0] = mixed.in_window(999_000, ok);
+    assert!(qualifies(&control, &mixed));
+    mixed.search[3][0] = mixed.in_window(999_001, ok);
+    assert!(!qualifies(&control, &mixed));
+    assert_eq!(mixed.search[3][0].outcome, "tail");
+}
+
 const MIX: [usize; 4] = [8, 4, 5, 3];
 
 #[derive(Clone, Copy)]
@@ -79,6 +97,15 @@ impl Run {
             checkout: Vec::new(),
             search: Default::default(),
         }
+    }
+    fn in_window(&self, offset: u64, mut sample: Sample) -> Sample {
+        if self.clients != 0
+            && sample.success()
+            && offset + sample.us > self.seconds as u64 * 1_000_000
+        {
+            sample.outcome = "tail";
+        }
+        sample
     }
     fn completed(&self) -> usize {
         self.checkout.iter().filter(|s| s.success()).count()
@@ -684,6 +711,7 @@ impl Bench {
             _ => CLASSES,
         };
         for (class, offset, s) in search {
+            let s = run.in_window(offset, s);
             run.search[if matches!(phase, "general" | "broad") {
                 0
             } else {
@@ -702,18 +730,20 @@ impl Bench {
             let outcome = match outcome.as_str() {
                 "ok" => {
                     sales += 1;
-                    if clients != 0 && offset + us > seconds as u64 * 1_000_000 {
-                        "tail"
-                    } else {
-                        "ok"
-                    }
+                    "ok"
                 }
                 "unfinished" => "unfinished",
                 "error" => "error",
                 _ => panic!(),
             };
-            run.checkout.push(Sample { outcome, us });
-            writeln!(raw, "{id},checkout,{offset},{us},{outcome},{cleanup}").unwrap();
+            let sample = run.in_window(offset, Sample { outcome, us });
+            run.checkout.push(sample);
+            writeln!(
+                raw,
+                "{id},checkout,{offset},{us},{},{cleanup}",
+                sample.outcome
+            )
+            .unwrap();
         }
         raw.flush().unwrap();
         let mut refreshed = 0;
