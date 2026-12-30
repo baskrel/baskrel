@@ -326,6 +326,27 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
             "pos/shift2/reconcile_non_variance_balanced",
             "pos/non_variance_all_days_balanced",
         ];
+        let inv_summary = serde_json::json!({
+            "balances_checked": 0,
+            "obligations_checked": 0,
+            "quotes_checked": 0,
+            "quote_lines_checked": 0,
+            "revisions_checked": 0,
+            "orders_checked": 0,
+            "secrets_checked": 0,
+            "mail_audit_rows_checked": 0,
+            "mail_outbox_rows_checked": 0,
+            "mail_attachments_checked": 0,
+            "sequence_counters_checked": 0,
+            "sequence_allocations_checked": 0,
+            "evidence_rows_checked": 0,
+            "z_close_rows_checked": 0,
+            "gift_cards_checked": 0,
+            "coupon_rules_checked": 0,
+            "effects_moneris_charges": 0,
+            "effects_mail_deliveries": 0,
+            "effects_analytics_events": 0,
+        });
         for prefix in [
             "new-data/boreal-pantry/",
             "new-data/replayed/boreal-pantry/",
@@ -334,7 +355,11 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
         ] {
             map.insert(
                 format!("{prefix}invariants"),
-                serde_json::json!({ "all_passed": true, "violations": [], "summary": {} }),
+                serde_json::json!({
+                    "all_passed": true,
+                    "violations": [],
+                    "summary": inv_summary.clone(),
+                }),
             );
             for obs in req_true {
                 map.insert(format!("{prefix}{obs}"), serde_json::json!(true));
@@ -366,6 +391,18 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
                 serde_json::json!({ "replayed": true }),
             ),
             (
+                "web/order_guest_capture_request",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/order_guest_reconcile",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/order_guest_complete",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
                 "web/b2b_coupon_and_stock",
                 serde_json::json!({ "replayed": true }),
             ),
@@ -375,6 +412,14 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
                     "replayed": true, "order_inserted": false,
                     "balances_checked": true, "issued_count": 2
                 }),
+            ),
+            (
+                "web/gift_card_issue_payment",
+                serde_json::json!({ "replayed": true }),
+            ),
+            (
+                "web/gift_card_issue_complete",
+                serde_json::json!({ "replayed": true }),
             ),
             (
                 "web/gift_card_mail_enqueue",
@@ -800,6 +845,290 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
         assert!(
             !stderr.contains(sentinel),
             "{label}: leaked stderr: {stderr}"
+        );
+    }
+
+    // (e) All 7 asymmetric disclosure vectors from codex-recheck-4.md §3 through
+    //     verify-report --write-sanitized -> baskrel-store-compare in BOTH directions.
+    //     Vectors that remain semantically accepted MUST be caught by the comparator
+    //     (exit 1, compared == true) with zero sentinel disclosure on either stream.
+    type AsymmetricVector<'a> = (
+        &'a str,
+        &'a str,
+        bool,
+        Box<dyn Fn(&mut serde_json::Map<String, Value>)>,
+    );
+    let asymmetric_vectors: Vec<AsymmetricVector<'_>> = vec![
+        (
+            "orders-unknown-key",
+            "SENTINEL-ORD-KEY-1201",
+            true,
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/orders/SENTINEL-ORD-KEY-1201".into(),
+                    serde_json::json!("value-1201"),
+                );
+            }),
+        ),
+        (
+            "payments-captures-by-order-obs",
+            "SENTINEL-PAY-CAP-1202",
+            true,
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/payments/captures_by_order".into(),
+                    serde_json::json!("SENTINEL-PAY-CAP-1202"),
+                );
+            }),
+        ),
+        (
+            "invariants-summary-raw-map",
+            "SENTINEL-INV-RAW-1203",
+            false,
+            Box::new(|m| {
+                let inv = m
+                    .get_mut("new-data/boreal-pantry/invariants")
+                    .and_then(Value::as_object_mut)
+                    .expect("invariants object");
+                let summary = inv
+                    .get_mut("summary")
+                    .and_then(Value::as_object_mut)
+                    .expect("summary object");
+                summary.insert(
+                    "captures_by_order".into(),
+                    serde_json::json!({ "SENTINEL-INV-RAW-1203": ["txn-1"] }),
+                );
+            }),
+        ),
+        (
+            "state-diff-bad-table",
+            "SENTINEL-TABLE-1204",
+            false,
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/bo/order_complete_state".into(),
+                    serde_json::json!({
+                        "db": [{
+                            "table": "baskrel_SENTINEL-TABLE-1204",
+                            "before_count": 1,
+                            "after_count": 1,
+                            "before_sha256": "0".repeat(64),
+                            "after_sha256": "0".repeat(64),
+                            "symmetric_diff_rows": 0,
+                        }]
+                    }),
+                );
+            }),
+        ),
+        (
+            "replayed-orders-guest-value",
+            "SENTINEL-ORD-GUEST-1205",
+            true,
+            Box::new(|m| {
+                m.insert(
+                    "new-data/replayed/boreal-pantry/orders/guest".into(),
+                    serde_json::json!("SENTINEL-ORD-GUEST-1205"),
+                );
+            }),
+        ),
+        (
+            "backoffice-order-notes-raw-body",
+            "SENTINEL-NOTE-BODY-1206",
+            true,
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/backoffice/order/notes".into(),
+                    serde_json::json!([{
+                        "visibility": "internal",
+                        "body": "SENTINEL-NOTE-BODY-1206"
+                    }]),
+                );
+            }),
+        ),
+        (
+            "backoffice-order-custom-label",
+            "SENTINEL-CUSTOM-LABEL-1207",
+            true,
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/backoffice/order/custom_label".into(),
+                    serde_json::json!("SENTINEL-CUSTOM-LABEL-1207"),
+                );
+            }),
+        ),
+    ];
+
+    for (label, sentinel, expect_compared, mutate) in asymmetric_vectors {
+        let mut mutated = base_ok.clone();
+        mutate(&mut mutated);
+        for (dir_label, left, right) in [("fwd", &base_ok, &mutated), ("rev", &mutated, &base_ok)] {
+            let case = format!("{label}-{dir_label}");
+            let (code, stdout, stderr, compared) = run_pipeline(&case, left, right);
+            assert_eq!(code, Some(1), "{case}: expected exit 1");
+            assert_eq!(
+                compared, expect_compared,
+                "{case}: unexpected comparator invocation flag"
+            );
+            assert!(
+                !stdout.contains(sentinel),
+                "{case}: leaked stdout: {stdout}"
+            );
+            assert!(
+                !stderr.contains(sentinel),
+                "{case}: leaked stderr: {stderr}"
+            );
+        }
+    }
+
+    // (f) Direct defense-in-depth projection check (even bypassing verify-report):
+    //     unknown key suffixes pair symmetrically across base/replayed and arbitrary
+    //     values/nested maps/malformed table names are stripped or SHA-256 digested.
+    let mut raw_proj_in = base_ok.clone();
+    raw_proj_in.insert(
+        "new-data/boreal-pantry/orders/SENTINEL-SYM-KEY".into(),
+        serde_json::json!("SENTINEL-SYM-VAL"),
+    );
+    raw_proj_in.insert(
+        "new-data/replayed/boreal-pantry/orders/SENTINEL-SYM-KEY".into(),
+        serde_json::json!("SENTINEL-SYM-VAL"),
+    );
+    raw_proj_in
+        .get_mut("new-data/boreal-pantry/invariants")
+        .and_then(Value::as_object_mut)
+        .unwrap()
+        .get_mut("summary")
+        .and_then(Value::as_object_mut)
+        .unwrap()
+        .insert("extra_secret".into(), serde_json::json!("SENTINEL-SUM-VAL"));
+    raw_proj_in.insert(
+        "new-data/boreal-pantry/bo/order_complete_state".into(),
+        serde_json::json!({
+            "db": [{
+                "table": "baskrel_SENTINEL-TBL",
+                "before_count": 1,
+                "after_count": 1,
+                "before_sha256": "0".repeat(64),
+                "after_sha256": "0".repeat(64),
+                "symmetric_diff_rows": 0,
+            }]
+        }),
+    );
+    let projected = baskrel_store_full_year::replay::project_sanitized_observations(&raw_proj_in);
+    let projected_text = serde_json::to_string(&projected).expect("serialize projected");
+    assert!(!projected_text.contains("SENTINEL-"), "{projected_text}");
+    let base_sym_keys: Vec<_> = projected
+        .keys()
+        .filter(|k| k.starts_with("new-data/boreal-pantry/orders/obs_sha256:"))
+        .collect();
+    let rep_sym_keys: Vec<_> = projected
+        .keys()
+        .filter(|k| k.starts_with("new-data/replayed/boreal-pantry/orders/obs_sha256:"))
+        .collect();
+    assert_eq!(base_sym_keys.len(), 1);
+    assert_eq!(rep_sym_keys.len(), 1);
+    let base_suffix = base_sym_keys[0]
+        .strip_prefix("new-data/boreal-pantry/")
+        .unwrap();
+    let rep_suffix = rep_sym_keys[0]
+        .strip_prefix("new-data/replayed/boreal-pantry/")
+        .unwrap();
+    assert_eq!(base_suffix, rep_suffix);
+    assert_eq!(projected[base_sym_keys[0]], projected[rep_sym_keys[0]]);
+
+    // (g) All 4 shared semantic false passes from codex-recheck-4.md §3 MUST exit 1
+    //     before the comparator runs.
+    let state_diff = serde_json::json!({
+        "db": [{
+            "table": "baskrel_orders.orders",
+            "before_count": 1,
+            "after_count": 2,
+            "before_sha256": "0".repeat(64),
+            "after_sha256": "1".repeat(64),
+            "symmetric_diff_rows": 1,
+        }]
+    });
+    type SharedFailureVector<'a> = (&'a str, Box<dyn Fn(&mut serde_json::Map<String, Value>)>);
+    let shared_failures: Vec<SharedFailureVector<'_>> = vec![
+        (
+            "unexpected-effects-summary-on-clean",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/effects/unexpected_new_effects_summary".into(),
+                    serde_json::json!({
+                        "moneris_http_calls": 1,
+                        "moneris_unique_charges": 1,
+                        "moneris_inquiries": 0,
+                        "moneris_capture_count": 1,
+                        "moneris_void_count": 0,
+                        "moneris_refund_count": 0,
+                        "mail_transport_attempts": 0,
+                        "mail_unique_deliveries": 0,
+                        "mail_delivered_key_count": 0,
+                        "analytics_event_count": 0,
+                        "moneris_captures_sha256": "0".repeat(64),
+                        "moneris_voids_sha256": "0".repeat(64),
+                        "moneris_refunds_sha256": "0".repeat(64),
+                        "mail_delivered_keys_sha256": "0".repeat(64),
+                        "analytics_events_sha256": "0".repeat(64),
+                    }),
+                );
+            }),
+        ),
+        (
+            "unpaired-state-diff",
+            Box::new(move |m| {
+                m.insert(
+                    "new-data/boreal-pantry/bo/order_complete_state".into(),
+                    state_diff.clone(),
+                );
+            }),
+        ),
+        (
+            "paired-state-diff-on-clean",
+            Box::new(|m| {
+                let diff = serde_json::json!({
+                    "db": [{
+                        "table": "baskrel_orders.orders",
+                        "before_count": 1,
+                        "after_count": 2,
+                        "before_sha256": "0".repeat(64),
+                        "after_sha256": "1".repeat(64),
+                        "symmetric_diff_rows": 1,
+                    }]
+                });
+                m.insert(
+                    "new-data/boreal-pantry/bo/order_complete_state".into(),
+                    diff.clone(),
+                );
+                m.insert(
+                    "new-data/replayed/boreal-pantry/bo/order_complete_state".into(),
+                    diff,
+                );
+            }),
+        ),
+        (
+            "invoice-sequence-wrong-prefix",
+            Box::new(|m| {
+                m.insert(
+                    "new-data/boreal-pantry/replay_results/bo/sequence_invoice".into(),
+                    serde_json::json!({
+                        "created": false,
+                        "replayed": true,
+                        "formatted": "CN-000000",
+                    }),
+                );
+            }),
+        ),
+    ];
+
+    for (label, mutate) in shared_failures {
+        let mut bad = base_ok.clone();
+        mutate(&mut bad);
+        let (code, _, _, compared) = run_pipeline(label, &bad, &bad);
+        assert_eq!(code, Some(1), "{label}: expected exit 1");
+        assert!(
+            !compared,
+            "{label}: verifier must reject shared semantic failure before comparator runs"
         );
     }
 

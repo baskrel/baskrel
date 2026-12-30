@@ -176,7 +176,31 @@ INSERTED_FALSE = {"inserted": False}
 REPLAYED_TRUE = {"replayed": True}
 MONTHLY_ORDER = {"replayed": True, "inserted": False}
 APPLIED_FALSE = {"applied": False}
-SEQ_REPLAYED = {"created": False, "replayed": True, "formatted": "ORD-000001"}
+SEQ_ORDER = {"created": False, "replayed": True, "formatted": "ORD-000001"}
+SEQ_INVOICE = {"created": False, "replayed": True, "formatted": "INV-000001"}
+SEQ_CREDIT_NOTE = {"created": False, "replayed": True, "formatted": "CN-000001"}
+INVARIANT_SUMMARY_FIELDS = [
+    "balances_checked",
+    "obligations_checked",
+    "quotes_checked",
+    "quote_lines_checked",
+    "revisions_checked",
+    "orders_checked",
+    "secrets_checked",
+    "mail_audit_rows_checked",
+    "mail_outbox_rows_checked",
+    "mail_attachments_checked",
+    "sequence_counters_checked",
+    "sequence_allocations_checked",
+    "evidence_rows_checked",
+    "z_close_rows_checked",
+    "gift_cards_checked",
+    "coupon_rules_checked",
+    "effects_moneris_charges",
+    "effects_mail_deliveries",
+    "effects_analytics_events",
+]
+INVARIANT_SUMMARY = {field: 0 for field in INVARIANT_SUMMARY_FIELDS}
 GC_ISSUE = {"replayed": True, "order_inserted": False, "balances_checked": True, "issued_count": 2}
 EXPECTED_REJ = {"expected_rejection": "denied:Permission"}
 MKT_ENQ = {
@@ -228,8 +252,13 @@ REQUIRED_AUTH_AUDIT_STEPS = {
 REQUIRED_REPLAY_STEPS = {
     "web/order_accept_guest": INSERTED_FALSE,
     "web/order_reserve_guest": REPLAYED_TRUE,
+    "web/order_guest_capture_request": REPLAYED_TRUE,
+    "web/order_guest_reconcile": REPLAYED_TRUE,
+    "web/order_guest_complete": REPLAYED_TRUE,
     "web/b2b_coupon_and_stock": REPLAYED_TRUE,
     "web/gift_card_issue": GC_ISSUE,
+    "web/gift_card_issue_payment": REPLAYED_TRUE,
+    "web/gift_card_issue_complete": REPLAYED_TRUE,
     "web/gift_card_mail_enqueue": REPLAYED_TRUE,
     "web/gift_card_multi_redeem": REPLAYED_TRUE,
     "web/over_capture_settled": REPLAYED_TRUE,
@@ -248,9 +277,9 @@ REQUIRED_REPLAY_STEPS = {
     "web/payments_poll_pending": PAY_POLL,
     "web/mail_process_outbox": WEB_MAIL,
     "web/forms_submit_retry": REPLAYED_TRUE,
-    "bo/sequence_order": SEQ_REPLAYED,
-    "bo/sequence_invoice": SEQ_REPLAYED,
-    "bo/sequence_credit_note": SEQ_REPLAYED,
+    "bo/sequence_order": SEQ_ORDER,
+    "bo/sequence_invoice": SEQ_INVOICE,
+    "bo/sequence_credit_note": SEQ_CREDIT_NOTE,
     "bo/order_accept_and_notes": INSERTED_FALSE,
     "bo/inventory_adjust": REPLAYED_TRUE,
     "bo/order_reduce": REPLAYED_TRUE,
@@ -310,7 +339,7 @@ def base():
         "existing-data/boreal-pantry/",
         "existing-data/replayed/boreal-pantry/",
     ]:
-        data[f"{prefix}invariants"] = {"all_passed": True, "violations": [], "summary": {}}
+        data[f"{prefix}invariants"] = {"all_passed": True, "violations": [], "summary": dict(INVARIANT_SUMMARY)}
         for obs in REQUIRED_TRUE_OBS:
             data[f"{prefix}{obs}"] = True
     for base_p in ["new-data/boreal-pantry/", "existing-data/boreal-pantry/"]:
@@ -443,6 +472,79 @@ sentinel = "SENTINEL-PROVE-FLAG-9911"
 malformed = base()
 malformed["new-data/boreal-pantry/replay_results/bo/order_complete"] = {"replayed": sentinel}
 check_case("malformed-flag-sentinel", malformed, "expected boolean true", forbidden=sentinel)
+
+seq_mismatch = base()
+seq_mismatch["new-data/boreal-pantry/replay_results/bo/sequence_invoice"] = {
+    "created": False,
+    "replayed": True,
+    "formatted": "CN-000000",
+}
+check_case("sequence-invoice-wrong-prefix", seq_mismatch, "INV-[0-9]{6}")
+
+eff_contradict = base()
+eff_contradict["new-data/boreal-pantry/effects/unexpected_new_effects_summary"] = {
+    "moneris_http_calls": 1,
+    "moneris_unique_charges": 1,
+    "moneris_inquiries": 0,
+    "moneris_capture_count": 1,
+    "moneris_void_count": 0,
+    "moneris_refund_count": 0,
+    "mail_transport_attempts": 0,
+    "mail_unique_deliveries": 0,
+    "mail_delivered_key_count": 0,
+    "analytics_event_count": 0,
+    "moneris_captures_sha256": "0" * 64,
+    "moneris_voids_sha256": "0" * 64,
+    "moneris_refunds_sha256": "0" * 64,
+    "mail_delivered_keys_sha256": "0" * 64,
+    "analytics_events_sha256": "0" * 64,
+}
+check_case("effects-summary-contradicts-clean", eff_contradict, "contradicts clean effects flags")
+
+state_diff = {
+    "db": [
+        {
+            "table": "baskrel_orders.orders",
+            "before_count": 1,
+            "after_count": 2,
+            "before_sha256": "0" * 64,
+            "after_sha256": "1" * 64,
+            "symmetric_diff_rows": 1,
+        }
+    ]
+}
+unpaired_state = base()
+unpaired_state["new-data/boreal-pantry/bo/order_complete_state"] = state_diff
+check_case("unpaired-state-summary", unpaired_state, "unpaired state summary")
+
+paired_state = base()
+paired_state["new-data/boreal-pantry/bo/order_complete_state"] = state_diff
+paired_state["new-data/replayed/boreal-pantry/bo/order_complete_state"] = state_diff
+check_case("paired-state-summary-on-clean", paired_state, "unexpected state summary")
+
+inv_raw_sentinel = "SENTINEL-PROVE-INV-RAW-4455"
+inv_raw = base()
+inv_raw["new-data/boreal-pantry/invariants"]["summary"] = {
+    **INVARIANT_SUMMARY,
+    "captures_by_order": {inv_raw_sentinel: ["txn-1"]},
+}
+check_case("invariant-summary-raw-map", inv_raw, "unexpected extra field", forbidden=inv_raw_sentinel)
+
+table_sentinel = "SENTINEL-PROVE-TABLE-3366"
+bad_table = base()
+bad_table["new-data/boreal-pantry/bo/order_complete_state"] = {
+    "db": [
+        {
+            "table": f"baskrel_{table_sentinel}",
+            "before_count": 1,
+            "after_count": 1,
+            "before_sha256": "0" * 64,
+            "after_sha256": "0" * 64,
+            "symmetric_diff_rows": 0,
+        }
+    ]
+}
+check_case("state-diff-bad-table-sentinel", bad_table, "schema-qualified", forbidden=table_sentinel)
 PY
 
 echo "All full-year defects were caught."
