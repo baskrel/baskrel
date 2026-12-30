@@ -1,4 +1,3 @@
-use baskrel_coupons::State;
 use baskrel_coupons::allocation::{
     AllocationError, DenyAllGiftCardAllocator, GiftCardAllocationItem, GiftCardAllocationReceipt,
     GiftCardAllocationRequest, GiftCardAllocationTransition, GiftCardAllocator,
@@ -6,8 +5,9 @@ use baskrel_coupons::allocation::{
 };
 use baskrel_coupons::usage::{
     CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition,
-    DenyAllCouponUsage, UsageError, UsageState,
+    DenyAllCouponUsage, RuleSnapshot, UsageError, UsageState,
 };
+use baskrel_coupons::{Benefit, Rule, State};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
@@ -96,6 +96,7 @@ struct AllocationRecord {
 struct FakeTx {
     usage: BTreeMap<(u64, u64), UsageRecord>,
     usage_requests: BTreeMap<(u64, String), (u64, u64)>,
+    rules: BTreeMap<(u64, u64), RuleSnapshot<[u8; 3]>>,
     cards: BTreeMap<(u64, [u8; 32]), FakeCard>,
     allocations: BTreeMap<(u64, u64), AllocationRecord>,
     allocation_requests: BTreeMap<(u64, String), (u64, Vec<GiftCardAllocationItem>)>,
@@ -222,6 +223,25 @@ impl CouponUsageStore<FakeTx> for InMemoryCouponUsage {
                 state: record.state,
                 replayed: false,
             }))
+    }
+
+    async fn load_rule(
+        &self,
+        tx: &mut FakeTx,
+        store: u64,
+        coupon_id: u64,
+        currency: [u8; 3],
+    ) -> Result<Option<RuleSnapshot<[u8; 3]>>, UsageError> {
+        if store == 0 || coupon_id == 0 || !currency.iter().all(u8::is_ascii_uppercase) {
+            return Err(UsageError::Invalid);
+        }
+        let Some(snapshot) = tx.rules.get(&(store, coupon_id)) else {
+            return Ok(None);
+        };
+        if snapshot.rule.currency != currency {
+            return Err(UsageError::Conflict);
+        }
+        Ok(Some(snapshot.clone()))
     }
 }
 
@@ -586,6 +606,10 @@ fn coupon_usage_request_validation_and_deny_all_defaults() {
         Err(UsageError::Unavailable)
     );
     assert_eq!(block_on(deny.load_usage(&mut tx, 1, 10)), Ok(None));
+    assert_eq!(
+        block_on(deny.load_rule(&mut tx, 1, 42, *b"CAD")),
+        Err(UsageError::Unavailable)
+    );
 }
 
 #[test]
@@ -1088,4 +1112,33 @@ fn in_memory_fakes_implement_full_lifecycle_and_replay() {
             .is_some()
     );
     assert_eq!(block_on(cards.load_allocations(&mut tx, 1, 999)), Ok(None));
+
+    // Coupon load_rule validates identifiers, currency, missing rows, and returns stored snapshots.
+    let rule = Rule::new(42, *b"CAD", Benefit::Percent(1_000));
+    let snapshot = RuleSnapshot {
+        rule: rule.clone(),
+        revision: 3,
+        active: true,
+    };
+    tx.rules.insert((1, 42), snapshot.clone());
+    assert_eq!(
+        block_on(coupons.load_rule(&mut tx, 1, 42, *b"CAD")),
+        Ok(Some(snapshot))
+    );
+    assert_eq!(
+        block_on(coupons.load_rule(&mut tx, 1, 99, *b"CAD")),
+        Ok(None)
+    );
+    assert_eq!(
+        block_on(coupons.load_rule(&mut tx, 1, 42, *b"USD")),
+        Err(UsageError::Conflict)
+    );
+    assert_eq!(
+        block_on(coupons.load_rule(&mut tx, 0, 42, *b"CAD")),
+        Err(UsageError::Invalid)
+    );
+    assert_eq!(
+        block_on(coupons.load_rule(&mut tx, 1, 42, *b"cad")),
+        Err(UsageError::Invalid)
+    );
 }

@@ -129,6 +129,14 @@ pub struct CouponUsageReceipt {
     pub replayed: bool,
 }
 
+/// Authoritative persisted coupon rule snapshot returned by [`CouponUsageStore::load_rule`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleSnapshot<C> {
+    pub rule: crate::Rule<C>,
+    pub revision: u64,
+    pub active: bool,
+}
+
 /// Caller-transaction port for durable coupon usage reservations.
 ///
 /// Callers MUST NOT call `reserve_usage` for parked or abandoned carts.
@@ -159,6 +167,14 @@ pub trait CouponUsageStore<Tx> {
         store: u64,
         order_id: u64,
     ) -> impl Future<Output = Result<Option<CouponUsageReceipt>, UsageError>> + Send;
+
+    fn load_rule(
+        &self,
+        tx: &mut Tx,
+        store: u64,
+        coupon_id: u64,
+        currency: [u8; 3],
+    ) -> impl Future<Output = Result<Option<RuleSnapshot<[u8; 3]>>, UsageError>> + Send;
 }
 
 /// Fail-closed default store for deployments without a coupon-usage adapter.
@@ -197,5 +213,15 @@ impl<Tx: Send> CouponUsageStore<Tx> for DenyAllCouponUsage {
         _order_id: u64,
     ) -> Result<Option<CouponUsageReceipt>, UsageError> {
         Ok(None)
+    }
+
+    async fn load_rule(
+        &self,
+        _tx: &mut Tx,
+        _store: u64,
+        _coupon_id: u64,
+        _currency: [u8; 3],
+    ) -> Result<Option<RuleSnapshot<[u8; 3]>>, UsageError> {
+        Err(UsageError::Unavailable)
     }
 }

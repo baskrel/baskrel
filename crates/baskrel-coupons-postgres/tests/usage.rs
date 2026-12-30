@@ -691,3 +691,75 @@ async fn cross_store_isolation_and_repeatable_read_rejected() {
     .await;
     assert!(bad_single_use.is_err());
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn load_rule_returns_snapshot_and_validates_currency_and_ids() {
+    let mut db = connect().await;
+    let store = 741_008;
+    let mut rule = percent_rule(801, Some(5), None);
+    rule.exclude_sale_items = true;
+    let usage = PgCouponUsageStore;
+
+    transaction(&mut db, async |tx| {
+        upsert_rule(tx, store, "SNAP10", &rule, true, None, 9, 1_000).await
+    })
+    .await
+    .unwrap();
+
+    let snap = transaction(&mut db, async |tx| {
+        usage
+            .load_rule(tx, store, 801, *b"CAD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap()
+    .expect("rule snapshot");
+    assert_eq!(snap.rule, rule);
+    assert_eq!(snap.revision, 1);
+    assert!(snap.active);
+
+    let missing = transaction(&mut db, async |tx| {
+        usage
+            .load_rule(tx, store, 999, *b"CAD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await
+    .unwrap();
+    assert_eq!(missing, None);
+
+    let wrong_currency = transaction(&mut db, async |tx| {
+        usage
+            .load_rule(tx, store, 801, *b"USD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await;
+    assert!(matches!(
+        wrong_currency,
+        Err(Error::Usage(UsageError::Conflict))
+    ));
+
+    let bad_currency = transaction(&mut db, async |tx| {
+        usage
+            .load_rule(tx, store, 801, *b"cad")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await;
+    assert!(matches!(
+        bad_currency,
+        Err(Error::Usage(UsageError::Invalid))
+    ));
+
+    let zero_store = transaction(&mut db, async |tx| {
+        usage
+            .load_rule(tx, 0, 801, *b"CAD")
+            .await
+            .map_err(Error::Usage)
+    })
+    .await;
+    assert!(matches!(zero_store, Err(Error::Usage(UsageError::Invalid))));
+}

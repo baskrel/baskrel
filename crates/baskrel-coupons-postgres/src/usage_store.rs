@@ -1,8 +1,8 @@
 use crate::is_unique_violation;
-use crate::rules::count_active_usage_inner;
+use crate::rules::{count_active_usage_inner, load_rule_by_id};
 use baskrel_coupons::usage::{
-    CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition, UsageError,
-    UsageState,
+    CouponUsageReceipt, CouponUsageRequest, CouponUsageStore, CouponUsageTransition, RuleSnapshot,
+    UsageError, UsageState,
 };
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -381,5 +381,38 @@ impl CouponUsageStore<Transaction<'_, Postgres>> for PgCouponUsageStore {
                 replayed: false,
             })),
         }
+    }
+
+    async fn load_rule(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        store: u64,
+        coupon_id: u64,
+        currency: [u8; 3],
+    ) -> Result<Option<RuleSnapshot<[u8; 3]>>, UsageError> {
+        let _ = to_usage_i64(store)?;
+        let _ = to_usage_i64(coupon_id)?;
+        if !currency.iter().all(u8::is_ascii_uppercase) {
+            return Err(UsageError::Invalid);
+        }
+        let stored = match load_rule_by_id(tx, store, coupon_id).await {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return Ok(None),
+            Err(crate::Error::Conflict) => return Err(UsageError::Conflict),
+            Err(crate::Error::Missing) => return Err(UsageError::Missing),
+            Err(crate::Error::Usage(err)) => return Err(err),
+            Err(crate::Error::Storage(err)) => return Err(UsageError::Storage(err.to_string())),
+            Err(crate::Error::Invalid | crate::Error::Isolation | crate::Error::Coupon(_)) => {
+                return Err(UsageError::Invalid);
+            }
+        };
+        if stored.rule.currency != currency {
+            return Err(UsageError::Conflict);
+        }
+        Ok(Some(RuleSnapshot {
+            rule: stored.rule,
+            revision: stored.revision,
+            active: stored.active,
+        }))
     }
 }
