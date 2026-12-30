@@ -2,7 +2,7 @@
 
 These definitions are available to a Core host that registers them with `baskrel-mcp`. The public Storefront connector and documentation server have separate tool lists. The tables give the contents of `params.arguments` inside the [MCP request](mcp.md).
 
-Every listed field is required. Unknown or duplicate fields are invalid. IDs and limits use positive JSON integers up to 9,007,199,254,740,991. Flags are JSON booleans. Revisions are **decimal strings** up to 20 characters. Store, staff identity, server time, grants and approval evidence come from the trusted host.
+Every listed field is required. Unknown or duplicate fields are invalid. Unless marked as text, IDs and limits use positive JSON integers up to 9,007,199,254,740,991. Flags are JSON booleans. Revisions are **decimal strings** up to 20 characters. Store, staff identity, server time, grants and approval evidence come from the trusted host.
 
 `Routine` allows an authorized handler to act under the current lock. `Confirm` creates a proposal for [separate human approval](../../how-to/operations/passkeys.md). Both require live permission and record scope.
 
@@ -96,12 +96,15 @@ The `mcp` feature on `baskrel-coupons-postgres` exposes another `mcp::tools()`. 
 | Tool | Inputs | Permission |
 | --- | --- | --- |
 | `coupons.lookup` | `code` | `Lookup`, routine |
+| `coupons.list` | `after_coupon_id` (text), `limit` (1–500) | `List`, routine |
 | `coupons.upsert_rule` | `code`, `rule_json`, `active`, `expected_revision` | `UpsertRule`, routine |
 | `coupons.upsert_rule_confirmed` | Same as `coupons.upsert_rule` | `ConfirmUpsertRule`, confirm |
 | `coupons.deactivate_rule` | `coupon_id`, `expected_revision` | `DeactivateRule`, confirm |
 | `coupons.upsert_tier_schedule` | `schedule_json`, `active`, `expected_revision` | `UpsertTierSchedule`, routine |
 | `coupons.upsert_tier_schedule_confirmed` | Same as `coupons.upsert_tier_schedule` | `ConfirmUpsertTierSchedule`, confirm |
 | `coupons.cleanup_expired` | `limit` | `CleanupExpired`, confirm |
+
+For [coupon listing](../../how-to/selling/coupons.md#list-coupons-and-check-expiry), start with `{"after_coupon_id":"","limit":50}`. For later pages, send the last coupon ID as a decimal string from 1 to 9,223,372,036,854,775,807, for example `"101"`. Each page starts after that ID in ascending order. Supply the authenticated store in `CouponSnapshot.store`. On an authorized `CouponAction::List`, call `list_rules(tx, command.store, after_coupon_id, limit)`. Return permitted fields only, including the ID as text for paging. Mark coupon codes as untrusted. The `Lookup` grant alone cannot list codes.
 
 For example, `{"coupon_id":42,"expected_revision":"7"}` requests deactivation of coupon 42 at revision 7. An edit from 9,000 to 9,001 basis points crosses the routine percentage limit. Other [high-impact changes](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-coupons-postgres/src/mcp.rs) include store credit, activation changes, looser limits and extended expiry. A confirmed proposal still requires validation. Routine rule writes use `upsert_rule_unexhausted` to recheck usage under lock.
 

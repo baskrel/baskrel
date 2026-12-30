@@ -5,7 +5,7 @@ use crate::{
 use baskrel_coupons::{Benefit, Rule};
 use baskrel_values::Money;
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{FromRow, PgConnection, Row};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredRule {
@@ -567,6 +567,48 @@ pub async fn deactivate_rule_checked(
             })
         }
     }
+}
+
+pub(crate) fn validate_page(after_coupon_id: Option<u64>, limit: u32) -> Result<i64, Error> {
+    if !(1..=500).contains(&limit) {
+        return Err(Error::Invalid);
+    }
+    Ok(to_opt_positive_i64(after_coupon_id)?.unwrap_or(0))
+}
+
+/// Return up to `limit` (1–500) rules and their reserved plus committed usage.
+/// Includes inactive and expired rules. Pass the last rule ID to continue in ascending order.
+pub async fn list_rules(
+    tx: &mut Tx<'_>,
+    store: u64,
+    after_coupon_id: Option<u64>,
+    limit: u32,
+) -> Result<Vec<(StoredRule, u64)>, Error> {
+    let rows = sqlx::query(
+        "SELECT store, coupon_id, instance_id, code, currency, benefit_kind, usage_limit,
+                per_customer_limit, expires_at, single_use, active, revision,
+                rule_json::text, updated_by, updated_at_ms,
+                (SELECT COUNT(*) FROM baskrel_coupons.usage_reservations u
+                 WHERE u.store = r.store AND u.coupon_id = r.coupon_id
+                   AND u.state IN ('reserved', 'committed')) AS active_usage_count
+         FROM baskrel_coupons.rules r
+         WHERE store = $1 AND coupon_id > $2
+         ORDER BY coupon_id LIMIT $3",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(validate_page(after_coupon_id, limit)?)
+    .bind(i64::from(limit))
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let count: i64 = row.try_get("active_usage_count")?;
+            Ok((
+                RuleRow::from_row(row)?.into_stored()?,
+                u64::try_from(count).map_err(|_| Error::Invalid)?,
+            ))
+        })
+        .collect()
 }
 
 pub async fn load_rule_by_code(

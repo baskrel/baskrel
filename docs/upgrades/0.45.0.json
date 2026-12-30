@@ -3,7 +3,7 @@
   "version": "0.45.0",
   "from": "0.44.0",
   "status": "unreleased",
-  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres. Adds an opt-in invoice itemized reconciliation check. Mail workers using PgConsentLedger suppress expired anniversary rewards on first delivery and retries, including after coupon cleanup. Trade invoices keep a required FinalUnitPrice column visible even without discounts. The catalogue stores short and long product descriptions, a purchase note and a description for each variant. The PostgreSQL catalogue stores and looks up a unique barcode for each product or variant that needs one. Adds opt-in cancellation of unpaid orders after a store-defined timeout.",
+  "summary": "Expands baskrel-seo with rich structured data (ProductGroup variants, shipping, returns, ratings, Organization/LocalBusiness/Store, WebSite SearchAction, CollectionPage/ItemList, FAQPage), social metadata overrides with image dimensions and alt text, RobotsTxt, extended RobotsDirective and X-Robots-Tag tokens, pagination links, rich image/hreflang sitemap indexes, specialist editorial overrides and store-wide SiteSeoSettings, route/redirect diagnostic audits, and CSP-safe HTML SERP/social previews. Adds additive migration 0002_seo_specialist_fields.sql, specialist persistence/query helpers, and an opt-in passkey-gated mcp tool suite (11 tools, off by default) in baskrel-seo-postgres. Adds an opt-in invoice itemized reconciliation check. Mail workers using PgConsentLedger suppress expired anniversary rewards on first delivery and retries, including after coupon cleanup. Trade invoices keep a required FinalUnitPrice column visible even without discounts. The catalogue stores short and long product descriptions, a purchase note and a description for each variant. The PostgreSQL catalogue stores and looks up a unique barcode for each product or variant that needs one. Adds opt-in cancellation of unpaid orders after a store-defined timeout. Staff can list coupons with active usage counts by store.",
   "api": {
     "added": [
       "baskrel-seo: Error::Schema (#[non_exhaustive])",
@@ -78,7 +78,9 @@
       "baskrel-invoices: Snapshot::itemized_reconciles",
       "baskrel-mail: ConsentChecker::marketing_coupon_expiry (defaults to no deadline)",
       "baskrel-catalog-postgres: BarcodeTarget, assign_barcode, remove_barcode, load_barcode, lookup_barcode",
-      "baskrel-orders-postgres: unpaid_candidates and cancel_if_unpaid (inventory and payments features together)"
+      "baskrel-orders-postgres: unpaid_candidates and cancel_if_unpaid (inventory and payments features together)",
+      "baskrel-coupons-postgres: list_rules",
+      "baskrel-coupons-postgres: mcp::CouponAction::List and coupons.list (feature mcp)"
     ],
     "changed": [
       {
@@ -115,6 +117,11 @@
         "crate": "baskrel-catalog-postgres",
         "item": "mcp::tools",
         "replacement": "Supply description, short_description and purchase_note to catalog.upsert_product and description inside variant_json to catalog.upsert_variant. Send current values to preserve them or an empty string to clear a field."
+      },
+      {
+        "crate": "baskrel-coupons-postgres",
+        "item": "mcp::CouponPermission",
+        "replacement": "Handle List in exhaustive matches and permission mappings. Grant it separately from Lookup to allow listing all store codes."
       }
     ],
     "removed": []
@@ -138,10 +145,10 @@
     },
     "reports": {
       "changed": true,
-      "review": "For otherwise eligible anniversary emails with expired or cleaned-up coupons, process_outbox with PgConsentLedger increments DeliveryReport.suppressed instead of DeliveryReport.sent. The delivery audit records Suppressed. Trade PDFs now show the recorded unit price in a required FinalUnitPrice column when no line supplies a final price. Optional columns keep their existing behavior. Report views are unchanged. Custom reports using SELECT * on baskrel_catalog.products or baskrel_catalog.variants gain text columns. Select only intended fields to avoid exposing purchase notes. Stores using timed cancellation will see additional cancellation revisions with the correction reason."
+      "review": "For otherwise eligible anniversary emails with expired or cleaned-up coupons, process_outbox with PgConsentLedger increments DeliveryReport.suppressed instead of DeliveryReport.sent. The delivery audit records Suppressed. Trade PDFs now show the recorded unit price in a required FinalUnitPrice column when no line supplies a final price. Optional columns keep their existing behavior. Report views are unchanged. Custom reports using SELECT * on baskrel_catalog.products or baskrel_catalog.variants gain text columns. Select only intended fields to avoid exposing purchase notes. Stores using timed cancellation will see additional cancellation revisions with the correction reason. Coupon listing reads rules and counts reserved and committed uses without changing existing reports."
     }
   },
-  "config": "Adds serde (with derive) to baskrel-seo so SEO types, RobotsDirective, EditorialOverride, and SiteSeoSettings support JSON serialization. Adds serde (with derive) and serde_json to baskrel-seo-postgres, plus opt-in feature mcp (off by default, preserving --no-default-features) wiring workspace crates baskrel-access, baskrel-mcp, baskrel-previews, and optional sha2 0.11. Zero new external crates are added to Cargo.lock. PgConsentLedger needs read access to baskrel_marketing.triggers as well as consents. The optional unpaid-order sweep requires both inventory and payments features on baskrel-orders-postgres and read access to payment events, attempts, authorizations and authorization operations. No new migration.",
+  "config": "Adds serde (with derive) to baskrel-seo so SEO types, RobotsDirective, EditorialOverride, and SiteSeoSettings support JSON serialization. Adds serde (with derive) and serde_json to baskrel-seo-postgres, plus opt-in feature mcp (off by default, preserving --no-default-features) wiring workspace crates baskrel-access, baskrel-mcp, baskrel-previews, and optional sha2 0.11. Zero new external crates are added to Cargo.lock. PgConsentLedger needs read access to baskrel_marketing.triggers as well as consents. The optional unpaid-order sweep requires both inventory and payments features on baskrel-orders-postgres and read access to payment events, attempts, authorizations and authorization operations. No new migration. Coupon listing requires read access to baskrel_coupons.rules and usage_reservations. The staff tool uses the existing mcp feature.",
   "migrations": [
     {
       "crate": "baskrel-seo-postgres",
@@ -161,7 +168,7 @@
   ],
   "rollback": {
     "safe_after_migration": false,
-    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back. Older workers can send pending expired rewards. Already suppressed messages remain terminal. Older renderers can omit the required final unit price on full-price orders. Earlier catalogue adapters reject migration 0003. Restore the pre-migration database with the matching code and lockfile. Reconcile later writes before switching back. Earlier catalogue migrators reject migration 0004. Restore the pre-migration backup with the matching revision and lockfile to roll back. Preserve new barcode assignments separately before restoring. Stopping the sweep prevents future timeout cancellations. Committed cancellations are final and released stock may be sold again."
+    "limits": "Once 0002_seo_specialist_fields.sql is applied and recorded in _baskrel_seo_migrations, older 0.44.0 baskrel-seo-postgres binaries reject the unknown migration version 2 and lack columns/defaults matching the updated editorial_overrides schema. There is no down migration; back up before migrating and restore the pre-migration backup together with the 0.44.0 revision and lockfile to roll back. Older workers can send pending expired rewards. Already suppressed messages remain terminal. Older renderers can omit the required final unit price on full-price orders. Earlier catalogue adapters reject migration 0003. Restore the pre-migration database with the matching code and lockfile. Reconcile later writes before switching back. Earlier catalogue migrators reject migration 0004. Restore the pre-migration backup with the matching revision and lockfile to roll back. Preserve new barcode assignments separately before restoring. Stopping the sweep prevents future timeout cancellations. Committed cancellations are final and released stock may be sold again. Before reverting a host that persists coupon grants, remove any List grants that older code cannot decode."
   },
   "actions": [
     "Back up the database before applying migrations and rehearse the upgrade on a disposable copy.",
@@ -177,6 +184,7 @@
     "If your trade invoice requires FinalUnitPrice, preview a full-price order and check the extra column fits the layout.",
     "Use PgConsentLedger with process_outbox for anniversary rewards. Verify the worker can read marketing triggers before resuming the queue. Custom ConsentChecker implementations must provide marketing_coupon_expiry in Unix seconds to enforce this deadline.",
     "If using baskrel-catalog-postgres, run baskrel_catalog_postgres::migrate on the migration connection. Check runtime access to baskrel_catalog.barcodes (SELECT for lookup, INSERT and DELETE for edits). Before switching the register, assign codes and verify both product and variant scans in the correct store.",
-    "To enable automatic cancellation, migrate orders, inventory and payments, retain trusted order-to-reservation mappings and schedule a worker. Verify a pending payment still protects its order at the deadline."
+    "To enable automatic cancellation, migrate orders, inventory and payments, retain trusted order-to-reservation mappings and schedule a worker. Verify a pending payment still protects its order at the deadline.",
+    "For coupons.list, handle CouponAction::List with list_rules using the authenticated store. Check that lookup-only profiles cannot discover or call the list tool."
   ]
 }
