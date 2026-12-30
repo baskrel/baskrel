@@ -115,6 +115,7 @@ fn register_cfg(store: u64, register_id: u64) -> RegisterConfig {
     RegisterConfig {
         store,
         register_id,
+        location_id: 1,
         code: format!("reg-{register_id}"),
         label: format!("Register {register_id}"),
         currency: *b"CAD",
@@ -973,7 +974,7 @@ fn mint_permit(store: u64, person: u64, command: PosCommand) -> Authorized<PosCo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn return_permit(
+fn return_permit_with_cutoff(
     store: u64,
     register_id: u64,
     session_id: u64,
@@ -983,6 +984,8 @@ fn return_permit(
     quantity_thousandths: i64,
     disposition: ReturnDisposition,
     amount_minor: i64,
+    post_close: bool,
+    variance_reason: Option<&str>,
     refunds: Vec<(u64, String, i64, i64)>,
     actor: u64,
 ) -> Authorized<PosCommand> {
@@ -1007,6 +1010,8 @@ fn return_permit(
                 quantity_thousandths,
                 disposition: disp,
                 currency: *b"CAD",
+                post_close,
+                variance_reason: variance_reason.map(ToOwned::to_owned),
                 refunds,
             }),
         },
@@ -1014,13 +1019,46 @@ fn return_permit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn abort_paid_permit(
+fn return_permit(
+    store: u64,
+    register_id: u64,
+    session_id: u64,
+    expected_revision: u64,
+    order_id: u64,
+    line_id: u64,
+    quantity_thousandths: i64,
+    disposition: ReturnDisposition,
+    amount_minor: i64,
+    refunds: Vec<(u64, String, i64, i64)>,
+    actor: u64,
+) -> Authorized<PosCommand> {
+    return_permit_with_cutoff(
+        store,
+        register_id,
+        session_id,
+        expected_revision,
+        order_id,
+        line_id,
+        quantity_thousandths,
+        disposition,
+        amount_minor,
+        false,
+        None,
+        refunds,
+        actor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn abort_paid_permit_with_cutoff(
     store: u64,
     register_id: u64,
     session_id: u64,
     expected_revision: u64,
     order_id: u64,
     amount_minor: i64,
+    post_close: bool,
+    variance_reason: Option<&str>,
     refunds: Vec<(u64, String, i64, i64)>,
     actor: u64,
 ) -> Authorized<PosCommand> {
@@ -1038,16 +1076,44 @@ fn abort_paid_permit(
             effect: Some(PosCommandEffect::AbortPaid {
                 order_id,
                 session_id,
+                currency: *b"CAD",
+                post_close,
+                variance_reason: variance_reason.map(ToOwned::to_owned),
                 refunds,
             }),
         },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn abort_paid_permit(
+    store: u64,
+    register_id: u64,
+    session_id: u64,
+    expected_revision: u64,
+    order_id: u64,
+    amount_minor: i64,
+    refunds: Vec<(u64, String, i64, i64)>,
+    actor: u64,
+) -> Authorized<PosCommand> {
+    abort_paid_permit_with_cutoff(
+        store,
+        register_id,
+        session_id,
+        expected_revision,
+        order_id,
+        amount_minor,
+        false,
+        None,
+        refunds,
+        actor,
+    )
+}
+
 const NO_PERMIT: Option<Authorized<PosCommand>> = None;
 
 #[allow(clippy::too_many_arguments)]
-fn reclassify_permit(
+fn reclassify_permit_with_cutoff(
     store: u64,
     register_id: u64,
     session_id: u64,
@@ -1057,6 +1123,7 @@ fn reclassify_permit(
     from_tender_code: &str,
     to_tender_code: &str,
     amount_minor: i64,
+    post_close: bool,
     actor: u64,
 ) -> Authorized<PosCommand> {
     mint_permit(
@@ -1076,8 +1143,37 @@ fn reclassify_permit(
                 to_tender_code: to_tender_code.into(),
                 amount_minor,
                 currency: *b"CAD",
+                post_close,
             }),
         },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reclassify_permit(
+    store: u64,
+    register_id: u64,
+    session_id: u64,
+    expected_revision: u64,
+    order_id: u64,
+    original_payment_id: u64,
+    from_tender_code: &str,
+    to_tender_code: &str,
+    amount_minor: i64,
+    actor: u64,
+) -> Authorized<PosCommand> {
+    reclassify_permit_with_cutoff(
+        store,
+        register_id,
+        session_id,
+        expected_revision,
+        order_id,
+        original_payment_id,
+        from_tender_code,
+        to_tender_code,
+        amount_minor,
+        false,
+        actor,
     )
 }
 
@@ -1302,20 +1398,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
         used_by_customer: Some(0),
         applied: &[],
     };
-    let cq_42 = rule
-        .quote(
-            &ctx,
-            &[baskrel_coupons::Line {
-                id: 1,
-                product: variant as u64,
-                variant: variant as u64,
-                categories: Some(&[1]),
-                on_sale: Some(false),
-                quantity_thousandths: 1_000,
-                amount: ExactAmount::from(Money::from_minor(1_000, Cad)),
-            }],
-        )
-        .unwrap();
+    let cq_42 = (&rule, &ctx);
     let quoted = quote_basket::<Cad, i64>(
         &resumed,
         Cad,
@@ -1379,7 +1462,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_42),
+                coupon_rule: Some(cq_42),
                 entries: &entries,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
@@ -1469,7 +1552,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_42),
+                coupon_rule: Some(cq_42),
                 entries: &entries,
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
@@ -1663,39 +1746,11 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
         used_by_customer: Some(0),
         applied: &[],
     };
-    let cq_71 = rule_71
-        .quote(
-            &ctx_71,
-            &[baskrel_coupons::Line {
-                id: 1,
-                product: variant as u64,
-                variant: variant as u64,
-                categories: Some(&[1]),
-                on_sale: Some(false),
-                quantity_thousandths: 1_000,
-                amount: ExactAmount::from(Money::from_minor(1_000, Cad)),
-            }],
-        )
-        .unwrap();
-    let rule_72 = Rule::new(72, Cad, Benefit::Percent(1_000));
-    let cq_72 = rule_72
-        .quote(
-            &ctx_71,
-            &[baskrel_coupons::Line {
-                id: 1,
-                product: variant as u64,
-                variant: variant as u64,
-                categories: Some(&[1]),
-                on_sale: Some(false),
-                quantity_thousandths: 1_000,
-                amount: ExactAmount::from(Money::from_minor(1_000, Cad)),
-            }],
-        )
-        .unwrap();
-    let make_coupon_order = |at_ms: i64, coupon_id: u64| {
-        let mut b = CounterBasket::new(1, store, register_id).unwrap();
+    let make_coupon_order = |basket_id: u64, at_ms: i64, coupon_id: u64| {
+        let mut b = CounterBasket::new(basket_id, store, register_id).unwrap();
         b.add_line(catalog_line(1, variant as u64, 1_000, 1))
             .unwrap();
+        b.set_coupon(coupon_id).unwrap();
         let r = Rule::new(coupon_id, Cad, Benefit::Percent(1_000));
         let q = quote_basket::<Cad, i64>(
             &b,
@@ -1707,12 +1762,16 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
         .unwrap();
         let meta = metadata_from_quote(&q.line_metadata);
         (
+            b,
             Order::new(q.cart_quote, Stamp { actor: 7, at_ms }).unwrap(),
             meta,
         )
     };
     // Sale A (order 60001): cash 200 captured + gc_a 200 held + coupon 71 reserved (card 500 declined).
-    let (order_a, meta_a) = make_coupon_order(t0 + 1_000, 71);
+    let (basket_a, order_a, meta_a) = make_coupon_order(101, t0 + 1_000, 71);
+    transaction(&mut db, async |tx| save_basket(tx, &basket_a, None).await)
+        .await
+        .unwrap();
     let stock_a = [StockLine {
         line_id: 1,
         stock: Quantity::from_thousandths(1_000, StockKey { location, variant }),
@@ -1725,8 +1784,8 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                 store,
                 register_id,
                 session_id: s1.id(),
-                basket_id: None,
-                expected_basket_revision: None,
+                basket_id: Some(101),
+                expected_basket_revision: Some(basket_a.revision()),
                 order_id: 60_001,
                 order: &order_a,
                 line_metadata: &meta_a,
@@ -1739,7 +1798,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_71),
+                coupon_rule: Some((&rule_71, &ctx_71)),
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -1987,7 +2046,11 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
     assert_eq!(gc_a_bal, (300, 0));
 
     // Sale B (order 60002): cash 400 captured + gc_b 200 held + coupon 72 reserved -> abort cleanly!
-    let (order_b, meta_b) = make_coupon_order(t0 + 25_000, 72);
+    let rule_72 = Rule::new(72, Cad, Benefit::Percent(1_000));
+    let (basket_b, order_b, meta_b) = make_coupon_order(102, t0 + 25_000, 72);
+    transaction(&mut db, async |tx| save_basket(tx, &basket_b, None).await)
+        .await
+        .unwrap();
     let res_b = transaction(&mut db, async |tx| {
         commit_sale(
             tx,
@@ -1995,8 +2058,8 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                 store,
                 register_id,
                 session_id: s2.id(),
-                basket_id: None,
-                expected_basket_revision: None,
+                basket_id: Some(102),
+                expected_basket_revision: Some(basket_b.revision()),
                 order_id: 60_002,
                 order: &order_b,
                 line_metadata: &meta_b,
@@ -2009,7 +2072,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_72),
+                coupon_rule: Some((&rule_72, &ctx_71)),
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -2275,7 +2338,7 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
                     reason: "Found unrecorded shelf unit".into(),
                 }],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -2476,7 +2539,7 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
                 request_key: "ret-70001",
             },
             &gift_cards,
-            return_permit(
+            return_permit_with_cutoff(
                 store,
                 register_id,
                 201,
@@ -2486,6 +2549,8 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
                 1_000,
                 ReturnDisposition::Discard,
                 800,
+                true,
+                Some("Post-close damaged return"),
                 vec![(700_001, "cash".into(), 800, 800)],
                 7,
             ),
@@ -2553,6 +2618,8 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
         store,
         register_id,
         session_id: 201,
+        order_id: None,
+        tender_code: None,
         delta_minor: 50,
         reason: "Found stray coin".into(),
         recorded_by: 7,
@@ -2636,8 +2703,12 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
         .force_reserve_replayed
         .store(true, Ordering::SeqCst);
     let gift_cards = FakeGiftCards::default();
-    let mut b = CounterBasket::new(1, store, register_id).unwrap();
+    let mut b = CounterBasket::new(301, store, register_id).unwrap();
     b.add_line(catalog_line(1, variant as u64, 500, 1)).unwrap();
+    b.set_coupon(99).unwrap();
+    transaction(&mut db, async |tx| save_basket(tx, &b, None).await)
+        .await
+        .unwrap();
     let rule_99 = Rule::new(99, Cad, Benefit::Percent(1_000));
     let ctx_99 = Context {
         now: 1_772_913_700,
@@ -2649,20 +2720,6 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
         used_by_customer: Some(0),
         applied: &[],
     };
-    let cq_99 = rule_99
-        .quote(
-            &ctx_99,
-            &[baskrel_coupons::Line {
-                id: 1,
-                product: variant as u64,
-                variant: variant as u64,
-                categories: Some(&[1]),
-                on_sale: Some(false),
-                quantity_thousandths: 1_000,
-                amount: ExactAmount::from(Money::from_minor(500, Cad)),
-            }],
-        )
-        .unwrap();
     let q = quote_basket::<Cad, i64>(
         &b,
         Cad,
@@ -2689,8 +2746,8 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                 store,
                 register_id,
                 session_id: s1.id(),
-                basket_id: None,
-                expected_basket_revision: None,
+                basket_id: Some(301),
+                expected_basket_revision: Some(b.revision()),
                 order_id: 80_001,
                 order: &order,
                 line_metadata: &meta,
@@ -2706,7 +2763,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_99),
+                coupon_rule: Some((&rule_99, &ctx_99)),
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 450,
@@ -2785,7 +2842,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                 stock_expires_ms: stock_exp_dur,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -2861,6 +2918,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                 to_tender_code: "card".into(),
                 amount_minor: 800,
                 currency: *b"CAD",
+                post_close: false,
             }),
         },
     };
@@ -2879,6 +2937,8 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                 quantity_thousandths: 1_000,
                 disposition: PosReturnDisposition::Restock,
                 currency: *b"CAD",
+                post_close: false,
+                variance_reason: None,
                 refunds: vec![(800_011, "cash".into(), 800, 800)],
             }),
         },
@@ -3254,7 +3314,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
-                        coupon_quote: None,
+                        coupon_rule: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -3309,7 +3369,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
-                        coupon_quote: None,
+                        coupon_rule: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "gift_card".into(),
@@ -3381,7 +3441,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
-                        coupon_quote: None,
+                        coupon_rule: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "cash".into(),
@@ -3436,7 +3496,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
-                        coupon_quote: None,
+                        coupon_rule: None,
                         entries: &[
                             TenderSplitEntry {
                                 tender_code: "cash".into(),
@@ -3605,7 +3665,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -3697,7 +3757,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     reason: "Found one".into(),
                 }],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -3746,7 +3806,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -3918,7 +3978,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "gift_card".into(),
@@ -4016,23 +4076,13 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
         used_by_customer: Some(0),
         applied: &[],
     };
-    let cq_55 = rule_55
-        .quote(
-            &ctx_55,
-            &[baskrel_coupons::Line {
-                id: 1,
-                product: variant_a as u64,
-                variant: variant_a as u64,
-                categories: Some(&[1]),
-                on_sale: Some(false),
-                quantity_thousandths: 1_000,
-                amount: ExactAmount::from(Money::from_minor(1_000, Cad)),
-            }],
-        )
-        .unwrap();
-    let mut b_part_730 = CounterBasket::new(1, store, register_id).unwrap();
+    let mut b_part_730 = CounterBasket::new(730, store, register_id).unwrap();
     b_part_730
         .add_line(catalog_line(1, variant_a as u64, 1_000, 1))
+        .unwrap();
+    b_part_730.set_coupon(55).unwrap();
+    transaction(&mut db, async |tx| save_basket(tx, &b_part_730, None).await)
+        .await
         .unwrap();
     let q_part_730 = quote_basket::<Cad, i64>(
         &b_part_730,
@@ -4058,8 +4108,8 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 store,
                 register_id,
                 session_id: s1.id(),
-                basket_id: None,
-                expected_basket_revision: None,
+                basket_id: Some(730),
+                expected_basket_revision: Some(b_part_730.revision()),
                 order_id: 730_005,
                 order: &part_order,
                 line_metadata: &part_meta,
@@ -4075,7 +4125,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_55),
+                coupon_rule: Some((&rule_55, &ctx_55)),
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -4109,8 +4159,8 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 store,
                 register_id,
                 session_id: s1.id(),
-                basket_id: None,
-                expected_basket_revision: None,
+                basket_id: Some(730),
+                expected_basket_revision: Some(b_part_730.revision()),
                 order_id: 730_005,
                 order: &part_order,
                 line_metadata: &part_meta,
@@ -4126,7 +4176,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_55),
+                coupon_rule: Some((&rule_55, &ctx_55)),
                 entries: &[],
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -4154,8 +4204,8 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 store,
                 register_id,
                 session_id: s1.id(),
-                basket_id: None,
-                expected_basket_revision: None,
+                basket_id: Some(730),
+                expected_basket_revision: Some(b_part_730.revision()),
                 order_id: 730_005,
                 order: &part_order,
                 line_metadata: &part_meta,
@@ -4171,7 +4221,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_55),
+                coupon_rule: Some((&rule_55, &ctx_55)),
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -4468,7 +4518,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 stock_expires_ms,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -4648,7 +4698,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -4692,7 +4742,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
-                    coupon_quote: None,
+                    coupon_rule: None,
                     entries: &[TenderSplitEntry {
                         tender_code: code.into(),
                         amount_minor: amt,
@@ -4739,7 +4789,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 500,
@@ -4815,7 +4865,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 500,
@@ -4862,7 +4912,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -4999,7 +5049,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5042,7 +5092,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5106,7 +5156,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -5161,7 +5211,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
-                    coupon_quote: None,
+                    coupon_rule: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: 1_000,
@@ -5207,7 +5257,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
-                    coupon_quote: None,
+                    coupon_rule: None,
                     entries: &[TenderSplitEntry {
                         tender_code: code.into(),
                         amount_minor: 1_000,
@@ -5256,7 +5306,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 400,
@@ -5408,7 +5458,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
-                    coupon_quote: None,
+                    coupon_rule: None,
                     entries: &[TenderSplitEntry {
                         tender_code: "cash".into(),
                         amount_minor: tendered,
@@ -5571,7 +5621,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -5701,7 +5751,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[],
                 catalog: &catalog,
                 rounding: CashRoundingPolicy::Exact,
@@ -5808,7 +5858,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -5931,7 +5981,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -6083,7 +6133,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 1_000,
@@ -6247,7 +6297,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "card".into(),
                     amount_minor: 800,
@@ -6285,7 +6335,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -6465,7 +6515,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 request_key: "ret-850001-term",
             },
             &gift_cards,
-            return_permit(
+            return_permit_with_cutoff(
                 store,
                 register_id,
                 801,
@@ -6475,6 +6525,8 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 1_000,
                 ReturnDisposition::Restock,
                 800,
+                true,
+                Some("Post-close terminal refund"),
                 vec![(850_101, "card".into(), 800, 0)],
                 7,
             ),
@@ -6548,6 +6600,8 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 store,
                 register_id,
                 session_id: 801,
+                order_id: Some(850_001),
+                tender_code: Some("card".into()),
                 delta_minor: 800,
                 reason: "Offsetting adjustment".into(),
                 recorded_by: 7,
@@ -6752,7 +6806,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 1_000,
@@ -6798,20 +6852,6 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
         used_by_customer: Some(0),
         applied: &[],
     };
-    let cq_c = rule_c
-        .quote(
-            &ctx_c,
-            &[baskrel_coupons::Line {
-                id: 1,
-                product: var_a as u64,
-                variant: var_a as u64,
-                categories: Some(&[1]),
-                on_sale: Some(false),
-                quantity_thousandths: 1_000,
-                amount: ExactAmount::from(Money::from_minor(1_000, Cad)),
-            }],
-        )
-        .unwrap();
     let mut b_fixed = CounterBasket::new(902, store, register_id).unwrap();
     b_fixed
         .add_line(catalog_line(1, var_a as u64, 1_000, 1))
@@ -6867,7 +6907,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_c),
+                coupon_rule: Some((&rule_c, &ctx_c)),
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -6955,7 +6995,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: Some(&cq_c),
+                coupon_rule: Some((&rule_c, &ctx_c)),
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -6981,7 +7021,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
     .await;
     assert!(matches!(line_ov_as_coupon, Err(Error::Conflict)));
 
-    // Missing coupon_quote rejected with Error::Invalid.
+    // Missing coupon_rule rejected with Error::Invalid.
     let q_valid_c = quote_basket::<Cad, i64>(
         &b_coup,
         Cad,
@@ -7023,7 +7063,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                     customer_id: None,
                     expected_rule_revision: None,
                 }),
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7070,7 +7110,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 900,
@@ -7161,7 +7201,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[
                     TenderSplitEntry {
                         tender_code: "cash".into(),
@@ -7291,7 +7331,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -7479,7 +7519,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7549,7 +7589,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7622,7 +7662,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7669,7 +7709,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "gift_card".into(),
                     amount_minor: 300,
@@ -7833,7 +7873,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash_exact".into(),
                     amount_minor: 100,
@@ -8136,7 +8176,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 800,
@@ -8174,7 +8214,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 0,
@@ -8253,6 +8293,8 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                     store,
                     register_id,
                     session_id: 911,
+                    order_id: None,
+                    tender_code: None,
                     delta_minor: delta,
                     reason: "Offsetting adj".into(),
                     recorded_by: 7,
@@ -8336,7 +8378,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 request_key: "ret-920002-2c",
             },
             &gift_cards,
-            return_permit(
+            return_permit_with_cutoff(
                 store,
                 register_id,
                 911,
@@ -8346,6 +8388,8 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 1_000,
                 ReturnDisposition::Restock,
                 2,
+                true,
+                Some("Post-close 2c rounded"),
                 vec![(920_201, "cash".into(), 2, 0)],
                 7,
             ),
@@ -8417,7 +8461,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 500,
@@ -8489,7 +8533,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 catalog: &catalog,
                 request_key: "reclass-920003-post",
             },
-            reclassify_permit(
+            reclassify_permit_with_cutoff(
                 store,
                 register_id,
                 912,
@@ -8499,6 +8543,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 "cash",
                 "card",
                 500,
+                true,
                 7,
             ),
         )
@@ -8640,7 +8685,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                     stock_expires_ms: stock_exp,
                     shortfall_overrides: &[],
                     coupon: None,
-                    coupon_quote: None,
+                    coupon_rule: None,
                     entries: &[
                         TenderSplitEntry {
                             tender_code: "cash".into(),
@@ -8688,7 +8733,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 stock_expires_ms: stock_exp,
                 shortfall_overrides: &[],
                 coupon: None,
-                coupon_quote: None,
+                coupon_rule: None,
                 entries: &[TenderSplitEntry {
                     tender_code: "cash".into(),
                     amount_minor: 200,
@@ -8821,10 +8866,27 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
         }
     );
     assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
-    assert!(matches!(
-        r1.err().or_else(|| r2.err()),
-        Some(Error::Payment(_) | Error::Order(_) | Error::Conflict)
-    ));
+    let collision_err = r1.err().or_else(|| r2.err()).expect("one loser");
+    let is_specific_collision = matches!(
+        &collision_err,
+        Error::Conflict
+            | Error::Order(baskrel_orders_postgres::Error::Payment(
+                baskrel_payments_postgres::Error::Conflict
+            ))
+    ) || matches!(
+        &collision_err,
+        Error::Order(baskrel_orders_postgres::Error::Payment(
+            baskrel_payments_postgres::Error::Database(db_err)
+        )) if db_err
+            .as_database_error()
+            .and_then(|d| d.code())
+            .as_deref()
+            == Some("23505")
+    );
+    assert!(
+        is_specific_collision,
+        "expected unique-violation (23505) or Conflict, got {collision_err:?}"
+    );
 
     // Concurrent full commit_sale vs complete_partial_sale sharing request_key K.
     let mut k1 = PgConnection::connect(&url).await.unwrap();
@@ -8854,7 +8916,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                         stock_expires_ms: stock_exp,
                         shortfall_overrides: &[],
                         coupon: None,
-                        coupon_quote: None,
+                        coupon_rule: None,
                         entries: &[TenderSplitEntry {
                             tender_code: "cash".into(),
                             amount_minor: 600,
@@ -8918,5 +8980,1596 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
     assert!(matches!(
         rk1.err().or_else(|| rk2.err()),
         Some(Error::Conflict)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn fix_pass_3_regressions() {
+    use baskrel_inventory::Adjustment as InvAdj;
+    use baskrel_inventory_postgres::{Edit as InvEdit, adjust as inv_adjust};
+    use sha2::{Digest, Sha256};
+
+    let mut db = connect_all().await;
+    let store = 1011;
+    let register_id = 1;
+    let location = 1;
+    let var_a = 61_001_i64;
+    let var_b = 61_002_i64;
+    let key_a = StockKey {
+        location,
+        variant: var_a,
+    };
+    let key_b = StockKey {
+        location,
+        variant: var_b,
+    };
+    let cfg = register_cfg(store, register_id);
+    let catalog = tender_catalog();
+    let coupons = FakeCouponUsage::default();
+    let gift_cards = FakeGiftCards::default();
+    let t0 = 1_774_000_000_000_i64;
+    let stock_exp = db_now_ms(&mut db).await + 900_000;
+
+    let s1 = transaction(&mut db, async |tx| {
+        stock::load_opening(
+            tx,
+            &[
+                Quantity::from_thousandths(20_000, key_a),
+                Quantity::from_thousandths(20_000, key_b),
+                Quantity::from_thousandths(
+                    10_000,
+                    StockKey {
+                        location: 2,
+                        variant: var_a,
+                    },
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+        register_device(tx, &cfg).await?;
+        open_session(
+            tx,
+            &OpenSessionRequest {
+                session_id: 951,
+                config: &cfg,
+                actor: 7,
+                at_ms: t0,
+                local_day: "2026-03-21",
+                opening_float_minor: Some(5_000),
+                request_key: "s951-open",
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    // 1. Critical #1: [B, A] vs [A, B] line-order coupon test binds reductions by line_id
+    //    and rejects forged/swapped discounts.
+    let mut b_ab = CounterBasket::new(951_001, store, register_id).unwrap();
+    b_ab.add_line(catalog_line(1, var_a as u64, 1_000, 1))
+        .unwrap();
+    b_ab.add_line(catalog_line(2, var_b as u64, 1_000, 1))
+        .unwrap();
+    b_ab.set_coupon(951).unwrap();
+    transaction(&mut db, async |tx| save_basket(tx, &b_ab, None).await)
+        .await
+        .unwrap();
+
+    let mut rule_a_only = Rule::new(951, Cad, Benefit::Percent(1_000));
+    rule_a_only.products = vec![var_a as u64];
+    let ctx_ab = Context {
+        now: 1_772_913_700,
+        roles: Some(&[]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(2_000, Cad)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    let cart_ba = [
+        baskrel_cart::Line {
+            id: 2,
+            kind: baskrel_cart::Kind::Product {
+                unit_price: Money::from_minor(1_000, Cad).per(1_i64),
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                eligible: true,
+            },
+            treatment: Treatment::Exempt,
+        },
+        baskrel_cart::Line {
+            id: 1,
+            kind: baskrel_cart::Kind::Product {
+                unit_price: Money::from_minor(1_000, Cad).per(1_i64),
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                eligible: true,
+            },
+            treatment: Treatment::Exempt,
+        },
+    ];
+    let forged_red = [
+        (2_u64, ExactAmount::from(Money::from_minor(100, Cad))),
+        (1_u64, ExactAmount::from(Money::from_minor(0, Cad))),
+    ];
+    let q_forged = baskrel_cart::quote(
+        &cart_ba,
+        baskrel_cart::Promotion::PerLine {
+            reductions: &forged_red,
+            settled: None,
+        },
+        RoundAt::Line,
+    )
+    .unwrap();
+    let ord_forged = Order::new(
+        q_forged,
+        Stamp {
+            actor: 7,
+            at_ms: t0 + 100,
+        },
+    )
+    .unwrap();
+    let meta_ba = [
+        LineMetadata {
+            line_id: 2,
+            sku: Some(format!("SKU-{var_b}")),
+            label: Some(format!("Item {var_b}")),
+            description: format!("Item {var_b}"),
+        },
+        LineMetadata {
+            line_id: 1,
+            sku: Some(format!("SKU-{var_a}")),
+            label: Some(format!("Item {var_a}")),
+            description: format!("Item {var_a}"),
+        },
+    ];
+    let sl_ab = [
+        StockLine {
+            line_id: 1,
+            stock: Quantity::from_thousandths(1_000, key_a),
+        },
+        StockLine {
+            line_id: 2,
+            stock: Quantity::from_thousandths(1_000, key_b),
+        },
+    ];
+    let forged_err = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: Some(951_001),
+                expected_basket_revision: Some(b_ab.revision()),
+                order_id: 951_001,
+                order: &ord_forged,
+                line_metadata: &meta_ba,
+                channel: "pos",
+                stock_lines: &sl_ab,
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: Some(CouponCommitSpec {
+                    coupon_id: 951,
+                    customer_id: None,
+                    expected_rule_revision: None,
+                }),
+                coupon_rule: Some((&rule_a_only, &ctx_ab)),
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 1_900,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 951_101,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 100,
+                },
+                request_key: "sale-951001-forged",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(forged_err, Err(Error::Conflict)));
+
+    // Legitimate [B, A] order with reductions matched by line_id (B=0, A=100) succeeds!
+    let valid_red = [
+        (2_u64, ExactAmount::from(Money::from_minor(0, Cad))),
+        (1_u64, ExactAmount::from(Money::from_minor(100, Cad))),
+    ];
+    let q_valid_ba = baskrel_cart::quote(
+        &cart_ba,
+        baskrel_cart::Promotion::PerLine {
+            reductions: &valid_red,
+            settled: None,
+        },
+        RoundAt::Line,
+    )
+    .unwrap();
+    let ord_valid_ba = Order::new(
+        q_valid_ba,
+        Stamp {
+            actor: 7,
+            at_ms: t0 + 110,
+        },
+    )
+    .unwrap();
+    let ok_ba = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: Some(951_001),
+                expected_basket_revision: Some(b_ab.revision()),
+                order_id: 951_001,
+                order: &ord_valid_ba,
+                line_metadata: &meta_ba,
+                channel: "pos",
+                stock_lines: &sl_ab,
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: Some(CouponCommitSpec {
+                    coupon_id: 951,
+                    customer_id: None,
+                    expected_rule_revision: None,
+                }),
+                coupon_rule: Some((&rule_a_only, &ctx_ab)),
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 1_900,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 951_101,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 110,
+                },
+                request_key: "sale-951001-valid-ba",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok_ba.state, SaleState::Completed);
+
+    // 2. Critical #2a: wrong location_id rejected strictly BEFORE reservation.
+    let make_ord = |price: i64, qty: u32, at_ms: i64| {
+        let mut b = CounterBasket::new(1, store, register_id).unwrap();
+        b.add_line(catalog_line(1, var_a as u64, price, qty))
+            .unwrap();
+        let q = quote_basket::<Cad, i64>(&b, Cad, RoundAt::Line, |_| Ok(Treatment::Exempt), None)
+            .unwrap();
+        let meta = metadata_from_quote(&q.line_metadata);
+        (
+            Order::new(q.cart_quote, Stamp { actor: 7, at_ms }).unwrap(),
+            meta,
+        )
+    };
+    let (ord_loc, meta_loc) = make_ord(500, 1, t0 + 150);
+    let wrong_loc_err = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 951_002,
+                order: &ord_loc,
+                line_metadata: &meta_loc,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(
+                        1_000,
+                        StockKey {
+                            location: 2,
+                            variant: var_a,
+                        },
+                    ),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 500,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 951_102,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 150,
+                },
+                request_key: "sale-951002-wrong-loc",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(wrong_loc_err, Err(Error::Invalid)));
+    let res_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM baskrel_inventory.reservations WHERE request_key = 'sale-951002-wrong-loc'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(res_count, 0);
+
+    // 3. Critical #2b: leg-2 complete_partial_sale rejects independently reduced reservation (remaining != demand).
+    let (ord_p2, meta_p2) = make_ord(500, 2, t0 + 200);
+    transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 951_003,
+                order: &ord_p2,
+                line_metadata: &meta_p2,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(2_000, key_a),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 400,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 951_103,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 200,
+                },
+                request_key: "sale-951003-l1",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await?;
+        inv_adjust(
+            tx,
+            "sale-951003-l1",
+            InvEdit {
+                command: 901,
+                expected: 0,
+                state: baskrel_inventory::State::Held,
+                kind: InvAdj::Release,
+                quantity: Quantity::from_thousandths(1_000, key_a),
+            },
+        )
+        .await
+        .map_err(Error::Stock)?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let short_inv_complete = transaction(&mut db, async |tx| {
+        complete_partial_sale::<Cad, i64, _, _>(
+            tx,
+            &CompletePartialRequest {
+                store,
+                session_id: s1.id(),
+                order_id: 951_003,
+                currency: Cad,
+                expected_order_revision: 1,
+                remaining_entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 600,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 951_104,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 10,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 210,
+                },
+                request_key: "sale-951003-l2",
+                unit: PhantomData,
+            },
+            &coupons,
+            &gift_cards,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(short_inv_complete, Err(Error::Conflict)));
+
+    // 4. External-ref SHA-256 digest only (no plaintext persisted in sale_tenders or sale_legs).
+    let (ord_ext, meta_ext) = make_ord(600, 1, t0 + 250);
+    let ext_raw = "1234567-0_1";
+    let expected_digest: [u8; 32] = Sha256::digest(ext_raw.as_bytes()).into();
+    transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 951_004,
+                order: &ord_ext,
+                line_metadata: &meta_ext,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_a),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[
+                    TenderSplitEntry {
+                        tender_code: "cash".into(),
+                        amount_minor: 300,
+                        external_ref: None,
+                        gift_card_digest: None,
+                        payment_id: 951_201,
+                    },
+                    TenderSplitEntry {
+                        tender_code: "card".into(),
+                        amount_minor: 300,
+                        external_ref: Some(ext_raw.into()),
+                        gift_card_digest: None,
+                        payment_id: 951_202,
+                    },
+                ],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 250,
+                },
+                request_key: "sale-951004-ext",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let stored_digest: Vec<u8> = sqlx::query_scalar(
+        "SELECT external_ref_digest FROM baskrel_pos.sale_tenders
+         WHERE store_id = $1 AND payment_id = 951202",
+    )
+    .bind(store as i64)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(stored_digest.as_slice(), expected_digest.as_slice());
+    let leg_json: String = sqlx::query_scalar(
+        "SELECT tenders_json::text FROM baskrel_pos.sale_legs
+         WHERE store_id = $1 AND request_key = 'sale-951004-ext'",
+    )
+    .bind(store as i64)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert!(!leg_json.contains(ext_raw));
+
+    // Pre-mutation refund-allocation check on open session: zero order revision added on mismatch.
+    let wrong_alloc_ret = transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: s1.id(),
+                order_id: 951_004,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 3,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_220, 951_210],
+                variance_ids: &[],
+                variance_reason: None,
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 260,
+                },
+                request_key: "ret-951004-wrong-alloc",
+            },
+            &gift_cards,
+            return_permit(
+                store,
+                register_id,
+                s1.id(),
+                3,
+                951_004,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                600,
+                vec![(951_201, "cash".into(), 600, 600)],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        wrong_alloc_ret,
+        Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+    ));
+    let rev_after_rejected: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM baskrel_orders.revisions WHERE order_id = 951004")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(rev_after_rejected, 3);
+
+    // Prepare open-session return, abort, and reclassify permits BEFORE closing s1.
+    let (ord_ab, meta_ab) = make_ord(500, 1, t0 + 270);
+    transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 951_005,
+                order: &ord_ab,
+                line_metadata: &meta_ab,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_a),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 200,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 951_301,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 270,
+                },
+                request_key: "sale-951005-ab",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    // Open-session sale dedicated to separate refund-session closure retry test.
+    let (ord_sep, meta_sep) = make_ord(400, 1, t0 + 280);
+    transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id: s1.id(),
+                basket_id: None,
+                expected_basket_revision: None,
+                order_id: 951_006,
+                order: &ord_sep,
+                line_metadata: &meta_sep,
+                channel: "pos",
+                stock_lines: &[StockLine {
+                    line_id: 1,
+                    stock: Quantity::from_thousandths(1_000, key_a),
+                }],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                entries: &[TenderSplitEntry {
+                    tender_code: "cash".into(),
+                    amount_minor: 400,
+                    external_ref: None,
+                    gift_card_digest: None,
+                    payment_id: 951_401,
+                }],
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 280,
+                },
+                request_key: "sale-951006-sep",
+            },
+            &coupons,
+            &gift_cards,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    // Close s1 now.
+    let s1_now = transaction(&mut db, async |tx| load_session(tx, store, 951).await)
+        .await
+        .unwrap();
+    let s1_closed = transaction(&mut db, async |tx| {
+        close_session(
+            tx,
+            &CloseSessionRequest {
+                store,
+                session_id: 951,
+                expected_revision: s1_now.revision(),
+                actor: 7,
+                at_ms: t0 + 1_000,
+                closed_local_day: "2026-03-21",
+                counted_cash_minor: Some(s1_now.expected_cash_minor().unwrap()),
+                closing_note: None,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    // 5. Critical #3: permits prepared with post_close: false rejected after session close!
+    let ret_stale_cutoff = transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: 951,
+                order_id: 951_004,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 3,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_220, 951_210],
+                variance_ids: &[951_807, 951_808],
+                variance_reason: Some("Split closed return"),
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 1_100,
+                },
+                request_key: "ret-951004-split",
+            },
+            &gift_cards,
+            return_permit(
+                store,
+                register_id,
+                951,
+                3,
+                951_004,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                600,
+                vec![
+                    (951_201, "cash".into(), 300, 300),
+                    (951_202, "card".into(), 300, 0),
+                ],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        ret_stale_cutoff,
+        Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+    ));
+
+    let abort_stale_cutoff = transaction(&mut db, async |tx| {
+        abort_partial_sale::<Cad, i64, _, _, _>(
+            tx,
+            &AbortPartialRequest {
+                store,
+                session_id: 951,
+                order_id: 951_005,
+                currency: Cad,
+                expected_order_revision: 1,
+                expected_stock_revision: 0,
+                reason: Reason::CustomerRequest,
+                refund_ids: &[CapturedRefundId {
+                    capture_payment_id: 951_301,
+                    refund_payment_id: 951_302,
+                }],
+                variance_ids: &[951_809],
+                variance_reason: Some("Closed abort reason"),
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 1_110,
+                },
+                request_key: "abort-951005",
+                unit: PhantomData,
+            },
+            &coupons,
+            &gift_cards,
+            Some(abort_paid_permit(
+                store,
+                register_id,
+                951,
+                1,
+                951_005,
+                200,
+                vec![(951_301, "cash".into(), 200, 200)],
+                7,
+            )),
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        abort_stale_cutoff,
+        Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+    ));
+
+    let reclass_stale_cutoff = transaction(&mut db, async |tx| {
+        reclassify_tender(
+            tx,
+            &ReclassifyRequest {
+                store,
+                order_id: 951_004,
+                reclassification: &TenderReclassification {
+                    id: 951_901,
+                    payment_id: 951_201,
+                    from_tender_code: "cash".into(),
+                    to_tender_code: "card".into(),
+                    amount_minor: 300,
+                    reason: "Post-close fix".into(),
+                    actor: 7,
+                    at_ms: t0 + 1_120,
+                },
+                catalog: &catalog,
+                request_key: "rc-951004-1",
+            },
+            reclassify_permit(
+                store,
+                register_id,
+                951,
+                3,
+                951_004,
+                951_201,
+                "cash",
+                "card",
+                300,
+                7,
+            ),
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        reclass_stale_cutoff,
+        Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+    ));
+
+    // 6. Important #5: reserved pos-auto-var: namespace rejected on standalone call,
+    //    and fresh refund refuses to reuse a pre-existing standalone variance_id.
+    let bad_ns_err = transaction(&mut db, async |tx| {
+        record_post_close_variance(
+            tx,
+            &PostCloseVariance {
+                id: 951_554,
+                store,
+                register_id,
+                session_id: 951,
+                order_id: None,
+                tender_code: None,
+                delta_minor: 10,
+                reason: "Spoof namespace".into(),
+                recorded_by: 7,
+                at_ms: t0 + 1_150,
+            },
+            *b"CAD",
+            None,
+            None,
+            "pos-auto-var:spoof",
+            variance_permit(
+                store,
+                register_id,
+                951,
+                s1_closed.summary.revision,
+                None,
+                None,
+                10,
+                7,
+            ),
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(bad_ns_err, Err(Error::Invalid)));
+
+    transaction(&mut db, async |tx| {
+        record_post_close_variance(
+            tx,
+            &PostCloseVariance {
+                id: 951_555,
+                store,
+                register_id,
+                session_id: 951,
+                order_id: Some(951_004),
+                tender_code: Some("cash".into()),
+                delta_minor: -300,
+                reason: "Standalone variance".into(),
+                recorded_by: 7,
+                at_ms: t0 + 1_160,
+            },
+            *b"CAD",
+            Some(951_004),
+            Some("cash"),
+            "standalone-951555",
+            variance_permit(
+                store,
+                register_id,
+                951,
+                s1_closed.summary.revision,
+                Some(951_004),
+                Some("cash"),
+                -300,
+                7,
+            ),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let reuse_var_err = transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: 951,
+                order_id: 951_004,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 3,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_220, 951_210],
+                variance_ids: &[951_555, 951_808],
+                variance_reason: Some("Split closed return"),
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 1_170,
+                },
+                request_key: "ret-951004-reuse",
+            },
+            &gift_cards,
+            return_permit_with_cutoff(
+                store,
+                register_id,
+                951,
+                3,
+                951_004,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                600,
+                true,
+                Some("Split closed return"),
+                vec![
+                    (951_201, "cash".into(), 300, 300),
+                    (951_202, "card".into(), 300, 0),
+                ],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(reuse_var_err, Err(Error::Conflict)));
+
+    // 7. Important #1 & #6: split refund [20, 10] + variance [7, 8] returns identical
+    //    allocation order [7, 8] on fresh AND replay, and rejects changed variance_reason on replay.
+    let split_fresh = transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: 951,
+                order_id: 951_004,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 3,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_220, 951_210],
+                variance_ids: &[951_807, 951_808],
+                variance_reason: Some("Split closed return"),
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 1_200,
+                },
+                request_key: "ret-951004-split",
+            },
+            &gift_cards,
+            return_permit_with_cutoff(
+                store,
+                register_id,
+                951,
+                3,
+                951_004,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                600,
+                true,
+                Some("Split closed return"),
+                vec![
+                    (951_201, "cash".into(), 300, 300),
+                    (951_202, "card".into(), 300, 0),
+                ],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let fresh_var_ids: Vec<u64> = split_fresh
+        .post_close_variances
+        .iter()
+        .map(|v| v.id)
+        .collect();
+    assert_eq!(fresh_var_ids, vec![951_807, 951_808]);
+
+    let split_replay = transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: 951,
+                order_id: 951_004,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 3,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_220, 951_210],
+                variance_ids: &[951_807, 951_808],
+                variance_reason: Some("Split closed return"),
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 1_200,
+                },
+                request_key: "ret-951004-split",
+            },
+            &gift_cards,
+            return_permit_with_cutoff(
+                store,
+                register_id,
+                951,
+                3,
+                951_004,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                600,
+                true,
+                Some("Split closed return"),
+                vec![
+                    (951_201, "cash".into(), 300, 300),
+                    (951_202, "card".into(), 300, 0),
+                ],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let replay_var_ids: Vec<u64> = split_replay
+        .post_close_variances
+        .iter()
+        .map(|v| v.id)
+        .collect();
+    assert_eq!(replay_var_ids, vec![951_807, 951_808]);
+    assert_eq!(
+        split_replay.post_close_variances,
+        split_fresh.post_close_variances
+    );
+
+    let ret_diff_reason = transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: 951,
+                order_id: 951_004,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 3,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_220, 951_210],
+                variance_ids: &[951_807, 951_808],
+                variance_reason: Some("Tampered reason"),
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 1_200,
+                },
+                request_key: "ret-951004-split",
+            },
+            &gift_cards,
+            return_permit_with_cutoff(
+                store,
+                register_id,
+                951,
+                3,
+                951_004,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                600,
+                true,
+                Some("Tampered reason"),
+                vec![
+                    (951_201, "cash".into(), 300, 300),
+                    (951_202, "card".into(), 300, 0),
+                ],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(ret_diff_reason, Err(Error::Conflict)));
+
+    // Closed-session paid abort replay rejects different variance_reason.
+    transaction(&mut db, async |tx| {
+        abort_partial_sale::<Cad, i64, _, _, _>(
+            tx,
+            &AbortPartialRequest {
+                store,
+                session_id: 951,
+                order_id: 951_005,
+                currency: Cad,
+                expected_order_revision: 1,
+                expected_stock_revision: 0,
+                reason: Reason::CustomerRequest,
+                refund_ids: &[CapturedRefundId {
+                    capture_payment_id: 951_301,
+                    refund_payment_id: 951_302,
+                }],
+                variance_ids: &[951_809],
+                variance_reason: Some("Closed abort reason"),
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 1_250,
+                },
+                request_key: "abort-951005",
+                unit: PhantomData,
+            },
+            &coupons,
+            &gift_cards,
+            Some(abort_paid_permit_with_cutoff(
+                store,
+                register_id,
+                951,
+                1,
+                951_005,
+                200,
+                true,
+                Some("Closed abort reason"),
+                vec![(951_301, "cash".into(), 200, 200)],
+                7,
+            )),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let abort_diff_reason = transaction(&mut db, async |tx| {
+        abort_partial_sale::<Cad, i64, _, _, _>(
+            tx,
+            &AbortPartialRequest {
+                store,
+                session_id: 951,
+                order_id: 951_005,
+                currency: Cad,
+                expected_order_revision: 1,
+                expected_stock_revision: 0,
+                reason: Reason::CustomerRequest,
+                refund_ids: &[CapturedRefundId {
+                    capture_payment_id: 951_301,
+                    refund_payment_id: 951_302,
+                }],
+                variance_ids: &[951_809],
+                variance_reason: Some("Tampered abort reason"),
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 1_250,
+                },
+                request_key: "abort-951005",
+                unit: PhantomData,
+            },
+            &coupons,
+            &gift_cards,
+            Some(abort_paid_permit_with_cutoff(
+                store,
+                register_id,
+                951,
+                1,
+                951_005,
+                200,
+                true,
+                Some("Tampered abort reason"),
+                vec![(951_301, "cash".into(), 200, 200)],
+                7,
+            )),
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(abort_diff_reason, Err(Error::Conflict)));
+
+    // 8. Critical #4: starting with has_post_close_variance == true:
+    //    (a) offsetting +100/-100 variances invalidate Review::fingerprint();
+    //    (b) appending a second post-close reclassification invalidates Review::fingerprint()!
+    let prep_with_var = transaction(&mut db, async |tx| {
+        prepare_z_close(
+            tx,
+            &PrepareZCloseRequest {
+                store,
+                register_id,
+                session_id: 951,
+                report: "z-close",
+                zone: "America/Toronto",
+                period_start_ms: None,
+                period_end_ms: None,
+                document: b"Z951".to_vec(),
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(prep_with_var.summary.has_post_close_variance);
+    transaction(&mut db, async |tx| {
+        for (vid, delta, key_s) in [
+            (951_850_u64, 100_i64, "v951-plus"),
+            (951_851, -100, "v951-minus"),
+        ] {
+            record_post_close_variance(
+                tx,
+                &PostCloseVariance {
+                    id: vid,
+                    store,
+                    register_id,
+                    session_id: 951,
+                    order_id: None,
+                    tender_code: None,
+                    delta_minor: delta,
+                    reason: "Offsetting post-flag".into(),
+                    recorded_by: 7,
+                    at_ms: t0 + 1_300,
+                },
+                *b"CAD",
+                None,
+                None,
+                key_s,
+                variance_permit(
+                    store,
+                    register_id,
+                    951,
+                    s1_closed.summary.revision,
+                    None,
+                    None,
+                    delta,
+                    7,
+                ),
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let stale_after_offset = transaction(&mut db, async |tx| {
+        archive_z_close(
+            tx,
+            &ArchiveZCloseRequest {
+                store,
+                register_id,
+                session_id: 951,
+                report: "z-close",
+                zone: "America/Toronto",
+                period_start_ms: None,
+                period_end_ms: None,
+                actor: 7,
+                now_ms: t0 + 2_000,
+                document: b"Z951".to_vec(),
+                expected_fingerprint: prep_with_var.fingerprint,
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(stale_after_offset, Err(Error::Report(_))));
+
+    // Now add first post-close reclassification, re-prepare (has_post_close_variance already true),
+    // append second post-close reclassification -> fingerprint MUST change!
+    transaction(&mut db, async |tx| {
+        reclassify_tender(
+            tx,
+            &ReclassifyRequest {
+                store,
+                order_id: 951_004,
+                reclassification: &TenderReclassification {
+                    id: 951_911,
+                    payment_id: 951_201,
+                    from_tender_code: "cash".into(),
+                    to_tender_code: "card".into(),
+                    amount_minor: 100,
+                    reason: "First post-close reclass".into(),
+                    actor: 7,
+                    at_ms: t0 + 1_400,
+                },
+                catalog: &catalog,
+                request_key: "rc-951004-post-1",
+            },
+            reclassify_permit_with_cutoff(
+                store,
+                register_id,
+                951,
+                6,
+                951_004,
+                951_201,
+                "cash",
+                "card",
+                100,
+                true,
+                7,
+            ),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let prep_with_rc1 = transaction(&mut db, async |tx| {
+        prepare_z_close(
+            tx,
+            &PrepareZCloseRequest {
+                store,
+                register_id,
+                session_id: 951,
+                report: "z-close",
+                zone: "America/Toronto",
+                period_start_ms: None,
+                period_end_ms: None,
+                document: b"Z951".to_vec(),
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(prep_with_rc1.summary.has_post_close_variance);
+    transaction(&mut db, async |tx| {
+        reclassify_tender(
+            tx,
+            &ReclassifyRequest {
+                store,
+                order_id: 951_004,
+                reclassification: &TenderReclassification {
+                    id: 951_912,
+                    payment_id: 951_201,
+                    from_tender_code: "cash".into(),
+                    to_tender_code: "card".into(),
+                    amount_minor: 100,
+                    reason: "Second post-close reclass".into(),
+                    actor: 7,
+                    at_ms: t0 + 1_450,
+                },
+                catalog: &catalog,
+                request_key: "rc-951004-post-2",
+            },
+            reclassify_permit_with_cutoff(
+                store,
+                register_id,
+                951,
+                6,
+                951_004,
+                951_201,
+                "cash",
+                "card",
+                100,
+                true,
+                7,
+            ),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let stale_after_rc2 = transaction(&mut db, async |tx| {
+        archive_z_close(
+            tx,
+            &ArchiveZCloseRequest {
+                store,
+                register_id,
+                session_id: 951,
+                report: "z-close",
+                zone: "America/Toronto",
+                period_start_ms: None,
+                period_end_ms: None,
+                actor: 7,
+                now_ms: t0 + 2_000,
+                document: b"Z951".to_vec(),
+                expected_fingerprint: prep_with_rc1.fingerprint,
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(stale_after_rc2, Err(Error::Report(_))));
+
+    // 9. Minor: separate refund session (distinct from sale session 951) closed before retry.
+    let s_ref = transaction(&mut db, async |tx| {
+        open_session(
+            tx,
+            &OpenSessionRequest {
+                session_id: 952,
+                config: &cfg,
+                actor: 7,
+                at_ms: t0 + 3_000,
+                local_day: "2026-03-22",
+                opening_float_minor: Some(2_000),
+                request_key: "s952-open",
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: s_ref.id(),
+                order_id: 951_006,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 2,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_402],
+                variance_ids: &[],
+                variance_reason: None,
+                base_command_id: 30,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 3_100,
+                },
+                request_key: "ret-951006-sep",
+            },
+            &gift_cards,
+            return_permit_with_cutoff(
+                store,
+                register_id,
+                s_ref.id(),
+                2,
+                951_006,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                400,
+                false,
+                None,
+                vec![(951_401, "cash".into(), 400, 400)],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let s_ref_now = transaction(&mut db, async |tx| load_session(tx, store, 952).await)
+        .await
+        .unwrap();
+    transaction(&mut db, async |tx| {
+        close_session(
+            tx,
+            &CloseSessionRequest {
+                store,
+                session_id: 952,
+                expected_revision: s_ref_now.revision(),
+                actor: 7,
+                at_ms: t0 + 4_000,
+                closed_local_day: "2026-03-22",
+                counted_cash_minor: Some(s_ref_now.expected_cash_minor().unwrap()),
+                closing_note: None,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    // Replay against closed refund session with original post_close: false permit succeeds!
+    let sep_replay = transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: 952,
+                order_id: 951_006,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 2,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_402],
+                variance_ids: &[],
+                variance_reason: None,
+                base_command_id: 30,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 3_100,
+                },
+                request_key: "ret-951006-sep",
+            },
+            &gift_cards,
+            return_permit_with_cutoff(
+                store,
+                register_id,
+                952,
+                2,
+                951_006,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                400,
+                false,
+                None,
+                vec![(951_401, "cash".into(), 400, 400)],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(sep_replay.replayed);
+    // Replay with tampered post_close: true permit rejected!
+    let sep_bad_cutoff = transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id: 952,
+                order_id: 951_006,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 2,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[951_402],
+                variance_ids: &[],
+                variance_reason: None,
+                base_command_id: 30,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 3_100,
+                },
+                request_key: "ret-951006-sep",
+            },
+            &gift_cards,
+            return_permit_with_cutoff(
+                store,
+                register_id,
+                952,
+                2,
+                951_006,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                400,
+                true,
+                None,
+                vec![(951_401, "cash".into(), 400, 400)],
+                7,
+            ),
+            |_l, _u| key_a,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        sep_bad_cutoff,
+        Err(Error::Pos(baskrel_pos::Error::Unauthorized))
     ));
 }

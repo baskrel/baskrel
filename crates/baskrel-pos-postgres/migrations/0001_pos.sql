@@ -3,6 +3,7 @@ CREATE SCHEMA baskrel_pos;
 CREATE TABLE baskrel_pos.registers (
     store_id bigint NOT NULL CHECK (store_id > 0),
     register_id bigint NOT NULL CHECK (register_id > 0),
+    location_id bigint NOT NULL CHECK (location_id > 0),
     code text NOT NULL CHECK (btrim(code) <> ''),
     label text NOT NULL CHECK (btrim(label) <> ''),
     currency char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
@@ -241,6 +242,7 @@ CREATE TABLE baskrel_pos.return_receipts (
     refund_amount_minor bigint NOT NULL CHECK (refund_amount_minor >= 0),
     refund_allocations_json jsonb NOT NULL CHECK (jsonb_typeof(refund_allocations_json) = 'array'),
     variance_ids_json jsonb NOT NULL CHECK (jsonb_typeof(variance_ids_json) = 'array'),
+    variance_reason text,
     post_close boolean NOT NULL,
     at_ms bigint NOT NULL CHECK (at_ms >= 0),
     PRIMARY KEY (store_id, request_key),
@@ -260,6 +262,7 @@ CREATE TABLE baskrel_pos.abort_receipts (
     reason text NOT NULL CHECK (btrim(reason) <> ''),
     refunds_json jsonb NOT NULL CHECK (jsonb_typeof(refunds_json) = 'array'),
     variance_ids_json jsonb NOT NULL CHECK (jsonb_typeof(variance_ids_json) = 'array'),
+    variance_reason text,
     post_close boolean NOT NULL,
     at_ms bigint NOT NULL CHECK (at_ms >= 0),
     PRIMARY KEY (store_id, request_key),
@@ -283,7 +286,7 @@ CREATE TABLE baskrel_pos.sale_tenders (
     applied_minor bigint NOT NULL CHECK (applied_minor > 0),
     change_minor bigint NOT NULL DEFAULT 0 CHECK (change_minor >= 0),
     rounding_delta_minor bigint NOT NULL DEFAULT 0,
-    external_ref text,
+    external_ref_digest bytea CHECK (external_ref_digest IS NULL OR octet_length(external_ref_digest) = 32),
     gift_card_digest bytea CHECK (gift_card_digest IS NULL OR octet_length(gift_card_digest) = 32),
     post_close boolean NOT NULL DEFAULT false,
     actor bigint NOT NULL CHECK (actor > 0),
@@ -294,7 +297,7 @@ CREATE TABLE baskrel_pos.sale_tenders (
     FOREIGN KEY (store_id, order_id) REFERENCES baskrel_pos.sales,
     FOREIGN KEY (store_id, session_id) REFERENCES baskrel_pos.sessions,
     CHECK (direction = 'refund' OR NOT post_close),
-    CHECK (tender_kind IN ('external_terminal', 'manual_other') OR external_ref IS NULL),
+    CHECK (tender_kind IN ('external_terminal', 'manual_other') OR external_ref_digest IS NULL),
     CHECK (
         tendered_minor > 0
         OR (

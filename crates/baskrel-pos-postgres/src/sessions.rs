@@ -15,6 +15,9 @@ use baskrel_pos::session::{
 };
 use serde_json::json;
 
+/// Reserved `request_key` prefix used exclusively for automatic refund post-close variances.
+pub(crate) const AUTO_VARIANCE_KEY_PREFIX: &str = "pos-auto-var:";
+
 /// Input for opening a register session idempotently.
 #[derive(Clone, Debug)]
 pub struct OpenSessionRequest<'a> {
@@ -266,33 +269,15 @@ pub(crate) async fn apply_cash_refund_locked(
 pub(crate) async fn insert_post_close_variance_locked(
     tx: &mut Tx<'_>,
     variance: &PostCloseVariance,
-    order_id: Option<i64>,
-    tender_code: Option<&str>,
     request_key: &str,
 ) -> Result<PostCloseVariance, Error> {
-    if variance.delta_minor == 0 {
-        if order_id.is_none()
-            || tender_code.is_none()
-            || variance.id == 0
-            || variance.store == 0
-            || variance.register_id == 0
-            || variance.session_id == 0
-            || variance.recorded_by == 0
-            || variance.at_ms < 0
-            || variance.reason.trim().is_empty()
-        {
-            return Err(Error::Pos(baskrel_pos::Error::Invalid));
-        }
-    } else {
-        variance.validate()?;
-    }
+    variance.validate()?;
     validate_request_key(request_key, 128)?;
-    if let Some(code) = tender_code {
+    if let Some(code) = variance.tender_code.as_deref() {
         validate_tender_code(code)?;
     }
-    if order_id.is_some_and(|oid| oid <= 0) {
-        return Err(Error::Invalid);
-    }
+    let order_id = variance.order_id.map(positive_i64).transpose()?;
+    let tender_code = variance.tender_code.as_deref();
     let store_id = positive_i64(variance.store)?;
     let variance_id = positive_i64(variance.id)?;
     let register_id = positive_i64(variance.register_id)?;
@@ -376,6 +361,95 @@ pub(crate) async fn insert_post_close_variance_locked(
     Ok(variance.clone())
 }
 
+/// Insert automatic post-close refund variances under canonical ascending `variance_id`
+/// advisory locks and PK order using the reserved `pos-auto-var:` namespace.
+/// Rejects any pre-existing row sharing the `variance_id` or `request_key` instead of
+/// reusing standalone variance evidence.
+pub(crate) async fn insert_auto_refund_variances_locked(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    pending: &[(u64, PostCloseVariance)],
+) -> Result<(), Error> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    if order_id <= 0 {
+        return Err(Error::Invalid);
+    }
+    let order_id_u64 = u64::try_from(order_id).map_err(|_| Error::Invalid)?;
+    let mut sorted: Vec<(u64, &PostCloseVariance)> =
+        pending.iter().map(|(pid, v)| (*pid, v)).collect();
+    sorted.sort_by_key(|(_, v)| v.id);
+
+    for (_, variance) in &sorted {
+        variance.validate()?;
+        if variance.order_id != Some(order_id_u64) || variance.tender_code.is_none() {
+            return Err(Error::Invalid);
+        }
+        let lock_key = format!(
+            "{AUTO_VARIANCE_KEY_PREFIX}lock:{}:{}",
+            variance.store, variance.id
+        );
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 736))")
+            .bind(lock_key)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    for (payment_id, variance) in sorted {
+        let request_key = format!(
+            "{AUTO_VARIANCE_KEY_PREFIX}{}:{order_id}:{payment_id}:{}",
+            variance.store, variance.id
+        );
+        validate_request_key(&request_key, 128)?;
+        let store_id = positive_i64(variance.store)?;
+        let variance_id = positive_i64(variance.id)?;
+        let register_id = positive_i64(variance.register_id)?;
+        let session_id = positive_i64(variance.session_id)?;
+        let recorded_by = positive_i64(variance.recorded_by)?;
+        let inserted = sqlx::query(
+            "INSERT INTO baskrel_pos.post_close_variances
+             (store_id, variance_id, register_id, session_id, order_id, tender_code,
+              delta_minor, reason, recorded_by, at_ms, request_key)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(store_id)
+        .bind(variance_id)
+        .bind(register_id)
+        .bind(session_id)
+        .bind(order_id)
+        .bind(variance.tender_code.as_deref())
+        .bind(variance.delta_minor)
+        .bind(&variance.reason)
+        .bind(recorded_by)
+        .bind(variance.at_ms)
+        .bind(&request_key)
+        .execute(&mut **tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn load_register_location_id(
+    tx: &mut Tx<'_>,
+    store_id: i64,
+    register_id: i64,
+) -> Result<i64, Error> {
+    let loc: Option<i64> = sqlx::query_scalar(
+        "SELECT location_id FROM baskrel_pos.registers
+         WHERE store_id = $1 AND register_id = $2 FOR SHARE",
+    )
+    .bind(store_id)
+    .bind(register_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    loc.ok_or(Error::NotFound)
+}
+
 /// Register a physical POS device idempotently for one store.
 pub async fn register_device(
     tx: &mut Tx<'_>,
@@ -385,35 +459,40 @@ pub async fn register_device(
     let store_id = positive_i64(config.store)?;
     let register_id = positive_i64(config.register_id)?;
     let currency = currency_str(&config.currency)?;
-    if config.code.trim().is_empty() || config.label.trim().is_empty() {
+    if config.location_id <= 0 || config.code.trim().is_empty() || config.label.trim().is_empty() {
         return Err(Error::Invalid);
     }
 
     let inserted = sqlx::query(
-        "INSERT INTO baskrel_pos.registers (store_id, register_id, code, label, currency)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO baskrel_pos.registers (store_id, register_id, location_id, code, label, currency)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT DO NOTHING",
     )
     .bind(store_id)
     .bind(register_id)
+    .bind(config.location_id)
     .bind(&config.code)
     .bind(&config.label)
     .bind(currency)
     .execute(&mut **tx)
     .await?;
     if inserted.rows_affected() == 0 {
-        let existing: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT code, label, currency FROM baskrel_pos.registers
+        let existing: Option<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT location_id, code, label, currency FROM baskrel_pos.registers
              WHERE store_id = $1 AND register_id = $2",
         )
         .bind(store_id)
         .bind(register_id)
         .fetch_optional(&mut **tx)
         .await?;
-        let Some((code, label, cur)) = existing else {
+        let Some((location_id, code, label, cur)) = existing else {
             return Err(Error::Conflict);
         };
-        if code != config.code || label != config.label || cur != currency {
+        if location_id != config.location_id
+            || code != config.code
+            || label != config.label
+            || cur != currency
+        {
             return Err(Error::Conflict);
         }
     }
@@ -845,6 +924,12 @@ pub async fn record_post_close_variance<P: PosPermit>(
     permit: P,
 ) -> Result<PostCloseVariance, Error> {
     variance.validate()?;
+    if request_key.starts_with(AUTO_VARIANCE_KEY_PREFIX) {
+        return Err(Error::Invalid);
+    }
+    if variance.order_id != order_id || variance.tender_code.as_deref() != tender_code {
+        return Err(Error::Invalid);
+    }
     let (permit_actor, cmd) = permit.into_pos_parts();
     verify_authorized_actor(permit_actor, &cmd)?;
     let expected_effect = PosCommandEffect::PostCloseVariance {
@@ -868,7 +953,6 @@ pub async fn record_post_close_variance<P: PosPermit>(
     if let Some(code) = tender_code {
         validate_tender_code(code)?;
     }
-    let order_id_i64 = order_id.map(positive_i64).transpose()?;
     let store_id = positive_i64(variance.store)?;
     let register_id = positive_i64(variance.register_id)?;
     let session_id = positive_i64(variance.session_id)?;
@@ -882,5 +966,5 @@ pub async fn record_post_close_variance<P: PosPermit>(
     if row.status != "closed" {
         return Err(Error::Pos(baskrel_pos::Error::InvalidState));
     }
-    insert_post_close_variance_locked(tx, variance, order_id_i64, tender_code, request_key).await
+    insert_post_close_variance_locked(tx, variance, request_key).await
 }

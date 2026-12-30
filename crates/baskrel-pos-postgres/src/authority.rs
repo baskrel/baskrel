@@ -166,6 +166,14 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(raw).ok().map(ToOwned::to_owned)
     }
 
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
     fn opt_u64(&mut self) -> Option<Option<u64>> {
         match self.u8()? {
             0 => Some(None),
@@ -247,6 +255,8 @@ impl StoredOperation for DurablePosCommand {
                 quantity_thousandths,
                 disposition,
                 currency,
+                post_close,
+                variance_reason,
                 refunds,
             }) => {
                 out.push(2);
@@ -258,16 +268,24 @@ impl StoredOperation for DurablePosCommand {
                     PosReturnDisposition::Quarantine => 2,
                 });
                 out.extend_from_slice(currency);
+                out.push(u8::from(*post_close));
+                push_opt_string(&mut out, variance_reason.as_deref());
                 push_refunds(&mut out, refunds);
             }
             Some(PosCommandEffect::AbortPaid {
                 order_id,
                 session_id,
+                currency,
+                post_close,
+                variance_reason,
                 refunds,
             }) => {
                 out.push(3);
                 out.extend_from_slice(&order_id.to_be_bytes());
                 out.extend_from_slice(&session_id.to_be_bytes());
+                out.extend_from_slice(currency);
+                out.push(u8::from(*post_close));
+                push_opt_string(&mut out, variance_reason.as_deref());
                 push_refunds(&mut out, refunds);
             }
             Some(PosCommandEffect::Reclassify {
@@ -276,6 +294,7 @@ impl StoredOperation for DurablePosCommand {
                 to_tender_code,
                 amount_minor,
                 currency,
+                post_close,
             }) => {
                 out.push(4);
                 out.extend_from_slice(&original_payment_id.to_be_bytes());
@@ -283,6 +302,7 @@ impl StoredOperation for DurablePosCommand {
                 push_string(&mut out, to_tender_code);
                 out.extend_from_slice(&amount_minor.to_be_bytes());
                 out.extend_from_slice(currency);
+                out.push(u8::from(*post_close));
             }
             Some(PosCommandEffect::PostCloseVariance {
                 order_id,
@@ -337,18 +357,25 @@ impl StoredOperation for DurablePosCommand {
                     _ => return None,
                 };
                 let currency = r.currency()?;
+                let post_close = r.bool()?;
+                let variance_reason = r.opt_string()?;
                 let refunds = r.refunds()?;
                 Some(PosCommandEffect::Return {
                     line_id,
                     quantity_thousandths,
                     disposition,
                     currency,
+                    post_close,
+                    variance_reason,
                     refunds,
                 })
             }
             3 => Some(PosCommandEffect::AbortPaid {
                 order_id: r.u64()?,
                 session_id: r.u64()?,
+                currency: r.currency()?,
+                post_close: r.bool()?,
+                variance_reason: r.opt_string()?,
                 refunds: r.refunds()?,
             }),
             4 => Some(PosCommandEffect::Reclassify {
@@ -357,6 +384,7 @@ impl StoredOperation for DurablePosCommand {
                 to_tender_code: r.string()?,
                 amount_minor: r.i64()?,
                 currency: r.currency()?,
+                post_close: r.bool()?,
             }),
             5 => Some(PosCommandEffect::PostCloseVariance {
                 order_id: r.opt_u64()?,
@@ -445,11 +473,16 @@ mod tests {
                 quantity_thousandths: 1_000,
                 disposition: PosReturnDisposition::Quarantine,
                 currency: *b"CAD",
+                post_close: true,
+                variance_reason: Some("Post-close customer return".into()),
                 refunds: vec![(11, "cash".into(), 502, 500), (12, "card".into(), 300, 0)],
             }),
             Some(PosCommandEffect::AbortPaid {
                 order_id: 99,
                 session_id: 4,
+                currency: *b"CAD",
+                post_close: true,
+                variance_reason: Some("Session closed before abort".into()),
                 refunds: vec![(21, "cash".into(), 2, 0)],
             }),
             Some(PosCommandEffect::Reclassify {
@@ -458,6 +491,7 @@ mod tests {
                 to_tender_code: "card".into(),
                 amount_minor: 800,
                 currency: *b"CAD",
+                post_close: false,
             }),
             Some(PosCommandEffect::PostCloseVariance {
                 order_id: Some(99),

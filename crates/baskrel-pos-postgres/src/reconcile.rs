@@ -100,6 +100,7 @@ struct CloseSource<'a> {
     gross_sales_minor: i64,
     tenders: &'a [TenderBucketTotal],
     reclassifications: &'a [ReclassSource],
+    post_close_reclassifications: &'a [ReclassSource],
     post_close_variances: &'a [VarianceSource],
     post_close_variance_minor: i64,
     has_post_close_variance: bool,
@@ -124,32 +125,56 @@ fn checked_sub_assign(total: &mut i64, value: i64) -> Result<(), Error> {
     Ok(())
 }
 
-async fn has_post_close_reclassification<'t>(
+async fn load_post_close_reclassifications<'t>(
     tx: &mut Transaction<'t, Postgres>,
     store_id: i64,
     session_id: i64,
-) -> Result<bool, Error> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM baskrel_pos.tender_reclassifications r
-             JOIN baskrel_pos.sale_tenders t
-               ON t.store_id = r.store_id AND t.order_id = r.order_id AND t.payment_id = r.payment_id
-             WHERE r.store_id = $1 AND t.session_id = $2 AND r.post_close
-         )",
+) -> Result<Vec<ReclassSource>, Error> {
+    type ReclassRow = (i64, i64, String, String, String, i64, String, i64);
+    let rows: Vec<ReclassRow> = sqlx::query_as(
+        "SELECT r.reclassification_id, r.order_id, r.payment_id::text,
+                r.from_tender_code, r.to_tender_code, r.amount_minor, r.reason, r.at_ms
+         FROM baskrel_pos.tender_reclassifications r
+         JOIN baskrel_pos.sale_tenders t
+           ON t.store_id = r.store_id AND t.order_id = r.order_id AND t.payment_id = r.payment_id
+         WHERE r.store_id = $1 AND t.session_id = $2 AND r.post_close
+         ORDER BY r.reclassification_id",
     )
     .bind(store_id)
     .bind(session_id)
-    .fetch_one(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(exists)
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                reclassification_id,
+                order_id,
+                payment_id,
+                from_tender_code,
+                to_tender_code,
+                amount_minor,
+                reason,
+                at_ms,
+            )| ReclassSource {
+                reclassification_id,
+                order_id,
+                payment_id,
+                from_tender_code,
+                to_tender_code,
+                amount_minor,
+                reason,
+                at_ms,
+            },
+        )
+        .collect())
 }
 
 async fn load_post_close_variance_summary<'t>(
     tx: &mut Transaction<'t, Postgres>,
     store_id: i64,
     session_id: i64,
-) -> Result<(Vec<VarianceSource>, i64, bool), Error> {
+) -> Result<(Vec<VarianceSource>, i64, Vec<ReclassSource>, bool), Error> {
     type Row = (i64, Option<i64>, Option<String>, i64, String, i64);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT variance_id, order_id, tender_code, delta_minor, reason, at_ms
@@ -174,9 +199,10 @@ async fn load_post_close_variance_summary<'t>(
             at_ms,
         });
     }
-    let has_post_close_reclass = has_post_close_reclassification(tx, store_id, session_id).await?;
-    let has_any = !variances.is_empty() || has_post_close_reclass;
-    Ok((variances, total, has_any))
+    let post_close_reclassifications =
+        load_post_close_reclassifications(tx, store_id, session_id).await?;
+    let has_any = !variances.is_empty() || !post_close_reclassifications.is_empty();
+    Ok((variances, total, post_close_reclassifications, has_any))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,8 +366,12 @@ async fn compute_close_review<'t>(
         });
     }
 
-    let (post_close_variances, post_close_variance_minor, has_post_close_variance) =
-        load_post_close_variance_summary(tx, store_id, session_id).await?;
+    let (
+        post_close_variances,
+        post_close_variance_minor,
+        post_close_reclassifications,
+        has_post_close_variance,
+    ) = load_post_close_variance_summary(tx, store_id, session_id).await?;
 
     let summary = RegisterCloseSummary {
         store,
@@ -380,6 +410,7 @@ async fn compute_close_review<'t>(
         gross_sales_minor,
         tenders: &summary.tenders,
         reclassifications: &reclassifications,
+        post_close_reclassifications: &post_close_reclassifications,
         post_close_variances: &post_close_variances,
         post_close_variance_minor,
         has_post_close_variance,
@@ -554,23 +585,27 @@ pub async fn append_variance_evidence<'t>(
     let Some((ereg, esess, eorder_id, etender_code, edelta, ereason, erec, eat)) = row else {
         return Err(Error::NotFound);
     };
-    if variance.delta_minor == 0 {
-        if eorder_id.is_none() || etender_code.is_none() || variance.reason.trim().is_empty() {
-            return Err(Error::Pos(baskrel_pos::Error::Invalid));
-        }
-    } else {
-        variance.validate()?;
-    }
-    if (ereg, esess, edelta, ereason.as_str(), erec, eat)
-        != (
-            register_id,
-            session_id,
-            variance.delta_minor,
-            variance.reason.as_str(),
-            recorded_by,
-            variance.at_ms,
-        )
-    {
+    variance.validate()?;
+    let expected_order_id = variance.order_id.map(positive_i64).transpose()?;
+    if (
+        ereg,
+        esess,
+        eorder_id,
+        etender_code.as_deref(),
+        edelta,
+        ereason.as_str(),
+        erec,
+        eat,
+    ) != (
+        register_id,
+        session_id,
+        expected_order_id,
+        variance.tender_code.as_deref(),
+        variance.delta_minor,
+        variance.reason.as_str(),
+        recorded_by,
+        variance.at_ms,
+    ) {
         return Err(Error::Conflict);
     }
 
@@ -687,7 +722,7 @@ pub async fn build_reconciliation<'t>(
             return Err(Error::Conflict);
         }
 
-        let (_variances, variance_sum, has_variance) =
+        let (_variances, variance_sum, _post_close_reclasses, has_variance) =
             load_post_close_variance_summary(tx, store_id, session_id).await?;
         verified_summary.post_close_variance_minor = variance_sum;
         verified_summary.has_post_close_variance = has_variance;
