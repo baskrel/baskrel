@@ -1387,3 +1387,311 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
         .unwrap();
     assert_eq!(final_order.net_captured(), cad(8_500));
 }
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn request_authorize_locks_order_snapshots_terms_and_checks_replay_and_conflict() {
+    use baskrel_orders::payments::Attempt;
+    use baskrel_orders_postgres::{request_authorize, request_capture_from_authorization};
+    use baskrel_payments::gateway::GatewayOutcome;
+    use baskrel_payments::{OverCapturePolicy, ProviderReference};
+    use baskrel_payments_postgres as pay;
+
+    let mut db = connect().await;
+    pay::migrate(&mut db).await.unwrap();
+
+    let product_quote = |line_id: u64, minor: i64| {
+        quote(
+            &[Line {
+                id: line_id,
+                kind: Kind::Product {
+                    unit_price: cad(minor).per(1),
+                    quantity: qty(1_000),
+                    eligible: false,
+                },
+                treatment: Treatment::ZeroRated,
+            }],
+            Promotion::None,
+            RoundAt::Line,
+        )
+        .unwrap()
+    };
+
+    // Non-existent order returns Error::Invalid without reserving identities.
+    let missing = transaction(&mut db, async |tx| {
+        request_authorize::<Cad, i64>(
+            tx,
+            94399,
+            Cad,
+            9439901,
+            "store-a",
+            cad(5_000),
+            "ord-94399",
+            100,
+            10_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(missing, Err(Error::Invalid)));
+    let leaked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM baskrel_payments.identities WHERE payment_id = $1::text::numeric)",
+    )
+    .bind("9439901")
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert!(!leaked, "missing order must not reserve identity");
+
+    // Fresh order after an Add revision snapshots raised gross (12_000) and order_revision (1).
+    let order_id = 94301;
+    let op_id = 9430101u64;
+    let initial = Order::new(product_quote(1, 10_000), stamp(10)).unwrap();
+    transaction(&mut db, async |tx| {
+        accept(tx, order_id, &initial).await?;
+        apply(
+            tx,
+            order_id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::Add {
+                    quote: Box::new(product_quote(2, 2_000)),
+                    replace: None,
+                    reason: Reason::CustomerRequest,
+                },
+            },
+        )
+        .await?;
+        let inserted = request_authorize::<Cad, i64>(
+            tx,
+            order_id,
+            Cad,
+            op_id,
+            "store-a",
+            cad(10_000),
+            "ord-94301",
+            100,
+            10_000,
+        )
+        .await?;
+        assert!(inserted);
+        let stored: (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT order_gross_minor, order_revision
+             FROM baskrel_payments.authorization_operations
+             WHERE operation_id = $1::text::numeric",
+        )
+        .bind(op_id.to_string())
+        .fetch_one(&mut **tx)
+        .await?;
+        assert_eq!(stored, (Some(12_000), Some(1)));
+
+        // Exact retry returns Ok(false).
+        let replayed = request_authorize::<Cad, i64>(
+            tx,
+            order_id,
+            Cad,
+            op_id,
+            "store-a",
+            cad(10_000),
+            "ord-94301",
+            100,
+            10_000,
+        )
+        .await?;
+        assert!(!replayed);
+
+        // Mismatched amount, provider_order_id, and expires_ms fail Conflict.
+        for (amt, prov_id, exp) in [
+            (cad(10_001), "ord-94301", 10_000),
+            (cad(10_000), "ord-94301-other", 10_000),
+            (cad(10_000), "ord-94301", 10_001),
+        ] {
+            let err = request_authorize::<Cad, i64>(
+                tx, order_id, Cad, op_id, "store-a", amt, prov_id, 100, exp,
+            )
+            .await;
+            assert!(matches!(err, Err(Error::Payment(pay::Error::Conflict))));
+        }
+
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Resolve the authorization, then add another revision so replay sees changed gross/revision.
+    let auth = transaction(&mut db, async |tx| {
+        pay::resolve_authorize(
+            tx,
+            op_id,
+            "CAD",
+            Cad,
+            &GatewayOutcome::Approved {
+                provider_ref: ProviderReference::new("ord-94301", "txn-9430101").unwrap(),
+                occurred_ms: 120,
+            },
+        )
+        .await
+        .map_err(Error::Payment)?
+        .ok_or(Error::Invalid)
+    })
+    .await
+    .unwrap();
+    assert_eq!(auth.authorized_order_gross, cad(12_000));
+    assert_eq!(auth.authorized_order_revision, 1);
+
+    let policy = OverCapturePolicy {
+        max_over_capture_bps: 1_000,
+        max_over_capture_minor: Some(1_500),
+    };
+
+    // Over-capture without any order revision after request_authorize fails OverCaptureLimit.
+    let no_rev_over = transaction(&mut db, async |tx| {
+        request_capture_from_authorization(
+            tx,
+            order_id,
+            Cad,
+            op_id,
+            policy,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(200),
+                action: Action::<Cad, i64>::RequestCapture(Attempt {
+                    id: 9430102,
+                    account: "store-a".into(),
+                    amount: cad(11_000),
+                }),
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        no_rev_over,
+        Err(Error::Payment(pay::Error::OverCaptureLimit))
+    ));
+
+    // After a subsequent Add revision changes gross/revision, replaying op_id fails Conflict.
+    let replay_after_add = transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            order_id,
+            Cad,
+            Command {
+                id: 3,
+                expected: 1,
+                stamp: stamp(210),
+                action: Action::Add {
+                    quote: Box::new(product_quote(3, 1_000)),
+                    replace: None,
+                    reason: Reason::CustomerRequest,
+                },
+            },
+        )
+        .await?;
+        request_authorize::<Cad, i64>(
+            tx,
+            order_id,
+            Cad,
+            op_id,
+            "store-a",
+            cad(10_000),
+            "ord-94301",
+            100,
+            10_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        replay_after_add,
+        Err(Error::Payment(pay::Error::Conflict))
+    ));
+
+    // Guard specifically against passing post-apply `revision` instead of pre-apply
+    // `order.history().len()` in `request_capture_from_authorization`:
+    // Order is at revision 1 with gross 12_000 while auth snapshot claims gross 10_000 at rev 1.
+    // Pre-apply revision (1) is not > authorized_order_revision (1), so over-capture must fail.
+    let order_guard = 94302;
+    let auth_guard = 9430201u64;
+    let initial_guard = Order::new(product_quote(1, 10_000), stamp(10)).unwrap();
+    transaction(&mut db, async |tx| {
+        accept(tx, order_guard, &initial_guard).await?;
+        apply(
+            tx,
+            order_guard,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::Add {
+                    quote: Box::new(product_quote(2, 2_000)),
+                    replace: None,
+                    reason: Reason::CustomerRequest,
+                },
+            },
+        )
+        .await?;
+        pay::start_authorize(
+            tx,
+            order_guard,
+            auth_guard,
+            "store-a",
+            "CAD",
+            cad(10_000),
+            cad(10_000),
+            1,
+            "ord-94302",
+            100,
+            10_000,
+        )
+        .await
+        .map_err(Error::Payment)?;
+        pay::resolve_authorize(
+            tx,
+            auth_guard,
+            "CAD",
+            Cad,
+            &GatewayOutcome::Approved {
+                provider_ref: ProviderReference::new("ord-94302", "txn-9430201").unwrap(),
+                occurred_ms: 120,
+            },
+        )
+        .await
+        .map_err(Error::Payment)?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let stale_rev_over = transaction(&mut db, async |tx| {
+        request_capture_from_authorization(
+            tx,
+            order_guard,
+            Cad,
+            auth_guard,
+            policy,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(200),
+                action: Action::<Cad, i64>::RequestCapture(Attempt {
+                    id: 9430202,
+                    account: "store-a".into(),
+                    amount: cad(11_000),
+                }),
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        stale_rev_over,
+        Err(Error::Payment(pay::Error::OverCaptureLimit))
+    ));
+}

@@ -511,6 +511,48 @@ async fn reconcile_payment<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     .await
 }
 
+/// Lock the order row before touching `baskrel_payments`, snapshot its current
+/// gross total and revision (`order.history().len()`), and record a pending
+/// `authorize` operation.
+///
+/// Returns `Ok(true)` when newly inserted, `Ok(false)` on an identical replay
+/// for `operation_id`, `Err(Error::Invalid)` when the order does not exist, and
+/// `Err(Error::Payment(baskrel_payments_postgres::Error::Conflict))` on any
+/// mismatch (including when a later order revision changed gross or revision).
+#[cfg(feature = "payments")]
+#[allow(clippy::too_many_arguments)]
+pub async fn request_authorize<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    currency: C,
+    operation_id: u64,
+    account: &str,
+    amount: Money<C>,
+    provider_order_id: &str,
+    requested_ms: i64,
+    expires_ms: i64,
+) -> Result<bool, Error> {
+    crate::lock_order(tx, order_id).await?;
+    let order: Order<C, U> = load(tx, order_id, currency).await?;
+    let order_gross = order.totals().gross;
+    let order_revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
+    baskrel_payments_postgres::start_authorize(
+        tx,
+        order_id,
+        operation_id,
+        account,
+        currency.code(),
+        amount,
+        order_gross,
+        order_revision,
+        provider_order_id,
+        requested_ms,
+        expires_ms,
+    )
+    .await
+    .map_err(Error::Payment)
+}
+
 /// Lock the order, validate `Action::RequestCapture` against the current order
 /// and the open authorization's over-capture policy, record the linked capture
 /// attempt, and append the order revision atomically. Exact retries verify the
@@ -547,6 +589,7 @@ pub async fn request_capture_from_authorization<
         return Err(Error::Stale);
     }
     let order_gross = order.totals().gross;
+    let order_revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
     let order_net_captured = order.net_captured();
     order.apply(command.expected, command.stamp, command.action)?;
     if order.history().len() == command.expected {
@@ -561,6 +604,7 @@ pub async fn request_capture_from_authorization<
         authorization_id,
         &attempt,
         order_gross,
+        order_revision,
         order_net_captured,
         policy,
         command.stamp.at_ms,

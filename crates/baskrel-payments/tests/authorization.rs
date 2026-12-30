@@ -80,15 +80,15 @@ fn over_capture_policy_and_authorization_capture_bounds() {
 
     // Exact and under-capture pass; +1 minor fails OverCaptureLimit.
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 9_999),
+        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 0, 9_999),
         Ok(())
     );
     assert_eq!(
-        auth_100.validate_capture(cad(8_500), cad(10_000), cad(0), none, 9_999),
+        auth_100.validate_capture(cad(8_500), cad(10_000), cad(0), none, 0, 9_999),
         Ok(())
     );
     assert_eq!(
-        auth_100.validate_capture(cad(10_001), cad(12_000), cad(0), none, 9_999),
+        auth_100.validate_capture(cad(10_001), cad(12_000), cad(0), none, 1, 9_999),
         Err(Error::OverCaptureLimit)
     );
 
@@ -117,8 +117,46 @@ fn over_capture_policy_and_authorization_capture_bounds() {
 
     // Over-capture within policy fails if order_gross was not revised upward.
     assert_eq!(
-        auth_100.validate_capture(cad(11_500), cad(10_000), cad(0), policy, 9_999),
+        auth_100.validate_capture(cad(11_500), cad(10_000), cad(0), policy, 0, 9_999),
         Err(Error::OverCaptureLimit)
+    );
+    // Negative current_revision is rejected as Invalid.
+    assert_eq!(
+        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, -1, 9_999),
+        Err(Error::Invalid)
+    );
+    // Over-capture with raised order_gross but unchanged revision fails OverCaptureLimit.
+    assert_eq!(
+        auth_100.validate_capture(cad(11_500), cad(12_000), cad(0), policy, 0, 9_999),
+        Err(Error::OverCaptureLimit)
+    );
+    // Over-capture with raised order_gross and regressed revision fails OverCaptureLimit.
+    let auth_rev2 = Authorization::new(
+        10,
+        42,
+        "acct-sandbox-1",
+        cad(10_000),
+        cad(10_000),
+        2,
+        ProviderReference::new("order-1010", "txn_2010").expect("valid ref"),
+        1_000,
+        10_000,
+        AuthorizationStatus::Open,
+    )
+    .expect("valid auth at rev 2");
+    assert_eq!(
+        auth_rev2.validate_capture(cad(11_500), cad(12_000), cad(0), policy, 1, 9_999),
+        Err(Error::OverCaptureLimit)
+    );
+    // Over-capture with unchanged order_gross but advanced revision still fails OverCaptureLimit.
+    assert_eq!(
+        auth_100.validate_capture(cad(11_500), cad(10_000), cad(0), policy, 1, 9_999),
+        Err(Error::OverCaptureLimit)
+    );
+    // Over-capture succeeds only when both order_gross and revision strictly advance.
+    assert_eq!(
+        auth_100.validate_capture(cad(11_500), cad(12_000), cad(0), policy, 1, 9_999),
+        Ok(())
     );
     // Partial auth regression: $120 gross / $100 partial auth / 10% tolerance / $110 capture.
     let ten_pct = OverCapturePolicy {
@@ -139,66 +177,73 @@ fn over_capture_policy_and_authorization_capture_bounds() {
     )
     .expect("valid partial auth");
     assert_eq!(
-        partial_auth.validate_capture(cad(11_000), cad(12_000), cad(0), ten_pct, 9_999),
+        partial_auth.validate_capture(cad(11_000), cad(12_000), cad(0), ten_pct, 0, 9_999),
         Err(Error::OverCaptureLimit)
     );
     assert_eq!(
-        partial_auth.validate_capture(cad(11_000), cad(13_000), cad(0), ten_pct, 9_999),
+        partial_auth.validate_capture(cad(11_000), cad(13_000), cad(0), ten_pct, 1, 9_999),
         Ok(())
     );
     // Upward gross revision that still falls short of amount returns ExcessCapture.
     assert_eq!(
-        auth_100.validate_capture(cad(11_500), cad(11_000), cad(0), policy, 9_999),
+        auth_100.validate_capture(cad(11_500), cad(11_000), cad(0), policy, 1, 9_999),
         Err(Error::ExcessCapture)
     );
     // Succeeds once order_gross rises to cover the capture.
     assert_eq!(
-        auth_100.validate_capture(cad(11_500), cad(11_500), cad(0), policy, 9_999),
+        auth_100.validate_capture(cad(11_500), cad(11_500), cad(0), policy, 1, 9_999),
         Ok(())
     );
     // Prior net capture reduces remaining order room.
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(11_500), cad(1_501), policy, 9_999),
+        auth_100.validate_capture(cad(10_000), cad(11_500), cad(1_501), policy, 0, 9_999),
         Err(Error::ExcessCapture)
     );
     // Overflow in order_net_captured + amount returns Overflow (never silently passes).
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(i64::MAX), cad(i64::MAX - 1), policy, 9_999),
+        auth_100.validate_capture(
+            cad(10_000),
+            cad(i64::MAX),
+            cad(i64::MAX - 1),
+            policy,
+            0,
+            9_999
+        ),
         Err(Error::Overflow)
     );
     // Exceeding policy tolerance fails even when order_gross is large enough.
     assert_eq!(
-        auth_100.validate_capture(cad(11_501), cad(20_000), cad(0), policy, 9_999),
+        auth_100.validate_capture(cad(11_501), cad(20_000), cad(0), policy, 1, 9_999),
         Err(Error::OverCaptureLimit)
     );
 
     // Invalid amounts and mismatched currencies fail explicitly.
     assert_eq!(
-        auth_100.validate_capture(cad(0), cad(10_000), cad(0), none, 9_999),
+        auth_100.validate_capture(cad(0), cad(10_000), cad(0), none, 0, 9_999),
         Err(Error::Amount)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(-10), cad(10_000), cad(0), none, 9_999),
+        auth_100.validate_capture(cad(-10), cad(10_000), cad(0), none, 0, 9_999),
         Err(Error::Amount)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(100), cad(-1), cad(0), none, 9_999),
+        auth_100.validate_capture(cad(100), cad(-1), cad(0), none, 0, 9_999),
         Err(Error::Amount)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(100), cad(10_000), cad(-1), none, 9_999),
+        auth_100.validate_capture(cad(100), cad(10_000), cad(-1), none, 0, 9_999),
         Err(Error::Amount)
     );
     assert_eq!(
-        auth_100.validate_capture(usd(10_000), cad(10_000), cad(0), none, 9_999),
+        auth_100.validate_capture(usd(10_000), cad(10_000), cad(0), none, 0, 9_999),
         Err(Error::Currency)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), usd(10_000), cad(0), none, 9_999),
+        auth_100.validate_capture(cad(10_000), usd(10_000), cad(0), none, 0, 9_999),
         Err(Error::Currency)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(10_000), usd(0), none, 9_999),
+        auth_100.validate_capture(cad(10_000), cad(10_000), usd(0), none, 0, 9_999),
         Err(Error::Currency)
     );
 
@@ -207,11 +252,11 @@ fn over_capture_policy_and_authorization_capture_bounds() {
     assert_eq!(auth_100.validate_void(10_000), Err(Error::InvalidState));
     assert_eq!(auth_100.validate_void(10_001), Err(Error::InvalidState));
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 10_000),
+        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 0, 10_000),
         Err(Error::InvalidState)
     );
     assert_eq!(
-        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 10_001),
+        auth_100.validate_capture(cad(10_000), cad(10_000), cad(0), none, 0, 10_001),
         Err(Error::InvalidState)
     );
 
@@ -223,7 +268,7 @@ fn over_capture_policy_and_authorization_capture_bounds() {
     ] {
         let auth = sample_auth(10_000, closed);
         assert_eq!(
-            auth.validate_capture(cad(10_000), cad(10_000), cad(0), none, 9_999),
+            auth.validate_capture(cad(10_000), cad(10_000), cad(0), none, 0, 9_999),
             Err(Error::InvalidState)
         );
         assert_eq!(auth.validate_void(9_999), Err(Error::InvalidState));

@@ -212,12 +212,14 @@ impl<C: Copy + Eq> Authorization<C> {
     }
 
     /// Validate a capture against authorization state, expiry, currencies, policy,
-    /// and order gross.
+    /// order revision, and order gross.
     ///
-    /// Capturing above `self.authorized` (over-capture) requires an upward order
-    /// gross revision strictly exceeding `self.authorized_order_gross` in addition
-    /// to staying within `policy.max_capturable(self.authorized.minor)` and keeping
-    /// `order_net_captured + amount <= order_gross`; otherwise
+    /// Returns [`Error::Invalid`] if `current_revision < 0`. Capturing above
+    /// `self.authorized` (over-capture) requires both an upward order gross
+    /// revision strictly exceeding `self.authorized_order_gross` and
+    /// `current_revision` strictly exceeding `self.authorized_order_revision`, in
+    /// addition to staying within `policy.max_capturable(self.authorized.minor)`
+    /// and keeping `order_net_captured + amount <= order_gross`; otherwise
     /// [`Error::OverCaptureLimit`] is returned.
     pub fn validate_capture(
         &self,
@@ -225,8 +227,12 @@ impl<C: Copy + Eq> Authorization<C> {
         order_gross: Money<C>,
         order_net_captured: Money<C>,
         policy: OverCapturePolicy,
+        current_revision: i64,
         now_ms: i64,
     ) -> Result<(), Error> {
+        if current_revision < 0 {
+            return Err(Error::Invalid);
+        }
         if self.status != AuthorizationStatus::Open || self.is_expired_at(now_ms) {
             return Err(Error::InvalidState);
         }
@@ -241,7 +247,9 @@ impl<C: Copy + Eq> Authorization<C> {
             return Err(Error::Amount);
         }
         if amount.minor > self.authorized.minor {
-            if order_gross.minor <= self.authorized_order_gross.minor {
+            if order_gross.minor <= self.authorized_order_gross.minor
+                || current_revision <= self.authorized_order_revision
+            {
                 return Err(Error::OverCaptureLimit);
             }
             let max_capturable = policy.max_capturable(self.authorized.minor)?;

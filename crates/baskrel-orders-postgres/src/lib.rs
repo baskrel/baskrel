@@ -32,7 +32,9 @@ mod stock_links;
 mod substitution;
 pub use revisions::{Command, Receipt, apply};
 #[cfg(feature = "payments")]
-pub use revisions::{reconcile, reconcile_refund, request_capture_from_authorization};
+pub use revisions::{
+    reconcile, reconcile_refund, request_authorize, request_capture_from_authorization,
+};
 #[cfg(feature = "inventory")]
 pub use substitution::{SubstitutionReceipt, substitute};
 

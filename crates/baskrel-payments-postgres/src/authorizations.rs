@@ -595,9 +595,10 @@ pub async fn authorization_for_payment(
 /// Reserve a pending capture attempt against an open, unexpired authorization.
 ///
 /// Locks the authorization row `FOR UPDATE`, verifies no capture or void is
-/// already pending on it, validates expiry, policy, and order gross bounds via
-/// [`Authorization::validate_capture`], starts the payment attempt, links it in
-/// `baskrel_payments.authorization_captures`, and seeds durable inquiry tracking.
+/// already pending on it, validates expiry, policy, order revision, and order
+/// gross bounds via [`Authorization::validate_capture`], starts the payment
+/// attempt, links it in `baskrel_payments.authorization_captures`, and seeds
+/// durable inquiry tracking. Returns [`Error::Invalid`] if `order_revision < 0`.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_capture_from_authorization<C: Copy + Eq>(
     tx: &mut Tx<'_>,
@@ -607,6 +608,7 @@ pub async fn start_capture_from_authorization<C: Copy + Eq>(
     authorization_id: u64,
     attempt: &Attempt<C>,
     order_gross: Money<C>,
+    order_revision: i64,
     order_net_captured: Money<C>,
     policy: OverCapturePolicy,
     now_ms: i64,
@@ -615,6 +617,7 @@ pub async fn start_capture_from_authorization<C: Copy + Eq>(
         || revision <= 0
         || authorization_id == 0
         || currency_code.trim().is_empty()
+        || order_revision < 0
         || now_ms < 0
     {
         return Err(Error::Invalid);
@@ -637,6 +640,7 @@ pub async fn start_capture_from_authorization<C: Copy + Eq>(
         order_gross,
         order_net_captured,
         policy,
+        order_revision,
         now_ms,
     )?;
     start_payment(
