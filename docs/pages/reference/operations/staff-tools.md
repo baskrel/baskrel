@@ -31,7 +31,7 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. No tool 
 | Tool | Inputs | Permission |
 | --- | --- | --- |
 | `catalog.get_product` | `product_id` | `Read`, routine |
-| `catalog.upsert_product` | `product_id`, `slug`, `title`, `status`, `tax_class`, `expected_revision` | `UpsertProduct`, routine |
+| `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class`, `expected_revision` | `UpsertProduct`, routine |
 | `catalog.archive_product` | `product_id`, `expected_revision` | `ArchiveProduct`, confirm |
 | `catalog.upsert_variant` | `variant_json`, `expected_revision` | `UpsertVariant`, routine |
 | `catalog.archive_variant` | `variant_id`, `expected_revision` | `ArchiveVariant`, confirm |
@@ -41,6 +41,8 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. No tool 
 | `catalog.upsert_option_group` | `group_json`, `active`, `expected_revision` | `UpsertOptionGroup`, routine |
 | `catalog.deactivate_option_group` | `group_id`, `expected_revision` | `DeactivateOptionGroup`, confirm |
 | `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor`, `expected_revision` | `UpsertFeeOverride`, routine |
+
+Include `description` in `variant_json`. For both upserts, an empty string clears a description or purchase note. See [catalogue text limits](../products/catalogue.md#text-limits).
 
 A product status is `published`, `hidden` or `archived`. A variant status is `active`, `hidden` or `archived`. The routine upsert tools cannot archive a record. `fee_minor` is text holding an amount in the smallest currency unit. The JSON shapes are in the [catalogue tool source](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs).
 

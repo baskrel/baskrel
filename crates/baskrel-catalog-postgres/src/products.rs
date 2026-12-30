@@ -11,6 +11,10 @@ use baskrel_pricing::SellingUnit;
 use baskrel_values::{Money, Quantity};
 use std::collections::BTreeSet;
 
+pub(crate) const DESCRIPTION_BYTES: usize = 8192;
+pub(crate) const SHORT_DESCRIPTION_BYTES: usize = 512;
+pub(crate) const PURCHASE_NOTE_BYTES: usize = 2048;
+
 pub const CATEGORY_TAXONOMY: &str = "category";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +74,9 @@ pub struct ProductInput {
     pub product_id: i64,
     pub slug: String,
     pub title: String,
+    pub description: String,
+    pub short_description: String,
+    pub purchase_note: String,
     pub status: ProductStatus,
     pub tax_class: String,
 }
@@ -80,6 +87,9 @@ pub struct StoredProduct {
     pub product_id: i64,
     pub slug: String,
     pub title: String,
+    pub description: String,
+    pub short_description: String,
+    pub purchase_note: String,
     pub status: ProductStatus,
     pub tax_class: String,
     pub revision: u64,
@@ -92,6 +102,7 @@ pub struct VariantInput {
     pub variant_id: i64,
     pub product_id: i64,
     pub sku: String,
+    pub description: String,
     pub currency: [u8; 3],
     pub regular_price_minor: i64,
     pub sale_price_minor: Option<i64>,
@@ -110,6 +121,7 @@ pub struct StoredVariant {
     pub variant_id: i64,
     pub product_id: i64,
     pub sku: String,
+    pub description: String,
     pub currency: [u8; 3],
     pub regular_price_minor: i64,
     pub sale_price_minor: Option<i64>,
@@ -200,6 +212,9 @@ struct ProductRow {
     product_id: i64,
     slug: String,
     title: String,
+    description: String,
+    short_description: String,
+    purchase_note: String,
     status: String,
     tax_class: String,
     revision: i64,
@@ -214,6 +229,9 @@ impl ProductRow {
             product_id: require_positive_i64(self.product_id)?,
             slug: self.slug,
             title: self.title,
+            description: self.description,
+            short_description: self.short_description,
+            purchase_note: self.purchase_note,
             status: ProductStatus::parse(&self.status)?,
             tax_class: self.tax_class,
             revision: to_positive_u64(self.revision)?,
@@ -229,6 +247,7 @@ struct VariantRow {
     variant_id: i64,
     product_id: i64,
     sku: String,
+    description: String,
     currency: Vec<u8>,
     regular_price_minor: i64,
     sale_price_minor: Option<i64>,
@@ -251,6 +270,7 @@ impl VariantRow {
             variant_id: require_positive_i64(self.variant_id)?,
             product_id: require_positive_i64(self.product_id)?,
             sku: self.sku,
+            description: self.description,
             currency: to_currency(&self.currency)?,
             regular_price_minor: self.regular_price_minor,
             sale_price_minor: self.sale_price_minor,
@@ -341,10 +361,20 @@ impl UnitOverrideAuditDbRow {
     }
 }
 
+fn validate_optional_text(value: &str, max_bytes: usize) -> Result<(), Error> {
+    if !value.is_empty() {
+        validate_text(value, max_bytes)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_product_input(input: &ProductInput) -> Result<(), Error> {
     require_positive_i64(input.product_id)?;
     validate_text(&input.slug, 128)?;
     validate_text(&input.title, 256)?;
+    validate_optional_text(&input.description, DESCRIPTION_BYTES)?;
+    validate_optional_text(&input.short_description, SHORT_DESCRIPTION_BYTES)?;
+    validate_optional_text(&input.purchase_note, PURCHASE_NOTE_BYTES)?;
     validate_text(&input.tax_class, 64)?;
     Ok(())
 }
@@ -353,6 +383,7 @@ pub(crate) fn validate_variant_input(input: &VariantInput) -> Result<(), Error> 
     require_positive_i64(input.variant_id)?;
     require_positive_i64(input.product_id)?;
     validate_text(&input.sku, 128)?;
+    validate_optional_text(&input.description, 4096)?;
     validate_text(&input.shipping_class, 64)?;
     validate_text(&input.selling_unit, 64)?;
     let regular = Money::from_minor(input.regular_price_minor, input.currency);
@@ -397,9 +428,11 @@ pub async fn upsert_product(
     let row = match expected_i64 {
         None => sqlx::query_as::<_, ProductRow>(
             "INSERT INTO baskrel_catalog.products
-             (store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             RETURNING store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms",
+             (store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
+                 description, short_description, purchase_note)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             RETURNING store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
+                 description, short_description, purchase_note",
         )
         .bind(store_i64)
         .bind(input.product_id)
@@ -410,6 +443,9 @@ pub async fn upsert_product(
         .bind(next_rev_i64)
         .bind(actor_i64)
         .bind(now_ms)
+        .bind(&input.description)
+        .bind(&input.short_description)
+        .bind(&input.purchase_note)
         .fetch_one(&mut **tx)
         .await
         .map_err(map_write_err)?,
@@ -422,9 +458,13 @@ pub async fn upsert_product(
                      tax_class = $7,
                      revision = $8,
                      updated_by = $9,
-                     updated_at_ms = $10
+                     updated_at_ms = $10,
+                     description = $11,
+                     short_description = $12,
+                     purchase_note = $13
                  WHERE store = $1 AND product_id = $2 AND revision = $3
-                 RETURNING store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms",
+                 RETURNING store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
+                     description, short_description, purchase_note",
             )
             .bind(store_i64)
             .bind(input.product_id)
@@ -436,6 +476,9 @@ pub async fn upsert_product(
             .bind(next_rev_i64)
             .bind(actor_i64)
             .bind(now_ms)
+            .bind(&input.description)
+            .bind(&input.short_description)
+            .bind(&input.purchase_note)
             .fetch_optional(&mut **tx)
             .await
             .map_err(map_write_err)?;
@@ -472,7 +515,8 @@ pub async fn load_product(
     let store_i64 = to_positive_i64(store)?;
     require_positive_i64(product_id)?;
     let row = sqlx::query_as::<_, ProductRow>(
-        "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms
+        "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
+            description, short_description, purchase_note
          FROM baskrel_catalog.products
          WHERE store = $1 AND product_id = $2",
     )
@@ -491,7 +535,8 @@ pub async fn list_products(
 ) -> Result<Vec<StoredProduct>, Error> {
     let store_i64 = to_positive_i64(store)?;
     let rows = sqlx::query_as::<_, ProductRow>(
-        "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms
+        "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
+            description, short_description, purchase_note
          FROM baskrel_catalog.products
          WHERE store = $1
            AND (status = 'published'
@@ -527,12 +572,12 @@ pub async fn upsert_variant(
             "INSERT INTO baskrel_catalog.variants
              (store, variant_id, product_id, sku, currency, regular_price_minor, sale_price_minor,
               shipping_class, selling_unit, step_thousandths, pieces_per_unit, min_thousandths,
-              max_thousandths, status, revision, updated_by, updated_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+              max_thousandths, status, revision, updated_by, updated_at_ms, description)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
              RETURNING store, variant_id, product_id, sku, currency, regular_price_minor,
                        sale_price_minor, shipping_class, selling_unit, step_thousandths,
                        pieces_per_unit, min_thousandths, max_thousandths, status, revision,
-                       updated_by, updated_at_ms",
+                       updated_by, updated_at_ms, description",
         )
         .bind(store_i64)
         .bind(input.variant_id)
@@ -551,6 +596,7 @@ pub async fn upsert_variant(
         .bind(next_rev_i64)
         .bind(actor_i64)
         .bind(now_ms)
+        .bind(&input.description)
         .fetch_one(&mut **tx)
         .await
         .map_err(map_write_err)?,
@@ -570,12 +616,13 @@ pub async fn upsert_variant(
                      status = $15,
                      revision = $16,
                      updated_by = $17,
-                     updated_at_ms = $18
+                     updated_at_ms = $18,
+                     description = $19
                  WHERE store = $1 AND variant_id = $2 AND product_id = $3 AND revision = $4
                  RETURNING store, variant_id, product_id, sku, currency, regular_price_minor,
                            sale_price_minor, shipping_class, selling_unit, step_thousandths,
                            pieces_per_unit, min_thousandths, max_thousandths, status, revision,
-                           updated_by, updated_at_ms",
+                           updated_by, updated_at_ms, description",
             )
             .bind(store_i64)
             .bind(input.variant_id)
@@ -595,6 +642,7 @@ pub async fn upsert_variant(
             .bind(next_rev_i64)
             .bind(actor_i64)
             .bind(now_ms)
+            .bind(&input.description)
             .fetch_optional(&mut **tx)
             .await
             .map_err(map_write_err)?;
@@ -634,7 +682,7 @@ pub async fn load_variant(
         "SELECT store, variant_id, product_id, sku, currency, regular_price_minor,
                 sale_price_minor, shipping_class, selling_unit, step_thousandths,
                 pieces_per_unit, min_thousandths, max_thousandths, status, revision,
-                updated_by, updated_at_ms
+                updated_by, updated_at_ms, description
          FROM baskrel_catalog.variants
          WHERE store = $1 AND variant_id = $2",
     )
@@ -658,7 +706,7 @@ pub async fn list_variants_for_product(
         "SELECT store, variant_id, product_id, sku, currency, regular_price_minor,
                 sale_price_minor, shipping_class, selling_unit, step_thousandths,
                 pieces_per_unit, min_thousandths, max_thousandths, status, revision,
-                updated_by, updated_at_ms
+                updated_by, updated_at_ms, description
          FROM baskrel_catalog.variants
          WHERE store = $1 AND product_id = $2
            AND (status = 'active'

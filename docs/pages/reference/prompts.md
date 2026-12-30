@@ -40,7 +40,7 @@ Read the Baskrel guide page about updating and list what I must check before ins
 
 Staff tools from `baskrel-catalog-postgres` with the `mcp` feature. The permission is a `CatalogPermission` value. There is no tool that lists products, so give a product ID.
 
-Only products can be read back. No supplied tool shows a variant, gallery, bundle, option group or fee override. To change one, get its current revision and terms from your store’s own screens or a tool your developer adds. Saving a variant, bundle or option group replaces the whole record, so the assistant must have every field.
+Only products can be read back. No supplied tool shows a variant, gallery, bundle, option group or fee override. To change one, get its current revision and terms from your store’s own screens or a tool your developer adds. Saving a product, variant, bundle or option group replaces the whole record, so the assistant must have every field.
 
 ### `catalog.get_product`
 
@@ -55,7 +55,7 @@ Show me product 42, including its status and current revision.
 `UpsertProduct`, routine.
 
 ```text
-Change the title of product 42 to Canvas Field Tote, keeping its slug, status and tax class.
+Change the title of product 42 to Canvas Field Tote, keeping its slug, descriptions, purchase note, status and tax class.
 ```
 
 ### `catalog.archive_product`

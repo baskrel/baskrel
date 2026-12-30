@@ -26,6 +26,9 @@ fn product_input(id: i64, slug: &str, title: &str, status: ProductStatus) -> Pro
         product_id: id,
         slug: slug.into(),
         title: title.into(),
+        description: String::new(),
+        short_description: String::new(),
+        purchase_note: String::new(),
         status,
         tax_class: "standard".into(),
     }
@@ -43,6 +46,7 @@ fn variant_input(
         variant_id,
         product_id,
         sku: sku.into(),
+        description: String::new(),
         currency: CAD,
         regular_price_minor,
         sale_price_minor,
@@ -340,6 +344,29 @@ async fn product_variant_crud_pricing_checks_and_filtering() {
     .await;
     assert!(matches!(stale_var, Err(Error::Conflict)));
 
+    let mut edited = variant_input(101, 1, "TRUF-12", 2_000, Some(1_500), VariantStatus::Active);
+    edited.description = "é".repeat(2049);
+    assert!(matches!(
+        transaction(&mut db, async |tx| upsert_variant(
+            tx,
+            store,
+            &edited,
+            Some(1),
+            9,
+            2_000
+        )
+        .await)
+        .await,
+        Err(Error::Invalid)
+    ));
+    edited.description = "Box of twelve".into();
+    let updated = transaction(&mut db, async |tx| {
+        upsert_variant(tx, store, &edited, Some(1), 9, 2_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(updated.description, edited.description);
+
     // Variant visibility filtering.
     let active_vars = transaction(&mut db, async |tx| {
         list_variants_for_product(tx, store, 1, false, false).await
@@ -355,6 +382,8 @@ async fn product_variant_crud_pricing_checks_and_filtering() {
         .unwrap()
         .unwrap();
     assert_eq!(loaded_var.sku, "TRUF-12");
+    assert_eq!(loaded_var, updated);
+    assert_eq!(active_vars[0], updated);
     assert!(
         transaction(&mut db, async |tx| load_variant(tx, other_store, 101).await)
             .await

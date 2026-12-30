@@ -43,13 +43,16 @@ For `catalog.get_product`, send the ID only.
 {"product_id": 41}
 ```
 
-Suppose the product is published as Dark Truffles, revision 3. Check the slug and tax class. To change only the title with `catalog.upsert_product`, preserve the other fields.
+Suppose the product is published as Dark Truffles, revision 3. The host should return only authorized fields and mark free text as `Field::Untrusted`. To change only the title with `catalog.upsert_product`, preserve the other fields. If the lookup omits a description or purchase note, stop and get the current value from an authorized source. An empty string clears it.
 
 ```json
 {
   "product_id": 41,
   "slug": "dark-truffles",
   "title": "Dark Truffles Reserve",
+  "description": "Dark chocolate truffles with a soft ganache centre.",
+  "short_description": "Dark chocolate ganache",
+  "purchase_note": "Keep the truffles in a cool, dry place.",
   "status": "published",
   "tax_class": "standard",
   "expected_revision": "3"
