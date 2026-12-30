@@ -216,6 +216,55 @@ async fn cancelled_search_never_holds_checkout_capacity() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn delayed_policy_read_leaves_only_remaining_time_for_admission() {
+    let (url, mut admin) = connect_isolated("search_delayed_admission").await;
+    sqlx::raw_sql(
+        "ALTER TABLE baskrel_search.search_limits RENAME TO policy;
+         CREATE VIEW baskrel_search.search_limits AS
+         SELECT policy.* FROM baskrel_search.policy, pg_sleep(0.18)",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+
+    // Stall the ownership check after the policy read has spent most of the budget.
+    let mut lock = admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE pg_catalog.pg_locks IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut observer = PgConnection::connect(&url).await.unwrap();
+    let blocked = tokio::spawn(async move {
+        pool.documents(
+            &SearchQuery::storefront_default(1),
+            &ExtensionConfig::default(),
+        )
+        .await
+    });
+    wait_for_session(
+        &mut observer,
+        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+         AND wait_event_type = 'Lock' AND cardinality(pg_blocking_pids(pid)) > 0)",
+    )
+    .await;
+    assert!(matches!(blocked.await.unwrap(), Err(Error::Timeout)));
+
+    // A disconnected backend still waiting for the original 300 ms would block edits.
+    tokio::time::timeout(
+        Duration::from_millis(90),
+        wait_for_session(
+            &mut observer,
+            "SELECT pg_try_advisory_xact_lock(1112755020, 0)",
+        ),
+    )
+    .await
+    .expect("the shared policy lock outlived the managed deadline");
+    lock.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn managed_search_reuses_clean_connections_and_keeps_stricter_limits() {
     let (url, mut admin) = connect_isolated("search_reuse").await;
     let dedicated = PgPoolOptions::new()

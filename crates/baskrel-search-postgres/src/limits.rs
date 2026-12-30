@@ -44,7 +44,7 @@ pub async fn set_search_limits(
 ) -> Result<SearchLimits, Error> {
     let cap = positive_limit(max_concurrent)?;
     let timeout = positive_limit(statement_timeout_ms)?;
-    with_budget(tx, None, async |tx, _| {
+    with_budget(tx, None, async |tx, _, _| {
         // PostgreSQL can upgrade its own shared lock without waiting for itself.
         if owns_slot(tx, i32::MAX).await? {
             return Err(Error::Busy);
@@ -95,7 +95,7 @@ fn classify_timeout(error: sqlx::Error) -> Error {
 async fn with_budget<T>(
     tx: &mut Tx<'_>,
     deadline: Option<Instant>,
-    work: impl AsyncFnOnce(&mut Tx<'_>, i32) -> Result<T, Error>,
+    work: impl AsyncFnOnce(&mut Tx<'_>, i32, i32) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let original: i32 = sqlx::query_scalar(
         "SELECT setting::int FROM pg_catalog.pg_settings
@@ -110,10 +110,12 @@ async fn with_budget<T>(
     if admission != original {
         set_timeout(tx, admission).await?;
     }
-    let result = work(tx, original).await.map_err(|err| match err {
-        Error::Database(db) => classify_timeout(db),
-        _ => err,
-    })?;
+    let result = work(tx, original, admission)
+        .await
+        .map_err(|err| match err {
+            Error::Database(db) => classify_timeout(db),
+            _ => err,
+        })?;
     set_timeout(tx, original).await?;
     Ok(result)
 }
@@ -146,31 +148,46 @@ async fn set_timeout(tx: &mut Tx<'_>, ms: i32) -> Result<(), Error> {
     Ok(())
 }
 
+async fn refresh_timeout(
+    tx: &mut Tx<'_>,
+    current: &mut i32,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
+    let remaining = limit_timeout(0, *current, deadline)?;
+    if remaining < *current {
+        set_timeout(tx, remaining).await?;
+        *current = remaining;
+    }
+    Ok(())
+}
+
 pub(super) async fn with_admission<T>(
     tx: &mut Tx<'_>,
     deadline: Option<Instant>,
     extensions: Option<&str>,
     work: impl AsyncFnOnce(&mut Tx<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    with_budget(tx, deadline, async |tx, original| {
-        let limits = admit(tx).await?;
+    with_budget(tx, deadline, async |tx, original, admission| {
+        let limits = admit(tx, admission, deadline).await?;
         let ms = limits.statement_timeout_ms as i32;
-        let timeout = limit_timeout(original, ms, deadline)?;
+        let mut timeout = limit_timeout(original, ms, deadline)?;
         set_timeout(tx, timeout).await?;
         if let Some(schema) = extensions {
             super::probe_extensions(tx, Some(schema)).await?;
-            let remaining = limit_timeout(original, ms, deadline)?;
-            if remaining < timeout {
-                set_timeout(tx, remaining).await?;
-            }
+            refresh_timeout(tx, &mut timeout, deadline).await?;
         }
         work(tx).await
     })
     .await
 }
 
-async fn admit(tx: &mut Tx<'_>) -> Result<SearchLimits, Error> {
-    let deadline = Instant::now() + Duration::from_millis(ADMISSION_MS as u64);
+async fn admit(
+    tx: &mut Tx<'_>,
+    mut timeout: i32,
+    deadline: Option<Instant>,
+) -> Result<SearchLimits, Error> {
+    let probe_deadline =
+        deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(ADMISSION_MS as u64));
     let (stable, capacity): (bool, i32) = sqlx::query_as(
         "SELECT pg_catalog.pg_try_advisory_xact_lock_shared($1, 0),
                 pg_catalog.current_setting('max_connections')::int",
@@ -183,14 +200,17 @@ async fn admit(tx: &mut Tx<'_>) -> Result<SearchLimits, Error> {
     }
 
     // Read the policy in a fresh snapshot after taking the shared lock.
+    refresh_timeout(tx, &mut timeout, deadline).await?;
     let limits = search_limits(tx).await?;
     let cap = capacity.min(limits.max_concurrent as i32);
+    refresh_timeout(tx, &mut timeout, deadline).await?;
     if owns_slot(tx, cap).await? {
         return Ok(limits);
     }
 
     for slot in 1..=cap {
-        if Instant::now() >= deadline {
+        refresh_timeout(tx, &mut timeout, deadline).await?;
+        if Instant::now() >= probe_deadline {
             return Err(Error::Timeout);
         }
         let acquired: bool =
