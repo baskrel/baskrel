@@ -1,6 +1,7 @@
 //! Store-scoped POS permissions, commands, and attribution-only operator shifts.
 
 use crate::Error;
+use crate::basket::DiscountTarget;
 use baskrel_access::{Actor, Operation, Permission, Protection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -39,7 +40,46 @@ impl Permission for PosPermission {
     }
 }
 
-/// Effect-bearing POS command bound to exact target, revision, and amount for confirmation checks.
+/// Physical disposition kind bound inside a confirmed return command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PosReturnDisposition {
+    Restock,
+    Discard,
+    Quarantine,
+}
+
+/// Operation-specific material effect terms bound into [`PosCommand`] equality
+/// so confirmation proofs cannot be replayed against altered targets or terms.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PosCommandEffect {
+    ManualOverride {
+        target: DiscountTarget,
+        amount_minor: i64,
+        currency: [u8; 3],
+    },
+    Return {
+        line_id: u64,
+        quantity_thousandths: i64,
+        disposition: PosReturnDisposition,
+        currency: [u8; 3],
+    },
+    Reclassify {
+        original_payment_id: u64,
+        from_tender_code: String,
+        to_tender_code: String,
+        amount_minor: i64,
+        currency: [u8; 3],
+    },
+    PostCloseVariance {
+        order_id: Option<u64>,
+        tender_code: Option<String>,
+        delta_minor: i64,
+        currency: [u8; 3],
+    },
+}
+
+/// Effect-bearing POS command bound to exact target, revision, amount, and operation
+/// terms for confirmation checks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PosCommand {
     pub permission: PosPermission,
@@ -49,6 +89,7 @@ pub struct PosCommand {
     pub expected_revision: u64,
     pub order_id: Option<u64>,
     pub amount_minor: Option<i64>,
+    pub effect: Option<PosCommandEffect>,
 }
 
 impl PosCommand {
@@ -95,6 +136,11 @@ pub struct OperatorShift {
 }
 
 /// Verify that an authenticated actor matches the command's store scope.
+///
+/// Callers MUST pass the [`Actor`] extracted directly from
+/// `baskrel_access::Authorized::into_parts()` (never an unverified caller-supplied
+/// actor ID). This helper checks store-scope alignment and non-zero identifiers
+/// only; it does not verify live grants or confirmation state on its own.
 pub fn verify_authorized_actor(actor: Actor, command: &PosCommand) -> Result<(), Error> {
     if actor.store == 0
         || actor.person == 0

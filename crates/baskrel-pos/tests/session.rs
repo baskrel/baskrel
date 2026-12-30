@@ -195,6 +195,17 @@ fn session_tracks_optional_float_movements_and_signed_variance() {
     assert_eq!(s4.cash_sales_minor(), 0);
     assert_eq!(s4.expected_cash_minor(), Some(i64::MAX));
 
+    // Counted cash without opening float is rejected before closing.
+    let mut no_float =
+        RegisterSession::open(5, &config, 7, 1_000, "2026-03-05".to_owned(), None).unwrap();
+    let nf_rev = no_float.revision();
+    assert_eq!(
+        no_float.close(nf_rev, 7, 2_000, "2026-03-05".to_owned(), Some(0), None),
+        Err(Error::Invalid)
+    );
+    assert_eq!(no_float.status(), SessionStatus::Open);
+    assert_eq!(no_float.revision(), nf_rev);
+
     // PostCloseVariance validation.
     let valid_variance = PostCloseVariance {
         id: 1,

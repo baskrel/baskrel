@@ -39,6 +39,65 @@ pub struct TenderSpec {
     pub enabled: bool,
 }
 
+/// Validate tender code format (`^[a-z0-9_-]{1,32}$`) shared across domain,
+/// persistence, and Z-close reporting layers.
+pub fn validate_tender_code(code: &str) -> Result<(), Error> {
+    if !(1..=32).contains(&code.len())
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(Error::InvalidTender);
+    }
+    Ok(())
+}
+
+fn is_pan_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '-' | '_' | '.' | '\u{2010}'
+                ..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}'
+        )
+}
+
+/// Validate an optional external provider reference for a tender kind.
+///
+/// Prohibited on `Cash`, `GiftCard`, and `Promo` tenders. Rejects blank strings,
+/// control characters, whitespace, values longer than 128 bytes, and PAN-like
+/// runs of 13+ ASCII digits (consecutive or separated by whitespace, `-`,
+/// Unicode dashes, `_`, or `.`). Allows short provider transaction numbers such
+/// as `"1234567-0_1"`.
+pub fn validate_external_ref(kind: TenderKind, reference: Option<&str>) -> Result<(), Error> {
+    let Some(raw) = reference else {
+        return Ok(());
+    };
+    if matches!(
+        kind,
+        TenderKind::Cash | TenderKind::GiftCard | TenderKind::Promo
+    ) {
+        return Err(Error::InvalidTender);
+    }
+    if raw.trim().is_empty()
+        || raw.len() > 128
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Error::InvalidTender);
+    }
+    let mut digit_run = 0usize;
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 13 {
+                return Err(Error::InvalidTender);
+            }
+        } else if !is_pan_separator(ch) {
+            digit_run = 0;
+        }
+    }
+    Ok(())
+}
+
 /// Validated catalog of unique tender specifications.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenderCatalog {
@@ -50,7 +109,8 @@ impl TenderCatalog {
     pub fn new(specs: Vec<TenderSpec>) -> Result<Self, Error> {
         let mut map = BTreeMap::new();
         for spec in specs {
-            if spec.code.trim().is_empty() || spec.label.trim().is_empty() {
+            validate_tender_code(&spec.code)?;
+            if spec.label.trim().is_empty() {
                 return Err(Error::InvalidTender);
             }
             if (spec.cash_rounding_eligible || spec.accepts_change) && spec.kind != TenderKind::Cash
@@ -127,11 +187,12 @@ pub struct TenderSplitEntry {
 
 impl fmt::Debug for TenderSplitEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let external_ref = self.external_ref.as_ref().map(|_| "<redacted>");
         let gift_card_digest = self.gift_card_digest.as_ref().map(|_| "<redacted>");
         f.debug_struct("TenderSplitEntry")
             .field("tender_code", &self.tender_code)
             .field("amount_minor", &self.amount_minor)
-            .field("external_ref", &self.external_ref)
+            .field("external_ref", &external_ref)
             .field("gift_card_digest", &gift_card_digest)
             .field("payment_id", &self.payment_id)
             .finish()
@@ -205,6 +266,7 @@ pub fn plan_split_settlement(
         if !spec.enabled {
             return Err(Error::InvalidTender);
         }
+        validate_external_ref(spec.kind, entry.external_ref.as_deref())?;
         match spec.kind {
             TenderKind::GiftCard => {
                 if entry.amount_minor == 0
@@ -441,4 +503,52 @@ pub fn plan_refund_tenders(
         return Err(Error::InsufficientRefundable);
     }
     Ok(allocations)
+}
+
+/// Compute `(physical_cash_refunded_minor, refund_rounding_delta_minor)` for a
+/// cash refund such that `physical = exact + delta`.
+///
+/// A full reversal unwinds the exact remaining collected cash
+/// (`original_collected_cash_minor - cumulative_collected_refunded_before_minor`),
+/// so e.g. `2c -> 0c`, `502c -> 500c`, and `503c -> 505c`. Partial refunds round
+/// `exact_cash_refund_minor` via `policy.round_cash_due` clamped to
+/// `[0, remaining_collected]`.
+pub fn plan_cash_refund_rounding(
+    policy: CashRoundingPolicy,
+    exact_cash_refund_minor: i64,
+    cumulative_exact_refunded_before_minor: i64,
+    cumulative_collected_refunded_before_minor: i64,
+    original_exact_cash_minor: i64,
+    original_collected_cash_minor: i64,
+) -> Result<(i64, i64), Error> {
+    policy.round_cash_due(0)?;
+    if exact_cash_refund_minor <= 0
+        || cumulative_exact_refunded_before_minor < 0
+        || cumulative_collected_refunded_before_minor < 0
+        || original_exact_cash_minor <= 0
+        || original_collected_cash_minor < 0
+        || cumulative_collected_refunded_before_minor > original_collected_cash_minor
+    {
+        return Err(Error::Invalid);
+    }
+    let cumulative_exact_after = checked_add(
+        cumulative_exact_refunded_before_minor,
+        exact_cash_refund_minor,
+    )?;
+    if cumulative_exact_after > original_exact_cash_minor {
+        return Err(Error::Invalid);
+    }
+    let remaining_collected = checked_sub(
+        original_collected_cash_minor,
+        cumulative_collected_refunded_before_minor,
+    )?;
+    let physical_cash_refunded_minor = if cumulative_exact_after == original_exact_cash_minor {
+        remaining_collected
+    } else {
+        let (rounded, _) = policy.round_cash_due(exact_cash_refund_minor)?;
+        rounded.clamp(0, remaining_collected)
+    };
+    let refund_rounding_delta_minor =
+        checked_sub(physical_cash_refunded_minor, exact_cash_refund_minor)?;
+    Ok((physical_cash_refunded_minor, refund_rounding_delta_minor))
 }

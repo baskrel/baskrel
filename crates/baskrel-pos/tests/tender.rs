@@ -534,3 +534,110 @@ fn reclassification_allows_manual_cash_external_only_and_refund_priority_orders_
         Err(Error::InsufficientRefundable)
     );
 }
+
+#[test]
+fn external_ref_redacts_validates_and_tender_codes_share_sql_pattern() {
+    use baskrel_pos::tender::validate_external_ref;
+
+    // Catalog rejects codes outside ^[a-z0-9_-]{1,32}$.
+    for bad_code in ["", "CASH", "cash card", "cash.pos", &"a".repeat(33)] {
+        assert_eq!(
+            TenderCatalog::new(vec![TenderSpec {
+                code: bad_code.to_owned(),
+                kind: TenderKind::Cash,
+                label: "Cash".to_owned(),
+                accepts_change: true,
+                cash_rounding_eligible: true,
+                reclassifiable: true,
+                refund_priority: 10,
+                enabled: true,
+            }]),
+            Err(Error::InvalidTender)
+        );
+    }
+
+    // external_ref redacted in Debug output.
+    let entry = TenderSplitEntry {
+        tender_code: "external_terminal".to_owned(),
+        amount_minor: 500,
+        external_ref: Some("SECRET-REF-123".to_owned()),
+        gift_card_digest: None,
+        payment_id: 1,
+    };
+    let dbg = format!("{entry:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("SECRET-REF-123"));
+
+    // Prohibited on Cash, GiftCard, and Promo.
+    for kind in [TenderKind::Cash, TenderKind::GiftCard, TenderKind::Promo] {
+        assert_eq!(
+            validate_external_ref(kind, Some("REF-1")),
+            Err(Error::InvalidTender)
+        );
+    }
+
+    // Rejects blank, control, whitespace, >128 bytes, and PAN-like digit runs (>= 13).
+    let too_long = "a".repeat(129);
+    for bad in [
+        "",
+        "  ",
+        "REF 1",
+        "REF\n1",
+        too_long.as_str(),
+        "4532123456789",
+        "4532-1234-5678-9012",
+        "4532\u{2013}1234\u{2013}5678\u{2013}9012",
+        "4532_1234.5678-9",
+    ] {
+        assert_eq!(
+            validate_external_ref(TenderKind::ExternalTerminal, Some(bad)),
+            Err(Error::InvalidTender),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    // Allows legitimate Moneris txn_number strings and short terminal references.
+    for ok in ["TERM-1", "1234567-0_1", "123456789012"] {
+        assert_eq!(
+            validate_external_ref(TenderKind::ExternalTerminal, Some(ok)),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn cash_refund_rounding_unwinds_collected_cash_and_clamps_partials() {
+    use baskrel_pos::tender::plan_cash_refund_rounding;
+
+    let nickel = CashRoundingPolicy::NearestIncrement { increment_minor: 5 };
+    assert_eq!(
+        plan_cash_refund_rounding(nickel, 2, 0, 0, 2, 0),
+        Ok((0, -2))
+    );
+    assert_eq!(
+        plan_cash_refund_rounding(nickel, 502, 0, 0, 502, 500),
+        Ok((500, -2))
+    );
+    assert_eq!(
+        plan_cash_refund_rounding(nickel, 503, 0, 0, 503, 505),
+        Ok((505, 2))
+    );
+    // Partial refund followed by remaining full reversal sums to exact collected cash.
+    assert_eq!(
+        plan_cash_refund_rounding(nickel, 201, 0, 0, 503, 505),
+        Ok((200, -1))
+    );
+    assert_eq!(
+        plan_cash_refund_rounding(nickel, 302, 201, 200, 503, 505),
+        Ok((305, 3))
+    );
+    // Partial on zero-collected sale clamps to 0.
+    assert_eq!(
+        plan_cash_refund_rounding(nickel, 1, 0, 0, 2, 0),
+        Ok((0, -1))
+    );
+    assert_eq!(
+        plan_cash_refund_rounding(nickel, 504, 0, 0, 503, 505),
+        Err(Error::Invalid)
+    );
+}

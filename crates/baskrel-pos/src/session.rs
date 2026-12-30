@@ -423,6 +423,7 @@ impl RegisterSession {
             || at_ms < self.last_at_ms
             || closed_local_day.trim().is_empty()
             || counted_cash_minor.is_some_and(|v| v < 0)
+            || (counted_cash_minor.is_some() && self.opening_float_minor.is_none())
         {
             return Err(Error::Invalid);
         }

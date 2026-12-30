@@ -205,9 +205,12 @@ pub struct CounterBasket {
     store: u64,
     register_id: u64,
     status: BasketStatus,
+    revision: u64,
     lines: Vec<BasketLine>,
     coupon_id: Option<u64>,
     manual_override: Option<ManualDiscountOverride>,
+    customer_id: Option<u64>,
+    customer_roles: Option<Vec<String>>,
 }
 
 impl CounterBasket {
@@ -220,9 +223,61 @@ impl CounterBasket {
             store,
             register_id,
             status: BasketStatus::Active,
+            revision: 0,
             lines: Vec::new(),
             coupon_id: None,
             manual_override: None,
+            customer_id: None,
+            customer_roles: None,
+        })
+    }
+
+    /// Reconstruct a persisted counter basket while preserving its stored revision
+    /// and validating all domain invariants.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rehydrate(
+        basket_id: u64,
+        store: u64,
+        register_id: u64,
+        status: BasketStatus,
+        revision: u64,
+        lines: Vec<BasketLine>,
+        coupon_id: Option<u64>,
+        manual_override: Option<ManualDiscountOverride>,
+        customer_id: Option<u64>,
+        customer_roles: Option<Vec<String>>,
+    ) -> Result<Self, Error> {
+        if basket_id == 0 || store == 0 || register_id == 0 || coupon_id == Some(0) {
+            return Err(Error::Invalid);
+        }
+        if coupon_id.is_some() && manual_override.is_some() {
+            return Err(Error::DiscountConflict);
+        }
+        validate_customer_binding(customer_id, customer_roles.as_deref())?;
+        let mut seen = HashSet::with_capacity(lines.len());
+        for line in &lines {
+            line.validate()?;
+            if !seen.insert(line.line_id) {
+                return Err(Error::Invalid);
+            }
+        }
+        if let Some(ov) = &manual_override {
+            validate_override_against_lines(ov, &lines)?;
+        }
+        if status == BasketStatus::Committed && lines.is_empty() {
+            return Err(Error::InvalidState);
+        }
+        Ok(Self {
+            basket_id,
+            store,
+            register_id,
+            status,
+            revision,
+            lines,
+            coupon_id,
+            manual_override,
+            customer_id,
+            customer_roles,
         })
     }
 
@@ -242,6 +297,10 @@ impl CounterBasket {
         self.status
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn lines(&self) -> &[BasketLine] {
         &self.lines
     }
@@ -252,6 +311,20 @@ impl CounterBasket {
 
     pub fn manual_override(&self) -> Option<&ManualDiscountOverride> {
         self.manual_override.as_ref()
+    }
+
+    pub fn customer_id(&self) -> Option<u64> {
+        self.customer_id
+    }
+
+    pub fn customer_roles(&self) -> Option<&[String]> {
+        self.customer_roles.as_deref()
+    }
+
+    fn next_revision(&self) -> Result<u64, Error> {
+        self.revision
+            .checked_add(1)
+            .ok_or(Error::Arithmetic(ArithmeticError::Overflow))
     }
 
     fn require_active(&self) -> Result<(), Error> {
@@ -271,7 +344,9 @@ impl CounterBasket {
         {
             return Err(Error::Invalid);
         }
+        let next_rev = self.next_revision()?;
         self.lines.push(line);
+        self.revision = next_rev;
         Ok(())
     }
 
@@ -302,16 +377,20 @@ impl CounterBasket {
             }
             None => false,
         };
+        let next_rev = self.next_revision()?;
         let removed = self.lines.remove(index);
         if clear_override {
             self.manual_override = None;
         }
+        self.revision = next_rev;
         Ok(removed)
     }
 
     pub fn park(&mut self) -> Result<(), Error> {
         self.require_active()?;
+        let next_rev = self.next_revision()?;
         self.status = BasketStatus::Parked;
+        self.revision = next_rev;
         Ok(())
     }
 
@@ -319,7 +398,23 @@ impl CounterBasket {
         if self.status != BasketStatus::Parked {
             return Err(Error::InvalidState);
         }
+        let next_rev = self.next_revision()?;
         self.status = BasketStatus::Active;
+        self.revision = next_rev;
+        Ok(())
+    }
+
+    pub fn set_customer(
+        &mut self,
+        customer_id: Option<u64>,
+        customer_roles: Option<Vec<String>>,
+    ) -> Result<(), Error> {
+        self.require_active()?;
+        validate_customer_binding(customer_id, customer_roles.as_deref())?;
+        let next_rev = self.next_revision()?;
+        self.customer_id = customer_id;
+        self.customer_roles = customer_roles;
+        self.revision = next_rev;
         Ok(())
     }
 
@@ -331,7 +426,9 @@ impl CounterBasket {
         if self.manual_override.is_some() {
             return Err(Error::DiscountConflict);
         }
+        let next_rev = self.next_revision()?;
         self.coupon_id = Some(coupon_id);
+        self.revision = next_rev;
         Ok(())
     }
 
@@ -344,14 +441,18 @@ impl CounterBasket {
             return Err(Error::DiscountConflict);
         }
         validate_override_against_lines(&override_spec, &self.lines)?;
+        let next_rev = self.next_revision()?;
         self.manual_override = Some(override_spec);
+        self.revision = next_rev;
         Ok(())
     }
 
     pub fn clear_promotion(&mut self) -> Result<(), Error> {
         self.require_active()?;
+        let next_rev = self.next_revision()?;
         self.coupon_id = None;
         self.manual_override = None;
+        self.revision = next_rev;
         Ok(())
     }
 
@@ -359,7 +460,9 @@ impl CounterBasket {
         if !matches!(self.status, BasketStatus::Active | BasketStatus::Parked) {
             return Err(Error::InvalidState);
         }
+        let next_rev = self.next_revision()?;
         self.status = BasketStatus::Discarded;
+        self.revision = next_rev;
         Ok(())
     }
 
@@ -368,9 +471,28 @@ impl CounterBasket {
         if self.lines.is_empty() {
             return Err(Error::InvalidState);
         }
+        let next_rev = self.next_revision()?;
         self.status = BasketStatus::Committed;
+        self.revision = next_rev;
         Ok(())
     }
+}
+
+fn validate_customer_binding(
+    customer_id: Option<u64>,
+    customer_roles: Option<&[String]>,
+) -> Result<(), Error> {
+    if customer_id == Some(0) {
+        return Err(Error::Invalid);
+    }
+    if let Some(roles) = customer_roles
+        && roles
+            .iter()
+            .any(|role| role.trim().is_empty() || role.chars().any(char::is_control))
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 fn validate_override_against_lines(

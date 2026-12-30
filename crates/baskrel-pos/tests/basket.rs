@@ -327,3 +327,51 @@ fn remove_line_clears_over_budget_cart_override_and_preserves_fitting_one() {
     basket.remove_line(11).unwrap();
     assert_eq!(basket.manual_override(), None);
 }
+
+#[test]
+fn basket_increments_revision_on_mutations_and_binds_customer() {
+    let item = MemoryLookup.lookup(1, "012345678905").unwrap().unwrap();
+    let mut basket = CounterBasket::new(4, 1, 10).unwrap();
+    assert_eq!(basket.revision(), 0);
+    assert_eq!(basket.customer_id(), None);
+    assert_eq!(basket.customer_roles(), None);
+
+    basket.add_line(catalog_line(1, item, 1)).unwrap();
+    assert_eq!(basket.revision(), 1);
+
+    assert_eq!(basket.set_customer(Some(0), None), Err(Error::Invalid));
+    assert_eq!(
+        basket.set_customer(Some(55), Some(vec!["  ".into()])),
+        Err(Error::Invalid)
+    );
+    assert_eq!(basket.revision(), 1);
+
+    basket
+        .set_customer(Some(55), Some(vec!["member".into()]))
+        .unwrap();
+    assert_eq!(basket.revision(), 2);
+    assert_eq!(basket.customer_id(), Some(55));
+    assert_eq!(basket.customer_roles(), Some(&["member".to_owned()][..]));
+
+    basket.set_coupon(42).unwrap();
+    assert_eq!(basket.revision(), 3);
+    basket.park().unwrap();
+    assert_eq!(basket.revision(), 4);
+    basket.resume().unwrap();
+    assert_eq!(basket.revision(), 5);
+
+    let rehydrated = CounterBasket::rehydrate(
+        basket.basket_id(),
+        basket.store(),
+        basket.register_id(),
+        basket.status(),
+        basket.revision(),
+        basket.lines().to_vec(),
+        basket.coupon_id(),
+        basket.manual_override().cloned(),
+        basket.customer_id(),
+        basket.customer_roles().map(<[String]>::to_vec),
+    )
+    .unwrap();
+    assert_eq!(rehydrated, basket);
+}
