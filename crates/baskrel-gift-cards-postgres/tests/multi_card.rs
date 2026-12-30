@@ -657,50 +657,54 @@ async fn issue_batch_retry_returns_single_snapshot_balances_in_issuance_order() 
     let issued = issue_batch(&mut tx, "batch/b2-snap", &items).await.unwrap();
     reserve(&mut tx, hi, 201, 300).await.unwrap();
     capture(&mut tx, hi, 201, 300).await.unwrap();
+    reserve(&mut tx, hi, 203, 100).await.unwrap();
     reserve(&mut tx, lo, 202, 200).await.unwrap();
     tx.commit().await.unwrap();
 
-    // Concurrent multi-card release while issue_batch retries must yield consistent balances
-    // in issuance order [hi, lo] (never a torn cross-card snapshot).
-    let mut tx2 = db.begin().await.unwrap();
-    let retried = issue_batch(&mut tx2, "batch/b2-snap", &items)
+    // Uncommitted writer transaction mutates BOTH cards together: captures hi (203) and releases lo (202).
+    let mut writer_db = connect().await;
+    let mut writer_tx = writer_db.begin().await.unwrap();
+    capture(&mut writer_tx, hi, 203, 100).await.unwrap();
+    release(&mut writer_tx, lo, 202, 200).await.unwrap();
+
+    // Before commit, reader sees exact pre-commit state across both cards in issuance order [hi, lo]
+    // (never mixed (600, 600, 800, 600) or (700, 600, 800, 800)).
+    let mut before_tx = db.begin().await.unwrap();
+    let before = issue_batch(&mut before_tx, "batch/b2-snap", &items)
         .await
         .unwrap();
-    tx2.commit().await.unwrap();
-    assert_eq!(retried.len(), 2);
-    assert_eq!(retried[0].id, issued[0].id);
-    assert_eq!(retried[1].id, issued[1].id);
-    assert_eq!((retried[0].balance, retried[0].available), (700, 700));
-    assert_eq!((retried[1].balance, retried[1].available), (800, 600));
+    before_tx.commit().await.unwrap();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].id, issued[0].id);
+    assert_eq!(before[1].id, issued[1].id);
+    assert_eq!(
+        (
+            before[0].balance,
+            before[0].available,
+            before[1].balance,
+            before[1].available,
+        ),
+        (700, 600, 800, 600)
+    );
 
-    let items_ref = &items;
-    let retry_task = async {
-        let mut c = connect().await;
-        for _ in 0..30 {
-            let mut t = c.begin().await.unwrap();
-            let out = issue_batch(&mut t, "batch/b2-snap", items_ref)
-                .await
-                .unwrap();
-            t.commit().await.unwrap();
-            assert_eq!(out[0].id, issued[0].id);
-            assert_eq!(out[1].id, issued[1].id);
-            let state = (
-                out[0].balance,
-                out[0].available,
-                out[1].balance,
-                out[1].available,
-            );
-            assert!(
-                state == (700, 700, 800, 600) || state == (700, 700, 800, 800),
-                "unexpected split batch snapshot: {state:?}"
-            );
-        }
-    };
-    let release_task = async {
-        let mut c = connect().await;
-        let mut t = c.begin().await.unwrap();
-        release(&mut t, lo, 202, 200).await.unwrap();
-        t.commit().await.unwrap();
-    };
-    tokio::join!(retry_task, release_task);
+    writer_tx.commit().await.unwrap();
+
+    // After commit, reader sees exact post-commit state across both cards in issuance order [hi, lo].
+    let mut after_tx = db.begin().await.unwrap();
+    let after = issue_batch(&mut after_tx, "batch/b2-snap", &items)
+        .await
+        .unwrap();
+    after_tx.commit().await.unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].id, issued[0].id);
+    assert_eq!(after[1].id, issued[1].id);
+    assert_eq!(
+        (
+            after[0].balance,
+            after[0].available,
+            after[1].balance,
+            after[1].available,
+        ),
+        (600, 600, 800, 800)
+    );
 }
