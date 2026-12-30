@@ -19,7 +19,9 @@ use baskrel_seo_postgres::mcp::{
     SeoAction, SeoCommand, SeoPermission, SeoResult, SeoSnapshot, execute, render_preview,
     seo_tools,
 };
-use baskrel_seo_postgres::{StoredEditorial, StoredRedirect, load_editorial, migrate};
+use baskrel_seo_postgres::{
+    Error, StoredEditorial, StoredRedirect, load_editorial, load_redirects, migrate,
+};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
@@ -691,19 +693,70 @@ fn redirect_tool_blocks_live_route_shadowing_loops_and_chains() {
         .expect("valid legacy redirect must succeed");
         assert!(matches!(cmd.action, SeoAction::UpsertRedirect { .. }));
     }
+}
 
-    // Cross-origin merchant_entity.url on seo.upsert_site_settings must be rejected.
+#[test]
+fn site_settings_tool_enforces_same_origin_merchant_entity_url() {
+    let snapshot = base_snapshot();
+    let cross_origin = json!({
+        "merchant_entity": {
+            "kind": "Store",
+            "name": "Example Shop",
+            "url": "https://evil.example/",
+            "logo": null,
+            "telephone": null,
+            "email": null,
+            "address": null,
+            "same_as": [],
+            "opening_hours": [],
+            "search_action_target": null
+        }
+    });
     let err = prepare_tool(
         "seo.upsert_site_settings",
         &snapshot,
         &json!({
-            "settings_json": r#"{"merchant_entity":{"kind":"store","name":"Example Shop","url":"https://evil.example/","logo":null,"telephone":null,"email":null,"address":null,"same_as":[],"opening_hours":[],"search_action_target":null}}"#,
+            "settings_json": cross_origin.to_string(),
             "expected_revision": "0"
         })
         .to_string(),
     )
     .expect_err("cross-origin merchant entity must fail");
     assert_eq!(err, McpError::InvalidArguments);
+
+    let same_origin = json!({
+        "merchant_entity": {
+            "kind": "Store",
+            "name": "Example Shop",
+            "url": "https://shop.example/",
+            "logo": null,
+            "telephone": null,
+            "email": null,
+            "address": null,
+            "same_as": [],
+            "opening_hours": [],
+            "search_action_target": null
+        }
+    });
+    let cmd = prepare_tool(
+        "seo.upsert_site_settings",
+        &snapshot,
+        &json!({
+            "settings_json": same_origin.to_string(),
+            "expected_revision": "0"
+        })
+        .to_string(),
+    )
+    .expect("same-origin merchant entity must succeed");
+    match cmd.action {
+        SeoAction::UpsertSiteSettings { settings, .. } => {
+            assert_eq!(
+                settings.merchant_entity.as_ref().map(|m| m.url.as_str()),
+                Some("https://shop.example/")
+            );
+        }
+        _ => panic!("expected UpsertSiteSettings"),
+    }
 }
 
 #[test]
@@ -1122,4 +1175,175 @@ async fn disposable_pg_mcp_end_to_end_editorial_keywords_redirects_audits_and_si
     .await
     .unwrap();
     assert!(after_reset.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn disposable_pg_upsert_redirect_rejects_staggered_and_concurrent_cycle_or_chain() {
+    let (url, mut db) = connect_isolated("seo_mcp_redirect_toctou").await;
+    let registry = Registry::new(seo_tools()).unwrap();
+    let mut access = Access::bootstrap(STORE, 1, all_permissions(), 101, TestVerifier(true));
+    let session = access
+        .sign_in(actor(STORE, 1), NOW_MS, SESSION_EXPIRES_MS)
+        .unwrap();
+    let snapshot = base_snapshot();
+
+    let confirm_redirect =
+        |access: &mut Access<SeoCommand, TestVerifier>, rule_json: &str, now_ms: i64| {
+            let args = json!({
+                "rule_json": rule_json,
+                "expected_revision": "0"
+            })
+            .to_string();
+            let reply = registry
+                .call(
+                    Staff {
+                        access: Some(access),
+                        session,
+                        now_ms,
+                        expires_ms: now_ms + 60_000,
+                    },
+                    "seo.upsert_redirect",
+                    &args,
+                    &snapshot,
+                    |_| panic!("write must require confirmation"),
+                )
+                .unwrap();
+            let challenge = reply.challenge().expect("expected pending challenge");
+            let cmd = prepare_tool("seo.upsert_redirect", &snapshot, &args).unwrap();
+            match access
+                .confirm(session, now_ms + 1, challenge, &(), Request::Perform(cmd))
+                .unwrap()
+            {
+                Outcome::Permit(permit) => permit,
+                _ => panic!("expected Outcome::Permit"),
+            }
+        };
+
+    // 1. Staggered cycle: both permits prepared against the same empty snapshot.
+    let permit_a = confirm_redirect(
+        &mut access,
+        r#"{"id":201,"pattern":"/old-a","kind":"exact","status":301,"target":"/old-b","priority":0,"enabled":true}"#,
+        NOW_MS,
+    );
+    let permit_b = confirm_redirect(
+        &mut access,
+        r#"{"id":202,"pattern":"/old-b","kind":"exact","status":301,"target":"/old-a","priority":0,"enabled":true}"#,
+        NOW_MS + 10,
+    );
+    transaction(&mut db, async |tx| {
+        execute(tx, permit_a, &snapshot, NOW_MS + 20).await
+    })
+    .await
+    .unwrap();
+    let cycle_err = transaction(&mut db, async |tx| {
+        execute(tx, permit_b, &snapshot, NOW_MS + 30).await
+    })
+    .await
+    .err()
+    .expect("staggered cycle must fail in execute");
+    assert!(
+        matches!(cycle_err, Error::Conflict),
+        "expected Error::Conflict, got {cycle_err:?}"
+    );
+
+    // 2. Staggered chain: both permits prepared against the same empty snapshot.
+    let permit_c = confirm_redirect(
+        &mut access,
+        r#"{"id":203,"pattern":"/old-c","kind":"exact","status":301,"target":"/old-d","priority":0,"enabled":true}"#,
+        NOW_MS + 40,
+    );
+    let permit_d = confirm_redirect(
+        &mut access,
+        r#"{"id":204,"pattern":"/old-d","kind":"exact","status":301,"target":"/products/canvas-tote","priority":0,"enabled":true}"#,
+        NOW_MS + 50,
+    );
+    transaction(&mut db, async |tx| {
+        execute(tx, permit_c, &snapshot, NOW_MS + 60).await
+    })
+    .await
+    .unwrap();
+    let chain_err = transaction(&mut db, async |tx| {
+        execute(tx, permit_d, &snapshot, NOW_MS + 70).await
+    })
+    .await
+    .err()
+    .expect("staggered chain must fail in execute");
+    assert!(
+        matches!(chain_err, Error::Conflict),
+        "expected Error::Conflict, got {chain_err:?}"
+    );
+
+    // 3. Concurrent cross-connection cycle: serialized by store-scoped advisory lock.
+    let race_a = confirm_redirect(
+        &mut access,
+        r#"{"id":205,"pattern":"/race-a","kind":"exact","status":301,"target":"/race-b","priority":0,"enabled":true}"#,
+        NOW_MS + 80,
+    );
+    let race_b = confirm_redirect(
+        &mut access,
+        r#"{"id":206,"pattern":"/race-b","kind":"exact","status":301,"target":"/race-a","priority":0,"enabled":true}"#,
+        NOW_MS + 90,
+    );
+
+    let mut tx1 = db.begin().await.unwrap();
+    execute(&mut tx1, race_a, &snapshot, NOW_MS + 100)
+        .await
+        .unwrap();
+
+    let url_worker = url.clone();
+    let snap_worker = snapshot.clone();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut conn2 = PgConnection::connect(&url_worker).await.unwrap();
+            transaction(&mut conn2, async |tx2| {
+                execute(tx2, race_b, &snap_worker, NOW_MS + 110).await
+            })
+            .await
+        })
+    });
+
+    let mut observer = PgConnection::connect(&url).await.unwrap();
+    let mut observed_wait = false;
+    for _ in 0..500 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks
+                 WHERE locktype = 'advisory'
+                   AND NOT granted
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+             )",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        if waiting {
+            observed_wait = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    tx1.commit().await.unwrap();
+    let race_res = worker.join().expect("worker thread must not panic");
+    assert!(
+        observed_wait,
+        "expected second transaction to wait on store-scoped advisory lock"
+    );
+    let race_err = race_res
+        .err()
+        .expect("concurrent cycle must fail after advisory lock release");
+    assert!(
+        matches!(race_err, Error::Conflict),
+        "expected Error::Conflict, got {race_err:?}"
+    );
+
+    let persisted = transaction(&mut db, async |tx| load_redirects(tx, STORE, true).await)
+        .await
+        .unwrap();
+    let ids: Vec<u64> = persisted.into_iter().map(|r| r.rule.id).collect();
+    assert_eq!(ids, vec![201, 203, 205]);
 }

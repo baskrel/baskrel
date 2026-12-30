@@ -537,6 +537,17 @@ pub async fn execute(
             rule,
             expected_revision,
         } => {
+            validate_https_origin(&snapshot.site_origin)?;
+            rule.validate()?;
+            acquire_redirect_lock(tx, command.store).await?;
+            let live_redirects = load_redirects(tx, command.store, true).await?;
+            reject_blocking_redirect_conflicts(
+                &snapshot.live_paths,
+                &live_redirects,
+                &rule,
+                &snapshot.site_origin,
+            )
+            .map_err(|_| Error::Conflict)?;
             let stored =
                 upsert_redirect(tx, command.store, &rule, expected_revision, now_ms).await?;
             Ok(SeoResult::Output(format_redirect_output(&stored)?))
@@ -570,6 +581,14 @@ pub async fn execute(
             ))?))
         }
     }
+}
+
+async fn acquire_redirect_lock(tx: &mut Tx<'_>, store: u64) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 750))")
+        .bind(format!("baskrel_seo:redirects:{store}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
