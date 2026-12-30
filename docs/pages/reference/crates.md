@@ -27,7 +27,8 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | [coupons](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-coupons) · [API](../api/baskrel_coupons/) | Coupon eligibility, discounts and gift card allocation rules. |
 | [coupons-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-coupons-postgres) · [API](../api/baskrel_coupons_postgres/) | Saved rules, tier schedules and atomic usage reservations. |
 | [gift-cards-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-gift-cards-postgres) · [API](../api/baskrel_gift_cards_postgres/) | Stored balances, order allocations and refunds. |
-| [shipping](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-shipping) · [API](../api/baskrel_shipping/) | Delivery terms for a zone supplied by the store. |
+| [shipping](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-shipping) · [API](../api/baskrel_shipping/) | Zone matching, delivery offers, pickup and free shipping eligibility. |
+| [shipping-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-shipping-postgres) · [API](../api/baskrel_shipping_postgres/) | Save and reload zones, rates, pickup location IDs and excluded classes by store. |
 | [tax](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-tax) · [API](../api/baskrel_tax/) | Ordered rates, discount allocation, tax components and credits. |
 | [tax-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-tax-postgres) · [API](../api/baskrel_tax_postgres/) | Dated tax schedule lookup, listing, CSV transfer and future schedule removal. |
 | [cart](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-cart) · [API](../api/baskrel_cart/) | Tax-exclusive cart inputs, promotions and settled quote totals. |

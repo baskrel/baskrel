@@ -104,6 +104,25 @@ pub struct PostalPattern {
     is_prefix: bool,
 }
 
+#[cfg(feature = "serde")]
+impl serde::Serialize for PostalPattern {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.is_prefix {
+            serializer.serialize_str(&format!("{}*", self.value))
+        } else {
+            serializer.serialize_str(&self.value)
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PostalPattern {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(|_| serde::de::Error::custom("invalid postal pattern"))
+    }
+}
+
 impl PostalPattern {
     /// Strip ASCII spaces and hyphens, uppercase ASCII, and allow an optional single trailing `*`.
     pub fn parse(raw: &str) -> Result<Self, Error> {
@@ -133,6 +152,7 @@ impl PostalPattern {
 
 /// Matching criterion within a shipping zone.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ZoneRule {
     pub country: String,
     pub region: Option<String>,
@@ -141,6 +161,7 @@ pub struct ZoneRule {
 
 /// Shipping zone with match rules and tie-breaking priority (lower wins on equal specificity).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Zone {
     pub id: u64,
     pub priority: u32,
@@ -294,6 +315,7 @@ impl ZoneTable {
 /// Fulfillment method represented by a service rate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ServiceKind {
     Delivery,
     LocalPickup { location_id: u64 },
@@ -302,6 +324,7 @@ pub enum ServiceKind {
 /// Pricing formula for a zone service rate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RateFormula<C> {
     Flat {
         fee: Money<C>,
@@ -322,6 +345,7 @@ pub enum RateFormula<C> {
 
 /// Zone-scoped service rate evaluated with [`compute_offers`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServiceRate<C> {
     pub zone: u64,
     pub service: u64,
@@ -333,7 +357,8 @@ pub struct ServiceRate<C> {
 }
 
 impl<C: Eq> ServiceRate<C> {
-    fn validate(&self, currency: &C) -> Result<(), Error> {
+    /// Check one service's terms. The caller checks zone membership and service uniqueness.
+    pub fn validate(&self, currency: &C) -> Result<(), Error> {
         if self.service == 0 || self.revision == 0 || self.tax_class == 0 {
             return Err(Error::Invalid);
         }

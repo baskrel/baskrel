@@ -1,6 +1,6 @@
 # Route an address to a shipping zone
 
-Use this Core integration to offer a local courier within a postal prefix and a different service elsewhere. The sample Storefront checkout offers pickup only. A delivery integration supplies the zone table, service catalogue and address form. Core keeps the table in memory, so your application also stores it. See [how shipping works](../../explanation/shipping.md).
+Use this Core integration to offer a local courier within a postal prefix and a different service elsewhere. The sample Storefront checkout offers pickup only. A delivery integration supplies the zone table, service catalogue and address form. See [how shipping works](../../explanation/shipping.md).
 
 ## Build the coverage table
 
@@ -95,6 +95,21 @@ Err(Invalid)
 ```
 
 The last address has an empty region. Pass `None` instead.
+
+## Save shipping settings in PostgreSQL
+
+Add `baskrel-shipping-postgres` at the same revision as your other Core crates. On a dedicated migration connection, run `baskrel_shipping_postgres::migrate(&mut connection).await?`. The new [settings table](../../reference/data.md#baskrel_shipping) starts empty. Grant readers schema usage and `SELECT` on the table. Reserve `INSERT` and `UPDATE` for authorized editors. Keep your existing rules until you have compared quotes from both sources.
+
+1. Authorize the operator and derive the positive store ID on the server. Build a complete `Settings` with `currency` (for example `*b"CAD"`), `zones`, `rates` and `excluded_classes`. Every rate must reference a zone in that record and use the settings currency.
+2. In a `READ COMMITTED` transaction, call `save(&mut tx, store, None, &settings).await?` to create the settings. Commit and keep the returned revision. Use `None` only for creation.
+3. In a fresh transaction, call `load(&mut tx, store).await?`. A missing record returns `None`. For a saved record, use `stored.settings` to [quote the basket](shipping-rates.md#quote-from-saved-settings).
+4. To replace the entire record, pass `Some(stored.revision)` to `save`. Keep every zone, rate and exclusion you want to retain. Roll back on error. If another editor saved first, expect `Error::Conflict`. Reload and review both edits before resubmitting. After a lost acknowledgement, compare the current settings and revision with the intended change before retrying.
+
+Run the [adapter test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-shipping-postgres/tests/settings.rs) in a [disposable database](../postgres.md). It quotes a Quebec delivery from saved settings, removes the free service and verifies that a stale write cannot restore it.
+
+```sh
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-shipping-postgres --test settings
+```
 
 ## Break a tie between overlapping rules
 
