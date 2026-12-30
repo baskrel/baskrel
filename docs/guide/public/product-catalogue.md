@@ -8,6 +8,10 @@ Choose a cover photo and arrange the rest of the gallery. Give a colour or size 
 
 Offer alternatives on the product page and complementary items in the cart. A merchant can put a larger pack first among the alternatives and suggest a matching accessory at checkout. The store filters out unavailable suggestions and repeated product families.
 
+## Which product has this barcode?
+
+A store using the PostgreSQL catalogue can look up a barcode to find a product or a specific variant. Keep the leading zeros when scanning. If the code identifies a whole product, choose the right variant before adding it to a sale. For example, give each box size its own code so a scan identifies the size directly.
+
 ## Price by case, item or weight
 
 A case of 24 costs $15. Two cases cost $30 and contain 48 pieces. Keeping the selling unit separate from its contents lets a store explain both the price and what ships.
