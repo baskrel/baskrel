@@ -5013,18 +5013,11 @@ async fn run_storefront_ops(
         &mut tx,
         store,
         &EditorialOverride {
-            canonical_path: "/products/bp-maple-500".to_owned(),
             title_override: Some("Amber Maple Syrup — Boreal Pantry".to_owned()),
             description_override: Some("Small-batch Canadian amber maple syrup.".to_owned()),
-            robots: Some(RobotsDirective {
-                index: true,
-                follow: true,
-                noarchive: false,
-                nosnippet: false,
-            }),
+            robots: Some(RobotsDirective::index_follow()),
             primary_category: Some("pantry".to_owned()),
-            canonical_url_override: None,
-            og_image_override: None,
+            ..EditorialOverride::for_path("/products/bp-maple-500")
         },
         0,
         m.dec_yearend,

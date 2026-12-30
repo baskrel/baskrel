@@ -1,10 +1,21 @@
+use std::borrow::Cow;
+use std::path::Path;
+
 use baskrel_postgres::transaction;
-use baskrel_seo::editorial::{EditorialOverride, RobotsDirective};
-use baskrel_seo::redirects::{RedirectKind, RedirectRule, RedirectStatus};
-use baskrel_seo_postgres::{
-    Error, delete_editorial, delete_redirect, list_editorial, load_editorial, load_redirects,
-    migrate, resolve_and_record_hit, resolve_redirect, upsert_editorial, upsert_redirect,
+use baskrel_seo::crawl::{RobotsRule, RobotsTxt};
+use baskrel_seo::editorial::{
+    EditorialOverride, MaxImagePreview, RobotsDirective, SiteSeoSettings,
 };
+use baskrel_seo::redirects::{RedirectKind, RedirectRule, RedirectStatus};
+use baskrel_seo::schema::{MerchantEntity, MerchantKind};
+use baskrel_seo::social::TwitterCard;
+use baskrel_seo_postgres::{
+    Error, delete_editorial, delete_redirect, find_editorial_by_focus_keyword, list_editorial,
+    load_editorial, load_redirect, load_redirects, load_site_settings, migrate,
+    resolve_and_record_hit, resolve_redirect, upsert_editorial, upsert_redirect,
+    upsert_site_settings,
+};
+use sqlx::migrate::Migrator;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 fn base_db_url() -> String {
@@ -29,6 +40,41 @@ async fn connect_isolated(db_name: &str) -> (String, PgConnection) {
     let mut db = PgConnection::connect(&url).await.unwrap();
     migrate(&mut db).await.unwrap();
     migrate(&mut db).await.unwrap();
+    (url, db)
+}
+
+fn is_check_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23514"))
+}
+
+async fn apply_migration_0001(db: &mut PgConnection) {
+    let mut full = Migrator::new(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migrations"
+    )))
+    .await
+    .unwrap();
+    let subset: Vec<_> = full
+        .migrations
+        .iter()
+        .filter(|m| m.version == 1)
+        .cloned()
+        .collect();
+    assert_eq!(subset.len(), 1, "expected base migration 0001");
+    full.migrations = Cow::Owned(subset);
+    full.dangerous_set_table_name("_baskrel_seo_migrations");
+    full.run(db).await.unwrap();
+}
+
+async fn connect_empty_isolated(db_name: &str) -> (String, PgConnection) {
+    let mut admin = PgConnection::connect(&base_db_url()).await.unwrap();
+    let create = format!("CREATE DATABASE \"{db_name}\"");
+    sqlx::query(AssertSqlSafe(create))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let url = db_url_for(db_name);
+    let db = PgConnection::connect(&url).await.unwrap();
     (url, db)
 }
 
@@ -274,7 +320,6 @@ async fn editorial_override_crud_revision_and_rollback() {
     let (_, mut db) = connect_isolated("seo_editorial").await;
 
     let entry1 = EditorialOverride {
-        canonical_path: "/products/mug".into(),
         title_override: Some("Ceramic Mug".into()),
         description_override: Some("Glazed stoneware".into()),
         robots: Some(RobotsDirective {
@@ -282,19 +327,16 @@ async fn editorial_override_crud_revision_and_rollback() {
             follow: true,
             noarchive: true,
             nosnippet: false,
+            ..RobotsDirective::index_follow()
         }),
         primary_category: Some("mugs".into()),
         canonical_url_override: Some("https://shop.example/products/mug".into()),
         og_image_override: Some("https://images.example/mug.webp".into()),
+        ..EditorialOverride::for_path("/products/mug")
     };
     let entry2 = EditorialOverride {
-        canonical_path: "/collections/winter".into(),
         title_override: Some("Winter Collection".into()),
-        description_override: None,
-        robots: None,
-        primary_category: None,
-        canonical_url_override: None,
-        og_image_override: None,
+        ..EditorialOverride::for_path("/collections/winter")
     };
 
     let created = transaction::<_, Error>(&mut db, async |tx| {
@@ -608,4 +650,324 @@ async fn resolve_and_record_hit_retries_when_winner_priority_changes_at_same_rev
     assert_eq!(broad_after.hit_count, 0);
     assert_eq!(vip_after.hit_count, 1);
     assert_eq!(vip_after.last_hit_ms, Some(3_000));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn migration_0002_preserves_0001_rows_and_persists_all_specialist_fields_and_keyword_lookup()
+{
+    let (_, mut db) = connect_empty_isolated("seo_migration_0002").await;
+    apply_migration_0001(&mut db).await;
+
+    // Insert 0001-era rows before running 0002: one with NULL robots and one with populated robots.
+    sqlx::query(
+        "INSERT INTO baskrel_seo.editorial_overrides (
+             store, canonical_path, title_override, revision, updated_at_ms
+         ) VALUES (1, '/legacy-no-robots', 'Legacy Plain', 1, 500)",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO baskrel_seo.editorial_overrides (
+             store, canonical_path, title_override,
+             robots_index, robots_follow, robots_noarchive, robots_nosnippet,
+             revision, updated_at_ms
+         ) VALUES (1, '/legacy-with-robots', 'Legacy Robots', false, true, true, false, 1, 500)",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    migrate(&mut db).await.unwrap();
+    migrate(&mut db).await.unwrap();
+
+    let (legacy_plain, legacy_robots) = transaction::<_, Error>(&mut db, async |tx| {
+        Ok((
+            load_editorial(tx, 1, "/legacy-no-robots").await?.unwrap(),
+            load_editorial(tx, 1, "/legacy-with-robots").await?.unwrap(),
+        ))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_plain.entry,
+        EditorialOverride {
+            title_override: Some("Legacy Plain".into()),
+            ..EditorialOverride::for_path("/legacy-no-robots")
+        }
+    );
+    assert_eq!(legacy_plain.entry.focus_keyword, None);
+    assert!(legacy_plain.entry.secondary_keywords.is_empty());
+    assert_eq!(legacy_plain.entry.robots, None);
+    assert_eq!(
+        legacy_robots.entry.robots,
+        Some(RobotsDirective {
+            index: false,
+            follow: true,
+            noarchive: true,
+            nosnippet: false,
+            noimageindex: false,
+            max_snippet: None,
+            max_image_preview: None,
+            max_video_preview: None,
+        })
+    );
+
+    let full_entry = EditorialOverride {
+        title_override: Some("Insulated Travel Mug".into()),
+        description_override: Some("Double-walled stainless steel mug.".into()),
+        robots: Some(RobotsDirective {
+            index: true,
+            follow: true,
+            noarchive: false,
+            nosnippet: false,
+            noimageindex: true,
+            max_snippet: Some(150),
+            max_image_preview: Some(MaxImagePreview::Large),
+            max_video_preview: Some(-1),
+        }),
+        primary_category: Some("drinkware".into()),
+        canonical_url_override: Some("https://shop.example/products/travel-mug".into()),
+        og_image_override: Some("https://images.example/travel-mug.webp".into()),
+        focus_keyword: Some("Travel Mug".into()),
+        secondary_keywords: vec!["insulated cup".into(), "coffee mug".into()],
+        meta_keywords_override: Some("travel mug, insulated cup, coffee mug".into()),
+        og_title_override: Some("Travel Mug | Shop Example".into()),
+        og_description_override: Some("Keeps coffee hot for 8 hours.".into()),
+        og_image_alt_override: Some("Matte black insulated travel mug".into()),
+        twitter_card_override: Some(TwitterCard::SummaryLargeImage),
+        twitter_title_override: Some("Insulated Travel Mug for Commuters".into()),
+        twitter_description_override: Some("Leak-proof lid and dishwasher safe body.".into()),
+        twitter_image_override: Some("https://images.example/travel-mug-card.webp".into()),
+        sitemap_exclude: Some(true),
+        notes: Some("Target winter commuter guide.\nReview copy quarterly.".into()),
+        ..EditorialOverride::for_path("/products/travel-mug")
+    };
+    let unicode_entry = EditorialOverride {
+        focus_keyword: Some("Café Mug".into()),
+        ..EditorialOverride::for_path("/products/cafe-mug")
+    };
+    let other_entry = EditorialOverride {
+        focus_keyword: Some("Tea Infuser".into()),
+        ..EditorialOverride::for_path("/products/tea-infuser")
+    };
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        upsert_editorial(tx, 1, &full_entry, 0, 1_000).await?;
+        upsert_editorial(tx, 1, &unicode_entry, 0, 1_000).await?;
+        upsert_editorial(tx, 1, &other_entry, 0, 1_000).await?;
+        upsert_editorial(tx, 2, &full_entry, 0, 1_000).await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let (loaded, listed, kw_hits, unicode_hits, zero_hits) =
+        transaction::<_, Error>(&mut db, async |tx| {
+            Ok((
+                load_editorial(tx, 1, "/products/travel-mug")
+                    .await?
+                    .unwrap(),
+                list_editorial(tx, 1, 50, 0).await?,
+                find_editorial_by_focus_keyword(tx, 1, "  travel   mug ", 50).await?,
+                find_editorial_by_focus_keyword(tx, 1, "  café  mug ", 50).await?,
+                find_editorial_by_focus_keyword(tx, 1, "travel mug", 0).await?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(loaded.entry, full_entry);
+    assert_eq!(
+        listed
+            .iter()
+            .find(|s| s.entry.canonical_path == "/products/travel-mug")
+            .unwrap()
+            .entry,
+        full_entry
+    );
+    assert_eq!(kw_hits.len(), 1);
+    assert_eq!(kw_hits[0].entry, full_entry);
+    assert_eq!(unicode_hits.len(), 1);
+    assert_eq!(unicode_hits[0].entry.canonical_path, "/products/cafe-mug");
+    assert!(zero_hits.is_empty());
+
+    // Update clears optional specialist fields cleanly.
+    let cleared = EditorialOverride::for_path("/products/travel-mug");
+    let after_clear = transaction::<_, Error>(&mut db, async |tx| {
+        upsert_editorial(tx, 1, &cleared, 1, 2_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(after_clear.revision, 2);
+    assert_eq!(after_clear.entry, cleared);
+
+    let after_clear_hits = transaction::<_, Error>(&mut db, async |tx| {
+        find_editorial_by_focus_keyword(tx, 1, "travel mug", 50).await
+    })
+    .await
+    .unwrap();
+    assert!(after_clear_hits.is_empty());
+
+    // Invalid keyword / limit bounds rejected.
+    let blank_kw = transaction::<_, Error>(&mut db, async |tx| {
+        find_editorial_by_focus_keyword(tx, 1, "   \t  ", 10).await
+    })
+    .await;
+    assert!(matches!(blank_kw, Err(Error::Invalid)));
+    let over_limit = transaction::<_, Error>(&mut db, async |tx| {
+        find_editorial_by_focus_keyword(tx, 1, "travel mug", 1001).await
+    })
+    .await;
+    assert!(matches!(over_limit, Err(Error::Invalid)));
+
+    // SQL CHECK constraints reject partial robots_* states and invalid specialist column values.
+    let bad_queries = [
+        "INSERT INTO baskrel_seo.editorial_overrides (
+             store, canonical_path, robots_noimageindex, revision, updated_at_ms
+         ) VALUES (1, '/bad-noimg', true, 1, 1000)",
+        "INSERT INTO baskrel_seo.editorial_overrides (
+             store, canonical_path, robots_max_snippet, revision, updated_at_ms
+         ) VALUES (1, '/bad-snip', 100, 1, 1000)",
+        "INSERT INTO baskrel_seo.editorial_overrides (
+             store, canonical_path,
+             robots_index, robots_follow, robots_noarchive, robots_nosnippet,
+             revision, updated_at_ms
+         ) VALUES (1, '/bad-missing-noimg', true, true, false, false, 1, 1000)",
+        "INSERT INTO baskrel_seo.editorial_overrides (
+             store, canonical_path,
+             robots_index, robots_follow, robots_noarchive, robots_nosnippet, robots_noimageindex,
+             robots_max_snippet, revision, updated_at_ms
+         ) VALUES (1, '/bad-snip-neg', true, true, false, false, false, -2, 1, 1000)",
+        "INSERT INTO baskrel_seo.editorial_overrides (
+             store, canonical_path, twitter_card_override, revision, updated_at_ms
+         ) VALUES (1, '/bad-card', 'player', 1, 1000)",
+        "INSERT INTO baskrel_seo.editorial_overrides (
+             store, canonical_path, secondary_keywords, revision, updated_at_ms
+         ) VALUES (1, '/bad-kw-count', ARRAY(SELECT 'k' || i FROM generate_series(1, 21) AS i), 1, 1000)",
+    ];
+    for sql in bad_queries {
+        let err = sqlx::query(sql).execute(&mut db).await.unwrap_err();
+        assert!(
+            is_check_violation(&err),
+            "expected CHECK violation for {sql}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn site_settings_crud_optimistic_locking_and_store_isolation() {
+    let (_, mut db) = connect_isolated("seo_site_settings").await;
+
+    let initial = transaction::<_, Error>(&mut db, async |tx| load_site_settings(tx, 1).await)
+        .await
+        .unwrap();
+    assert!(initial.is_none());
+
+    let settings_v1 = SiteSeoSettings {
+        title_template: Some("{title} | Shop Example".into()),
+        default_og_image: Some("https://images.example/default-og.webp".into()),
+        default_og_image_alt: Some("Shop Example storefront banner".into()),
+        twitter_site: Some("@shopexample".into()),
+        robots_txt: Some(RobotsTxt {
+            rules: vec![RobotsRule {
+                user_agent: "*".into(),
+                allow: vec!["/".into()],
+                disallow: vec!["/checkout".into()],
+                crawl_delay_secs: Some(5),
+            }],
+            sitemaps: vec!["https://shop.example/sitemap.xml".into()],
+        }),
+        merchant_entity: Some(MerchantEntity {
+            kind: MerchantKind::Store,
+            name: "Shop Example".into(),
+            url: "https://shop.example/".into(),
+            logo: Some("https://images.example/logo.png".into()),
+            telephone: None,
+            email: Some("hello@shop.example".into()),
+            address: None,
+            same_as: vec!["https://social.example/shop".into()],
+            opening_hours: Vec::new(),
+            search_action_target: Some("https://shop.example/search?q={search_term_string}".into()),
+        }),
+    };
+
+    let inserted = transaction::<_, Error>(&mut db, async |tx| {
+        upsert_site_settings(tx, 1, &settings_v1, 0, 1_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(inserted.revision, 1);
+    assert_eq!(inserted.updated_at_ms, 1_000);
+    assert_eq!(inserted.settings, settings_v1);
+
+    let dup = transaction::<_, Error>(&mut db, async |tx| {
+        upsert_site_settings(tx, 1, &settings_v1, 0, 1_500).await
+    })
+    .await;
+    assert!(matches!(dup, Err(Error::Conflict)));
+
+    let mut settings_v2 = settings_v1.clone();
+    settings_v2.title_template = Some("{title} — Shop Example".into());
+    settings_v2.twitter_site = Some("@shop_example".into());
+
+    let updated = transaction::<_, Error>(&mut db, async |tx| {
+        upsert_site_settings(tx, 1, &settings_v2, 1, 2_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.updated_at_ms, 2_000);
+    assert_eq!(updated.settings, settings_v2);
+
+    let stale = transaction::<_, Error>(&mut db, async |tx| {
+        upsert_site_settings(tx, 1, &settings_v1, 1, 2_500).await
+    })
+    .await;
+    assert!(matches!(stale, Err(Error::Conflict)));
+
+    let invalid = SiteSeoSettings {
+        title_template: Some("Missing placeholder".into()),
+        ..SiteSeoSettings::default()
+    };
+    let bad = transaction::<_, Error>(&mut db, async |tx| {
+        upsert_site_settings(tx, 2, &invalid, 0, 3_000).await
+    })
+    .await;
+    assert!(matches!(bad, Err(Error::Seo(_))));
+
+    // Store isolation for site settings and load_redirect.
+    let r = rule(
+        42,
+        "/old-home",
+        RedirectKind::Exact,
+        RedirectStatus::MovedPermanently,
+        Some("/"),
+        1,
+        true,
+    );
+    transaction::<_, Error>(&mut db, async |tx| {
+        upsert_redirect(tx, 1, &r, 0, 3_000).await
+    })
+    .await
+    .unwrap();
+
+    let (store1_settings, store2_settings, r_s1, r_s2, r_missing) =
+        transaction::<_, Error>(&mut db, async |tx| {
+            Ok((
+                load_site_settings(tx, 1).await?,
+                load_site_settings(tx, 2).await?,
+                load_redirect(tx, 1, 42).await?,
+                load_redirect(tx, 2, 42).await?,
+                load_redirect(tx, 1, 999).await?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(store1_settings.unwrap().settings, settings_v2);
+    assert!(store2_settings.is_none());
+    assert_eq!(r_s1.unwrap().rule, r);
+    assert!(r_s2.is_none());
+    assert!(r_missing.is_none());
 }

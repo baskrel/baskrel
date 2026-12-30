@@ -784,6 +784,8 @@ version = "0.44.0"
 dependencies = [
  "baskrel-postgres",
  "baskrel-seo",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
