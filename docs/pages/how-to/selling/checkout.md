@@ -91,6 +91,18 @@ Suppose two workers receive version 31. The first stores the receipt and commits
 
 If `load` returns `None`, check the store’s durable order identity before starting another review. An expired session alone says nothing about an earlier commit. Run `purge` in batches of 1–1,000 rows. It skips locked sessions across all namespaces, so a later pass may find more expired rows.
 
+## Try two sizes on one stock balance
+
+The [variant checkout example](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-checkout-postgres/examples/variant_checkout.rs) sells a small and a medium shirt from one SKU. The host authenticates the guest or account member and checks its durable receipt by owner and command **before reading live offers**. An exact retry can recover after the session expires or the SKU changes. A retry that swaps sizes fails. A worker that loses the session lock race checks the durable receipt again.
+
+For a new order, the host calls `accept_selected` and then `reserve_reviewed` in the same transaction. Supply one promise per standalone product line. This operation saves the classified stock components and reserves the immediate quantities together. Skip the separate allocation writes shown above when using it. For [backorders](../products/backorders.md), use `load_promises` and your fulfilment records to check what actually shipped before completing the sale or accepting a return.
+
+Run the ignored integration test in a fresh disposable cluster. It covers both buyers, one combined hold, a lost response and a return of the medium shirt. The separate example binary demonstrates a single saved-cart sale.
+
+```sh
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-checkout-postgres --example variant_checkout
+```
+
 ## Verify the race
 
 ```sh

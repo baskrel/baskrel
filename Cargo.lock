@@ -260,6 +260,20 @@ dependencies = [
 name = "baskrel-checkout-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-cart",
+ "baskrel-carts-postgres",
+ "baskrel-catalog-postgres",
+ "baskrel-inventory",
+ "baskrel-inventory-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
+ "baskrel-payments-postgres",
+ "baskrel-postgres",
+ "baskrel-pricing",
+ "baskrel-tax",
+ "baskrel-values",
+ "serde",
+ "serde_json",
  "sha2",
  "sqlx",
  "tokio",
