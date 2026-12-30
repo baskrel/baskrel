@@ -436,6 +436,12 @@ pub async fn mark_bundle_lines(
 /// empty; rejects non-empty bundle declarations with `Error::Conflict` and
 /// ambiguous multi-component, unequal-quantity, or non-product mappings with
 /// `Error::Invalid`.
+///
+/// **Warning:** Do NOT bulk-classify legacy quote revisions based solely on
+/// mapping cardinality and quantity. A legitimate single-component bundle can
+/// share that exact shape, and an incorrect backfill writes an immutable empty
+/// declaration enabling ordinary returns on a bundle line. Callers must verify
+/// independent pre-bundle standalone provenance before calling this helper.
 pub async fn backfill_standalone_declaration(
     tx: &mut Tx<'_>,
     order_id: i64,
