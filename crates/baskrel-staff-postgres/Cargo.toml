@@ -24,6 +24,6 @@ baskrel-passkeys = { path = "../baskrel-passkeys" }
 baskrel-passkeys-postgres = { path = "../baskrel-passkeys-postgres" }
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 tokio.workspace = true
 webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
