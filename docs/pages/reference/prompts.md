@@ -102,6 +102,22 @@ List our product categories with their parent categories.
 Show me product 42, including its status and current revision.
 ```
 
+### `catalog.get_variant_choices`
+
+`Read`, routine.
+
+```text
+Which sizes do we offer in red for product 41? Show the matching variant IDs and the choice revision.
+```
+
+### `catalog.replace_variant_choices`
+
+`ReplaceVariantChoices`, confirm. This prompt also needs `Read` to fetch the full definition and its current revision.
+
+```text
+Read product 41’s choices. Prepare a change from default size S to M, preserve every other value and assignment, and send the full definition for my review.
+```
+
 ### `catalog.upsert_product`
 
 `UpsertProduct`, routine.

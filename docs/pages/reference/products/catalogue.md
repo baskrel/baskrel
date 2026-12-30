@@ -166,7 +166,7 @@ Each write takes an additional `expected_revision` text argument. The empty stri
 | `expected_revision`, `fee_minor` | 20 |
 | `edit_json` | 4,096 |
 | `variant_json` | 16,384 |
-| `bundle_json`, `group_json` | 32,768 |
+| `bundle_json`, `group_json`, `choices_json` | 32,768 |
 
 The decoded fields must also pass their own validation, including the UTF-8 byte limits above. In `variant_json`, supply `description` as a string and `currency` as an array of three byte values. Use lowercase `active` or `hidden` for routine variant writes and `published` or `hidden` for routine product writes.
 
@@ -177,6 +177,8 @@ The decoded fields must also pass their own validation, including the UTF-8 byte
 | `catalog.get_variant` | `variant_id` | Routine |
 | `catalog.list_categories` | none | Routine |
 | `catalog.get_product` | `product_id` | Routine |
+| `catalog.get_variant_choices` | `product_id` | Routine |
+| `catalog.replace_variant_choices` | `product_id`, `choices_json` | Confirm |
 | `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class` | Routine |
 | `catalog.archive_product` | `product_id` | Confirm |
 | `catalog.upsert_variant` | `variant_json` | Routine |
@@ -187,6 +189,8 @@ The decoded fields must also pass their own validation, including the UTF-8 byte
 | `catalog.upsert_option_group` | `group_json`, `active` | Routine |
 | `catalog.deactivate_option_group` | `group_id` | Confirm |
 | `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor` | Routine |
+
+[Choice replacement](../../how-to/products/staff-tools.md#review-a-choice-change) uses the revision of the [variant choices](#variant-choices). Supply an empty revision only for the first definition. The entire JSON object contains two arrays, `attributes` and `variants`. Duplicate keys, unknown fields and ambiguous assignments fail before approval.
 
 On both creation and update, `catalog.upsert_variant` rejects a submitted zero regular or sale price with `InvalidArguments`, even when editing only the SKU of a free offer. To end a sale on a positive regular price, set `sale_price_minor` to `null` inside `variant_json`. The [direct adapter](#variant-pricing-and-quantity) uses `None` for the same change.
 

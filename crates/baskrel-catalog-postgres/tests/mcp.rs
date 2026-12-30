@@ -1,16 +1,17 @@
 #![cfg(feature = "mcp")]
 
 use baskrel_access::{
-    Access, Actor, Challenge, Change, Outcome, Profile, Request, Session, Verifier,
+    Access, Actor, Challenge, Change, Operation, Outcome, Permission, Profile, Protection, Request,
+    Session, Verifier,
 };
 use baskrel_catalog::gallery::Photo;
 use baskrel_catalog_postgres::mcp::{
     CatalogAction, CatalogCommand, CatalogPermission, CatalogSnapshot, StoredGallery, tools,
 };
 use baskrel_catalog_postgres::{
-    create_gallery, load_bundle, load_option_group, load_product, load_variant, migrate,
-    upsert_bundle, upsert_option_group, upsert_product, upsert_product_fee_override,
-    upsert_variant,
+    VariantChoices, create_gallery, load_bundle, load_option_group, load_product, load_variant,
+    migrate, upsert_bundle, upsert_option_group, upsert_product, upsert_product_fee_override,
+    upsert_variant, upsert_variant_choices,
 };
 use baskrel_mcp::{Error as McpError, Field, Registry, Staff};
 use baskrel_postgres::transaction;
@@ -52,9 +53,10 @@ async fn connect() -> PgConnection {
     db
 }
 
-fn setup_access(store: u64) -> (Directory, Session, Session, Session) {
+fn setup_access(store: u64) -> (Directory, Session, Session, Session, Session) {
     let all_perms = [
         CatalogPermission::Read,
+        CatalogPermission::ReplaceVariantChoices,
         CatalogPermission::Browse,
         CatalogPermission::UpsertProduct,
         CatalogPermission::ArchiveProduct,
@@ -72,37 +74,23 @@ fn setup_access(store: u64) -> (Directory, Session, Session, Session) {
         .sign_in(actor(store, 1, Profile::Admin), 100, 1_000)
         .unwrap();
 
-    // Viewer profile: Read only.
-    let create_viewer = Request::Manage(Change::Create(2, [CatalogPermission::Read].into()));
-    let c = access
-        .propose(admin, 100, 500, create_viewer.clone())
-        .unwrap();
-    access.confirm(admin, 100, c, &c, create_viewer).unwrap();
-    let assign_viewer = Request::Manage(Change::Assign(2, Profile::Staff(2)));
-    let c = access
-        .propose(admin, 100, 500, assign_viewer.clone())
-        .unwrap();
-    access.confirm(admin, 100, c, &c, assign_viewer).unwrap();
-    let viewer = access
-        .sign_in(actor(store, 2, Profile::Staff(2)), 100, 1_000)
-        .unwrap();
-
-    // Unauthorized profile: no catalog permissions.
-    let create_none = Request::Manage(Change::Create(3, [].into()));
-    let c = access
-        .propose(admin, 100, 500, create_none.clone())
-        .unwrap();
-    access.confirm(admin, 100, c, &c, create_none).unwrap();
-    let assign_none = Request::Manage(Change::Assign(3, Profile::Staff(3)));
-    let c = access
-        .propose(admin, 100, 500, assign_none.clone())
-        .unwrap();
-    access.confirm(admin, 100, c, &c, assign_none).unwrap();
-    let none = access
-        .sign_in(actor(store, 3, Profile::Staff(3)), 100, 1_000)
-        .unwrap();
-
-    (access, admin, viewer, none)
+    let mut sign_in = |id, grants| {
+        for change in [
+            Change::Create(id, grants),
+            Change::Assign(id, Profile::Staff(id)),
+        ] {
+            let request = Request::Manage(change);
+            let c = access.propose(admin, 100, 500, request.clone()).unwrap();
+            access.confirm(admin, 100, c, &c, request).unwrap();
+        }
+        access
+            .sign_in(actor(store, id, Profile::Staff(id)), 100, 1000)
+            .unwrap()
+    };
+    let viewer = sign_in(2, [CatalogPermission::Read].into());
+    let none = sign_in(3, [].into());
+    let editor = sign_in(4, [CatalogPermission::UpsertVariant].into());
+    (access, admin, viewer, none, editor)
 }
 
 #[tokio::test]
@@ -111,7 +99,7 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
     let mut db = connect().await;
     let store = 842_100;
     let registry = Registry::new(tools()).unwrap();
-    let (mut access, admin, viewer, none) = setup_access(store);
+    let (mut access, admin, viewer, none, _) = setup_access(store);
 
     // Grant-scoped discovery.
     let admin_tools = registry.list(staff(&mut access, admin)).unwrap();
@@ -141,7 +129,10 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(viewer_names, vec!["catalog.get_product"]);
+    assert_eq!(
+        viewer_names,
+        vec!["catalog.get_product", "catalog.get_variant_choices"]
+    );
     assert!(
         registry.list(staff(&mut access, none)).unwrap()["tools"]
             .as_array()
@@ -1037,4 +1028,286 @@ async fn check_browse(
         ),
         Err(McpError::Denied(_))
     ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn choice_replacement_is_bound_to_review() {
+    use baskrel_catalog_postgres::mcp::get_variant_choices;
+    let store = 842_101;
+    let mut db = connect().await;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, viewer, none, editor) = setup_access(store);
+    let definition = json!({
+        "attributes": [
+            {"key":"size","values":["S","M","XL"],"default":"S","global":false},
+            {"key":"colour","values":["red","blue"],"default":null,"global":false}
+        ],
+        "variants": [
+            {"variant_id":4101,"values":{}},
+            {"variant_id":4102,"values":{"colour":"red","size":"XL"}}
+        ]
+    });
+    let choices = VariantChoices {
+        product_id: 41,
+        attributes: serde_json::from_value(definition["attributes"].clone()).unwrap(),
+        variants: serde_json::from_value(definition["variants"].clone()).unwrap(),
+    };
+    let stored = seed_choices(&mut db, store, &choices).await;
+    let snapshot = CatalogSnapshot {
+        store,
+        variant_choices: Some(stored),
+        ..Default::default()
+    };
+    let get = "catalog.get_variant_choices";
+    let id = r#"{"product_id":41}"#;
+    assert!(matches!(
+        registry.begin(staff(&mut access, none), get, id),
+        Err(McpError::UnknownTool)
+    ));
+    let mut tx = db.begin().await.unwrap();
+    let denied = registry
+        .begin(staff(&mut access, viewer), get, id)
+        .unwrap()
+        .complete_async(100, &snapshot, async |permit| {
+            get_variant_choices(&mut tx, permit, |_, _| false).await
+        })
+        .await;
+    assert!(matches!(denied, Err(McpError::Unavailable)));
+    tx.rollback().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    let call = registry.begin(staff(&mut access, viewer), get, id).unwrap();
+    let tool = tools().into_iter().find(|t| t.name == get).unwrap();
+    let read = (tool.prepare)(&snapshot, call.arguments()).unwrap();
+    assert_eq!(read.target(), 41);
+    assert_eq!(read.permission(), CatalogPermission::Read);
+    let reply = call
+        .complete_async(100, &snapshot, async |permit| {
+            get_variant_choices(&mut tx, permit, |actor, definition| {
+                actor.person == 2 && definition == &choices
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let projected = &reply.result()["structuredContent"];
+    assert_eq!(projected["product_id"], 41);
+    assert_eq!(projected["revision"], 1);
+    let decode = |key: &str| {
+        assert_eq!(projected[key]["untrusted"], true);
+        serde_json::from_str::<serde_json::Value>(projected[key]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(decode("choices_json"), definition);
+    let groups = decode("groups_json");
+    assert_eq!(groups["4102"], json!([{"colour":["red"],"size":["XL"]}]));
+    assert!(
+        groups["4101"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| !g["colour"].as_array().unwrap().contains(&json!("red"))
+                || !g["size"].as_array().unwrap().contains(&json!("XL")))
+    );
+    assert!(projected.get("stock").is_none());
+    assert!(projected.get("updated_by").is_none());
+
+    let replace_tool = "catalog.replace_variant_choices";
+    let mut replacement = definition.clone();
+    replacement["attributes"][0]["default"] = json!("M");
+    let args =
+        json!({"product_id":41,"expected_revision":"1","choices_json":replacement.to_string()})
+            .to_string();
+    for session in [viewer, editor] {
+        assert!(matches!(
+            registry.begin(staff(&mut access, session), replace_tool, &args),
+            Err(McpError::UnknownTool)
+        ));
+    }
+    let raw = replacement.to_string();
+    for malformed in [
+        raw.replace(
+            r#""colour":"red""#,
+            r#""colour":"blue","colo\u0075r":"red""#,
+        ),
+        raw.replace(r#""key":"size""#, r#""key":"size","stock":2"#),
+        raw.replace(r#""variant_id":4101"#, r#""variant_id":4101,"sku":"NEW""#),
+        raw.replace(r#""variant_id":4101"#, r#""variant_id":4102"#),
+    ] {
+        let invalid = json!({"product_id":41,"expected_revision":"1","choices_json":malformed});
+        assert!(
+            matches!(
+                registry.call(
+                    staff(&mut access, admin),
+                    replace_tool,
+                    &invalid.to_string(),
+                    &snapshot,
+                    |_| panic!("invalid input")
+                ),
+                Err(McpError::InvalidArguments)
+            ),
+            "{invalid}"
+        );
+    }
+    let pending = registry
+        .call(
+            staff(&mut access, admin),
+            replace_tool,
+            &args,
+            &snapshot,
+            |_| panic!("must confirm"),
+        )
+        .unwrap();
+    let challenge = pending.challenge().unwrap();
+    let mut proposed = choices.clone();
+    proposed.attributes[0].default = Some("M".into());
+    let replace = CatalogCommand {
+        store,
+        action: CatalogAction::ReplaceVariantChoices {
+            choices: proposed,
+            expected_revision: Some(1),
+        },
+    };
+    assert_eq!(replace.target(), 41);
+    assert_eq!(replace.permission().protection(), Protection::Confirm);
+    assert!(access.authorize(admin, 100, replace.clone()).is_err());
+    let request = Request::Perform(replace.clone());
+    assert!(
+        access
+            .review_for_approval(editor, 100, challenge, &request)
+            .is_err()
+    );
+    let proof = access
+        .review_for_approval(admin, 100, challenge, &request)
+        .unwrap()
+        .into_challenge();
+    let mut changed = replace.clone();
+    let CatalogAction::ReplaceVariantChoices { choices, .. } = &mut changed.action else {
+        unreachable!()
+    };
+    choices.variants[1]
+        .values
+        .insert("colour".into(), "blue".into());
+    assert!(
+        access
+            .confirm(admin, 100, challenge, &proof, Request::Perform(changed))
+            .is_err()
+    );
+    let other_store = CatalogCommand {
+        store: store + 1,
+        ..replace
+    };
+    assert!(
+        access
+            .confirm(admin, 100, challenge, &proof, Request::Perform(other_store))
+            .is_err()
+    );
+    let Outcome::Permit(permit) = access
+        .confirm(admin, 100, challenge, &proof, request)
+        .unwrap()
+    else {
+        panic!("missing permit")
+    };
+    let (who, cmd) = permit.into_parts();
+    let CatalogAction::ReplaceVariantChoices {
+        choices,
+        expected_revision,
+    } = cmd.action
+    else {
+        panic!("wrong action")
+    };
+    let saved = transaction(&mut db, async |tx| {
+        upsert_variant_choices(tx, cmd.store, &choices, expected_revision, who.person, 2000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.choices.attributes[0].default.as_deref(), Some("M"));
+    let current = CatalogSnapshot {
+        variant_choices: Some(saved),
+        ..snapshot
+    };
+    assert!(matches!(
+        registry.call(
+            staff(&mut access, admin),
+            replace_tool,
+            &args,
+            &current,
+            |_| panic!("stale revision")
+        ),
+        Err(McpError::InvalidArguments)
+    ));
+
+    // A direct adapter write can exceed the staff tool's output budget.
+    let mut large = current.variant_choices.as_ref().unwrap().choices.clone();
+    for axis in 0..3 {
+        large.attributes.push(baskrel_catalog_postgres::Attribute {
+            key: format!("extra{axis}"),
+            values: (0..128).map(|n| format!("{n:0100}")).collect(),
+            default: None,
+            global: false,
+        });
+    }
+    let mut tx = db.begin().await.unwrap();
+    upsert_variant_choices(&mut tx, store, &large, Some(2), 1, 3000)
+        .await
+        .unwrap();
+    let oversized = registry
+        .begin(staff(&mut access, viewer), get, id)
+        .unwrap()
+        .complete_async(100, &current, async |permit| {
+            get_variant_choices(&mut tx, permit, |_, _| true).await
+        })
+        .await;
+    assert!(matches!(oversized, Err(McpError::Unavailable)));
+    tx.rollback().await.unwrap();
+}
+
+async fn seed_choices(
+    db: &mut PgConnection,
+    store: u64,
+    choices: &VariantChoices,
+) -> baskrel_catalog_postgres::StoredVariantChoices {
+    use baskrel_catalog_postgres::{ProductInput, ProductStatus, VariantInput, VariantStatus};
+    let mut tx = db.begin().await.unwrap();
+    let product = ProductInput {
+        product_id: 41,
+        slug: "shirt".into(),
+        title: "Shirt".into(),
+        description: String::new(),
+        short_description: String::new(),
+        purchase_note: String::new(),
+        status: ProductStatus::Published,
+        tax_class: "standard".into(),
+    };
+    upsert_product(&mut tx, store, &product, None, 1, 1000)
+        .await
+        .unwrap();
+    for (variant_id, sku) in [(4101, "SHIRT"), (4102, "SHIRT-RED-XL")] {
+        let variant = VariantInput {
+            variant_id,
+            product_id: 41,
+            sku: sku.into(),
+            description: String::new(),
+            currency: *b"CAD",
+            regular_price_minor: 1200,
+            sale_price_minor: None,
+            shipping_class: "parcel".into(),
+            selling_unit: "shirt".into(),
+            step_thousandths: 1000,
+            pieces_per_unit: 1,
+            min_thousandths: 1000,
+            max_thousandths: None,
+            status: VariantStatus::Active,
+        };
+        upsert_variant(&mut tx, store, &variant, None, 1, 1000)
+            .await
+            .unwrap();
+    }
+    let stored = upsert_variant_choices(&mut tx, store, choices, None, 1, 1000)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    stored
 }

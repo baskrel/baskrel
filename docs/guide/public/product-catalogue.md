@@ -16,7 +16,7 @@ The shop can order categories, give each a description and thumbnail, and group 
 
 ## Which sizes do we sell for product 41?
 
-Check the saved choices in your shop. For example, a T-shirt might come in small and medium, with small selected by default. If medium comes in blue only, hide the red option when the shopper chooses medium. Check that each matching SKU is active, the product is published and the shop can sell it through this channel.
+Ask a connected staff assistant which sizes the shop offers in red for product 41. A staff member with read access can check the saved choices and matching variant IDs. Replacing the full definition needs separate permission and human confirmation. Check stock separately. For example, a T-shirt might come in small and medium, with small selected by default. If medium comes in blue only, hide the red option when the shopper chooses medium. Check that each matching SKU is active, the product is published and the shop can sell it through this channel.
 
 ## Show the exact format
 
