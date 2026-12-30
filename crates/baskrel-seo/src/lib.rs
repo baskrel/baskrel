@@ -8,6 +8,7 @@ mod html;
 pub mod redirects;
 pub mod safe_regex;
 mod sitemap;
+pub mod social;
 pub use sitemap::{
     MAX_SITEMAP_BYTES, MAX_SITEMAP_URLS, SitemapEntry, SitemapIndex, SitemapShard, sitemap,
     sitemap_index,
@@ -29,6 +30,9 @@ pub enum Error {
     RedirectLoop,
     Robots,
     SitemapIndex,
+    Schema,
+    Social,
+    Settings,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,6 +73,27 @@ pub struct Page {
     pub product: Option<Product>,
 }
 
+/// Optional metadata extensions passed to [`Page::head_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct HeadOptions {
+    pub social: Option<social::SocialMeta>,
+    pub meta_keywords: Option<String>,
+    pub robots: Option<editorial::RobotsDirective>,
+}
+
+const MAX_META_KEYWORDS_CHARS: usize = 500;
+
+/// Validate an absolute HTTPS URL without credentials, fragments, whitespace, or control chars.
+pub fn validate_https_origin(raw: &str) -> Result<(), Error> {
+    origin(raw).map(|_| ())
+}
+
+/// Validate that `url` is a valid HTTPS URL sharing the exact origin of `site_origin`.
+pub fn validate_same_origin(url: &str, site_origin: &str) -> Result<(), Error> {
+    let site = origin(site_origin)?;
+    local(url, &site)
+}
+
 pub(crate) fn origin(raw: &str) -> Result<Origin, Error> {
     let url = Url::parse(raw).map_err(|_| Error::Url)?;
     if url.scheme() != "https"
@@ -94,6 +119,10 @@ pub(crate) fn valid_label(s: &str) -> bool {
     !s.trim().is_empty() && !s.contains('\0')
 }
 
+pub(crate) fn valid_bounded_text(s: &str, max_chars: usize) -> bool {
+    !s.trim().is_empty() && s.chars().count() <= max_chars && !s.chars().any(char::is_control)
+}
+
 fn language(tag: &str) -> Result<(), Error> {
     let mut parts = tag.split('-');
     let main = parts.next().ok_or(Error::Language)?;
@@ -111,12 +140,12 @@ fn language(tag: &str) -> Result<(), Error> {
 impl Page {
     /// An escaped HTML fragment for insertion once in the document head.
     pub fn head(&self) -> Result<String, Error> {
-        self.render(None, None)
+        self.render(None, &HeadOptions::default())
     }
 
     /// Include the name of this origin's website and link it to the page.
     pub fn head_for(&self, merchant: &str) -> Result<String, Error> {
-        self.render(Some(merchant), None)
+        self.render(Some(merchant), &HeadOptions::default())
     }
 
     /// Render the document head with an explicit robots directive override.
@@ -125,14 +154,19 @@ impl Page {
         merchant: Option<&str>,
         robots: editorial::RobotsDirective,
     ) -> Result<String, Error> {
-        self.render(merchant, Some(robots))
+        let options = HeadOptions {
+            robots: Some(robots),
+            ..HeadOptions::default()
+        };
+        self.render(merchant, &options)
     }
 
-    fn render(
-        &self,
-        merchant: Option<&str>,
-        robots: Option<editorial::RobotsDirective>,
-    ) -> Result<String, Error> {
+    /// Render the document head with optional social overrides, keywords, and robots directives.
+    pub fn head_with_options(&self, options: &HeadOptions) -> Result<String, Error> {
+        self.render(None, options)
+    }
+
+    fn render(&self, merchant: Option<&str>, options: &HeadOptions) -> Result<String, Error> {
         let site = origin(&self.canonical)?;
         if !valid_label(&self.title)
             || self.description.contains('\0')
@@ -142,6 +176,14 @@ impl Page {
         }
         if let Some(image) = &self.image {
             origin(image)?;
+        }
+        if let Some(social) = &options.social {
+            social.validate()?;
+        }
+        if let Some(keywords) = &options.meta_keywords
+            && !valid_bounded_text(keywords, MAX_META_KEYWORDS_CHARS)
+        {
+            return Err(Error::Text);
         }
         for (name, url) in &self.breadcrumbs {
             if !valid_label(name) {
@@ -165,7 +207,7 @@ impl Page {
             }
         }
         let data = graph::structured(self, merchant, &site);
-        Ok(html::head(self, merchant, robots, &data))
+        Ok(html::head(self, merchant, options, &data))
     }
 
     fn check_languages(&self) -> Result<(), Error> {
