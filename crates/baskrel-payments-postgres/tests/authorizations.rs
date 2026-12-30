@@ -4709,3 +4709,198 @@ async fn reconcile_pending_authorization_ops_revalidates_age_after_slow_token_lo
 
     db.close().await.unwrap();
 }
+
+async fn run_age_expires_during_update_test(opts: sqlx::postgres::PgConnectOptions) {
+    let mut db = PgConnection::connect_with(&opts).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    let account = "worker-update-age/shop";
+    let op = 59401u64;
+
+    transaction(&mut db, async |tx| {
+        start_authorize(
+            tx,
+            op as i64,
+            op,
+            account,
+            "CAD",
+            cad(500),
+            cad(500),
+            0,
+            "ord-59401",
+            100,
+            10_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    let worker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("SET lock_timeout = '5s'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    let mut locker = PgConnection::connect_with(&opts).await.unwrap();
+    let mut observer = PgConnection::connect_with(&opts).await.unwrap();
+    sqlx::query("SET lock_timeout = '5s'")
+        .execute(&mut locker)
+        .await
+        .unwrap();
+    // SHARE allows Phase A SELECT and SELECT ... FOR UPDATE (ROW SHARE) to pass
+    // while blocking the claim UPDATE (ROW EXCLUSIVE) until rolled back.
+    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+    sqlx::query("LOCK TABLE baskrel_payments.authorization_operations IN SHARE MODE")
+        .execute(&mut locker)
+        .await
+        .unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gateway = RecordingSharedRefGateway {
+        shared_order_id: "ord-59401".to_string(),
+        shared_txn_number: "txn-59401".to_string(),
+        calls: Arc::clone(&calls),
+    };
+    let policy = PaymentInquiryPolicy {
+        max_inquiries: 1,
+        max_age_ms: Some(400),
+    };
+    let token_calls = AtomicUsize::new(0);
+
+    // Operation age is 50ms at start (150 - 100), leaving 350ms headroom so
+    // SELECT ... FOR UPDATE and token lookup pass before UPDATE blocks.
+    let worker_fut = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        150,
+        policy,
+        |id| {
+            assert_eq!(id, op);
+            token_calls.fetch_add(1, Ordering::SeqCst);
+            Some("tok-update-wait-59401".to_string())
+        },
+    );
+
+    let releaser_fut = async {
+        let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_lock_wait = false;
+        while tokio::time::Instant::now() < wait_deadline {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM pg_stat_activity
+                     WHERE pid = $1
+                       AND wait_event_type = 'Lock'
+                       AND state = 'active'
+                 )",
+            )
+            .bind(worker_pid)
+            .fetch_one(&mut observer)
+            .await
+            .unwrap();
+            if waiting {
+                saw_lock_wait = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if saw_lock_wait {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let rollback_res = sqlx::query("ROLLBACK").execute(&mut locker).await;
+        (saw_lock_wait, rollback_res)
+    };
+
+    let (worker_res, (saw_lock_wait, rollback_res)) = tokio::join!(worker_fut, releaser_fut);
+    rollback_res.unwrap();
+    observer.close().await.unwrap();
+    locker.close().await.unwrap();
+
+    assert!(
+        saw_lock_wait,
+        "worker must block on SHARE lock during claim UPDATE"
+    );
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        1,
+        "token callback must run before claim UPDATE blocks"
+    );
+    let report = worker_res.unwrap();
+    assert_eq!(report.errors, 1);
+    assert_eq!(report.escalated, vec![op]);
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "expired operation must not dispatch HTTP when age expires during claim UPDATE"
+    );
+
+    let inquiry_attempts: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.authorization_operations
+         WHERE operation_id = $1::text::numeric",
+    )
+    .bind(op.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        inquiry_attempts, 1,
+        "durable inquiry claim remains conservatively retained after post-commit expiry"
+    );
+
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn reconcile_pending_authorization_ops_skips_dispatch_when_age_expires_during_update() {
+    let base_url =
+        std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let isolated_db = format!("baskrel_age_update_{}_{}", std::process::id(), nanos);
+    assert!(
+        isolated_db.len() <= 63
+            && isolated_db
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        "invalid PostgreSQL database identifier: {isolated_db}"
+    );
+    let mut admin = PgConnection::connect(&base_url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE {isolated_db}"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let opts = base_url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap()
+        .database(&isolated_db);
+
+    let body = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(run_age_expires_during_update_test(opts));
+    })
+    .await;
+
+    let drop_res = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {isolated_db} WITH (FORCE)"
+    )))
+    .execute(&mut admin)
+    .await;
+    let _ = admin.close().await;
+    drop_res.unwrap();
+
+    if let Err(join_err) = body {
+        std::panic::resume_unwind(join_err.into_panic());
+    }
+}

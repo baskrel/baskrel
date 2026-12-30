@@ -98,7 +98,7 @@ enum AttemptRefState {
 }
 
 enum ClaimOutcome {
-    Claimed,
+    Claimed { requested_ms: i64 },
     Resolved,
     Escalated,
 }
@@ -195,6 +195,16 @@ fn validate_call(
     Ok(())
 }
 
+fn age_allowed(requested_ms: i64, now_ms: i64, policy: PaymentInquiryPolicy) -> bool {
+    if let Some(max_age_ms) = policy.max_age_ms {
+        let age = i128::from(now_ms) - i128::from(requested_ms);
+        if age > i128::from(max_age_ms) {
+            return false;
+        }
+    }
+    true
+}
+
 fn inquiry_allowed(
     requested_ms: i64,
     inquiry_attempts: i32,
@@ -207,13 +217,7 @@ fn inquiry_allowed(
     {
         return false;
     }
-    if let Some(max_age_ms) = policy.max_age_ms {
-        let age = i128::from(now_ms) - i128::from(requested_ms);
-        if age > i128::from(max_age_ms) {
-            return false;
-        }
-    }
-    true
+    age_allowed(requested_ms, now_ms, policy)
 }
 
 fn record_gateway_error(report: &mut ReconcileReport, id: u64, err: &GatewayError) {
@@ -372,7 +376,7 @@ async fn claim_attempt(
         .execute(&mut **tx)
         .await?;
 
-        Ok(ClaimOutcome::Claimed)
+        Ok(ClaimOutcome::Claimed { requested_ms })
     })
     .await
 }
@@ -466,13 +470,24 @@ where
 /// returned `Err`).
 ///
 /// Caller obligations:
-/// - Close or discard `db` on any `Err` returned by `poll_pending_attempts`.
-/// - If cancelling strictly during `try_acquire`, or keeping a cancelled `db`
-///   idle without executing another query or returning it to a pool, close or
-///   discard `db`.
-/// - Require session affinity (no transaction-level pooling proxies) and
-///   `EXECUTE` permission on `pg_advisory_unlock` (SQLx's queued fallback
-///   unlock consumes errors on `wait_until_ready()`).
+/// - Under the pinned `sqlx-postgres 0.9.0` dependency, cancelling
+///   `poll_pending_attempts` at an unknown phase (including during `BEGIN`,
+///   where `transaction_depth` is still `0`) can leave an uncommitted
+///   PostgreSQL transaction open on `db` while `is_in_transaction()` still
+///   reports `false`, and cancelling during `try_acquire` may also strand the
+///   advisory lock. Always physically close or discard `db` (never reuse it or
+///   return it to a pool) whenever cancelling `poll_pending_attempts` or
+///   receiving any `Err` from `poll_pending_attempts`.
+/// - Require session affinity (no transaction-level pooling proxies).
+/// - Grant restricted polling roles `UPDATE` privilege on at least one column
+///   of `baskrel_payments.attempts` (required by `SELECT ... FOR UPDATE`),
+///   `EXECUTE` on `pg_try_advisory_lock` and `pg_advisory_unlock`, and
+///   `INSERT`/`UPDATE` on `baskrel_payments.attempt_inquiries` (refund
+///   writers committing `Action::RequestRefund` also need `INSERT` on
+///   `baskrel_payments.attempt_inquiries`). Queued fallback unlock errors can
+///   surface on subsequent connection use or pool-return validation (causing
+///   pool return to close the connection); only the queued boolean return value
+///   itself is discarded.
 /// - Callers applying `ReconcileCandidate` values after `poll_pending_attempts`
 ///   returns must serialize polling-through-application per `(account,
 ///   currency_code)`. Multi-currency accounts sharing an `account` string still
@@ -486,10 +501,16 @@ where
 /// attempts resolved concurrently, and failing closed on repeat
 /// identical-amount refunds after a prior decline on the same capture because
 /// providers without a wire-level refund attempt-ID field cannot distinguish
-/// the retry from the declined attempt), executes every
-/// `gateway.inquire_status` call outside any database transaction, validates
-/// every approved outcome (rejecting echoed parent transaction numbers and
-/// duplicate provider references), and returns only verified final candidates.
+/// the retry from the declined attempt), rechecks inquiry age immediately
+/// after the claim transaction commits and before calling
+/// `gateway.inquire_status` (if age expired during the claim `UPDATE` or
+/// `COMMIT`, increments `report.errors`, appends the payment ID to
+/// `report.escalated`, and skips HTTP dispatch while keeping the already
+/// committed `inquiry_attempts` claim consumed conservatively so
+/// `max_inquiries` is never exceeded), executes every `gateway.inquire_status`
+/// call outside any database transaction, validates every approved outcome
+/// (rejecting echoed parent transaction numbers and duplicate provider
+/// references), and returns only verified final candidates.
 ///
 /// Subsequent database errors during per-item claim or duplicate-reference
 /// checks preserve already-accumulated candidates and report counts (continuing
@@ -609,7 +630,7 @@ where
         let mut candidates = Vec::new();
         let mut seen_approved_refs = HashSet::new();
         for (pending, provider_order_id, parent_txn_number) in ready {
-            match claim_attempt(
+            let requested_ms = match claim_attempt(
                 guard.as_mut(),
                 pending.payment_id,
                 now_ms,
@@ -624,11 +645,17 @@ where
                     report.escalated.push(pending.payment_id);
                     continue;
                 }
-                Ok(ClaimOutcome::Claimed) => {}
+                Ok(ClaimOutcome::Claimed { requested_ms }) => requested_ms,
                 Err(err) => match record_worker_error(&mut report, pending.payment_id, &err) {
                     DbErrorAction::Continue => continue,
                     DbErrorAction::Break => break,
                 },
+            };
+            let dispatch_now_ms = effective_now_ms(now_ms, batch_start.elapsed());
+            if !age_allowed(requested_ms, dispatch_now_ms, policy) {
+                report.errors += 1;
+                report.escalated.push(pending.payment_id);
+                continue;
             }
 
             let operation = match pending.kind {
@@ -765,13 +792,28 @@ where
 /// drop the token, and `token_for_operation` must be fast and non-blocking —
 /// avoid I/O while holding the operation row lock), refreshes elapsed time and
 /// revalidates inquiry age after token lookup before updating
-/// `inquiry_attempts` and `last_inquired_ms`, executes every
-/// `gateway.inquire_status` call outside any database transaction, and commits
-/// each verified final outcome immediately in its own
-/// [`baskrel_postgres::transaction`]. Subsequent database errors during
-/// per-item claims or outcome application preserve accumulated report counts
-/// (continuing past recoverable SQLSTATE errors and stopping early on
-/// connection/IO/protocol errors or fatal/shutdown PostgreSQL responses).
+/// `inquiry_attempts` and `last_inquired_ms`, rechecks inquiry age immediately
+/// after the claim transaction commits and before calling
+/// `gateway.inquire_status` (if age expired during the claim `UPDATE` or
+/// `COMMIT`, increments `report.errors`, appends the operation ID to
+/// `report.escalated`, and skips HTTP dispatch while keeping the already
+/// committed `inquiry_attempts` claim consumed conservatively so
+/// `max_inquiries` is never exceeded), executes every `gateway.inquire_status`
+/// call outside any database transaction, and commits each verified final
+/// outcome immediately in its own [`baskrel_postgres::transaction`].
+/// Subsequent database errors during per-item claims or outcome application
+/// preserve accumulated report counts (continuing past recoverable SQLSTATE
+/// errors and stopping early on connection/IO/protocol errors or
+/// fatal/shutdown PostgreSQL responses).
+///
+/// Caller obligations:
+/// - Under the pinned `sqlx-postgres 0.9.0` dependency, cancelling
+///   `reconcile_pending_authorization_ops` at an unknown phase (including during
+///   `BEGIN`, where `transaction_depth` is still `0`) can leave an uncommitted
+///   PostgreSQL transaction open on `db` while `is_in_transaction()` still
+///   reports `false`. Always physically close or discard `db` (never reuse it
+///   or return it to a pool) whenever cancelling
+///   `reconcile_pending_authorization_ops`.
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_pending_authorization_ops<C, G, F>(
     db: &mut PgConnection,
@@ -874,6 +916,12 @@ where
                 DbErrorAction::Break => break,
             },
         };
+        let dispatch_now_ms = effective_now_ms(now_ms, batch_start.elapsed());
+        if !age_allowed(op.requested_ms, dispatch_now_ms, policy) {
+            report.errors += 1;
+            report.escalated.push(op.operation_id);
+            continue;
+        }
 
         let operation = match op.kind {
             AuthorizationOpKind::Authorize => GatewayOperation::Authorize,
