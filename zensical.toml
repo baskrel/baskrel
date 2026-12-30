@@ -198,6 +198,7 @@ nav = [
     ] },
     { "Invoices and reports" = [
       { "Which report to use" = "explanation/reports.md" },
+      { "Set the store address and countries" = "how-to/operations/store-details.md" },
       { "Allocate document numbers" = "how-to/operations/numbering.md" },
       { "Issue a PDF invoice" = "how-to/operations/invoices.md" },
       { "Print a packing slip" = "how-to/operations/packing-slips.md" },

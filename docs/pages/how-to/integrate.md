@@ -48,6 +48,7 @@ Core gives you Rust functions and database adapters. Your application supplies t
 | Web pages and checkout | The starter Storefront demo | Your live pages |
 | An HTTP API for other systems | Two [read-only routes](../reference/storefront.md#read-only-endpoints) in the starter, and [staff MCP](operations/staff-mcp.md) | Any other routes and their keys |
 | Notices to other systems when an order changes | No webhooks | Your own queue and sender |
+| Store address, currency and countries | [A place for each](operations/store-details.md), and an editable store address | Zone storage, currency choice and any settings screen |
 | Timed jobs | Functions to call | [The timer](operations/scheduled-work.md) |
 
 ## Verify the store’s policy
