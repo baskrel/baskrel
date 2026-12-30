@@ -29,7 +29,7 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | [gift-cards-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-gift-cards-postgres) · [API](../api/baskrel_gift_cards_postgres/) | Stored balances, order allocations and refunds. |
 | [shipping](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-shipping) · [API](../api/baskrel_shipping/) | Delivery terms for a zone supplied by the store. |
 | [tax](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-tax) · [API](../api/baskrel_tax/) | Ordered rates, discount allocation, tax components and credits. |
-| [tax-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-tax-postgres) · [API](../api/baskrel_tax_postgres/) | Tax schedule lookup by jurisdiction and effective date. |
+| [tax-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-tax-postgres) · [API](../api/baskrel_tax_postgres/) | Dated tax schedule lookup, listing, CSV transfer and future schedule removal. |
 | [cart](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-cart) · [API](../api/baskrel_cart/) | Tax-exclusive cart inputs, promotions and settled quote totals. |
 | [carts-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-carts-postgres) · [API](../api/baskrel_carts_postgres/) | Revisioned selections that the store reprices on use. |
 | [checkout-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-checkout-postgres) · [API](../api/baskrel_checkout_postgres/) | Private checkout snapshots shared across workers. |

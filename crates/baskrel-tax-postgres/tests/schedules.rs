@@ -647,7 +647,7 @@ async fn validation_rejects_malformed_inputs_and_non_read_committed() -> Result<
         Err(Error::Invalid)
     ));
 
-    // Non-READ COMMITTED isolation must be rejected for define_schedule and retire_schedule.
+    // Schedule writes require READ COMMITTED.
     let mut tx = db.begin().await?;
     let id = define_schedule(
         &mut tx,
@@ -676,6 +676,10 @@ async fn validation_rejects_malformed_inputs_and_non_read_committed() -> Result<
     ));
     assert!(matches!(
         retire_schedule(&mut tx, id, 5_000).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        baskrel_tax_postgres::import_schedules_csv(&mut tx, HEADER.as_bytes()).await,
         Err(Error::Invalid)
     ));
     tx.rollback().await?;
@@ -728,5 +732,170 @@ async fn concurrent_overlapping_define_schedule_allows_only_one_winner() -> Resu
     assert_eq!(winners, 1);
     assert_eq!(overlaps, 7);
 
+    Ok(())
+}
+
+const HEADER: &str = "country,region,postal_prefix,tax_class,kind,effective_from_ms,effective_to_ms,code,ppm,compound,priority\n";
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn csv_round_trip_preserves_components_exceptions_and_future_cutovers() -> Result<(), Error> {
+    use baskrel_tax_postgres::{
+        delete_schedule, export_schedules_csv, import_schedules_csv, list_schedules,
+    };
+    let mut db = connection().await;
+    let mut tx = db.begin().await?;
+    let csv = format!(
+        "{HEADER}\
+        CX,R1,A1,seasonal,taxable,100,200,\"A,B\",50000,false,-1\n\
+        CX,R1,A1,seasonal,taxable,100,200,SECOND,100000,true,2\n\
+        CX,R1,A1,seasonal,zero_rated,200,,,,,\n\
+        CX,,,seasonal,exempt,100,,,,,\n"
+    );
+    let ids = import_schedules_csv(&mut tx, csv.as_bytes()).await?;
+    let listed = list_schedules(&mut tx, " SEASONAL ").await?;
+    assert_eq!(listed.len(), 3);
+    assert_eq!(
+        listed.iter().map(|s| s.schedule_id).collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(
+        listed[0].input.rates,
+        [
+            rate("A,B", 50000, false, -1),
+            rate("SECOND", 100000, true, 2)
+        ]
+    );
+    assert_eq!(export_schedules_csv(&listed)?, csv.as_bytes());
+    let place = jurisdiction("CX", Some("R1"), Some("A12"));
+    assert_eq!(
+        resolve(&mut tx, &place, "seasonal", 100).await?.rates.len(),
+        2
+    );
+    assert!(matches!(
+        delete_schedule(&mut tx, ids[0], 100).await,
+        Err(Error::Invalid)
+    ));
+    delete_schedule(&mut tx, ids[0], 99).await?;
+    assert!(matches!(
+        delete_schedule(&mut tx, ids[0], 99).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        resolve(&mut tx, &place, "seasonal", 100).await?.kind,
+        RuleKind::Exempt
+    );
+    assert_eq!(list_schedules(&mut tx, "seasonal").await?, listed[1..]);
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn overlapping_csv_rolls_back_the_entire_file_inside_the_callers_transaction()
+-> Result<(), Error> {
+    use baskrel_tax_postgres::{import_schedules_csv, list_schedules};
+    let mut db = connection().await;
+    let mut tx = db.begin().await?;
+    let csv = format!(
+        "{HEADER}\
+        CX,,,bulk,taxable,100,200,A,50000,false,1\n\
+        cx,,,BULK,exempt,199,,,,,\n"
+    );
+    assert!(matches!(
+        import_schedules_csv(&mut tx, csv.as_bytes()).await,
+        Err(Error::Overlap)
+    ));
+    for invalid in [
+        "CX,,,bulk,exempt,250,,A,50000,false,1",
+        "CX,,,bulk,taxable,250,,A,50000.5,false,1",
+        "CX,,,bulk,taxable,250,,A,50000,false",
+        "CX,,,bulk,taxable,250,,A,50000,false,1\nCX,,,bulk,taxable,250,,a,60000,false,2",
+    ] {
+        let file = format!("{HEADER}CX,,,bulk,zero_rated,0,200,,,,\n{invalid}");
+        assert!(matches!(
+            import_schedules_csv(&mut tx, file.as_bytes()).await,
+            Err(Error::Invalid)
+        ));
+    }
+    assert!(list_schedules(&mut tx, "bulk").await?.is_empty());
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn future_deletion_never_leaves_a_preview_without_its_rates() -> Result<(), Error> {
+    use baskrel_tax_postgres::{delete_schedule, import_schedules_csv};
+    let mut db = connection().await;
+    let mut reader = connection().await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut reader)
+        .await?;
+    let mut tx = db.begin().await?;
+    let csv = format!(
+        "{HEADER}CX,,,preview,exempt,0,,,,,\nCX,R1,,preview,taxable,100,,A,50000,false,1\n"
+    );
+    let ids = import_schedules_csv(&mut tx, csv.as_bytes()).await?;
+    tx.commit().await?;
+
+    // Pause the preview at the rate table while the winning schedule disappears.
+    let mut tx = db.begin().await?;
+    sqlx::query("LOCK TABLE baskrel_tax.schedules IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("LOCK TABLE baskrel_tax.schedule_rates IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let preview = tokio::spawn(async move {
+        resolve(
+            &mut reader,
+            &jurisdiction("CX", Some("R1"), None),
+            "preview",
+            100,
+        )
+        .await
+    });
+    let start = std::time::Instant::now();
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+        .bind(pid)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        assert!(
+            start.elapsed().as_secs() < 5,
+            "preview never reached the rate table"
+        );
+    }
+    delete_schedule(&mut tx, ids[1], 99).await?;
+    tx.commit().await?;
+    let result = preview.await.unwrap()?;
+    assert!(
+        result.schedule_id == ids[0] && result.kind == RuleKind::Exempt
+            || result.schedule_id == ids[1] && result.rates.len() == 1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn skipped_parent_deletion_preserves_the_rates() -> Result<(), Error> {
+    use baskrel_tax_postgres::{delete_schedule, import_schedules_csv};
+    let mut db = connection().await;
+    let mut tx = db.begin().await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION pg_temp.skip_delete() RETURNS trigger LANGUAGE plpgsql AS
+        'BEGIN RETURN NULL; END';
+        CREATE TRIGGER skip_delete BEFORE DELETE ON baskrel_tax.schedules
+        FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_delete()",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let csv = format!("{HEADER}CX,,,protected,taxable,100,,A,50000,false,1\n");
+    let id = import_schedules_csv(&mut tx, csv.as_bytes()).await?[0];
+    assert!(delete_schedule(&mut tx, id, 99).await.is_err());
+    let result = resolve(&mut tx, &jurisdiction("CX", None, None), "protected", 100).await?;
+    assert_eq!(result.rates.len(), 1);
+    tx.rollback().await?;
     Ok(())
 }

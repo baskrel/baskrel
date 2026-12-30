@@ -51,7 +51,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Coupons | [Limited-use coupons](../how-to/selling/coupons.md) and [coupon list with usage and expiry](../how-to/selling/coupons.md#list-coupons-and-check-expiry) | Core |
 | Gift cards | [Stored value](../how-to/selling/gift-cards.md) | Core |
 | Quantity discounts | [Quantity prices](../how-to/selling/pricing.md) | Core |
-| Tax rates and classes | [Dated tax rates](../how-to/selling/tax.md). You supply the rates. | Core |
+| Tax rates and classes | [List, import and export dated rates by class](../how-to/selling/tax.md#list-and-transfer-schedules) in Core CSV format. You supply the rates and can remove future schedules. | Core |
 | Shipping zones | [Zones by country, region and postal code](../how-to/selling/shipping-zones.md) | Core |
 | Flat rate and free shipping | [Delivery rates](../how-to/selling/shipping-rates.md) | Core |
 | Local pickup | [Pickup checkout](../tutorials/pickup.md) in the starter, or [pickup rates](../how-to/selling/shipping-rates.md) | Starter, Core |
