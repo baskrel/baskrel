@@ -63,11 +63,11 @@ fn is_pan_separator(ch: char) -> bool {
 
 /// Validate an optional external provider reference for a tender kind.
 ///
-/// Prohibited on `Cash`, `GiftCard`, and `Promo` tenders. Rejects blank strings,
-/// control characters, whitespace, values longer than 128 bytes, and PAN-like
-/// runs of 13+ ASCII digits (consecutive or separated by whitespace, `-`,
-/// Unicode dashes, `_`, or `.`). Allows short provider transaction numbers such
-/// as `"1234567-0_1"`.
+/// Prohibited on `Cash`, `GiftCard`, and `Promo` tenders. Requires
+/// `^[A-Za-z0-9:._-]{1,64}$`, rejects PAN-like runs of 13+ ASCII digits
+/// (consecutive or separated by whitespace, `-`, Unicode dashes, `_`, or `.`),
+/// and rejects unseparated alphanumeric tokens of 24+ characters while allowing
+/// delimited provider references such as `"order-2026:1234567-0_1"`.
 pub fn validate_external_ref(kind: TenderKind, reference: Option<&str>) -> Result<(), Error> {
     let Some(raw) = reference else {
         return Ok(());
@@ -78,9 +78,16 @@ pub fn validate_external_ref(kind: TenderKind, reference: Option<&str>) -> Resul
     ) {
         return Err(Error::InvalidTender);
     }
-    if raw.trim().is_empty()
-        || raw.len() > 128
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    if !(1..=64).contains(&raw.len())
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+    {
+        return Err(Error::InvalidTender);
+    }
+    if raw
+        .split([':', '.', '_', '-'])
+        .any(|segment| segment.len() >= 24)
     {
         return Err(Error::InvalidTender);
     }

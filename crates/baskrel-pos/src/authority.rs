@@ -62,6 +62,14 @@ pub enum PosCommandEffect {
         quantity_thousandths: i64,
         disposition: PosReturnDisposition,
         currency: [u8; 3],
+        /// Ordered refund allocations `(capture_payment_id, tender_code, applied_minor, physical_cash_minor)`.
+        refunds: Vec<(u64, String, i64, i64)>,
+    },
+    AbortPaid {
+        order_id: u64,
+        session_id: u64,
+        /// Ordered refund allocations `(capture_payment_id, tender_code, applied_minor, physical_cash_minor)`.
+        refunds: Vec<(u64, String, i64, i64)>,
     },
     Reclassify {
         original_payment_id: u64,

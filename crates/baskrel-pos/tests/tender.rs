@@ -576,18 +576,24 @@ fn external_ref_redacts_validates_and_tender_codes_share_sql_pattern() {
         );
     }
 
-    // Rejects blank, control, whitespace, >128 bytes, and PAN-like digit runs (>= 13).
-    let too_long = "a".repeat(129);
+    // Rejects blank, control, whitespace, >64 bytes, disallowed chars,
+    // PAN-like digit runs (>= 13), and unseparated alphanumeric tokens >= 24 chars.
+    let too_long = "a".repeat(65);
+    let bearer_24 = "abc123def456ghi789jkl012";
+    let bearer_hex = "deadbeef01234567deadbeef";
     for bad in [
         "",
         "  ",
         "REF 1",
         "REF\n1",
+        "REF/1",
         too_long.as_str(),
         "4532123456789",
         "4532-1234-5678-9012",
         "4532\u{2013}1234\u{2013}5678\u{2013}9012",
         "4532_1234.5678-9",
+        bearer_24,
+        bearer_hex,
     ] {
         assert_eq!(
             validate_external_ref(TenderKind::ExternalTerminal, Some(bad)),
@@ -596,8 +602,13 @@ fn external_ref_redacts_validates_and_tender_codes_share_sql_pattern() {
         );
     }
 
-    // Allows legitimate Moneris txn_number strings and short terminal references.
-    for ok in ["TERM-1", "1234567-0_1", "123456789012"] {
+    // Allows legitimate Moneris order:txn strings and short terminal references.
+    for ok in [
+        "TERM-1",
+        "1234567-0_1",
+        "123456789012",
+        "order-2026-0001:1234567-0_1",
+    ] {
         assert_eq!(
             validate_external_ref(TenderKind::ExternalTerminal, Some(ok)),
             Ok(())

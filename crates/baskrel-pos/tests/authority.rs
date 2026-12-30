@@ -280,6 +280,7 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             quantity_thousandths: 1_000,
             disposition: PosReturnDisposition::Restock,
             currency: *b"CAD",
+            refunds: vec![(10, "cash".into(), 500, 500)],
         }),
     };
     let ret_diff_disp = PosCommand {
@@ -288,6 +289,7 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             quantity_thousandths: 1_000,
             disposition: PosReturnDisposition::Discard,
             currency: *b"CAD",
+            refunds: vec![(10, "cash".into(), 500, 500)],
         }),
         ..ret_base.clone()
     };
@@ -297,11 +299,23 @@ fn pos_command_effect_terms_prevent_confirmation_mismatch_across_material_fields
             quantity_thousandths: 2_000,
             disposition: PosReturnDisposition::Restock,
             currency: *b"CAD",
+            refunds: vec![(10, "cash".into(), 500, 500)],
+        }),
+        ..ret_base.clone()
+    };
+    let ret_diff_refund = PosCommand {
+        effect: Some(PosCommandEffect::Return {
+            line_id: 1,
+            quantity_thousandths: 1_000,
+            disposition: PosReturnDisposition::Restock,
+            currency: *b"CAD",
+            refunds: vec![(11, "card".into(), 500, 0)],
         }),
         ..ret_base.clone()
     };
     assert_ne!(ret_base, ret_diff_disp);
     assert_ne!(ret_base, ret_diff_qty);
+    assert_ne!(ret_base, ret_diff_refund);
 
     let reclass_base = PosCommand {
         permission: PosPermission::TenderReclassify,
