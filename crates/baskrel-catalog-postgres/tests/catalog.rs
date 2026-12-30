@@ -2006,3 +2006,258 @@ async fn sale_rechecks_membership_after_waiting_for_a_writer() {
     assert!(matches!(result, Err(Error::Conflict)));
     sale.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn default_edits_never_reselect_cart_lines() {
+    use baskrel_cart::selections::{Item, Selection};
+    use baskrel_catalog_postgres::{load_for_sale, review_items};
+
+    let mut db = connect().await;
+    let store = 10_190;
+    seed_shirts(&mut db, store, None).await;
+    let mut tx = db.begin().await.unwrap();
+    let mut choices = shirts();
+    upsert_variant_choices(&mut tx, store, &choices, None, 9, 1000)
+        .await
+        .unwrap();
+    let sale = load_for_sale(&mut tx, store, &[4101]).await.unwrap();
+    let (revision, prepared) = sale[0].choices.as_ref().unwrap();
+    let (variant, values) = prepared
+        .resolve(&BTreeMap::from([("colour".into(), "red".into())]), true)
+        .unwrap();
+    let small = Item {
+        id: u64::MAX,
+        variant,
+        thousandths: 2000,
+        selection: Some(Selection {
+            product: 41,
+            revision: *revision,
+            values,
+        }),
+    };
+    let saved = std::slice::from_ref(&small);
+    assert_eq!(
+        review_items(&mut tx, store, saved).await.unwrap()[0].keys,
+        ["size", "colour"]
+    );
+
+    choices.attributes[0].default = Some("M".into());
+    choices.attributes.reverse();
+    upsert_variant_choices(&mut tx, store, &choices, Some(1), 9, 2000)
+        .await
+        .unwrap();
+    let after_default = review_items(&mut tx, store, saved).await.unwrap();
+    let line = &after_default[0];
+    assert_eq!(line.item.id, small.id);
+    assert_eq!(line.item.selection.as_ref().unwrap().values["size"], "S");
+    assert_eq!(line.item.selection.as_ref().unwrap().revision, 2);
+    assert_eq!(line.keys, ["colour", "size"]);
+    assert_eq!(line.variant.sku, "SHIRT");
+
+    choices.variants[1].values.insert("size".into(), "S".into());
+    upsert_variant_choices(&mut tx, store, &choices, Some(2), 9, 3000)
+        .await
+        .unwrap();
+    let remapped = review_items(&mut tx, store, saved).await;
+    assert!(matches!(remapped, Err(Error::ReviewRequired)));
+}
+
+fn red_shirt(id: u64, variant: i64, size: &str) -> baskrel_cart::selections::Item {
+    baskrel_cart::selections::Item {
+        id,
+        variant,
+        thousandths: 2000,
+        selection: Some(baskrel_cart::selections::Selection {
+            product: 41,
+            revision: 1,
+            values: BTreeMap::from([
+                ("size".into(), size.into()),
+                ("colour".into(), "red".into()),
+            ]),
+        }),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn review_rejects_an_inactive_exact_winner_and_a_withdrawn_product() {
+    use baskrel_catalog_postgres::review_items;
+
+    let mut db = connect().await;
+    let store = 10_191;
+    seed_shirts(&mut db, store, None).await;
+    let mut tx = db.begin().await.unwrap();
+    upsert_variant_choices(&mut tx, store, &shirts(), None, 9, 1000)
+        .await
+        .unwrap();
+    let xl = [red_shirt(1, 4102, "XL")];
+    let hidden = variant_input(4102, 41, "SHIRT-RED-XL", 1200, None, VariantStatus::Hidden);
+    upsert_variant(&mut tx, store, &hidden, Some(1), 9, 2000)
+        .await
+        .unwrap();
+    let inactive = review_items(&mut tx, store, &xl).await;
+    assert!(matches!(inactive, Err(Error::Unavailable)));
+    assert!(matches!(
+        review_items(&mut tx, store, &[red_shirt(1, 4101, "XL")]).await,
+        Err(Error::ReviewRequired)
+    ));
+
+    let archived = product_input(41, "shirt", "Shirt", ProductStatus::Archived);
+    upsert_product(&mut tx, store, &archived, Some(1), 9, 3000)
+        .await
+        .unwrap();
+    assert!(matches!(
+        review_items(&mut tx, store, &[red_shirt(1, 4101, "S")]).await,
+        Err(Error::Unavailable)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn review_checks_line_steps_and_combined_bounds_before_a_merge() {
+    use baskrel_catalog::CatalogError::{Arithmetic, InvalidQuantity};
+    use baskrel_catalog_postgres::review_items;
+
+    let mut db = connect().await;
+    let store = 10_192;
+    seed_shirts(&mut db, store, None).await;
+    let mut tx = db.begin().await.unwrap();
+    upsert_variant_choices(&mut tx, store, &shirts(), None, 9, 1000)
+        .await
+        .unwrap();
+    let mut split = [red_shirt(2, 4101, "S"), red_shirt(1, 4101, "M")];
+    for item in &mut split {
+        item.thousandths = 1000;
+    }
+    let reviewed = review_items(&mut tx, store, &split).await.unwrap();
+    assert_eq!(
+        reviewed.into_iter().map(|r| r.item).collect::<Vec<_>>(),
+        split
+    );
+    assert!(matches!(
+        review_items(&mut tx, store, &split[..1]).await,
+        Err(Error::Catalog(InvalidQuantity))
+    ));
+
+    let mut halves = split.clone();
+    halves[0].thousandths = 500;
+    halves[1].thousandths = 1500;
+    let bad_step = review_items(&mut tx, store, &halves).await;
+    assert!(matches!(bad_step, Err(Error::Catalog(InvalidQuantity))));
+
+    let mut huge = split.clone();
+    huge[0].thousandths = i64::MAX / 1000 * 1000;
+    assert!(matches!(
+        review_items(&mut tx, store, &huge).await,
+        Err(Error::Catalog(Arithmetic))
+    ));
+
+    let mut limited = variant_input(4101, 41, "SHIRT", 1200, None, VariantStatus::Active);
+    limited.min_thousandths = 1000;
+    limited.max_thousandths = Some(1000);
+    upsert_variant(&mut tx, store, &limited, Some(1), 9, 2000)
+        .await
+        .unwrap();
+    let split_over_max = review_items(&mut tx, store, &split).await;
+    assert!(matches!(
+        split_over_max,
+        Err(Error::Catalog(InvalidQuantity))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn review_requires_complete_values_on_both_sides_of_a_merge() {
+    use baskrel_catalog_postgres::review_items;
+
+    let mut db = connect().await;
+    let store = 10_193;
+    seed_shirts(&mut db, store, None).await;
+    let mut tx = db.begin().await.unwrap();
+    let small = red_shirt(1, 4101, "S");
+    let mut plain = small.clone();
+    plain.selection = None;
+    let saved = std::slice::from_ref(&plain);
+    assert!(
+        review_items(&mut tx, store, saved).await.unwrap()[0]
+            .keys
+            .is_empty()
+    );
+    let mut choices = shirts();
+    upsert_variant_choices(&mut tx, store, &choices, None, 9, 1000)
+        .await
+        .unwrap();
+    assert!(matches!(
+        review_items(&mut tx, store, saved).await,
+        Err(Error::ReviewRequired)
+    ));
+
+    let incoming = red_shirt(2, 4101, "S");
+    let both = [small.clone(), incoming.clone()];
+    assert_eq!(review_items(&mut tx, store, &both).await.unwrap().len(), 2);
+    let mut wrong_parent = incoming.clone();
+    wrong_parent.selection.as_mut().unwrap().product = 42;
+    assert!(matches!(
+        review_items(&mut tx, store, &[small.clone(), wrong_parent]).await,
+        Err(Error::ReviewRequired)
+    ));
+
+    let mut stale = small.clone();
+    stale.selection.as_mut().unwrap().values.remove("size");
+    assert!(matches!(
+        review_items(&mut tx, store, &[stale, incoming]).await,
+        Err(Error::ReviewRequired)
+    ));
+
+    choices.attributes.push(Attribute {
+        key: "cut".into(),
+        values: vec!["regular".into()],
+        default: Some("regular".into()),
+        global: false,
+    });
+    upsert_variant_choices(&mut tx, store, &choices, Some(1), 9, 2000)
+        .await
+        .unwrap();
+    assert!(matches!(
+        review_items(&mut tx, store, &both).await,
+        Err(Error::ReviewRequired)
+    ));
+    choices.attributes.pop();
+    choices.attributes[0].default = None;
+    choices.attributes[0].values.remove(0);
+    upsert_variant_choices(&mut tx, store, &choices, Some(2), 9, 3000)
+        .await
+        .unwrap();
+    assert!(matches!(
+        review_items(&mut tx, store, &both).await,
+        Err(Error::ReviewRequired)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn review_rejects_duplicate_ids_and_impossible_selection_revisions() {
+    use baskrel_catalog_postgres::review_items;
+
+    let mut db = connect().await;
+    let store = 10_194;
+    seed_shirts(&mut db, store, None).await;
+    let mut tx = db.begin().await.unwrap();
+    upsert_variant_choices(&mut tx, store, &shirts(), None, 9, 1000)
+        .await
+        .unwrap();
+    let duplicate = [red_shirt(1, 4101, "S"), red_shirt(1, 4101, "M")];
+    assert!(matches!(
+        review_items(&mut tx, store, &duplicate).await,
+        Err(Error::Invalid)
+    ));
+    for revision in [0, 2] {
+        let mut incoming = red_shirt(2, 4101, "S");
+        incoming.selection.as_mut().unwrap().revision = revision;
+        assert!(matches!(
+            review_items(&mut tx, store, &[incoming]).await,
+            Err(Error::ReviewRequired)
+        ));
+    }
+}

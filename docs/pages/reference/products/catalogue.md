@@ -105,7 +105,15 @@ Catalogue migration `0008_choice_review.sql` leaves existing definitions uncheck
 
 ### Read offers for a sale
 
-Call `load_for_sale(tx, store, &variant_ids)` once for the whole basket in a read-committed transaction. It returns one `SaleProduct` per parent in ID order. Each contains the product, the distinct requested variants and `choices`. A missing variant fails the batch with `Missing`. If a variant changes parent while the sale waits for a lock, `load_for_sale` returns `Conflict`. Roll back and retry the entire sale read in a fresh transaction. A known product without a definition has `None`. For `Some((revision, prepared))`, recheck stored selections with defaults disabled and require the same winner. Check publication, variant status, channel, price and stock separately.
+For cart lines, call `baskrel_catalog_postgres::review_items(tx, store, &items)` in a read-committed transaction. Supply the whole proposed basket of `baskrel_cart::selections::Item` values. Include saved lines and incoming additions with distinct IDs before combining identical selections with `Items::put`. Review checks positive selling increments per line and applies the minimum and maximum to each variant’s combined quantity. Duplicate line IDs give `Invalid`.
+
+Each `ReviewedItem` contains the line, current product and variant, and keys in the display order of `prepared.attributes()`. Results keep input order, line IDs, quantities and complete values. Review updates the returned selection revision to the checked revision. It never fills missing defaults. A plain line has `selection: None`. A configured line with no attributes still needs `Some` with an empty map.
+
+- `ReviewRequired` covers a missing or changed selection, a different parent or winning variant, and a zero or future choice revision. Ask the shopper to select again when the saved values no longer apply.
+- `Unavailable` means the winning variant is inactive or the product is unpublished. Never fall back to another variant.
+- Check channel, eligibility, prices, taxes and available stock in the same transaction before accepting a new sale. Return changed terms for review.
+
+For a lower-level read, call `load_for_sale(tx, store, &variant_ids)` once for the whole basket in a read-committed transaction. It returns one `SaleProduct` per parent in ID order. Each contains the product, the distinct requested variants and `choices`. A missing variant fails the batch with `Missing`. If a variant changes parent while the sale waits for a lock, `load_for_sale` returns `Conflict`. Roll back and retry the entire sale read in a fresh transaction. A known product without a definition has `None`. For `Some((revision, prepared))`, recheck stored selections with defaults disabled and require the same winner. Check publication, variant status, channel, price and stock separately.
 
 Sales share product locks until the transaction ends. Product, variant, measurement and choice edits can wait. Edit several products in ascending ID order. Keep transactions short and release locks before waiting for a customer or payment provider. For these locks PostgreSQL requires `SELECT` on the product identity and `UPDATE` on at least one product column. Grant this only to trusted roles.
 

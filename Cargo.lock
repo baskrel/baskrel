@@ -242,6 +242,7 @@ name = "baskrel-catalog-postgres"
 version = "0.45.0"
 dependencies = [
  "baskrel-access",
+ "baskrel-cart",
  "baskrel-catalog",
  "baskrel-invoices",
  "baskrel-mcp",

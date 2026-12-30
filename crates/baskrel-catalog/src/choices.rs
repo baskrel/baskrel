@@ -141,6 +141,11 @@ impl Prepared {
         })
     }
 
+    /// Attributes in the display order of this revision.
+    pub fn attributes(&self) -> &[Attribute] {
+        &self.attributes
+    }
+
     /// Use defaults for new selections only. Recheck stored values with defaults disabled.
     pub fn resolve(&self, input: &Values, defaults: bool) -> Result<(i64, Values), ChoiceError> {
         validate_values(&self.attributes, input)?;

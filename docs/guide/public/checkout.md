@@ -18,6 +18,10 @@ Which coupons expire this month? If the store registers the coupons.list staff t
 
 Stores can save a customer’s selections and check current prices when the customer returns. At checkout, the store can confirm the reviewed terms and reserve the stock in one database transaction. If another buyer takes the last unit, the customer can review what changed.
 
+## Will changing the default size change a saved cart?
+
+A shop using Core’s cart review keeps the complete selection. If a shopper saved a small red shirt, a new default of medium leaves that shirt small. If small disappears or now points to another variant, ask the shopper to choose again. Review also checks the combined order limit when two sizes share a variant.
+
 ## Handle an interruption
 
 A lost connection after payment can leave a shopper unsure whether to try again. A store using Baskrel’s payment records can look up the original attempt and reconcile it with its payment provider before asking for another payment.

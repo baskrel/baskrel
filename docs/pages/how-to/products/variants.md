@@ -54,6 +54,10 @@ In a separate test shop, use product 41 for a T-shirt with active variants 4101 
 
 If you add a colour, medium blue takes priority over medium in any colour, regardless of row order. [The most specific match wins](../../reference/products/catalogue.md#variant-choices).
 
+### Will changing the default size change a saved cart?
+
+For a new selection, [prepare the definition](../../reference/products/catalogue.md#variant-choices) and call `prepared.resolve(&BTreeMap::new(), true)` with an empty map. Expect variant 4101 and a complete map containing `size` → `S`. Save both, along with the product ID and choice revision. If the shop later makes M the default, [review the cart](../../reference/products/catalogue.md#read-offers-for-a-sale) with `review_items`. The saved S stays S if 4101 still wins. If S disappears or moves to another variant, ask the shopper to choose again. A previously plain line also needs a choice once the product has a definition.
+
 ## Change a price without changing the product
 
 1. Read `load_variant(tx, store, 4101)`. Check the product ID, SKU, currency and revision.

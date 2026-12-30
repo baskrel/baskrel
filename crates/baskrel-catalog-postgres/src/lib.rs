@@ -15,6 +15,7 @@ pub mod gallery_store;
 pub mod mcp;
 pub mod options_store;
 pub mod products;
+mod sale;
 pub mod variant_choices;
 
 pub use bundles::{
@@ -37,6 +38,7 @@ pub use products::{
     select_visible_upsells, set_measurements, set_term_details, upsert_product,
     upsert_taxonomy_term, upsert_variant,
 };
+pub use sale::{ReviewedItem, review_items};
 pub use variant_choices::{
     Attribute, ChoiceReview, StoredVariantChoices, VariantChoice, VariantChoices, inspect_choices,
     load_variant_choices, upsert_variant_choices, verify_choices,
@@ -58,6 +60,7 @@ pub enum Error {
     Conflict,
     Missing,
     ReviewRequired,
+    Unavailable,
     TooComplex,
     Inactive,
     Isolation,
@@ -75,6 +78,7 @@ impl fmt::Display for Error {
             Self::Conflict => f.write_str("catalog persistence conflict"),
             Self::Missing => f.write_str("catalog record not found"),
             Self::ReviewRequired => f.write_str("review the saved variant choices before use"),
+            Self::Unavailable => f.write_str("catalog offer is unavailable"),
             Self::TooComplex => {
                 f.write_str("simplify variant assignments or reduce wildcard exceptions")
             }
