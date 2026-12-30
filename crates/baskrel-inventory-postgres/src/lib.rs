@@ -392,8 +392,28 @@ pub async fn transition(
     key: &str,
     action: Action,
 ) -> Result<State, Error> {
+    transition_receipt(tx, key, action)
+        .await
+        .map(|receipt| receipt.value)
+}
+
+/// Transition a reservation and report whether it was already in the resulting state
+/// (`replayed = prior_state == next_state`).
+///
+/// Callers composing multi-adapter workflows should compare `replayed` against the
+/// owning order or POS replay flag so an unexpected prior transition fails closed.
+pub async fn transition_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    action: Action,
+) -> Result<Receipt<State>, Error> {
     let claim = lock_request(tx, key).await?.ok_or(Error::InvalidRecord)?;
-    transition_locked(tx, key, claim, action).await
+    let prior_state = claim.lease.state;
+    let next_state = transition_locked(tx, key, claim, action).await?;
+    Ok(Receipt {
+        value: next_state,
+        replayed: prior_state == next_state,
+    })
 }
 
 /// Close an uncaptured order's hold under its current stock revision.

@@ -1,7 +1,7 @@
 use baskrel_inventory::{Action, Adjustment, State};
 use baskrel_inventory_postgres::{
-    Edit, Error, Key, adjust, load_opening, migrate, release_for_cancellation, reserve,
-    set_channel_blocked, transition,
+    Edit, Error, Key, Receipt, adjust, load_opening, migrate, release_for_cancellation, reserve,
+    set_channel_blocked, transition, transition_receipt,
 };
 use baskrel_postgres::transaction;
 use baskrel_values::Quantity;
@@ -877,5 +877,34 @@ async fn competing_checkout_tasks_can_sell_the_last_unit_only_once() {
         outcomes
             .iter()
             .any(|r| matches!(r, Err(Error::Inventory(baskrel_inventory::Error::Shortage))))
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn transition_receipt_distinguishes_fresh_capture_from_replay() {
+    let (mut db, q) = stocked(71300).await;
+    let key = "receipt-capture-1";
+    let (first, second) = transaction(&mut db, async |tx| {
+        reserve(tx, key, "pos", i64::MAX, &[q]).await?;
+        let first = transition_receipt(tx, key, Action::Capture).await?;
+        let second = transition_receipt(tx, key, Action::Capture).await?;
+        Ok::<_, Error>((first, second))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        first,
+        Receipt {
+            value: State::Captured,
+            replayed: false,
+        }
+    );
+    assert_eq!(
+        second,
+        Receipt {
+            value: State::Captured,
+            replayed: true,
+        }
     );
 }
