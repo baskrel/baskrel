@@ -1,6 +1,8 @@
 //! Exact shared stock in a caller-owned READ COMMITTED transaction.
 //! The store supplies trusted request IDs, authorized channel identifiers
 //! and deadlines. Propagate any failure to roll back the entire transaction.
+#![forbid(unsafe_code)]
+
 use baskrel_inventory::{Action, Balance, Change, Demand, Movement, Reservation, State};
 use baskrel_values::Quantity;
 use sqlx::{PgConnection, Postgres, Transaction};
