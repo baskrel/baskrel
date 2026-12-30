@@ -126,6 +126,30 @@ probe() { # side mode
 probe 0 old
 probe 1 new
 
+# Verify semantic integrity and confidentiality BEFORE invoking the Track 1 comparator
+# so asymmetric malformed fields or unknown keys never leak through raw comparator diffs.
+semantic_status=0
+/usr/bin/env -i PATH="$PATH" HOME="$work" LC_ALL=C \
+    "${probes[1]}" verify-report "$work/old.json" "$work/new.json" >"$work/semantic.json" || semantic_status=$?
+if [[ $semantic_status != 0 && $semantic_status != 1 ]]; then
+    fail "the full-year semantic report verifier failed"
+fi
+if [[ $semantic_status == 1 ]]; then
+    reported=1
+    python3 -I - "$work/semantic.json" <<'PY'
+import json, sys
+semantic = json.load(open(sys.argv[1]))
+print(json.dumps({
+    "schema": 1,
+    "ok": False,
+    "differences": [],
+    "replay_effects": [],
+    "semantic_violations": semantic.get("violations", []),
+}))
+PY
+    exit 1
+fi
+
 compare_status=0
 "$cache_root/compare/debug/baskrel-store-compare" \
     --old "$work/old.json" \
@@ -134,31 +158,6 @@ compare_status=0
     --new-revision "${shas[1]}" --new-version "${versions[1]}" \
     --new-tree "$work/1" >"$work/compare.json" || compare_status=$?
 
-if [[ $compare_status != 0 && $compare_status != 1 ]]; then
-    reported=1
-    cat "$work/compare.json"
-    exit "$compare_status"
-fi
-
-semantic_status=0
-/usr/bin/env -i PATH="$PATH" HOME="$work" LC_ALL=C \
-    "${probes[1]}" verify-report "$work/old.json" "$work/new.json" >"$work/semantic.json" || semantic_status=$?
-if [[ $semantic_status != 0 && $semantic_status != 1 ]]; then
-    fail "the full-year semantic report verifier failed"
-fi
-
 reported=1
-if [[ $semantic_status == 0 ]]; then
-    cat "$work/compare.json"
-    exit "$compare_status"
-fi
-
-python3 -I - "$work/compare.json" "$work/semantic.json" <<'PY'
-import json, sys
-report = json.load(open(sys.argv[1]))
-semantic = json.load(open(sys.argv[2]))
-report["ok"] = False
-report["semantic_violations"] = semantic.get("violations", [])
-print(json.dumps(report))
-PY
-exit 1
+cat "$work/compare.json"
+exit "$compare_status"

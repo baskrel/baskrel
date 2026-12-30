@@ -1,5 +1,5 @@
 //! Cross-cutting financial, inventory, privacy, sequence, evidence, and replay invariants.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use baskrel_gift_cards_postgres::{Card as GiftCard, balance as gift_card_balance};
 use baskrel_orders::{Action as OrderAction, Balance as OrderBalance, payments};
@@ -53,6 +53,31 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn map_entry_count(map: &BTreeMap<String, Vec<String>>) -> usize {
+    map.values().map(Vec::len).sum()
+}
+
+fn map_sha256(map: &BTreeMap<String, Vec<String>>) -> String {
+    let mut hasher = Sha256::new();
+    for (key, vals) in map {
+        hasher.update((key.len() as u64).to_be_bytes());
+        hasher.update(key.as_bytes());
+        hasher.update((vals.len() as u64).to_be_bytes());
+        for val in vals {
+            hasher.update((val.len() as u64).to_be_bytes());
+            hasher.update(val.as_bytes());
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest.as_slice() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 impl EffectsCheckpoint {
     pub fn capture(effects: &Effects) -> Self {
         Self {
@@ -68,9 +93,12 @@ impl EffectsCheckpoint {
             "moneris_http_calls": self.moneris.http_calls,
             "moneris_unique_charges": self.moneris.unique_charges,
             "moneris_inquiries": self.moneris.inquiries,
-            "moneris_captures_by_order": self.moneris.captures_by_order,
-            "moneris_voids_by_order": self.moneris.voids_by_order,
-            "moneris_refunds_by_order": self.moneris.refunds_by_order,
+            "moneris_capture_count": map_entry_count(&self.moneris.captures_by_order),
+            "moneris_captures_sha256": map_sha256(&self.moneris.captures_by_order),
+            "moneris_void_count": map_entry_count(&self.moneris.voids_by_order),
+            "moneris_voids_sha256": map_sha256(&self.moneris.voids_by_order),
+            "moneris_refund_count": map_entry_count(&self.moneris.refunds_by_order),
+            "moneris_refunds_sha256": map_sha256(&self.moneris.refunds_by_order),
             "mail_transport_attempts": self.mail.transport_attempts,
             "mail_unique_deliveries": self.mail.unique_deliveries,
             "mail_delivered_key_count": delivered_keys.len(),

@@ -111,7 +111,8 @@ pub fn summarize_table_diff(table: &str, before: &[String], after: &[String]) ->
     (before_summary, after_summary)
 }
 
-/// Exact expected audit row and rate-limit actor for a durable authorization replay step.
+/// Exact expected audit row, clock timestamp, and rate-limit actor for a durable
+/// authorization replay step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedAccessAudit {
     pub store: u64,
@@ -123,6 +124,7 @@ pub struct ExpectedAccessAudit {
     pub target: Option<u64>,
     pub challenge_serial: Option<u64>,
     pub outcome: String,
+    pub expected_ms: i64,
 }
 
 fn json_as_i64(val: Option<&Value>) -> Option<i64> {
@@ -198,9 +200,14 @@ fn is_expected_audit_append(
         && outcome_ok
 }
 
-/// Validate that `baskrel_access.authorities` only advanced `last_ms` monotonically
-/// and return `(before_last_ms, after_last_ms)` for minute-window attempt validation.
-fn monotonic_authority_clock_bounds(before: &[String], after: &[String]) -> Option<(i64, i64)> {
+/// Validate that `baskrel_access.authorities` advanced `last_ms` to the exact
+/// `expected_ms` simulated clock without changing any other field, and return
+/// `(before_last_ms, expected_ms)` for minute-window attempt validation.
+fn exact_authority_clock_bounds(
+    before: &[String],
+    after: &[String],
+    expected_ms: i64,
+) -> Option<(i64, i64)> {
     if before.len() != after.len() || before.len() != 1 {
         return None;
     }
@@ -210,10 +217,10 @@ fn monotonic_authority_clock_bounds(before: &[String], after: &[String]) -> Opti
     let a_obj = a_val.as_object_mut()?;
     let b_ms = b_obj.remove("last_ms").and_then(|v| v.as_i64())?;
     let a_ms = a_obj.remove("last_ms").and_then(|v| v.as_i64())?;
-    if a_ms < b_ms || b_obj != a_obj {
+    if expected_ms < b_ms || a_ms != expected_ms || b_obj != a_obj {
         return None;
     }
-    Some((b_ms, a_ms))
+    Some((b_ms, expected_ms))
 }
 
 /// Validate that `baskrel_access.attempts` updated strictly for `(expected.store, expected.actor_person)`
@@ -286,6 +293,96 @@ async fn stored_rows(db: &mut PgConnection) -> Outcome<BTreeMap<String, Vec<Stri
     Ok(stored)
 }
 
+struct EvaluatedStepDiff {
+    before_diffs: Vec<Value>,
+    after_diffs: Vec<Value>,
+    auth_audit_delta: Option<Value>,
+}
+
+fn evaluate_step_diffs(
+    before_rows: &BTreeMap<String, Vec<String>>,
+    after_rows: &BTreeMap<String, Vec<String>>,
+    expected_audit: Option<&ExpectedAccessAudit>,
+) -> EvaluatedStepDiff {
+    let all_tables: BTreeSet<&str> = before_rows
+        .keys()
+        .chain(after_rows.keys())
+        .map(String::as_str)
+        .collect();
+    let mut before_diffs = Vec::new();
+    let mut after_diffs = Vec::new();
+
+    // Validate expected audit, authority clock, and attempt updates unconditionally
+    // (never skip when `before == after`). Derive minute rollover strictly from
+    // `expected.expected_ms`, never from the observed `after_last_ms`.
+    let (auth_audit_delta, audit_ok, clock_ok, attempts_ok) = if let Some(expected) = expected_audit
+    {
+        let b_audit = before_rows
+            .get(ACCESS_AUDIT_TABLE)
+            .map_or(&[][..], Vec::as_slice);
+        let a_audit = after_rows
+            .get(ACCESS_AUDIT_TABLE)
+            .map_or(&[][..], Vec::as_slice);
+        let b_auth = before_rows
+            .get(ACCESS_AUTHORITIES_TABLE)
+            .map_or(&[][..], Vec::as_slice);
+        let a_auth = after_rows
+            .get(ACCESS_AUTHORITIES_TABLE)
+            .map_or(&[][..], Vec::as_slice);
+        let b_att = before_rows
+            .get(ACCESS_ATTEMPTS_TABLE)
+            .map_or(&[][..], Vec::as_slice);
+        let a_att = after_rows
+            .get(ACCESS_ATTEMPTS_TABLE)
+            .map_or(&[][..], Vec::as_slice);
+
+        let audit_ok = is_expected_audit_append(b_audit, a_audit, expected);
+        let clock_bounds = exact_authority_clock_bounds(b_auth, a_auth, expected.expected_ms);
+        let minute_rolled = before_rows
+            .get(ACCESS_AUTHORITIES_TABLE)
+            .and_then(|rows| rows.first())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.get("last_ms").and_then(Value::as_i64))
+            .is_some_and(|b_ms| expected.expected_ms / 60_000 > b_ms / 60_000);
+        let attempts_ok = clock_bounds.is_some()
+            && is_expected_access_attempts_update(b_att, a_att, expected, minute_rolled);
+
+        let delta = json!({
+            "audit_rows_appended": if audit_ok { 1 } else { 0 },
+            "audit_outcome": if audit_ok { expected.outcome.as_str() } else { "mismatch" },
+            "authority_clock_exact": clock_bounds.is_some(),
+            "attempts_updated_exact": attempts_ok,
+        });
+        (Some(delta), audit_ok, clock_bounds.is_some(), attempts_ok)
+    } else {
+        (None, false, false, false)
+    };
+
+    for table in all_tables {
+        let b = before_rows.get(table).map_or(&[][..], Vec::as_slice);
+        let a = after_rows.get(table).map_or(&[][..], Vec::as_slice);
+        if b == a {
+            continue;
+        }
+        if expected_audit.is_some()
+            && ((table == ACCESS_AUDIT_TABLE && audit_ok)
+                || (table == ACCESS_AUTHORITIES_TABLE && clock_ok)
+                || (table == ACCESS_ATTEMPTS_TABLE && attempts_ok))
+        {
+            continue;
+        }
+        let (b_sum, a_sum) = summarize_table_diff(table, b, a);
+        before_diffs.push(b_sum);
+        after_diffs.push(a_sum);
+    }
+
+    EvaluatedStepDiff {
+        before_diffs,
+        after_diffs,
+        auth_audit_delta,
+    }
+}
+
 /// Records redacted per-retry DB and external-effect diffs around each independently
 /// committed replay command.
 pub struct StepRecorder<'a> {
@@ -347,60 +444,15 @@ impl<'a> StepRecorder<'a> {
         let after_effects = EffectsCheckpoint::capture(self.effects);
         let secrets = collect_secrets(&self.secrets, self.effects);
 
-        let all_tables: BTreeSet<&str> = before_rows
-            .keys()
-            .chain(after_rows.keys())
-            .map(String::as_str)
-            .collect();
-        let mut before_diffs = Vec::new();
-        let mut after_diffs = Vec::new();
-        let mut auth_audit_delta = serde_json::Map::new();
+        let evaluated = evaluate_step_diffs(&before_rows, &after_rows, expected_audit);
+        let before_diffs = evaluated.before_diffs;
+        let after_diffs = evaluated.after_diffs;
 
-        let clock_bounds = expected_audit.and_then(|_| {
-            let b = before_rows
-                .get(ACCESS_AUTHORITIES_TABLE)
-                .map_or(&[][..], Vec::as_slice);
-            let a = after_rows
-                .get(ACCESS_AUTHORITIES_TABLE)
-                .map_or(&[][..], Vec::as_slice);
-            monotonic_authority_clock_bounds(b, a)
-        });
-        let minute_rolled = clock_bounds.is_some_and(|(b_ms, a_ms)| a_ms / 60_000 > b_ms / 60_000);
-
-        for table in all_tables {
-            let b = before_rows.get(table).map_or(&[][..], Vec::as_slice);
-            let a = after_rows.get(table).map_or(&[][..], Vec::as_slice);
-            if b == a {
-                continue;
-            }
-            if let Some(expected) = expected_audit {
-                if table == ACCESS_AUDIT_TABLE && is_expected_audit_append(b, a, expected) {
-                    auth_audit_delta.insert("audit_rows_appended".into(), json!(1));
-                    auth_audit_delta.insert("audit_outcome".into(), json!(expected.outcome));
-                    continue;
-                }
-                if table == ACCESS_AUTHORITIES_TABLE && clock_bounds.is_some() {
-                    auth_audit_delta.insert("authority_clock_advanced".into(), json!(true));
-                    continue;
-                }
-                if table == ACCESS_ATTEMPTS_TABLE
-                    && clock_bounds.is_some()
-                    && is_expected_access_attempts_update(b, a, expected, minute_rolled)
-                {
-                    auth_audit_delta.insert("attempts_updated_exact".into(), json!(true));
-                    continue;
-                }
-            }
-            let (b_sum, a_sum) = summarize_table_diff(table, b, a);
-            before_diffs.push(b_sum);
-            after_diffs.push(a_sum);
-        }
-
-        if !auth_audit_delta.is_empty() {
+        if let Some(auth_audit_delta) = evaluated.auth_audit_delta {
             record(
                 self.seen,
                 format!("{SHOP_PREFIX}auth_audit/{step}"),
-                Value::Object(auth_audit_delta),
+                auth_audit_delta,
             )?;
         }
 
@@ -690,6 +742,15 @@ const REQUIRED_TRUE_OBSERVATIONS: &[&str] = &[
     "pos/non_variance_all_days_balanced",
 ];
 
+const REQUIRED_AUTH_AUDIT_STEPS: &[(&str, &str)] = &[
+    ("pos/auth_replay_abort_2", "allowed"),
+    ("pos/auth_replay_reclass_2", "allowed"),
+    ("pos/auth_replay_variance_2", "allowed"),
+    ("pos/auth_replay_return_single_3", "allowed"),
+    ("pos/auth_replay_return_bundle_3", "allowed"),
+    ("pos/auth_revoked_operator_denied", "denied:Permission"),
+];
+
 const NONZERO_ERROR_FIELDS: &[&str] = &[
     "errors",
     "auth_errors",
@@ -697,6 +758,9 @@ const NONZERO_ERROR_FIELDS: &[&str] = &[
     "error_count",
     "integrity_failed",
     "dead_letter",
+    "dead_lettered",
+    "retried",
+    "lease_lost",
 ];
 
 fn require_bool(
@@ -807,42 +871,76 @@ fn check_replay_value(
                     require_u64(map, key, "issued_count", Some(2), violations);
                 }
                 Some(ReplayShape::ExpectedRejection) => {
-                    require_nonempty_str(map, key, "expected_rejection", violations);
+                    if map.get("expected_rejection").and_then(Value::as_str)
+                        != Some("denied:Permission")
+                    {
+                        violations.push(format!(
+                            "{key}.expected_rejection: expected exact string denied:Permission"
+                        ));
+                    }
                 }
                 Some(ReplayShape::MarketingEnqueuedReplay) => {
                     require_bool(map, key, "replayed", true, violations);
-                    let enqueued = map
-                        .get("outcome")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.starts_with("Enqueued"));
-                    if !enqueued {
+                    require_bool(map, key, "outcome_replayed", true, violations);
+                    if map.get("outcome_kind").and_then(Value::as_str) != Some("enqueued_replay") {
+                        violations.push(format!(
+                            "{key}.outcome_kind: expected string enqueued_replay"
+                        ));
+                    }
+                    if let Some(outcome) = map.get("outcome")
+                        && !outcome.as_str().is_some_and(|s| {
+                            s.starts_with("Enqueued") && !s.contains("replayed: false")
+                        })
+                    {
                         violations.push(format!("{key}.outcome: expected Enqueued replay outcome"));
                     }
                 }
                 Some(ReplayShape::AnniversaryCleanup) => {
                     require_bool(map, key, "replayed", true, violations);
+                    require_bool(map, key, "outcome_replayed", true, violations);
                     require_u64(map, key, "deleted", Some(0), violations);
-                    let enqueued = map
-                        .get("outcome")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.starts_with("Enqueued"));
-                    if !enqueued {
+                    if map.get("outcome_kind").and_then(Value::as_str) != Some("enqueued_replay") {
+                        violations.push(format!(
+                            "{key}.outcome_kind: expected string enqueued_replay"
+                        ));
+                    }
+                    if let Some(outcome) = map.get("outcome")
+                        && !outcome.as_str().is_some_and(|s| {
+                            s.starts_with("Enqueued") && !s.contains("replayed: false")
+                        })
+                    {
                         violations.push(format!("{key}.outcome: expected Enqueued replay outcome"));
                     }
                 }
                 Some(ReplayShape::PaymentPoll) => {
-                    require_u64(map, key, "candidates", None, violations);
-                    require_u64(map, key, "approved", None, violations);
-                    require_u64(map, key, "auth_approved", None, violations);
-                    require_u64(map, key, "auth_errors", Some(0), violations);
+                    for field in [
+                        "candidates",
+                        "approved",
+                        "declined",
+                        "still_pending",
+                        "errors",
+                        "escalated",
+                        "auth_candidates",
+                        "auth_approved",
+                        "auth_declined",
+                        "auth_still_pending",
+                        "auth_errors",
+                        "auth_escalated",
+                    ] {
+                        require_u64(map, key, field, Some(0), violations);
+                    }
                 }
-                Some(ReplayShape::WebMailDrain) => {
-                    require_u64(map, key, "sent", Some(0), violations);
-                    require_u64(map, key, "suppressed", Some(0), violations);
-                }
-                Some(ReplayShape::BoMailDrain) => {
-                    require_u64(map, key, "claimed", Some(0), violations);
-                    require_u64(map, key, "sent", Some(0), violations);
+                Some(ReplayShape::WebMailDrain) | Some(ReplayShape::BoMailDrain) => {
+                    for field in [
+                        "claimed",
+                        "sent",
+                        "suppressed",
+                        "retried",
+                        "dead_lettered",
+                        "lease_lost",
+                    ] {
+                        require_u64(map, key, field, Some(0), violations);
+                    }
                 }
                 Some(ReplayShape::CapturedReplayed) => {
                     require_bool(map, key, "replayed", true, violations);
@@ -882,10 +980,18 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
         let inv_key = format!("{prefix}invariants");
         match seen.get(&inv_key) {
             Some(inv) => {
-                if inv["all_passed"] != Value::Bool(true) {
-                    let count = inv["violations"].as_array().map_or(0, Vec::len);
+                let all_passed = inv.get("all_passed") == Some(&Value::Bool(true));
+                let violations_empty = inv
+                    .get("violations")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+                if !all_passed || !violations_empty {
+                    let count = inv
+                        .get("violations")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
                     violations.push(format!(
-                        "{side}: {inv_key} failed (all_passed != true, {count} violation(s))"
+                        "{side}: {inv_key} failed (all_passed={all_passed}, {count} violation(s))"
                     ));
                 }
             }
@@ -935,11 +1041,54 @@ fn verify_side(side: &str, seen: &Seen, violations: &mut Vec<String>) {
                 }
             }
         }
-        for (key, value) in seen {
+        for (key, _value) in seen {
             if let Some(step) = key.strip_prefix(&results_prefix)
                 && !required_map.contains_key(step)
             {
-                check_replay_value(&format!("{side}: {key}"), value, None, violations);
+                // Never echo arbitrary unknown replay-result key names into JSON or stderr.
+                let digest = sha256_hex_raw(&Sha256::digest(step.as_bytes()));
+                violations.push(format!(
+                    "{side}: unexpected replay_results key (count=1, sha256={})",
+                    &digest[..12]
+                ));
+            }
+        }
+
+        let auth_prefix = format!("{base}auth_audit/");
+        for (step, expected_outcome) in REQUIRED_AUTH_AUDIT_STEPS {
+            let key = format!("{auth_prefix}{step}");
+            match seen.get(&key).and_then(Value::as_object) {
+                Some(obj) => {
+                    require_u64(
+                        obj,
+                        &format!("{side}: {key}"),
+                        "audit_rows_appended",
+                        Some(1),
+                        violations,
+                    );
+                    if obj.get("audit_outcome").and_then(Value::as_str) != Some(*expected_outcome) {
+                        violations.push(format!(
+                            "{side}: {key}.audit_outcome: expected string {expected_outcome}"
+                        ));
+                    }
+                    require_bool(
+                        obj,
+                        &format!("{side}: {key}"),
+                        "authority_clock_exact",
+                        true,
+                        violations,
+                    );
+                    require_bool(
+                        obj,
+                        &format!("{side}: {key}"),
+                        "attempts_updated_exact",
+                        true,
+                        violations,
+                    );
+                }
+                None => {
+                    violations.push(format!("{side}: missing required auth_audit entry {key}"));
+                }
             }
         }
     }
@@ -1109,20 +1258,41 @@ mod tests {
                 "issued_count": 2,
             }),
             ReplayShape::ExpectedRejection => json!({ "expected_rejection": "denied:Permission" }),
-            ReplayShape::MarketingEnqueuedReplay => {
-                json!({ "replayed": true, "outcome": "Enqueued { replayed: true }" })
-            }
-            ReplayShape::AnniversaryCleanup => {
-                json!({ "replayed": true, "deleted": 0, "outcome": "Enqueued { replayed: true }" })
-            }
+            ReplayShape::MarketingEnqueuedReplay => json!({
+                "replayed": true,
+                "outcome_kind": "enqueued_replay",
+                "outcome_replayed": true,
+                "outcome": "Enqueued { replayed: true }",
+            }),
+            ReplayShape::AnniversaryCleanup => json!({
+                "replayed": true,
+                "deleted": 0,
+                "outcome_kind": "enqueued_replay",
+                "outcome_replayed": true,
+                "outcome": "Enqueued { replayed: true }",
+            }),
             ReplayShape::PaymentPoll => json!({
                 "candidates": 0,
                 "approved": 0,
+                "declined": 0,
+                "still_pending": 0,
+                "errors": 0,
+                "escalated": 0,
+                "auth_candidates": 0,
                 "auth_approved": 0,
+                "auth_declined": 0,
+                "auth_still_pending": 0,
                 "auth_errors": 0,
+                "auth_escalated": 0,
             }),
-            ReplayShape::WebMailDrain => json!({ "sent": 0, "suppressed": 0 }),
-            ReplayShape::BoMailDrain => json!({ "claimed": 0, "sent": 0 }),
+            ReplayShape::WebMailDrain | ReplayShape::BoMailDrain => json!({
+                "claimed": 0,
+                "sent": 0,
+                "suppressed": 0,
+                "retried": 0,
+                "dead_lettered": 0,
+                "lease_lost": 0,
+            }),
             ReplayShape::CapturedReplayed => json!({ "state": "Captured", "replayed": true }),
         }
     }
@@ -1149,6 +1319,17 @@ mod tests {
                 seen.insert(
                     format!("{base}replay_results/{step}"),
                     clean_replay_value(*shape),
+                );
+            }
+            for (step, outcome) in REQUIRED_AUTH_AUDIT_STEPS {
+                seen.insert(
+                    format!("{base}auth_audit/{step}"),
+                    json!({
+                        "audit_rows_appended": 1,
+                        "audit_outcome": outcome,
+                        "authority_clock_exact": true,
+                        "attempts_updated_exact": true,
+                    }),
                 );
             }
         }
@@ -1253,10 +1434,86 @@ mod tests {
         let mut auth_err = clean.clone();
         auth_err.insert(
             "existing-data/boreal-pantry/replay_results/web/payments_poll_pending".into(),
-            json!({ "candidates": 1, "approved": 0, "auth_approved": 0, "auth_errors": 1 }),
+            json!({
+                "candidates": 1, "approved": 0, "declined": 0, "still_pending": 0,
+                "errors": 0, "escalated": 0, "auth_candidates": 0, "auth_approved": 0,
+                "auth_declined": 0, "auth_still_pending": 0, "auth_errors": 1, "auth_escalated": 0,
+            }),
         );
         let errs = verify_report(&auth_err, &auth_err).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("auth_errors")), "{errs:?}");
+
+        // Round 3 C1 counterexamples:
+        let mut wrong_denial = clean.clone();
+        wrong_denial.insert(
+            "new-data/boreal-pantry/replay_results/pos/auth_revoked_operator_denied".into(),
+            json!({ "expected_rejection": "denied:Session" }),
+        );
+        assert!(verify_report(&wrong_denial, &wrong_denial).is_err());
+
+        let mut pay_activity = clean.clone();
+        pay_activity.insert(
+            "new-data/boreal-pantry/replay_results/web/payments_poll_pending".into(),
+            json!({
+                "candidates": 1, "approved": 1, "declined": 0, "still_pending": 0,
+                "errors": 0, "escalated": 0, "auth_candidates": 0, "auth_approved": 0,
+                "auth_declined": 0, "auth_still_pending": 0, "auth_errors": 0, "auth_escalated": 0,
+            }),
+        );
+        assert!(verify_report(&pay_activity, &pay_activity).is_err());
+
+        for (step, field) in [
+            ("web/mail_process_outbox", "dead_lettered"),
+            ("web/mail_process_outbox", "lease_lost"),
+            ("bo/mail_process_outbox", "retried"),
+            ("bo/mail_process_outbox", "dead_lettered"),
+        ] {
+            let mut mail_fail = clean.clone();
+            let mut obj = clean_replay_value(ReplayShape::BoMailDrain);
+            obj[field] = json!(1);
+            mail_fail.insert(format!("new-data/boreal-pantry/replay_results/{step}"), obj);
+            let errs = verify_report(&mail_fail, &mail_fail).unwrap_err();
+            assert!(errs.iter().any(|e| e.contains(field)), "{errs:?}");
+        }
+
+        let mut mkt_contradict = clean.clone();
+        mkt_contradict.insert(
+            "new-data/boreal-pantry/replay_results/web/marketing_abandoned_cart".into(),
+            json!({
+                "replayed": true,
+                "outcome_kind": "enqueued_replay",
+                "outcome_replayed": true,
+                "outcome": "Enqueued { replayed: false }",
+            }),
+        );
+        assert!(verify_report(&mkt_contradict, &mkt_contradict).is_err());
+
+        let mut inv_inconsistent = clean.clone();
+        inv_inconsistent.insert(
+            "new-data/boreal-pantry/invariants".into(),
+            json!({ "all_passed": true, "violations": ["hidden breach"] }),
+        );
+        assert!(verify_report(&inv_inconsistent, &inv_inconsistent).is_err());
+
+        let mut missing_audit = clean.clone();
+        missing_audit.remove("new-data/boreal-pantry/auth_audit/pos/auth_replay_abort_2");
+        assert!(verify_report(&missing_audit, &missing_audit).is_err());
+
+        let key_sentinel = "SENTINEL-UNKNOWN-STEP-KEY-6631";
+        let mut unknown_key = clean.clone();
+        unknown_key.insert(
+            format!("new-data/boreal-pantry/replay_results/{key_sentinel}"),
+            json!({ "replayed": true }),
+        );
+        let errs = verify_report(&unknown_key, &unknown_key).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("unexpected replay_results key"))
+        );
+        assert!(
+            errs.iter().all(|e| !e.contains(key_sentinel)),
+            "unknown key sentinel leaked: {errs:?}"
+        );
 
         let mut unredacted_gc = clean.clone();
         unredacted_gc.insert(
@@ -1315,9 +1572,21 @@ mod tests {
 
         let mut cp = EffectsCheckpoint::default();
         cp.mail.delivered_idempotency_keys.push(secret.to_owned());
+        cp.moneris
+            .captures_by_order
+            .insert(format!("ord-{secret}"), vec![format!("txn-{secret}")]);
+        cp.moneris
+            .voids_by_order
+            .insert(format!("void-{secret}"), vec![format!("vtxn-{secret}")]);
+        cp.moneris
+            .refunds_by_order
+            .insert(format!("ref-{secret}"), vec![format!("rtxn-{secret}")]);
         cp.analytics.push(format!("evt:{secret}"));
         let diff_str = cp.diff_json().to_string();
         assert!(!diff_str.contains(secret), "{diff_str}");
+        assert_eq!(cp.diff_json()["moneris_capture_count"], 1);
+        assert_eq!(cp.diff_json()["moneris_void_count"], 1);
+        assert_eq!(cp.diff_json()["moneris_refund_count"], 1);
         assert_eq!(cp.diff_json()["mail_delivered_key_count"], 1);
         assert_eq!(cp.diff_json()["analytics_event_count"], 1);
     }
@@ -1334,6 +1603,7 @@ mod tests {
             target: Some(3_040_005),
             challenge_serial: Some(42),
             outcome: "allowed".to_owned(),
+            expected_ms: 200,
         };
         let row_ok = json!({
             "store": 4201, "person": 4, "profile": 2, "client": 3,
@@ -1364,26 +1634,64 @@ mod tests {
             &expected
         ));
         assert_eq!(
-            monotonic_authority_clock_bounds(
+            exact_authority_clock_bounds(
                 &[r#"{"store":4201,"last_ms":100}"#.into()],
-                &[r#"{"store":4201,"last_ms":200}"#.into()]
+                &[r#"{"store":4201,"last_ms":200}"#.into()],
+                200
             ),
             Some((100, 200))
         );
         assert_eq!(
-            monotonic_authority_clock_bounds(
-                &[r#"{"store":4201,"last_ms":200}"#.into()],
-                &[r#"{"store":4201,"last_ms":100}"#.into()]
+            exact_authority_clock_bounds(
+                &[r#"{"store":4201,"last_ms":100}"#.into()],
+                &[r#"{"store":4201,"last_ms":201}"#.into()],
+                200
             ),
             None
         );
         assert_eq!(
-            monotonic_authority_clock_bounds(
-                &[r#"{"store":4201,"epoch":1,"last_ms":100}"#.into()],
-                &[r#"{"store":4201,"epoch":2,"last_ms":200}"#.into()]
+            exact_authority_clock_bounds(
+                &[r#"{"store":4201,"last_ms":200}"#.into()],
+                &[r#"{"store":4201,"last_ms":100}"#.into()],
+                200
             ),
             None
         );
+        assert_eq!(
+            exact_authority_clock_bounds(
+                &[r#"{"store":4201,"epoch":1,"last_ms":100}"#.into()],
+                &[r#"{"store":4201,"epoch":2,"last_ms":200}"#.into()],
+                200
+            ),
+            None
+        );
+        // Recorder-level regression: completely missing audit/clock/attempts writes MUST fail.
+        let mut unchanged = BTreeMap::new();
+        unchanged.insert(
+            ACCESS_AUDIT_TABLE.to_owned(),
+            vec![r#"{"event":1}"#.to_owned()],
+        );
+        unchanged.insert(
+            ACCESS_AUTHORITIES_TABLE.to_owned(),
+            vec![r#"{"store":4201,"last_ms":100}"#.to_owned()],
+        );
+        unchanged.insert(
+            ACCESS_ATTEMPTS_TABLE.to_owned(),
+            vec![r#"{"store":4201,"person":4,"attempts":2}"#.to_owned()],
+        );
+        let missing_eval = evaluate_step_diffs(&unchanged, &unchanged, Some(&expected));
+        let delta = missing_eval
+            .auth_audit_delta
+            .expect("auth_audit delta must always be emitted");
+        assert_eq!(delta["audit_rows_appended"], 0);
+        assert_eq!(delta["authority_clock_exact"], false);
+        assert_eq!(delta["attempts_updated_exact"], false);
+        let mut failed_obs = clean_observations();
+        failed_obs.insert(
+            "new-data/boreal-pantry/auth_audit/pos/auth_replay_abort_2".into(),
+            delta,
+        );
+        assert!(verify_report(&failed_obs, &failed_obs).is_err());
         assert!(is_expected_access_attempts_update(
             &[r#"{"store":4201,"person":4,"attempts":2}"#.into()],
             &[r#"{"store":4201,"person":4,"attempts":3}"#.into()],
