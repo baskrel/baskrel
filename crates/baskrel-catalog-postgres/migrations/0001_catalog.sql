@@ -261,10 +261,18 @@ CREATE TABLE baskrel_catalog.product_option_fee_overrides (
     FOREIGN KEY (store, group_id, choice_id) REFERENCES baskrel_catalog.option_choices (store, group_id, choice_id)
 );
 
+CREATE TABLE baskrel_catalog.order_line_option_bindings (
+    store bigint NOT NULL CHECK (store > 0),
+    order_id bigint NOT NULL CHECK (order_id > 0),
+    line_id numeric(20,0) NOT NULL CHECK (line_id BETWEEN 0 AND 18446744073709551615),
+    binding_count integer NOT NULL CHECK (binding_count >= 0),
+    PRIMARY KEY (store, order_id, line_id)
+);
+
 CREATE TABLE baskrel_catalog.order_line_attachments (
     store bigint NOT NULL CHECK (store > 0),
     order_id bigint NOT NULL CHECK (order_id > 0),
-    line_id bigint NOT NULL CHECK (line_id > 0),
+    line_id numeric(20,0) NOT NULL CHECK (line_id BETWEEN 0 AND 18446744073709551615),
     group_id bigint NOT NULL CHECK (group_id > 0),
     choice_id bigint NOT NULL CHECK (choice_id > 0),
     digest bytea NOT NULL CHECK (
@@ -286,7 +294,7 @@ CREATE TABLE baskrel_catalog.unit_override_audit (
     audit_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store bigint NOT NULL CHECK (store > 0),
     order_id bigint NOT NULL CHECK (order_id > 0),
-    line_id bigint NOT NULL CHECK (line_id > 0),
+    line_id numeric(20,0) NOT NULL CHECK (line_id BETWEEN 0 AND 18446744073709551615),
     variant_id bigint NOT NULL CHECK (variant_id > 0),
     unit text NOT NULL CHECK (
         octet_length(unit) BETWEEN 1 AND 64

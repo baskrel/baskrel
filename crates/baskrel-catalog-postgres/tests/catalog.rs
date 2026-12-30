@@ -795,4 +795,109 @@ async fn selling_unit_override_audit_and_isolation_checks() {
     .await;
     assert!(matches!(iso_err, Err(Error::Isolation)));
     tx.rollback().await.unwrap();
+
+    // High-bit u64 line_id (1u64 << 63) round-trips through unit_override_audit.
+    let high_line_id = 1_u64 << 63;
+    let high_override = transaction(&mut db, async |tx| {
+        check_and_audit_variant_quantity(
+            tx,
+            store,
+            901,
+            high_line_id,
+            301,
+            Quantity::from_thousandths(1_000, "box".into()),
+            Some(&override_info),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(high_override.overridden);
+    let high_audits = transaction(&mut db, async |tx| {
+        list_unit_override_audits(tx, store, 901, high_line_id).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(high_audits.len(), 1);
+    assert_eq!(high_audits[0].line_id, high_line_id);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_reciprocal_upsells_do_not_deadlock() {
+    let mut db1 = connect().await;
+    let mut db2 = connect().await;
+    let store = 10_030;
+
+    transaction(&mut db1, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &product_input(1, "p1", "P1", ProductStatus::Published),
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        upsert_product(
+            tx,
+            store,
+            &product_input(2, "p2", "P2", ProductStatus::Published),
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // Deterministic lock compatibility check: tx1 holds product 1 -> [2] uncommitted while
+    // tx2 completes product 2 -> [1] without blocking or deadlocking.
+    let mut tx1 = db1.begin().await.unwrap();
+    replace_upsells(&mut tx1, store, 1, &[2]).await.unwrap();
+    transaction(&mut db2, async |tx2| {
+        replace_upsells(tx2, store, 2, &[1]).await
+    })
+    .await
+    .unwrap();
+    tx1.commit().await.unwrap();
+
+    // Multi-round concurrent reciprocal race.
+    for _ in 0..25 {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier;
+        let (r1, r2) = tokio::join!(
+            async {
+                b1.wait().await;
+                transaction(&mut db1, async |tx| {
+                    replace_upsells(tx, store, 1, &[2]).await
+                })
+                .await
+            },
+            async {
+                b2.wait().await;
+                transaction(&mut db2, async |tx| {
+                    replace_upsells(tx, store, 2, &[1]).await
+                })
+                .await
+            }
+        );
+        r1.unwrap();
+        r2.unwrap();
+    }
+    assert_eq!(
+        transaction(&mut db1, async |tx| load_upsell_links(tx, store, 1).await)
+            .await
+            .unwrap(),
+        vec![2]
+    );
+    assert_eq!(
+        transaction(&mut db1, async |tx| load_upsell_links(tx, store, 2).await)
+            .await
+            .unwrap(),
+        vec![1]
+    );
 }

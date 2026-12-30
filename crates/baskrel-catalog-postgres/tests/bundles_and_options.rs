@@ -755,3 +755,297 @@ async fn options_fee_overrides_and_conditional_attachment_idempotency() {
     assert!(matches!(rr, Err(Error::Isolation)));
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn load_bundle_never_observes_split_snapshot_during_upsert() {
+    let mut writer_db = connect().await;
+    let mut reader_db = connect().await;
+    let store = 20_020;
+    seed_product_and_variants(&mut writer_db, store).await;
+
+    let def_a = BundleDefinition {
+        parent_variant_id: 10,
+        min_slots: 1,
+        max_slots: 1,
+        fixed_price: Money::from_minor(2_000, CAD),
+        tax_class: "standard".into(),
+        allowed_children: vec![AllowedChild {
+            variant_id: 11,
+            location_id: 1,
+            unit_quantity_thousandths: 1_000,
+            max_per_bundle: 1,
+        }],
+    };
+    let def_b = BundleDefinition {
+        parent_variant_id: 10,
+        min_slots: 1,
+        max_slots: 1,
+        fixed_price: Money::from_minor(3_500, CAD),
+        tax_class: "standard".into(),
+        allowed_children: vec![AllowedChild {
+            variant_id: 12,
+            location_id: 1,
+            unit_quantity_thousandths: 2_000,
+            max_per_bundle: 1,
+        }],
+    };
+    let mut rev = transaction(&mut writer_db, async |tx| {
+        upsert_bundle(tx, store, &def_a, true, None, 1, 1_000).await
+    })
+    .await
+    .unwrap()
+    .revision;
+
+    let writer = async {
+        for step in 0..40 {
+            let def = if step % 2 == 0 { &def_b } else { &def_a };
+            rev = transaction(&mut writer_db, async |tx| {
+                upsert_bundle(tx, store, def, true, Some(rev), 1, 2_000 + step).await
+            })
+            .await
+            .unwrap()
+            .revision;
+        }
+    };
+    let reader = async {
+        for _ in 0..80 {
+            let loaded = transaction(&mut reader_db, async |tx| load_bundle(tx, store, 10).await)
+                .await
+                .unwrap()
+                .expect("bundle must remain visible");
+            let price = loaded.definition.fixed_price.minor;
+            let child = loaded.definition.allowed_children[0].variant_id;
+            let qty = loaded.definition.allowed_children[0].unit_quantity_thousandths;
+            assert!(
+                (price == 2_000 && child == 11 && qty == 1_000)
+                    || (price == 3_500 && child == 12 && qty == 2_000),
+                "split snapshot observed: price={price}, child={child}, qty={qty}"
+            );
+        }
+    };
+    tokio::join!(writer, reader);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn option_bindings_exact_set_replay_concurrency_and_u64_line_id() {
+    let mut db = connect().await;
+    let mut db2 = connect().await;
+    let store = 20_030;
+    let high_line_id = 1_u64 << 63;
+
+    transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &ProductInput {
+                product_id: 1,
+                slug: "custom-box".into(),
+                title: "Custom Box".into(),
+                status: ProductStatus::Published,
+                tax_class: "standard".into(),
+            },
+            None,
+            1,
+            1_000,
+        )
+        .await?;
+        for gid in [601_i64, 602_i64] {
+            upsert_option_group(
+                tx,
+                store,
+                &OptionGroup {
+                    id: gid,
+                    scope: OptionScope::Product(1),
+                    name: format!("Attachment {gid}"),
+                    required: false,
+                    mode: SelectionMode::Single,
+                    choices: vec![OptionChoice {
+                        id: 1,
+                        label: "Upload".into(),
+                        default_fee_minor: 0,
+                        requires_attachment: true,
+                        allowed_media_types: vec!["image/png".into()],
+                    }],
+                },
+                true,
+                None,
+                1,
+                1_000,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let sel_a = BoundOptionSelection {
+        group_id: 601,
+        choice_ids: vec![1],
+        attachment: Some(AttachmentRecord {
+            digest: MediaDigest::from_bytes(b"opt-a"),
+            media_type: "image/png".into(),
+            byte_len: 100,
+        }),
+    };
+    let sel_b = BoundOptionSelection {
+        group_id: 602,
+        choice_ids: vec![1],
+        attachment: Some(AttachmentRecord {
+            digest: MediaDigest::from_bytes(b"opt-b"),
+            media_type: "image/png".into(),
+            byte_len: 200,
+        }),
+    };
+
+    // empty -> empty ok; empty -> A rejected with Conflict.
+    transaction(&mut db, async |tx| {
+        resolve_and_bind_options(tx, store, 801, high_line_id, 1, CAD, &[], 1_000).await?;
+        resolve_and_bind_options(tx, store, 801, high_line_id, 1, CAD, &[], 2_000).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let empty_to_a = transaction(&mut db, async |tx| {
+        resolve_and_bind_options(
+            tx,
+            store,
+            801,
+            high_line_id,
+            1,
+            CAD,
+            std::slice::from_ref(&sel_a),
+            3_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(empty_to_a, Err(Error::Conflict)));
+
+    // A -> A ok (high-bit u64 line_id preserved); A -> A+B rejected with Conflict.
+    transaction(&mut db, async |tx| {
+        resolve_and_bind_options(
+            tx,
+            store,
+            802,
+            high_line_id,
+            1,
+            CAD,
+            std::slice::from_ref(&sel_a),
+            1_000,
+        )
+        .await?;
+        resolve_and_bind_options(
+            tx,
+            store,
+            802,
+            high_line_id,
+            1,
+            CAD,
+            std::slice::from_ref(&sel_a),
+            2_000,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let loaded_high = transaction(&mut db, async |tx| {
+        load_order_line_attachments(tx, store, 802, high_line_id).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(loaded_high.len(), 1);
+    assert_eq!(loaded_high[0].line_id, high_line_id);
+    let a_to_ab = transaction(&mut db, async |tx| {
+        resolve_and_bind_options(
+            tx,
+            store,
+            802,
+            high_line_id,
+            1,
+            CAD,
+            &[sel_a.clone(), sel_b.clone()],
+            3_000,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(a_to_ab, Err(Error::Conflict)));
+
+    // A+B -> A and A+B -> empty rejected with Conflict.
+    transaction(&mut db, async |tx| {
+        resolve_and_bind_options(
+            tx,
+            store,
+            803,
+            1,
+            1,
+            CAD,
+            &[sel_a.clone(), sel_b.clone()],
+            1_000,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    for subset in [vec![sel_a.clone()], vec![]] {
+        let err = transaction(&mut db, async |tx| {
+            resolve_and_bind_options(tx, store, 803, 1, 1, CAD, &subset, 2_000).await
+        })
+        .await;
+        assert!(matches!(err, Err(Error::Conflict)));
+    }
+
+    // Concurrent first writes A-only vs B-only yield strictly 1 Ok and 1 Conflict.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier;
+    let t1 = async {
+        b1.wait().await;
+        transaction(&mut db, async |tx| {
+            resolve_and_bind_options(
+                tx,
+                store,
+                804,
+                high_line_id,
+                1,
+                CAD,
+                std::slice::from_ref(&sel_a),
+                1_000,
+            )
+            .await
+        })
+        .await
+    };
+    let t2 = async {
+        b2.wait().await;
+        transaction(&mut db2, async |tx| {
+            resolve_and_bind_options(
+                tx,
+                store,
+                804,
+                high_line_id,
+                1,
+                CAD,
+                std::slice::from_ref(&sel_b),
+                1_000,
+            )
+            .await
+        })
+        .await
+    };
+    let (r1, r2) = tokio::join!(t1, t2);
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    let conflict_count = usize::from(matches!(r1, Err(Error::Conflict)))
+        + usize::from(matches!(r2, Err(Error::Conflict)));
+    assert_eq!((ok_count, conflict_count), (1, 1), "r1={r1:?}, r2={r2:?}");
+    let winning = transaction(&mut db, async |tx| {
+        load_order_line_attachments(tx, store, 804, high_line_id).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(winning.len(), 1);
+}

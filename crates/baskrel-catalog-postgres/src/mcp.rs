@@ -20,10 +20,9 @@ use std::collections::BTreeSet;
 /// Archival (`ArchiveProduct`, `ArchiveVariant`) and deactivation
 /// (`DeactivateBundle`, `DeactivateOptionGroup`) require `Protection::Confirm`.
 /// The `Routine` upsert tools reject archiving products/variants, mutating
-/// already-archived records, deactivating active bundles/option groups, and
-/// setting a zero-price bundle.
+/// already-archived records, deactivating active bundles/option groups,
+/// reactivating inactive bundles/option groups, and setting a zero-price bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum CatalogPermission {
     Read,
     UpsertProduct,
@@ -78,11 +77,13 @@ pub enum CatalogAction {
         variant_id: i64,
         expected_revision: u64,
     },
+    /// The trusted host adapter must resolve `allowed_photos: &[i64]` server-side
+    /// from authoritative store data under the transaction lock when calling
+    /// [`crate::apply_gallery_edit`].
     EditGallery {
         product_id: i64,
         expected_revision: i64,
         edit: Edit,
-        allowed_photos: Vec<i64>,
     },
     UpsertBundle {
         definition: BundleDefinition<[u8; 3]>,
@@ -199,7 +200,6 @@ const EDIT_GALLERY_INPUTS: &[Input] = &[
     Input::Positive("product_id"),
     Input::Text("expected_revision", 20),
     Input::Text("edit_json", 4_096),
-    Input::Text("allowed_photos_json", 16_384),
 ];
 const UPSERT_BUNDLE_INPUTS: &[Input] = &[
     Input::Text("bundle_json", 32_768),
@@ -589,18 +589,12 @@ fn prepare_edit_gallery(
         EditDto::Alt { photo, alt } => Edit::Alt { photo, alt },
         EditDto::Assign { photo, variant } => Edit::Assign { photo, variant },
     };
-    let allowed_photos: Vec<i64> = serde_json::from_str(args.text("allowed_photos_json")?)
-        .map_err(|_| McpError::InvalidArguments)?;
-    if allowed_photos.iter().any(|&id| id <= 0) {
-        return Err(McpError::InvalidArguments);
-    }
     Ok(CatalogCommand {
         store,
         action: CatalogAction::EditGallery {
             product_id,
             expected_revision,
             edit,
-            allowed_photos,
         },
     })
 }
@@ -642,7 +636,7 @@ fn prepare_upsert_bundle(
             .map(|b| (b.store, b.definition.parent_variant_id, b.revision)),
     )?;
     if definition.fixed_price.minor == 0
-        || (snapshot.bundle.as_ref().is_some_and(|b| b.active) && !active)
+        || snapshot.bundle.as_ref().is_some_and(|b| b.active != active)
     {
         return Err(McpError::InvalidArguments);
     }
@@ -734,7 +728,7 @@ fn prepare_upsert_option_group(
             .choices
             .iter()
             .any(|c| !next_choice_ids.contains(&c.id));
-        if (prev.active && !active)
+        if prev.active != active
             || prev.group.scope != group.scope
             || (prev.group.required && !group.required)
             || removed_choice
@@ -854,7 +848,7 @@ pub fn tools() -> Vec<Tool<CatalogCommand, CatalogSnapshot>> {
         },
         Tool {
             name: "catalog.edit_gallery",
-            description: "Apply an ordered gallery edit at the expected revision.",
+            description: "Apply an ordered gallery edit at the expected revision; allowed photos are resolved server-side by the host adapter.",
             permission: CatalogPermission::EditGallery,
             inputs: EDIT_GALLERY_INPUTS,
             prepare: prepare_edit_gallery,

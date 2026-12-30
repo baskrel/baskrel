@@ -36,6 +36,22 @@ struct BundleRow {
 }
 
 #[derive(sqlx::FromRow)]
+struct BundleWithChildrenRow {
+    store: i64,
+    parent_variant_id: i64,
+    min_slots: i32,
+    max_slots: i32,
+    currency: Vec<u8>,
+    fixed_price_minor: i64,
+    tax_class: String,
+    active: bool,
+    revision: i64,
+    updated_by: i64,
+    updated_at_ms: i64,
+    children_json: String,
+}
+
+#[derive(serde::Deserialize)]
 struct BundleChildRow {
     child_variant_id: i64,
     location_id: i64,
@@ -253,11 +269,24 @@ pub async fn load_bundle(
 ) -> Result<Option<StoredBundle>, Error> {
     let store_i64 = to_positive_i64(store)?;
     require_positive_i64(parent_variant_id)?;
-    let row = sqlx::query_as::<_, BundleRow>(
-        "SELECT store, parent_variant_id, min_slots, max_slots, currency,
-                fixed_price_minor, tax_class, active, revision, updated_by, updated_at_ms
-         FROM baskrel_catalog.bundles
-         WHERE store = $1 AND parent_variant_id = $2",
+    let row = sqlx::query_as::<_, BundleWithChildrenRow>(
+        "SELECT b.store, b.parent_variant_id, b.min_slots, b.max_slots, b.currency,
+                b.fixed_price_minor, b.tax_class, b.active, b.revision, b.updated_by, b.updated_at_ms,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        jsonb_build_object(
+                            'child_variant_id', c.child_variant_id,
+                            'location_id', c.location_id,
+                            'unit_quantity_thousandths', c.unit_quantity_thousandths,
+                            'max_per_bundle', c.max_per_bundle
+                        )
+                        ORDER BY c.location_id ASC, c.child_variant_id ASC
+                    )
+                    FROM baskrel_catalog.bundle_children c
+                    WHERE c.store = b.store AND c.parent_variant_id = b.parent_variant_id
+                ), '[]'::jsonb)::text AS children_json
+         FROM baskrel_catalog.bundles b
+         WHERE b.store = $1 AND b.parent_variant_id = $2",
     )
     .bind(store_i64)
     .bind(parent_variant_id)
@@ -266,16 +295,8 @@ pub async fn load_bundle(
     let Some(row) = row else {
         return Ok(None);
     };
-    let children = sqlx::query_as::<_, BundleChildRow>(
-        "SELECT child_variant_id, location_id, unit_quantity_thousandths, max_per_bundle
-         FROM baskrel_catalog.bundle_children
-         WHERE store = $1 AND parent_variant_id = $2
-         ORDER BY location_id ASC, child_variant_id ASC",
-    )
-    .bind(store_i64)
-    .bind(parent_variant_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let children: Vec<BundleChildRow> =
+        serde_json::from_str(&row.children_json).map_err(|_| Error::Invalid)?;
     let allowed_children = children
         .into_iter()
         .map(|c| {

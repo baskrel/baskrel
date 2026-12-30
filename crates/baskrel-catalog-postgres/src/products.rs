@@ -181,7 +181,7 @@ pub struct UnitOverrideAuditRow {
     pub audit_id: i64,
     pub store: u64,
     pub order_id: i64,
-    pub line_id: i64,
+    pub line_id: u64,
     pub variant_id: i64,
     pub unit: String,
     pub ordered_thousandths: i64,
@@ -303,7 +303,7 @@ struct UnitOverrideAuditDbRow {
     audit_id: i64,
     store: i64,
     order_id: i64,
-    line_id: i64,
+    line_id_text: String,
     variant_id: i64,
     unit: String,
     ordered_thousandths: i64,
@@ -318,11 +318,15 @@ struct UnitOverrideAuditDbRow {
 
 impl UnitOverrideAuditDbRow {
     fn into_row(self) -> Result<UnitOverrideAuditRow, Error> {
+        let line_id = self
+            .line_id_text
+            .parse::<u64>()
+            .map_err(|_| Error::Invalid)?;
         Ok(UnitOverrideAuditRow {
             audit_id: self.audit_id,
             store: to_positive_u64(self.store)?,
             order_id: require_positive_i64(self.order_id)?,
-            line_id: require_positive_i64(self.line_id)?,
+            line_id,
             variant_id: require_positive_i64(self.variant_id)?,
             unit: self.unit,
             ordered_thousandths: self.ordered_thousandths,
@@ -841,10 +845,12 @@ pub async fn replace_upsells(
             return Err(Error::Invalid);
         }
     }
+    // FOR NO KEY UPDATE serializes replacements on this source product while remaining
+    // compatible with FK FOR KEY SHARE locks acquired by reciprocal upsell updates.
     let locked: Option<i64> = sqlx::query_scalar(
         "SELECT product_id FROM baskrel_catalog.products
          WHERE store = $1 AND product_id = $2
-         FOR UPDATE",
+         FOR NO KEY UPDATE",
     )
     .bind(store_i64)
     .bind(product_id)
@@ -852,6 +858,22 @@ pub async fn replace_upsells(
     .await?;
     if locked.is_none() {
         return Err(Error::Missing);
+    }
+    if !seen.is_empty() {
+        let sorted_targets: Vec<i64> = seen.iter().copied().collect();
+        let found: Vec<i64> = sqlx::query_scalar(
+            "SELECT product_id FROM baskrel_catalog.products
+             WHERE store = $1 AND product_id = ANY($2)
+             ORDER BY product_id ASC
+             FOR KEY SHARE",
+        )
+        .bind(store_i64)
+        .bind(&sorted_targets)
+        .fetch_all(&mut **tx)
+        .await?;
+        if found.len() != sorted_targets.len() {
+            return Err(Error::Missing);
+        }
     }
     sqlx::query(
         "DELETE FROM baskrel_catalog.product_upsells
@@ -936,7 +958,7 @@ pub async fn check_and_audit_variant_quantity(
     tx: &mut Tx<'_>,
     store: u64,
     order_id: i64,
-    line_id: i64,
+    line_id: u64,
     variant_id: i64,
     qty: Quantity<String>,
     staff_override: Option<&StaffOverride>,
@@ -944,7 +966,7 @@ pub async fn check_and_audit_variant_quantity(
     require_read_committed(tx).await?;
     let store_i64 = to_positive_i64(store)?;
     require_positive_i64(order_id)?;
-    require_positive_i64(line_id)?;
+    let line_id_text = line_id.to_string();
     require_positive_i64(variant_id)?;
 
     let variant = load_variant(tx, store, variant_id)
@@ -962,11 +984,11 @@ pub async fn check_and_audit_variant_quantity(
             "INSERT INTO baskrel_catalog.unit_override_audit
              (store, order_id, line_id, variant_id, unit, ordered_thousandths, pieces_thousandths,
               min_thousandths, max_thousandths, step_thousandths, actor, reason, at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+             VALUES ($1, $2, $3::text::numeric, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(store_i64)
         .bind(order_id)
-        .bind(line_id)
+        .bind(&line_id_text)
         .bind(variant_id)
         .bind(&checked.quantity.unit)
         .bind(checked.quantity.thousandths)
@@ -988,22 +1010,22 @@ pub async fn list_unit_override_audits(
     tx: &mut Tx<'_>,
     store: u64,
     order_id: i64,
-    line_id: i64,
+    line_id: u64,
 ) -> Result<Vec<UnitOverrideAuditRow>, Error> {
     let store_i64 = to_positive_i64(store)?;
     require_positive_i64(order_id)?;
-    require_positive_i64(line_id)?;
+    let line_id_text = line_id.to_string();
     let rows = sqlx::query_as::<_, UnitOverrideAuditDbRow>(
-        "SELECT audit_id, store, order_id, line_id, variant_id, unit, ordered_thousandths,
-                pieces_thousandths, min_thousandths, max_thousandths, step_thousandths,
-                actor, reason, at_ms
+        "SELECT audit_id, store, order_id, line_id::text AS line_id_text, variant_id, unit,
+                ordered_thousandths, pieces_thousandths, min_thousandths, max_thousandths,
+                step_thousandths, actor, reason, at_ms
          FROM baskrel_catalog.unit_override_audit
-         WHERE store = $1 AND order_id = $2 AND line_id = $3
+         WHERE store = $1 AND order_id = $2 AND line_id = $3::text::numeric
          ORDER BY audit_id ASC",
     )
     .bind(store_i64)
     .bind(order_id)
-    .bind(line_id)
+    .bind(&line_id_text)
     .fetch_all(&mut **tx)
     .await?;
     rows.into_iter()

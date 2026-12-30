@@ -5,11 +5,17 @@ use crate::{
 use baskrel_catalog::gallery::{Edit, Error as GalleryError, Gallery, Photo};
 use std::collections::BTreeSet;
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, serde::Deserialize)]
 struct PhotoRow {
     photo_id: i64,
     alt: String,
     variant_id: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct GallerySnapshotRow {
+    revision: i64,
+    photos_json: String,
 }
 
 async fn load_allowed_variants(
@@ -157,26 +163,51 @@ pub async fn load_gallery(
 ) -> Result<Option<Gallery>, Error> {
     let store_i64 = to_positive_i64(store)?;
     require_positive_i64(product_id)?;
-    let revision: Option<i64> = sqlx::query_scalar(
-        "SELECT revision
-         FROM baskrel_catalog.product_galleries
-         WHERE store = $1 AND product_id = $2",
+    let row = sqlx::query_as::<_, GallerySnapshotRow>(
+        "SELECT g.revision,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        jsonb_build_object(
+                            'photo_id', p.photo_id,
+                            'alt', p.alt,
+                            'variant_id', p.variant_id
+                        )
+                        ORDER BY p.position ASC
+                    )
+                    FROM baskrel_catalog.product_gallery_photos p
+                    WHERE p.store = g.store AND p.product_id = g.product_id
+                ), '[]'::jsonb)::text AS photos_json
+         FROM baskrel_catalog.product_galleries g
+         WHERE g.store = $1 AND g.product_id = $2",
     )
     .bind(store_i64)
     .bind(product_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some(revision) = revision else {
+    let Some(row) = row else {
         return Ok(None);
     };
-    let photos = load_photos(tx, store_i64, product_id).await?;
+    let rows: Vec<PhotoRow> = serde_json::from_str(&row.photos_json).map_err(|_| Error::Invalid)?;
+    let photos = rows
+        .into_iter()
+        .map(|photo| Photo {
+            id: photo.photo_id,
+            alt: photo.alt,
+            variant: photo.variant_id,
+        })
+        .collect();
     Ok(Some(Gallery {
         product: product_id,
-        revision,
+        revision: row.revision,
         photos,
     }))
 }
 
+/// Apply an edit to a product gallery at `expected_revision`.
+///
+/// The trusted host adapter must resolve `allowed_photos` server-side from
+/// authoritative store data under the transaction lock (never from untrusted
+/// MCP or client input).
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_gallery_edit(
     tx: &mut Tx<'_>,

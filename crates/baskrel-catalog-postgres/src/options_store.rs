@@ -48,7 +48,7 @@ pub struct BoundOptionSelection {
 pub struct StoredAttachment {
     pub store: u64,
     pub order_id: i64,
-    pub line_id: i64,
+    pub line_id: u64,
     pub group_id: i64,
     pub choice_id: i64,
     pub digest: MediaDigest,
@@ -72,6 +72,56 @@ struct OptionGroupRow {
     revision: i64,
     updated_by: i64,
     updated_at_ms: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct OptionGroupWithChoicesRow {
+    store: i64,
+    group_id: i64,
+    scope_kind: String,
+    scope_id: i64,
+    name: String,
+    required: bool,
+    selection_mode: String,
+    min_choices: Option<i32>,
+    max_choices: Option<i32>,
+    active: bool,
+    revision: i64,
+    updated_by: i64,
+    updated_at_ms: i64,
+    choices_json: String,
+}
+
+impl OptionGroupWithChoicesRow {
+    fn into_parts(self) -> (OptionGroupRow, String) {
+        (
+            OptionGroupRow {
+                store: self.store,
+                group_id: self.group_id,
+                scope_kind: self.scope_kind,
+                scope_id: self.scope_id,
+                name: self.name,
+                required: self.required,
+                selection_mode: self.selection_mode,
+                min_choices: self.min_choices,
+                max_choices: self.max_choices,
+                active: self.active,
+                revision: self.revision,
+                updated_by: self.updated_by,
+                updated_at_ms: self.updated_at_ms,
+            },
+            self.choices_json,
+        )
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct OptionChoiceJson {
+    choice_id: i64,
+    label: String,
+    default_fee_minor: i64,
+    requires_attachment: bool,
+    allowed_media_types: Vec<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -100,7 +150,7 @@ struct FeeOverrideRow {
 struct AttachmentRow {
     store: i64,
     order_id: i64,
-    line_id: i64,
+    line_id_text: String,
     group_id: i64,
     choice_id: i64,
     digest: Vec<u8>,
@@ -111,10 +161,14 @@ struct AttachmentRow {
 
 impl AttachmentRow {
     fn into_stored(self) -> Result<StoredAttachment, Error> {
+        let line_id = self
+            .line_id_text
+            .parse::<u64>()
+            .map_err(|_| Error::Invalid)?;
         Ok(StoredAttachment {
             store: to_positive_u64(self.store)?,
             order_id: require_positive_i64(self.order_id)?,
-            line_id: require_positive_i64(self.line_id)?,
+            line_id,
             group_id: require_positive_i64(self.group_id)?,
             choice_id: require_positive_i64(self.choice_id)?,
             digest: digest_from_bytes(&self.digest)?,
@@ -506,11 +560,26 @@ pub async fn load_option_group(
 ) -> Result<Option<StoredOptionGroup>, Error> {
     let store_i64 = to_positive_i64(store)?;
     require_positive_i64(group_id)?;
-    let row = sqlx::query_as::<_, OptionGroupRow>(
-        "SELECT store, group_id, scope_kind, scope_id, name, required, selection_mode,
-                min_choices, max_choices, active, revision, updated_by, updated_at_ms
-         FROM baskrel_catalog.option_groups
-         WHERE store = $1 AND group_id = $2",
+    let row = sqlx::query_as::<_, OptionGroupWithChoicesRow>(
+        "SELECT g.store, g.group_id, g.scope_kind, g.scope_id, g.name, g.required,
+                g.selection_mode, g.min_choices, g.max_choices, g.active, g.revision,
+                g.updated_by, g.updated_at_ms,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        jsonb_build_object(
+                            'choice_id', c.choice_id,
+                            'label', c.label,
+                            'default_fee_minor', c.default_fee_minor,
+                            'requires_attachment', c.requires_attachment,
+                            'allowed_media_types', c.allowed_media_types
+                        )
+                        ORDER BY c.position ASC
+                    )
+                    FROM baskrel_catalog.option_choices c
+                    WHERE c.store = g.store AND c.group_id = g.group_id
+                ), '[]'::jsonb)::text AS choices_json
+         FROM baskrel_catalog.option_groups g
+         WHERE g.store = $1 AND g.group_id = $2",
     )
     .bind(store_i64)
     .bind(group_id)
@@ -519,22 +588,22 @@ pub async fn load_option_group(
     let Some(row) = row else {
         return Ok(None);
     };
-    let choice_rows = sqlx::query_as::<_, OptionChoiceRow>(
-        "SELECT group_id, choice_id, label, default_fee_minor,
-                requires_attachment, allowed_media_types::text
-         FROM baskrel_catalog.option_choices
-         WHERE store = $1 AND group_id = $2
-         ORDER BY position ASC",
-    )
-    .bind(store_i64)
-    .bind(group_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let (group_row, choices_json) = row.into_parts();
+    let choice_rows: Vec<OptionChoiceJson> =
+        serde_json::from_str(&choices_json).map_err(|_| Error::Invalid)?;
     let choices = choice_rows
         .into_iter()
-        .map(decode_choice_row)
-        .collect::<Result<Vec<_>, _>>()?;
-    decode_group_row(row, choices).map(Some)
+        .map(|c| {
+            Ok(OptionChoice {
+                id: require_positive_i64(c.choice_id)?,
+                label: c.label,
+                default_fee_minor: c.default_fee_minor,
+                requires_attachment: c.requires_attachment,
+                allowed_media_types: c.allowed_media_types,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    decode_group_row(group_row, choices).map(Some)
 }
 
 pub async fn upsert_product_fee_override(
@@ -786,7 +855,7 @@ pub async fn resolve_and_bind_options(
     tx: &mut Tx<'_>,
     store: u64,
     order_id: i64,
-    line_id: i64,
+    line_id: u64,
     product_id: i64,
     currency: [u8; 3],
     selections: &[BoundOptionSelection],
@@ -795,7 +864,7 @@ pub async fn resolve_and_bind_options(
     require_read_committed(tx).await?;
     let store_i64 = to_positive_i64(store)?;
     require_positive_i64(order_id)?;
-    require_positive_i64(line_id)?;
+    let line_id_text = line_id.to_string();
     require_positive_i64(product_id)?;
     require_positive_i64(now_ms)?;
 
@@ -858,79 +927,92 @@ pub async fn resolve_and_bind_options(
         );
     }
 
+    let lock_key = format!("{store_i64}:{order_id}:{line_id_text}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 744))")
+        .bind(&lock_key)
+        .execute(&mut **tx)
+        .await?;
+
+    let desired_count = i32::try_from(desired.len()).map_err(|_| Error::Invalid)?;
+    let prior_count: Option<i32> = sqlx::query_scalar(
+        "SELECT binding_count
+         FROM baskrel_catalog.order_line_option_bindings
+         WHERE store = $1 AND order_id = $2 AND line_id = $3::text::numeric",
+    )
+    .bind(store_i64)
+    .bind(order_id)
+    .bind(&line_id_text)
+    .fetch_optional(&mut **tx)
+    .await?;
+
     let existing_rows = sqlx::query_as::<_, AttachmentRow>(
-        "SELECT store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms
+        "SELECT store, order_id, line_id::text AS line_id_text, group_id, choice_id, digest, media_type, byte_len, bound_at_ms
          FROM baskrel_catalog.order_line_attachments
-         WHERE store = $1 AND order_id = $2 AND line_id = $3
+         WHERE store = $1 AND order_id = $2 AND line_id = $3::text::numeric
          ORDER BY group_id ASC
          FOR UPDATE",
     )
     .bind(store_i64)
     .bind(order_id)
-    .bind(line_id)
+    .bind(&line_id_text)
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut existing = BTreeMap::new();
-    for row in existing_rows {
-        let stored = row.into_stored()?;
-        if !desired.contains_key(&stored.group_id) {
+    if let Some(binding_count) = prior_count {
+        if binding_count != desired_count || existing_rows.len() != desired.len() {
             return Err(Error::Conflict);
         }
-        existing.insert(stored.group_id, stored);
-    }
-
-    for (group_id, (choice_id, digest, media_type, byte_len_i64)) in desired {
-        if let Some(prev) = existing.get(&group_id) {
-            if prev.choice_id != choice_id
-                || prev.digest.as_bytes() != &digest
-                || prev.media_type != media_type
-                || prev.byte_len != byte_len_i64 as u64
+        for row in existing_rows {
+            let stored = row.into_stored()?;
+            let Some(&(choice_id, digest, ref media_type, byte_len_i64)) =
+                desired.get(&stored.group_id)
+            else {
+                return Err(Error::Conflict);
+            };
+            if stored.choice_id != choice_id
+                || stored.digest.as_bytes() != &digest
+                || stored.media_type != *media_type
+                || stored.byte_len != byte_len_i64 as u64
             {
                 return Err(Error::Conflict);
             }
-            continue;
         }
-        let inserted = sqlx::query_as::<_, AttachmentRow>(
+        return Ok(resolved);
+    }
+
+    if !existing_rows.is_empty() {
+        return Err(Error::Conflict);
+    }
+
+    sqlx::query(
+        "INSERT INTO baskrel_catalog.order_line_option_bindings
+         (store, order_id, line_id, binding_count)
+         VALUES ($1, $2, $3::text::numeric, $4)",
+    )
+    .bind(store_i64)
+    .bind(order_id)
+    .bind(&line_id_text)
+    .bind(desired_count)
+    .execute(&mut **tx)
+    .await?;
+
+    for (group_id, (choice_id, digest, media_type, byte_len_i64)) in desired {
+        sqlx::query(
             "INSERT INTO baskrel_catalog.order_line_attachments
              (store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (store, order_id, line_id, group_id) DO NOTHING
-             RETURNING store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms",
+             VALUES ($1, $2, $3::text::numeric, $4, $5, $6, $7, $8, $9)",
         )
         .bind(store_i64)
         .bind(order_id)
-        .bind(line_id)
+        .bind(&line_id_text)
         .bind(group_id)
         .bind(choice_id)
         .bind(&digest[..])
         .bind(&media_type)
         .bind(byte_len_i64)
         .bind(now_ms)
-        .fetch_optional(&mut **tx)
+        .execute(&mut **tx)
         .await?;
-        if inserted.is_none() {
-            let raced = sqlx::query_as::<_, AttachmentRow>(
-                "SELECT store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms
-                 FROM baskrel_catalog.order_line_attachments
-                 WHERE store = $1 AND order_id = $2 AND line_id = $3 AND group_id = $4
-                 FOR UPDATE",
-            )
-            .bind(store_i64)
-            .bind(order_id)
-            .bind(line_id)
-            .bind(group_id)
-            .fetch_one(&mut **tx)
-            .await?
-            .into_stored()?;
-            if raced.choice_id != choice_id
-                || raced.digest.as_bytes() != &digest
-                || raced.media_type != media_type
-                || raced.byte_len != byte_len_i64 as u64
-            {
-                return Err(Error::Conflict);
-            }
-        }
     }
 
     Ok(resolved)
@@ -940,20 +1022,20 @@ pub async fn load_order_line_attachments(
     tx: &mut Tx<'_>,
     store: u64,
     order_id: i64,
-    line_id: i64,
+    line_id: u64,
 ) -> Result<Vec<StoredAttachment>, Error> {
     let store_i64 = to_positive_i64(store)?;
     require_positive_i64(order_id)?;
-    require_positive_i64(line_id)?;
+    let line_id_text = line_id.to_string();
     let rows = sqlx::query_as::<_, AttachmentRow>(
-        "SELECT store, order_id, line_id, group_id, choice_id, digest, media_type, byte_len, bound_at_ms
+        "SELECT store, order_id, line_id::text AS line_id_text, group_id, choice_id, digest, media_type, byte_len, bound_at_ms
          FROM baskrel_catalog.order_line_attachments
-         WHERE store = $1 AND order_id = $2 AND line_id = $3
+         WHERE store = $1 AND order_id = $2 AND line_id = $3::text::numeric
          ORDER BY group_id ASC",
     )
     .bind(store_i64)
     .bind(order_id)
-    .bind(line_id)
+    .bind(&line_id_text)
     .fetch_all(&mut **tx)
     .await?;
     rows.into_iter().map(AttachmentRow::into_stored).collect()

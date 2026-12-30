@@ -2385,7 +2385,7 @@ async fn option_fee_addon_and_conditional_attachment_flow() {
     let product_id = 44_001_i64;
     let variant_id = 44_101_i64;
     let order_id = 44_201_i64;
-    let line_id = 1_i64;
+    let line_id = 1_u64;
     let now_ms = db_now_ms(&mut db).await;
     let now_sec = now_ms.div_euclid(1_000);
     let rates = rate_std();
@@ -2565,7 +2565,7 @@ async fn option_fee_addon_and_conditional_attachment_flow() {
     let cart_quote = baskrel_cart::quote(
         &[
             CartLine {
-                id: line_id as u64,
+                id: line_id,
                 kind: CartKind::Product {
                     unit_price: Money::from_minor(2_000, Cad).per(1_i64),
                     quantity: Quantity::from_thousandths(1_000, 1_i64),

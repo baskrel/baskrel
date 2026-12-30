@@ -407,10 +407,24 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
     let gal_args = json!({
         "product_id": 1,
         "expected_revision": "1",
+        "edit_json": json!({ "Alt": { "photo": 101, "alt": "Front Box" } }).to_string()
+    })
+    .to_string();
+    let gal_args_with_allowed = json!({
+        "product_id": 1,
+        "expected_revision": "1",
         "edit_json": json!({ "Alt": { "photo": 101, "alt": "Front Box" } }).to_string(),
         "allowed_photos_json": "[101]"
     })
     .to_string();
+    assert!(matches!(
+        registry.begin(
+            staff(&mut access, admin),
+            "catalog.edit_gallery",
+            &gal_args_with_allowed
+        ),
+        Err(McpError::InvalidArguments)
+    ));
     assert!(matches!(
         registry
             .begin(staff(&mut access, admin), "catalog.edit_gallery", &gal_args)
@@ -515,7 +529,7 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         ..CatalogSnapshot::default()
     };
 
-    // Routine upsert_bundle cannot deactivate an active bundle.
+    // Routine upsert_bundle cannot deactivate an active bundle or reactivate an inactive bundle.
     assert!(matches!(
         registry
             .begin(
@@ -531,6 +545,26 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
             .unwrap()
             .complete(100, &bundle_snapshot, |_| panic!(
                 "must not deactivate bundle via Routine"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+    let mut inactive_bundle_snapshot = bundle_snapshot.clone();
+    inactive_bundle_snapshot.bundle.as_mut().unwrap().active = false;
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_bundle",
+                &json!({
+                    "bundle_json": bundle_def.to_string(),
+                    "active": true,
+                    "expected_revision": "1"
+                })
+                .to_string()
+            )
+            .unwrap()
+            .complete(100, &inactive_bundle_snapshot, |_| panic!(
+                "must not reactivate bundle via Routine"
             )),
         Err(McpError::InvalidArguments)
     ));
@@ -599,8 +633,8 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         ..CatalogSnapshot::default()
     };
 
-    // Routine upsert_option_group cannot deactivate an active option group, change its scope,
-    // relax required true -> false, or remove existing choices.
+    // Routine upsert_option_group cannot deactivate an active option group, reactivate an
+    // inactive option group, change its scope, relax required true -> false, or remove choices.
     assert!(matches!(
         registry
             .begin(
@@ -616,6 +650,30 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
             .unwrap()
             .complete(100, &group_snapshot, |_| panic!(
                 "must not deactivate group via Routine"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+    let mut inactive_group_snapshot = group_snapshot.clone();
+    inactive_group_snapshot
+        .option_group
+        .as_mut()
+        .unwrap()
+        .active = false;
+    assert!(matches!(
+        registry
+            .begin(
+                staff(&mut access, admin),
+                "catalog.upsert_option_group",
+                &json!({
+                    "group_json": group_json,
+                    "active": true,
+                    "expected_revision": "1"
+                })
+                .to_string()
+            )
+            .unwrap()
+            .complete(100, &inactive_group_snapshot, |_| panic!(
+                "must not reactivate group via Routine"
             )),
         Err(McpError::InvalidArguments)
     ));
