@@ -3571,7 +3571,7 @@ async fn load_durable_receipt_binding(
         .map_err(|_| "invalid authority epoch length".to_owned())?;
     let epoch = u128::from_be_bytes(epoch_arr);
 
-    let (session_serial, session_expires_ms): (i64, i64) = sqlx::query_as(
+    let sessions: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT serial, expires_ms
          FROM baskrel_access.sessions
          WHERE store = $1 AND person = $2 AND profile = $3 AND client = $4",
@@ -3580,12 +3580,19 @@ async fn load_durable_receipt_binding(
     .bind(actor.person as i64)
     .bind(profile_code)
     .bind(actor.client as i64)
-    .fetch_one(&mut *db)
+    .fetch_all(&mut *db)
     .await
     .map_err(text)?;
+    if sessions.len() != 1 {
+        return Err(format!(
+            "expected exactly 1 live session for command {command_id}, found {}",
+            sessions.len()
+        ));
+    }
+    let (session_serial, session_expires_ms) = sessions[0];
 
     let operation = format!("operation:{}", DurablePosPermission(permission).code());
-    let challenge_serial: i64 = sqlx::query_scalar(
+    let challenges: Vec<i64> = sqlx::query_scalar(
         "SELECT challenge::bigint
          FROM baskrel_access.audit
          WHERE store = $1
@@ -3605,9 +3612,16 @@ async fn load_durable_receipt_binding(
     .bind(&operation)
     .bind(target.to_string())
     .bind(confirmed_at_ms)
-    .fetch_one(&mut *db)
+    .fetch_all(&mut *db)
     .await
     .map_err(text)?;
+    if challenges.len() != 1 {
+        return Err(format!(
+            "expected exactly 1 confirmation audit row for command {command_id}, found {}",
+            challenges.len()
+        ));
+    }
+    let challenge_serial = challenges[0];
 
     Ok(DurableReceiptBinding {
         epoch,
@@ -3848,6 +3862,377 @@ fn scoped_adapter_permit(
     }
 }
 
+async fn verify_locked_pos_terms(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scenario: &Scenario,
+    binding: &DurableReceiptBinding,
+    command_id: u64,
+    expected: &PosCommand,
+) -> Result<(), baskrel_access_postgres::Error> {
+    let store_i64 = scenario.store_id as i64;
+    let register_i64 = register_id_for(scenario) as i64;
+    use baskrel_access_postgres::Error::Invalid as invalid;
+    let verify_sale_binding = async |tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+                                     order_id: i64,
+                                     expected_session: u64|
+           -> Result<
+        (Option<i64>, Option<i64>, String),
+        baskrel_access_postgres::Error,
+    > {
+        let ord_currency: Option<String> = sqlx::query_scalar(
+            "SELECT currency FROM baskrel_orders.orders WHERE order_id = $1 FOR UPDATE",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if ord_currency.as_deref() != Some("CAD") {
+            return Err(baskrel_access_postgres::Error::Missing);
+        }
+        type SaleRow = (i64, i64, String, Option<i64>, Option<i64>, String);
+        let sale: Option<SaleRow> = sqlx::query_as(
+            "SELECT register_id, opened_session_id, currency, basket_id, basket_revision, state
+             FROM baskrel_pos.sales
+             WHERE store_id = $1 AND order_id = $2
+             FOR UPDATE",
+        )
+        .bind(store_i64)
+        .bind(order_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((reg, opened_sess, sale_curr, basket_id, basket_rev, state)) = sale else {
+            return Err(baskrel_access_postgres::Error::Missing);
+        };
+        if reg != register_i64 || opened_sess != expected_session as i64 || sale_curr != "CAD" {
+            return Err(invalid);
+        }
+        Ok((basket_id, basket_rev, state))
+    };
+
+    match (command_id, expected.effect.as_ref()) {
+        (
+            CMD_ACCESS_ABORT_2,
+            Some(PosCommandEffect::AbortPaid {
+                order_id,
+                session_id,
+                currency,
+                post_close,
+                variance_reason,
+                refunds,
+            }),
+        ) => {
+            let (_, _, sale_state) = verify_sale_binding(tx, *order_id as i64, *session_id).await?;
+            if sale_state != "aborted" || currency != &cad_bytes() {
+                return Err(invalid);
+            }
+            let row: Option<(i64, i64, i64, bool, Option<String>, String)> = sqlx::query_as(
+                "SELECT session_id, register_id, order_revision, post_close,
+                        variance_reason, refunds_json::text
+                 FROM baskrel_pos.abort_receipts
+                 WHERE store_id = $1 AND order_id = $2",
+            )
+            .bind(store_i64)
+            .bind(*order_id as i64)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((sess, reg, order_rev, persisted_post_close, persisted_var, refunds_raw)) =
+                row
+            else {
+                return Err(baskrel_access_postgres::Error::Missing);
+            };
+            let persisted_refunds: Vec<serde_json::Value> =
+                serde_json::from_str(&refunds_raw).map_err(|_| invalid)?;
+            if sess != *session_id as i64
+                || reg != register_i64
+                || order_rev != expected.expected_revision as i64
+                || persisted_post_close != *post_close
+                || persisted_var.as_deref() != variance_reason.as_deref()
+                || persisted_refunds.len() != refunds.len()
+            {
+                return Err(invalid);
+            }
+            for (got, (pay_id, code, applied, physical)) in
+                persisted_refunds.iter().zip(refunds.iter())
+            {
+                if got
+                    .get("capture_payment_id")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(*pay_id)
+                    || got.get("tender_code").and_then(serde_json::Value::as_str)
+                        != Some(code.as_str())
+                    || got.get("applied_minor").and_then(serde_json::Value::as_i64)
+                        != Some(*applied)
+                    || got
+                        .get("physical_minor")
+                        .and_then(serde_json::Value::as_i64)
+                        != Some(*physical)
+                {
+                    return Err(invalid);
+                }
+            }
+        }
+        (
+            CMD_ACCESS_RECLASS_2,
+            Some(PosCommandEffect::Reclassify {
+                original_payment_id,
+                from_tender_code,
+                to_tender_code,
+                amount_minor,
+                currency,
+                post_close,
+            }),
+        ) => {
+            let order_id = expected.order_id.ok_or(invalid)? as i64;
+            let _ = verify_sale_binding(tx, order_id, expected.session_id).await?;
+            if currency != &cad_bytes() {
+                return Err(invalid);
+            }
+            let row: Option<(i64, String, String, String, i64, bool)> = sqlx::query_as(
+                "SELECT order_id, payment_id::text, from_tender_code, to_tender_code,
+                        amount_minor, post_close
+                 FROM baskrel_pos.tender_reclassifications
+                 WHERE store_id = $1 AND reclassification_id = $2",
+            )
+            .bind(store_i64)
+            .bind(RECLASS_2_ID as i64)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((persisted_ord, pay_id, from_code, to_code, amt, persisted_post_close)) = row
+            else {
+                return Err(baskrel_access_postgres::Error::Missing);
+            };
+            if persisted_ord != order_id
+                || pay_id != original_payment_id.to_string()
+                || from_code != *from_tender_code
+                || to_code != *to_tender_code
+                || amt != *amount_minor
+                || persisted_post_close != *post_close
+            {
+                return Err(invalid);
+            }
+            let tender: Option<(String, i64)> = sqlx::query_as(
+                "SELECT tender_code, applied_minor
+                 FROM baskrel_pos.sale_tenders
+                 WHERE store_id = $1 AND order_id = $2 AND payment_id = $3::text::numeric",
+            )
+            .bind(store_i64)
+            .bind(order_id)
+            .bind(original_payment_id.to_string())
+            .fetch_optional(&mut **tx)
+            .await?;
+            if tender.as_ref().map(|(c, a)| (c.as_str(), *a))
+                != Some((from_tender_code.as_str(), *amount_minor))
+            {
+                return Err(invalid);
+            }
+        }
+        (
+            CMD_ACCESS_VARIANCE_2,
+            Some(PosCommandEffect::PostCloseVariance {
+                order_id,
+                tender_code,
+                delta_minor,
+                currency,
+            }),
+        ) => {
+            if currency != &cad_bytes() {
+                return Err(invalid);
+            }
+            let sess_row: Option<(i64, String, String, i64)> = sqlx::query_as(
+                "SELECT register_id, currency, status, revision
+                 FROM baskrel_pos.sessions
+                 WHERE store_id = $1 AND session_id = $2
+                 FOR UPDATE",
+            )
+            .bind(store_i64)
+            .bind(SESSION_2 as i64)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((reg, sess_curr, status, rev)) = sess_row else {
+                return Err(baskrel_access_postgres::Error::Missing);
+            };
+            if reg != register_i64
+                || sess_curr != "CAD"
+                || status != "closed"
+                || rev != expected.expected_revision as i64
+            {
+                return Err(invalid);
+            }
+            type VarRow = (i64, i64, Option<i64>, Option<String>, i64);
+            let var_row: Option<VarRow> = sqlx::query_as(
+                "SELECT register_id, session_id, order_id, tender_code, delta_minor
+                 FROM baskrel_pos.post_close_variances
+                 WHERE store_id = $1 AND variance_id = $2",
+            )
+            .bind(store_i64)
+            .bind(VARIANCE_2_ID as i64)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((v_reg, v_sess, v_ord, v_tender, v_delta)) = var_row else {
+                return Err(baskrel_access_postgres::Error::Missing);
+            };
+            if v_reg != register_i64
+                || v_sess != SESSION_2 as i64
+                || v_ord != order_id.map(|id| id as i64)
+                || v_tender.as_deref() != tender_code.as_deref()
+                || v_delta != *delta_minor
+            {
+                return Err(invalid);
+            }
+        }
+        (
+            CMD_ACCESS_RETURN_SINGLE_3 | CMD_ACCESS_RETURN_BUNDLE_3,
+            Some(PosCommandEffect::Return {
+                line_id,
+                quantity_thousandths,
+                disposition,
+                currency,
+                post_close,
+                variance_reason,
+                refunds,
+            }),
+        ) => {
+            let order_id = expected.order_id.ok_or(invalid)? as i64;
+            let _ = verify_sale_binding(tx, order_id, expected.session_id).await?;
+            if currency != &cad_bytes() {
+                return Err(invalid);
+            }
+            let (req_key, disp_str) = (
+                if command_id == CMD_ACCESS_RETURN_SINGLE_3 {
+                    "pos-sale-3040006-ret-single"
+                } else {
+                    "pos-sale-3040006-ret-bundle"
+                },
+                match disposition {
+                    PosReturnDisposition::Restock => "restock",
+                    PosReturnDisposition::Discard => "discard",
+                    PosReturnDisposition::Quarantine => "quarantine",
+                },
+            );
+            type RetRow = (
+                i64,
+                i64,
+                i64,
+                i64,
+                String,
+                i64,
+                String,
+                i64,
+                bool,
+                Option<String>,
+                String,
+            );
+            let row: Option<RetRow> = sqlx::query_as(
+                "SELECT order_id, order_revision, session_id, register_id, line_id::text,
+                        quantity_thousandths, disposition, refund_amount_minor, post_close,
+                        variance_reason, refund_allocations_json::text
+                 FROM baskrel_pos.return_receipts
+                 WHERE store_id = $1 AND request_key = $2",
+            )
+            .bind(store_i64)
+            .bind(req_key)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((
+                r_ord,
+                r_rev,
+                r_sess,
+                r_reg,
+                r_line,
+                r_qty,
+                r_disp,
+                r_amt,
+                r_post_close,
+                r_var_reason,
+                allocs_raw,
+            )) = row
+            else {
+                return Err(baskrel_access_postgres::Error::Missing);
+            };
+            let allocs: Vec<serde_json::Value> =
+                serde_json::from_str(&allocs_raw).map_err(|_| invalid)?;
+            if r_ord != order_id
+                || r_rev != (expected.expected_revision + 1) as i64
+                || r_sess != expected.session_id as i64
+                || r_reg != register_i64
+                || r_line != line_id.to_string()
+                || r_qty != *quantity_thousandths
+                || r_disp != disp_str
+                || Some(r_amt) != expected.amount_minor
+                || r_post_close != *post_close
+                || r_var_reason.as_deref() != variance_reason.as_deref()
+                || allocs.len() != refunds.len()
+            {
+                return Err(invalid);
+            }
+            for (got, (pay_id, code, applied, rounding_delta)) in allocs.iter().zip(refunds.iter())
+            {
+                if got
+                    .get("capture_payment_id")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(*pay_id)
+                    || got.get("tender_code").and_then(serde_json::Value::as_str)
+                        != Some(code.as_str())
+                    || got.get("applied_minor").and_then(serde_json::Value::as_i64)
+                        != Some(*applied)
+                    || got
+                        .get("rounding_delta_minor")
+                        .and_then(serde_json::Value::as_i64)
+                        != Some(*rounding_delta)
+                {
+                    return Err(invalid);
+                }
+            }
+        }
+        (
+            CMD_ACCESS_OVERRIDE_4,
+            Some(PosCommandEffect::ManualOverride {
+                target,
+                amount_minor,
+                currency,
+            }),
+        ) => {
+            if currency != &cad_bytes() {
+                return Err(invalid);
+            }
+            let (basket_id, basket_rev, _) =
+                verify_sale_binding(tx, ORDER_4_OVERRIDE, SESSION_4).await?;
+            if basket_id != Some(BASKET_4_OVERRIDE as i64)
+                || basket_rev != Some(expected.expected_revision as i64)
+            {
+                return Err(invalid);
+            }
+            let basket_row: Option<(i64, String, i64, Option<String>)> = sqlx::query_as(
+                "SELECT register_id, status, revision, manual_override_json::text
+                 FROM baskrel_pos.baskets
+                 WHERE store_id = $1 AND basket_id = $2
+                 FOR UPDATE",
+            )
+            .bind(store_i64)
+            .bind(BASKET_4_OVERRIDE as i64)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((b_reg, b_status, b_rev, ov_raw)) = basket_row else {
+                return Err(baskrel_access_postgres::Error::Missing);
+            };
+            let ov_json = ov_raw.ok_or(invalid)?;
+            let ov: ManualDiscountOverride = serde_json::from_str(&ov_json).map_err(|_| invalid)?;
+            // `baskrel_pos.sales.basket_revision` stores the pre-commit revision (2),
+            // whereas `mark_committed` bumps `baskrel_pos.baskets.revision` to 3.
+            if b_reg != register_i64
+                || b_status != "committed"
+                || b_rev != (expected.expected_revision + 1) as i64
+                || ov.authorized_by != binding.actor.person
+                || ov.target != *target
+                || ov.amount_minor != *amount_minor
+            {
+                return Err(invalid);
+            }
+        }
+        _ => return Err(invalid),
+    }
+    Ok(())
+}
+
 async fn replay_durable_pos_command(
     db: &mut PgConnection,
     scenario: &Scenario,
@@ -3861,55 +4246,12 @@ async fn replay_durable_pos_command(
         store,
         ReplayVerifier,
         async |tx, access: &mut Access<DurablePosCommand, ReplayVerifier>| {
-            // Lock the authoritative application record BEFORE reconstructing `current`
-            // (canonical lock order: authority -> order -> register session / basket).
-            let locked_order_id = match command_id {
-                CMD_ACCESS_ABORT_2 => Some(ORDER_2_PARTIAL_ABORT),
-                CMD_ACCESS_RECLASS_2 => Some(ORDER_2_SHORTFALL),
-                CMD_ACCESS_RETURN_SINGLE_3 | CMD_ACCESS_RETURN_BUNDLE_3 => Some(ORDER_3_RETURNS),
-                CMD_ACCESS_OVERRIDE_4 => Some(ORDER_4_OVERRIDE),
-                CMD_ACCESS_VARIANCE_2 => None,
-                _ => return Err(baskrel_access_postgres::Error::Invalid),
-            };
-            if let Some(order_id) = locked_order_id {
-                let exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT order_id FROM baskrel_orders.orders WHERE order_id = $1 FOR UPDATE",
-                )
-                .bind(order_id)
-                .fetch_optional(&mut **tx)
-                .await?;
-                if exists.is_none() {
-                    return Err(baskrel_access_postgres::Error::Missing);
-                }
-            }
-            if command_id == CMD_ACCESS_VARIANCE_2 {
-                let exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT session_id FROM baskrel_pos.sessions
-                     WHERE store_id = $1 AND session_id = $2 FOR UPDATE",
-                )
-                .bind(store as i64)
-                .bind(SESSION_2 as i64)
-                .fetch_optional(&mut **tx)
-                .await?;
-                if exists.is_none() {
-                    return Err(baskrel_access_postgres::Error::Missing);
-                }
-            }
-            if command_id == CMD_ACCESS_OVERRIDE_4 {
-                let exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT basket_id FROM baskrel_pos.baskets
-                     WHERE store_id = $1 AND basket_id = $2 FOR UPDATE",
-                )
-                .bind(store as i64)
-                .bind(BASKET_4_OVERRIDE as i64)
-                .fetch_optional(&mut **tx)
-                .await?;
-                if exists.is_none() {
-                    return Err(baskrel_access_postgres::Error::Missing);
-                }
-            }
+            // Reconstruct the independent expectation, then lock authoritative application
+            // rows and verify every persisted material term BEFORE calling `execute()`.
             let expected_cmd = reconstruct_durable_pos_command(scenario, command_id)
                 .map_err(|_| baskrel_access_postgres::Error::Invalid)?;
+            verify_locked_pos_terms(tx, scenario, binding, command_id, &expected_cmd.command)
+                .await?;
             let live = access.resume(binding.actor, (binding.epoch, binding.session_serial))?;
             baskrel_access_postgres::execute(
                 tx,
