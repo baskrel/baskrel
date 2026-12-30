@@ -17,6 +17,8 @@ use baskrel_search::{
 };
 use sqlx::{AssertSqlSafe, Executor, PgConnection, Postgres, QueryBuilder, Row, Transaction};
 
+#[cfg(test)]
+mod benchmark;
 mod catalogue;
 mod limits;
 mod pool;

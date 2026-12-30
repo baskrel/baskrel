@@ -2,6 +2,10 @@
 //! RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-checkout-postgres --example variant_checkout.
 //! The script runs the test harness. The separate main function accepts one saved-cart sale
 //! and requires the same private test socket and a fresh disposable database.
+//! Only scripts/bench-variant-search.sh uses the synthetic --load worker.
+
+#[path = "variant_checkout/load.rs"]
+mod load;
 
 use baskrel_cart::{
     self as cart, Kind, Line, Promotion, Quote,
@@ -469,7 +473,7 @@ fn token(buyer: Buyer) -> [u8; 32] {
     [buyer.actor() as u8; 32]
 }
 
-async fn setup() -> Result<PgPool> {
+fn private_url() -> Result<String> {
     let url = std::env::var("BASKREL_TEST_DATABASE_URL")?;
     let suffix = url
         .strip_prefix("postgresql://postgres@localhost:5432/postgres?host=/tmp/baskrel-pg.")
@@ -477,7 +481,11 @@ async fn setup() -> Result<PgPool> {
     if suffix.len() != 8 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err("expected a private test socket".into());
     }
-    let pool = PgPool::connect(&url).await?;
+    Ok(url)
+}
+
+async fn setup(on_hand: i64) -> Result<PgPool> {
+    let pool = PgPool::connect(&private_url()?).await?;
     carts::migrate(&pool).await?;
     let mut db = pool.acquire().await?;
     catalog::migrate(&mut db).await?;
@@ -492,7 +500,7 @@ async fn setup() -> Result<PgPool> {
     )
     .execute(&mut *db)
     .await?;
-    transaction(&mut db, async |tx| seed(tx, 6_000).await).await?;
+    transaction(&mut db, async |tx| seed(tx, on_hand).await).await?;
     Ok(pool)
 }
 
@@ -578,7 +586,10 @@ async fn commit_when_blocked(mut writer: Tx<'_>, pid: i32) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let pool = setup().await?;
+    if std::env::args().nth(1).as_deref() == Some("--load") {
+        return tokio::task::LocalSet::new().run_until(load::run()).await;
+    }
+    let pool = setup(6_000).await?;
     let mut db = pool.acquire().await?;
     let (key, version, review) = prepare(&mut db, MEMBER, 94100, shirts()).await?;
     let id = submit(&mut db, &key, version, &review).await?;
@@ -622,7 +633,7 @@ use sqlx::Connection;
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn two_sizes_one_hold_and_an_exact_retry() -> Result<()> {
-    let pool = setup().await?;
+    let pool = setup(6_000).await?;
     let mut db = pool.acquire().await?;
     let mut sales = Vec::new();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")

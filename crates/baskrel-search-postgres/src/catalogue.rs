@@ -15,9 +15,31 @@ pub(super) async fn search(
     tx: &mut Tx<'_>,
     q: &CatalogueQuery,
     ext: &ExtensionConfig,
+    summary: bool,
 ) -> Result<CatalogueResult, Error> {
-    let summary = q.uses_summary();
-    let mut sql = QueryBuilder::<Postgres>::new("WITH scope AS NOT MATERIALIZED (SELECT ");
+    let mut sql = statement(QueryBuilder::new(""), q, ext, summary)?;
+    let rows = sql.build().fetch_all(&mut **tx).await?;
+    let (hits, total, facets) = decode_search_result(rows, |row, hit| {
+        Ok(CatalogueHit {
+            product: parse_positive_u64(row.try_get("product")?)?,
+            variant: parse_positive_u64(row.try_get("variant")?)?,
+            hit,
+        })
+    })?;
+    Ok(CatalogueResult {
+        hits,
+        total,
+        facets,
+    })
+}
+
+pub(super) fn statement(
+    mut sql: QueryBuilder<Postgres>,
+    q: &CatalogueQuery,
+    ext: &ExtensionConfig,
+    summary: bool,
+) -> Result<QueryBuilder<Postgres>, Error> {
+    sql.push("WITH scope AS NOT MATERIALIZED (SELECT ");
     sql.push_bind(q.context.store as i64)
         .push("::bigint AS store, ")
         .push_bind(&q.context.channel)
@@ -55,19 +77,7 @@ pub(super) async fn search(
     push_choice_text(&mut sql, q, ext, summary)?;
     push_page(&mut sql, q, summary);
     push_buckets(&mut sql, summary);
-    let rows = sql.build().fetch_all(&mut **tx).await?;
-    let (hits, total, facets) = decode_search_result(rows, |row, hit| {
-        Ok(CatalogueHit {
-            product: parse_positive_u64(row.try_get("product")?)?,
-            variant: parse_positive_u64(row.try_get("variant")?)?,
-            hit,
-        })
-    })?;
-    Ok(CatalogueResult {
-        hits,
-        total,
-        facets,
-    })
+    Ok(sql)
 }
 
 fn push_candidates(

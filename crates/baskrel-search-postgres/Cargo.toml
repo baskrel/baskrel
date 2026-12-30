@@ -17,3 +17,4 @@ tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 baskrel-postgres = { path = "../baskrel-postgres" }
+serde_json = "1"

@@ -16,6 +16,8 @@ use super::{DocumentQuery, Error, ExtensionConfig, Tx, catalogue, limits};
 pub struct SearchPool {
     pool: PgPool,
     permits: Arc<Semaphore>,
+    #[cfg(test)]
+    pub(super) grouped: bool,
 }
 
 impl SearchPool {
@@ -25,6 +27,8 @@ impl SearchPool {
         let capacity = pool.options().get_max_connections() as usize;
         Self {
             pool,
+            #[cfg(test)]
+            grouped: false,
             permits: Arc::new(Semaphore::new(capacity)),
         }
     }
@@ -59,7 +63,10 @@ impl SearchPool {
         let schema = ext.validated_schema()?;
         self.managed(deadline, async |tx| {
             limits::with_admission(tx, Some(deadline), schema, async |tx| {
-                catalogue::search(tx, q, ext).await
+                let summary = q.uses_summary();
+                #[cfg(test)]
+                let summary = summary && !self.grouped;
+                catalogue::search(tx, q, ext, summary).await
             })
             .await
         })

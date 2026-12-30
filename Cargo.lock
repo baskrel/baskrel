@@ -270,6 +270,8 @@ dependencies = [
  "baskrel-payments-postgres",
  "baskrel-postgres",
  "baskrel-pricing",
+ "baskrel-search",
+ "baskrel-search-postgres",
  "baskrel-tax",
  "baskrel-values",
  "serde",
@@ -794,6 +796,7 @@ dependencies = [
  "baskrel-postgres",
  "baskrel-search",
  "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]

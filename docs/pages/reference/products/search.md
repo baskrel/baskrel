@@ -216,3 +216,19 @@ The adapter serializes changes per `(store, doc_id)` through `document_revisions
 | Delete at a higher revision | Retains a deletion marker. Returns `true` only if it removed a live document. |
 
 Deletion removes the document and cascades to its attributes. A delete can return `false` and still record the first revision for an absent document. Only a higher revision can restore the listing. See [Index products and add search filters](../../how-to/products/search.md) and [verify committed revisions during a rebuild](../../how-to/products/reindex.md#verify-what-actually-committed).
+
+## Measure search alongside checkout
+
+From the Core root, use Bash, Python 3, stable Rust and local PostgreSQL 15+ server tools. The script builds the release drivers, starts a private disposable cluster per scale and uses synthetic data with durable commits. It ignores existing database URLs. Run only one benchmark at a time.
+
+```sh
+bash scripts/bench-variant-search.sh smoke
+bash scripts/bench-variant-search.sh short
+bash scripts/bench-variant-search.sh full
+```
+
+Choose `smoke` for one-second checks with 1,000 products and cap 2. Choose `short` for a two-second diagnostic at every scale and cap. Reserve several hours on a dedicated representative host for `full`. It compares three paired 60-second windows per condition, reversing the pass order on the second pair. Each scale has 1,000, 10,000 or 100,000 synthetic products with ten variants on average, plus the two-offer [checkout example](../../how-to/selling/checkout.md). The checkout worker uses separate connections, commits two size snapshots, one shared hold and a stock refresh event, then releases the hold in another transaction. Each window starts with 5,000 closed claims and fresh planner statistics.
+
+Steady traffic schedules 400 checkouts and 200 searches per second. Saturation uses four continuous checkout clients and four or sixteen continuous search clients. A checkout-only control accompanies both read paths. The grouped override exists only in the test. The summary run follows normal routing. Separate windows exercise stock changes, rebuilds, policy changes, overload and connection loss.
+
+Read `target/variant-search/report.md`, `pairs.csv`, `runs.csv`, `samples.csv` and `plans.json`. A later run moves the previous output under `target/variant-search-previous.*`. Count refusals, timeouts and missed arrivals against the search budget. Check each class and the paired checkout control before interpreting successful latency. A stalled control makes the comparison inconclusive. Keep rollout gated until a dedicated full run meets the checkout and search targets at all scales.
