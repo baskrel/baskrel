@@ -5,8 +5,9 @@ use baskrel_inventory::{Action as StockAction, ReturnDisposition};
 use baskrel_inventory_postgres::{self as stock, Key};
 use baskrel_orders::{Action, Order, Reason, Stamp};
 use baskrel_orders_postgres::{
-    BundleReturnReceipt, Command, Currency, Error, StockComponent, accept, apply, load, migrate,
-    return_bundle_line, return_line, save_stock_components,
+    BundleReturnReceipt, Command, Currency, Error, StockComponent, accept, apply, is_bundle_line,
+    load, load_bundle_lines, mark_bundle_lines, migrate, return_bundle_line, return_line,
+    save_stock_components,
 };
 use baskrel_postgres::transaction;
 use baskrel_tax::{Rate, RoundAt, Treatment};
@@ -1022,4 +1023,223 @@ async fn partial_bundle_return_and_added_bundle_line_invariants() {
     .unwrap();
     assert_eq!(add_ret.order_revision, 3);
     assert_eq!(add_ret.stock_revisions, vec![(aa, 1), (ab, 2)]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn single_component_marked_bundle_blocks_non_bundle_returns_and_restocks_child_qty() {
+    let mut db = connect().await;
+    let id = 95108;
+    let key = "w4-single-comp-bundle";
+    let child = Key {
+        location: id,
+        variant: 77,
+    };
+    let order = bundle_order(2_000);
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &order).await?;
+        // Marking a line before it has stock components must fail.
+        assert!(matches!(
+            mark_bundle_lines(tx, id, 0, &[1]).await,
+            Err(Error::Invalid)
+        ));
+        // Duplicate line_ids must fail.
+        save_stock_components(
+            tx,
+            id,
+            0,
+            &[StockComponent {
+                line_id: 1,
+                location_id: id,
+                variant_id: 77,
+                quantity_thousandths: 4_000,
+            }],
+        )
+        .await?;
+        assert!(matches!(
+            mark_bundle_lines(tx, id, 0, &[1, 1]).await,
+            Err(Error::Invalid)
+        ));
+        // Marking missing / non-product lines must fail.
+        assert!(matches!(
+            mark_bundle_lines(tx, id, 0, &[999]).await,
+            Err(Error::Invalid)
+        ));
+        mark_bundle_lines(tx, id, 0, &[1]).await?;
+        // Exact replay is idempotent; altered set conflicts.
+        mark_bundle_lines(tx, id, 0, &[1]).await?;
+        assert!(matches!(
+            mark_bundle_lines(tx, id, 0, &[]).await,
+            Err(Error::Conflict)
+        ));
+        assert!(is_bundle_line(tx, id, 0, 1).await?);
+        assert!(!is_bundle_line(tx, id, 0, 2).await?);
+        assert_eq!(load_bundle_lines(tx, id, 0).await?, vec![1]);
+
+        let holds = [Quantity::from_thousandths(4_000, child)];
+        stock::load_opening(tx, &holds).await.unwrap();
+        stock::reserve(tx, key, "web", i64::MAX, &holds)
+            .await
+            .unwrap();
+        stock::transition(tx, key, StockAction::Capture)
+            .await
+            .unwrap();
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 1,
+                expected: 0,
+                stamp: stamp(20),
+                action: Action::<Cad, i64>::Complete,
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // return_line partial (1_000) and full (2_000) must both reject marked bundle lines.
+    for q in [1_000, 2_000] {
+        let err = transaction(&mut db, async |tx| {
+            return_line(
+                tx,
+                id,
+                Cad,
+                key,
+                0,
+                ReturnDisposition::Restock,
+                Command {
+                    id: 2,
+                    expected: 1,
+                    stamp: stamp(30),
+                    action: Action::Return {
+                        line_id: 1,
+                        quantity: qty(q),
+                    },
+                },
+                |_, _| child,
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(err, Err(Error::Invalid)),
+            "return_line({q}) should fail"
+        );
+    }
+
+    // Direct apply(Action::Return) must also reject marked bundle lines.
+    let direct_err = transaction(&mut db, async |tx| {
+        apply(
+            tx,
+            id,
+            Cad,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(direct_err, Err(Error::Invalid)));
+
+    // Partial return_bundle_line (1_000) must reject.
+    let partial_bundle_err = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(1_000),
+                },
+            },
+            &[(child, 1001)],
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(partial_bundle_err, Err(Error::Invalid)));
+
+    // Full return_bundle_line (2_000) succeeds and restocks 4_000 child units (not 2_000).
+    let ret = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(child, 1001)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ret,
+        BundleReturnReceipt {
+            order_revision: 2,
+            stock_revisions: vec![(child, 1)],
+            replayed: false,
+        }
+    );
+    let pos = stock::availability(&mut db, "web", &[child]).await.unwrap();
+    assert_eq!(pos[&child].on_hand.thousandths, 4_000);
+    assert_eq!(reservation_state(&mut db, key).await, "restocked");
+
+    // Exact replay is idempotent and does not double-restock.
+    let replay = transaction(&mut db, async |tx| {
+        return_bundle_line(
+            tx,
+            id,
+            Cad,
+            key,
+            0,
+            ReturnDisposition::Restock,
+            Command {
+                id: 2,
+                expected: 1,
+                stamp: stamp(30),
+                action: Action::Return {
+                    line_id: 1,
+                    quantity: qty(2_000),
+                },
+            },
+            &[(child, 1001)],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.order_revision, 2);
+    assert_eq!(replay.stock_revisions, vec![(child, 1)]);
+    let pos_after = stock::availability(&mut db, "web", &[child]).await.unwrap();
+    assert_eq!(pos_after[&child].on_hand.thousandths, 4_000);
 }

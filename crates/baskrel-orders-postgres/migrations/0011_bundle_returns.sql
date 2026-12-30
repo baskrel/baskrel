@@ -15,3 +15,14 @@ CREATE TABLE baskrel_orders.return_components (
     UNIQUE (request_key, stock_revision),
     UNIQUE (request_key, command_id)
 );
+
+-- Marks quote lines that must always be returned through the whole-bundle path,
+-- even when expanded to a single stock component (e.g. repeated slots).
+CREATE TABLE baskrel_orders.line_bundles (
+    order_id bigint NOT NULL,
+    revision bigint NOT NULL,
+    line_id numeric(20,0) NOT NULL CHECK (line_id BETWEEN 0 AND 18446744073709551615),
+    PRIMARY KEY (order_id, revision, line_id),
+    FOREIGN KEY (order_id, revision, line_id)
+        REFERENCES baskrel_orders.quote_lines (order_id, revision, line_id)
+);

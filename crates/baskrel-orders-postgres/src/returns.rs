@@ -1,7 +1,8 @@
 //! Compose a completed order return with its inventory disposition in one transaction.
 use super::stock_links::check_prior_links;
 use super::{
-    Command, Currency, Error, Receipt, StockComponent, Tx, load, load_stock_components,
+    Command, Currency, Error, Receipt, StockComponent, Tx, is_bundle_line, load,
+    load_stock_components,
     revisions::{apply_locked, check_replay},
 };
 use baskrel_cart::Kind;
@@ -85,6 +86,9 @@ pub async fn return_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     }
     let mapped = map(line_id, quantity.unit);
     let quote_revision = quote_revision_and_quantity(&order, line_id)?.0;
+    if is_bundle_line(tx, id, quote_revision, line_id).await? {
+        return Err(Error::Invalid);
+    }
     let components: Vec<_> = load_stock_components(tx, id, quote_revision)
         .await?
         .into_iter()

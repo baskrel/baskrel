@@ -1,4 +1,4 @@
-use super::{Currency, Error, Tx, load, quote};
+use super::{Currency, Error, Tx, is_bundle_line, load, quote};
 #[cfg(feature = "payments")]
 use baskrel_orders::payments::{Kind, Resolution};
 use baskrel_orders::{Action, Order, Reason, Stamp};
@@ -365,6 +365,23 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
     insert_revision(tx, id, command, order, fields).await
 }
 
+fn quote_revision_for_line<C: Copy + Eq, U: Copy + Eq>(
+    order: &Order<C, U>,
+    line_id: u64,
+) -> Option<i64> {
+    if order.original().lines.iter().any(|l| l.id == line_id) {
+        return Some(0);
+    }
+    for (idx, revision) in order.history().iter().enumerate() {
+        if let Action::Add { quote, .. } = &revision.action
+            && quote.lines.iter().any(|l| l.id == line_id)
+        {
+            return i64::try_from(idx + 1).ok();
+        }
+    }
+    None
+}
+
 /// Lock the header before checking idempotency. A replay returns the original
 /// revision even if other commands have committed in the meantime.
 pub async fn apply<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
@@ -374,6 +391,12 @@ pub async fn apply<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     command: Command<C, U>,
 ) -> Result<Receipt, Error> {
     let order = load(tx, id, currency).await?;
+    if let Action::Return { line_id, .. } = command.action
+        && let Some(quote_revision) = quote_revision_for_line(&order, line_id)
+        && is_bundle_line(tx, id, quote_revision, line_id).await?
+    {
+        return Err(Error::Invalid);
+    }
     apply_locked(tx, id, order, command).await
 }
 

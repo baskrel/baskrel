@@ -1,5 +1,7 @@
 //! Relational accepted terms and ordered revisions. Mutations require a
 //! caller-owned transaction. Propagate errors to roll back the entire command.
+#![forbid(unsafe_code)]
+
 use baskrel_orders::{Order, Stamp};
 use sqlx::{PgConnection, Postgres, Transaction};
 #[cfg(feature = "inventory")]
@@ -10,8 +12,8 @@ mod increase;
 pub use increase::{IncreaseReceipt, increase};
 mod metadata;
 pub use metadata::{
-    LineMetadata, StockComponent, load_line_metadata, load_stock_components, save_line_metadata,
-    save_stock_components,
+    LineMetadata, StockComponent, is_bundle_line, load_bundle_lines, load_line_metadata,
+    load_stock_components, mark_bundle_lines, save_line_metadata, save_stock_components,
 };
 mod notes;
 pub use notes::{append_note, list_notes};

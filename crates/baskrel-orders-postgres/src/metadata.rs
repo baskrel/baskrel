@@ -210,3 +210,119 @@ pub async fn load_stock_components(
     .await?;
     rows.iter().map(decode_stock_component).collect()
 }
+
+/// Mark product quote lines that carry stock components as bundles requiring the
+/// whole-bundle return path (even when expanded to a single stock component).
+/// Replaying the exact same set is idempotent; any altered set conflicts.
+pub async fn mark_bundle_lines(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    revision: i64,
+    line_ids: &[u64],
+) -> Result<(), Error> {
+    if revision < 0 {
+        return Err(Error::Invalid);
+    }
+    let mut seen = HashSet::with_capacity(line_ids.len());
+    for &line_id in line_ids {
+        if !seen.insert(line_id) {
+            return Err(Error::Invalid);
+        }
+    }
+    let mut canonical = line_ids.to_vec();
+    canonical.sort_unstable();
+
+    lock_order(tx, order_id).await?;
+    ensure_quote_exists(tx, order_id, revision).await?;
+
+    for &line_id in &canonical {
+        let line_id_text = line_id.to_string();
+        let kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM baskrel_orders.quote_lines
+             WHERE order_id=$1 AND revision=$2 AND line_id=$3::text::numeric",
+        )
+        .bind(order_id)
+        .bind(revision)
+        .bind(&line_id_text)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if kind.as_deref() != Some("product") {
+            return Err(Error::Invalid);
+        }
+        let has_component: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM baskrel_orders.line_stock_components
+                 WHERE order_id=$1 AND revision=$2 AND line_id=$3::text::numeric
+             )",
+        )
+        .bind(order_id)
+        .bind(revision)
+        .bind(&line_id_text)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !has_component {
+            return Err(Error::Invalid);
+        }
+    }
+
+    let existing = load_bundle_lines(tx, order_id, revision).await?;
+    if !existing.is_empty() {
+        if existing == canonical {
+            return Ok(());
+        }
+        return Err(Error::Conflict);
+    }
+
+    for &line_id in &canonical {
+        sqlx::query(
+            "INSERT INTO baskrel_orders.line_bundles (order_id, revision, line_id)
+             VALUES ($1, $2, $3::text::numeric)",
+        )
+        .bind(order_id)
+        .bind(revision)
+        .bind(line_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn is_bundle_line(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    revision: i64,
+    line_id: u64,
+) -> Result<bool, Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM baskrel_orders.line_bundles
+             WHERE order_id=$1 AND revision=$2 AND line_id=$3::text::numeric
+         )",
+    )
+    .bind(order_id)
+    .bind(revision)
+    .bind(line_id.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}
+
+pub async fn load_bundle_lines(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    revision: i64,
+) -> Result<Vec<u64>, Error> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT line_id::text
+         FROM baskrel_orders.line_bundles
+         WHERE order_id=$1 AND revision=$2
+         ORDER BY line_id",
+    )
+    .bind(order_id)
+    .bind(revision)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter()
+        .map(|s| s.parse().map_err(|_| Error::Invalid))
+        .collect()
+}
