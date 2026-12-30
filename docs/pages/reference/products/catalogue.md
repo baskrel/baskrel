@@ -14,13 +14,19 @@ Record IDs are positive `i64` values. Store and editor IDs are positive `u64` va
 
 ## Text limits
 
-These fields require nonempty text without control characters or leading or trailing whitespace. Limits are UTF-8 **bytes**. A visible character can occupy multiple bytes.
+Limits are UTF-8 **bytes**. A visible character can occupy multiple bytes. All fields below reject control characters and leading or trailing whitespace. Descriptions and purchase notes accept an empty string. The other fields require nonempty text.
 
 | Field | Maximum bytes |
 | --- | ---: |
+| Product `description` | 8,192 |
+| Product `short_description` | 512 |
+| Product `purchase_note` | 2,048 |
+| Variant `description` | 4,096 |
 | Product `title`, term `label` | 256 |
 | Product or term `slug`, variant `sku` | 128 |
 | `tax_class`, `shipping_class`, `selling_unit`, `taxonomy` | 64 |
+
+Supply every description and purchase note as a `String` on each upsert. An empty string leaves the field blank on creation or clears it on update. Both load and list operations return the saved strings on `StoredProduct` and `StoredVariant`.
 
 The adapter’s text checks do not establish URL safety. Applications define canonical slugs, case handling and redirects.
 
@@ -92,12 +98,12 @@ Each write takes an additional `expected_revision` text argument. The empty stri
 | `variant_json` | 16,384 |
 | `bundle_json`, `group_json` | 32,768 |
 
-The decoded fields must also pass their own validation, including the UTF-8 byte limits above. In `variant_json`, supply `currency` as an array of three byte values. Use lowercase `active` or `hidden` for routine variant writes and `published` or `hidden` for routine product writes.
+The decoded fields must also pass their own validation, including the UTF-8 byte limits above. In `variant_json`, supply `description` as a string and `currency` as an array of three byte values. Use lowercase `active` or `hidden` for routine variant writes and `published` or `hidden` for routine product writes.
 
 | Tool | Arguments apart from revision | Protection |
 | --- | --- | --- |
 | `catalog.get_product` | `product_id` | Routine |
-| `catalog.upsert_product` | `product_id`, `slug`, `title`, `status`, `tax_class` | Routine |
+| `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class` | Routine |
 | `catalog.archive_product` | `product_id` | Confirm |
 | `catalog.upsert_variant` | `variant_json` | Routine |
 | `catalog.archive_variant` | `variant_id` | Confirm |

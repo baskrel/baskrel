@@ -11,11 +11,17 @@ Already selling this product? [Change one offer](variants.md#change-a-price-with
 With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can read a product, and save products and variants. No supplied tool reads variants. Product saves are routine writes that don't stop for approval, so ask to see the change first.
 
 ```text
-Prepare a new hidden product 41 called Dark Truffles, with slug dark-truffles and tax class standard, and show it to me before saving.
+Prepare a new hidden product 41 called Dark Truffles, with slug dark-truffles and tax class standard. Use “Dark chocolate ganache” as the short description and “Dark chocolate truffles with a soft ganache centre.” as the long description. Set the purchase note to “Keep the truffles in a cool, dry place.” Show me the draft before saving.
 ```
 
 ```text
-Show me product 41 and its current revision, then prepare to publish it and wait for my go-ahead.
+What does the page for product 41 say?
+```
+
+The assistant can report the saved descriptions if your host includes them in the product lookup. Preview the live page separately to check what customers see.
+
+```text
+Show me product 41 and its current revision, then prepare to publish it without changing any other field and wait for my go-ahead.
 ```
 
 ## Prepare the write
@@ -37,6 +43,9 @@ let product = ProductInput {
     product_id: 41,
     slug: "dark-truffles".into(),
     title: "Dark Truffles".into(),
+    description: "Dark chocolate truffles with a soft ganache centre.".into(),
+    short_description: "Dark chocolate ganache".into(),
+    purchase_note: "Keep the truffles in a cool, dry place.".into(),
     status: ProductStatus::Hidden,
     tax_class: "standard".into(),
 };
@@ -56,6 +65,7 @@ let box_of_twelve = VariantInput {
     variant_id: 4101,
     product_id: draft.product_id,
     sku: "TRUFFLE-12".into(),
+    description: "Twelve pieces in a gift box.".into(),
     currency,
     regular_price_minor: 1800,
     sale_price_minor: None,
@@ -74,6 +84,8 @@ Propagate both errors to the transaction helper so a rejected SKU rolls back the
 
 | Read | Expected result |
 | --- | --- |
+| `load_product(tx, store, 41)` | Both descriptions and the purchase note match the draft |
+| `load_variant(tx, store, 4101)` | The description mentions twelve pieces |
 | `list_products(tx, store, true, false)` | Includes the hidden product 41 |
 | `list_products(tx, store, false, false)` | Omits 41 |
 | `list_variants_for_product(tx, store, 41, false, false)` | Includes active variant 4101 even though its parent is hidden |
