@@ -30,7 +30,9 @@ Each catalogue product and detail item contains the [stock fields](../storefront
 
 ## Filters and forms
 
-- The price filter in [`catalogue.html`](https://github.com/baskrel/baskrel-storefront/blob/14d0cdca3d2410244bca402a3636b121f2af8047/templates/catalogue.html) formats `item.unit_price_cents` as a price. For example, `1850` displays as `$18.50`. Reuse that expression to show the price without an extra currency label.
+Templates can use MiniJinja’s built-in filters, such as `sort`, `selectattr` and `title`, plus `cad` and `art`. The [content security policy](../../how-to/theme.md#know-what-the-server-blocks) blocks inline styles and scripts. See recipes for the [catalogue](../../how-to/storefront/catalogue-page.md), [product](../../how-to/storefront/product-page.md) and [cart and checkout](../../how-to/storefront/checkout-page.md) pages.
+
+- The `cad` price filter, used in [`catalogue.html`](https://github.com/baskrel/baskrel-storefront/blob/14d0cdca3d2410244bca402a3636b121f2af8047/templates/catalogue.html) formats cents as a price. For example, `1850` displays as `$18.50`. Reuse that expression to show the price without an extra currency label.
 - `{{ item.sku | art }}` returns an illustration filename. Prefix it with `/assets/` in an image source.
 - `{{ search.q | urlencode }}` preserves a query in URL parameters. Keep ordinary HTML escaping for customer-visible text.
 

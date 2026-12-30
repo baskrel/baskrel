@@ -4,6 +4,22 @@ Use `baskrel-invoices` with settled amounts in cents. The renderer accepts the a
 
 The starter Storefront shows a pickup receipt. These steps add PDF issuance to a custom Core integration. For a point-of-sale printer, follow [Print a thermal receipt or gift copy](receipts.md).
 
+## Ask your assistant
+
+With the [staff tools](staff-mcp.md), an assistant can preview an invoice layout and propose a change. Your host must register the [template tools](../../reference/operations/staff-tools.md#templates) for invoices. These tools change layouts only. They don't issue or send an invoice.
+
+```text
+Show me the current "standard" invoice layout and a sample preview.
+```
+
+```text
+Preview the "standard" invoice with the title "Cafe invoice" and the footer "Bring this invoice to the pickup counter."
+```
+
+```text
+Prepare that change to the "standard" invoice for my review. Don't publish it without my confirmation.
+```
+
 ## Inspect a sample before connecting orders
 
 From a Core checkout, write the synthetic PDF to a new directory. Keep stdout separate from logs.
@@ -76,6 +92,33 @@ In the [credit fixture](https://github.com/baskrel/baskrel/blob/main/crates/bask
 | --- | ---: | ---: | ---: | ---: |
 | Revision 3, one unit of line 1 | 333 | 17 + 33 | 383 | 766 / 866 |
 | Revision 4, both remaining units and line 2 | 766 | 33 + 67 | 866 | 0 / 0 |
+
+The same fixture runs as a program. Add `baskrel-invoices` to a new project.
+
+```rust
+use baskrel_invoices::credit::{Allocation, Balance, Error};
+
+fn main() -> Result<(), Error> {
+    let line = |id, units, net, a, b| Allocation {
+        line: id,
+        units,
+        net,
+        taxes: [(7, a), (8, b)].into(),
+        gross: net + a + b,
+    };
+    let mut balance = Balance::new(&[line(1, 3, 999, 50, 100), line(2, 1, 100, 0, 0)])?;
+    let note = balance.credit(3, &[line(1, 1, 333, 17, 33)], 766, 866)?;
+    println!("credited {} gross", note.gross);
+    let repeat = balance.credit(3, &[line(1, 1, 333, 17, 33)], 433, 483);
+    println!("repeat: {repeat:?}");
+    Ok(())
+}
+```
+
+```text
+credited 383 gross
+repeat: Err(Stale)
+```
 
 Check `Balance::remaining` for the open lines and `Balance::totals` for their combined amounts. After revision 4 the iterator should be empty and the totals zero.
 

@@ -34,4 +34,4 @@ At the end of Lee’s shift, signing out closes that staff session and its pendi
 
 A return already committed remains part of the order history. Its confirmation explains why the store acted at the time. A later request to inspect the receipt needs current authority, even from the original reviewer. This distinction lets a store withdraw access without losing the history needed to reconcile a payment.
 
-See [what an agent can authorize](permissions.md) for the checks on individual commands, [buyer delegation](../how-to/operations/buyer-agents.md) for the consent flow and [staff access](../how-to/operations/staff-access.md) for profile changes.
+See [what an agent can authorize](permissions.md) for the checks on individual commands, [buyer delegation](../how-to/operations/buyer-agents.md) for the consent flow and [staff access](../how-to/operations/staff-access.md) for profile changes. [How customer accounts work](customers.md) covers standing and sign-in.

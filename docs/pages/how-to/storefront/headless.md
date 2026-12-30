@@ -2,6 +2,14 @@
 
 Choose headless mode to inspect products and stock from a local client without running the shop’s HTML pages. It exposes two GET routes. A separate application must implement any cart, authentication or order API.
 
+## Ask your assistant
+
+This needs the [read-only stock connector](stock-agent.md), running against your local shop. It works in headless mode. It reads one SKU at a time.
+
+```text
+Check the live stock for woo-beanie and show the on-hand, online and walk-in counts.
+```
+
 ## Start the service
 
 For a new sample project, run these commands outside an existing shop.

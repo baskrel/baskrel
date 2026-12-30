@@ -2,6 +2,14 @@
 
 Use an option group in a **custom Core integration** for a choice such as a printed sleeve. Use a [variant](variants.md) if the choice selects a separately stocked SKU. The **starter Storefront** product import does not configure these groups or collect artwork.
 
+## Ask your assistant
+
+With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can set a product's option fee. This is a routine write, so ask to see it first.
+
+```text
+Prepare to set the printed sleeve fee on product 41 to zero: group 90, choice 2, current revision 1. Show me the change before saving.
+```
+
 ## Set the choices
 
 A chocolatier offers standard or personalized packaging on the Chocolate category. The custom sleeve costs $3.00 except on Dark Truffles, where the larger sleeve costs $4.50. Only the custom sleeve needs an uploaded design.

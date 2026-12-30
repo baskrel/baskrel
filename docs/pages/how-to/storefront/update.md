@@ -2,6 +2,14 @@
 
 Installing a newer CLI changes what it generates. Existing shops keep their catalogue. New projects start empty. Add `--demo` to any `baskrel new` script that needs sample products. Use a fresh project to compare shared files before merging changes. A [Core update](../upgrade.md) is a separate decision.
 
+## Ask your assistant
+
+This needs [guide search](../guide.md). The guide covers Core updates, not the starter's own files.
+
+```text
+Search the Baskrel guide for how to update Baskrel. What should I check before changing the Core revision my shop uses?
+```
+
 ## Record the starting point
 
 1. Check `git status` and commit the shop work you intend to keep. Exclude private exports and `local/`. Record the current branch and commit.

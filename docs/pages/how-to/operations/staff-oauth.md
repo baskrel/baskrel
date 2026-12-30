@@ -18,6 +18,54 @@ Use one permanent numeric registration ID and an exact HTTPS callback. The publi
 
 Run migrations for access, passkeys and OAuth storage. Configure the [gateway](staff-mcp.md) from trusted routing data. Use the same issuer and resource for both authorization and tool transport.
 
+## Check the registration in code
+
+`Server` rejects a bad registration or authorization request before your pages see it. This program uses a fictional secret. Generate a fresh random one for each real client.
+
+```rust
+use baskrel_oauth::{Client, Server};
+use sha2::{Digest, Sha256};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Fictional. Generate 32 random bytes per real client and keep them out of source.
+    let secret = "A".repeat(43);
+    let server = Server::new(
+        "https://staff.example.com",
+        "https://shop.example.com/staff/mcp",
+        [Client {
+            id: 12,
+            name: "warehouse_console".into(),
+            redirect: "https://client.example.com/callback".into(),
+            secret_hash: Sha256::digest(secret).into(),
+        }],
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    let request = http::Request::get(
+        "/authorize?response_type=code&client_id=warehouse_console\
+         &redirect_uri=https://client.example.com/callback&scope=staff&state=one-use-value\
+         &code_challenge_method=S256&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+         &resource=https://shop.example.com/staff/mcp",
+    )
+    .body(Vec::new())?;
+    let authorization = server.authorize(&request).map_err(|e| format!("{e:?}"))?;
+    println!("show consent for {}", authorization.client_id());
+
+    let plain = http::Request::get("/authorize?response_type=token").body(Vec::new())?;
+    println!("bad request refused: {}", server.authorize(&plain).is_err());
+    Ok(())
+}
+```
+
+With `baskrel-oauth`, `http` and `sha2` as dependencies it prints the following.
+
+```text
+show consent for warehouse_console
+bad request refused: true
+```
+
+This only checks the request. It does not sign anyone in or issue a token.
+
 ## Connect browser and token routes
 
 1. Serve `GET /.well-known/oauth-authorization-server` at the issuer. The protected resource has a [separate metadata route](../../reference/operations/mcp.md).

@@ -26,6 +26,42 @@ With each bag on its own line, `calculate_exact` can use either of two policies 
 
 With subtotal rounding Baskrel assigns the extra cent by largest remainder. The bags tie, and the first line gets the cent in the [measured pricing test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-tax/tests/measured.rs). The receipt lines now add up to the amount charged.
 
+This program calculates both. It needs `baskrel-tax` and `baskrel-values`. Amounts are in cents.
+
+```rust
+use baskrel_tax::{ExactLine, Mode, Rate, RoundAt, Treatment, calculate_exact};
+use baskrel_values::{ExactAmount, Money, Quantity};
+
+fn main() {
+    let cents = |minor| Money::from_minor(minor, "XTS");
+    // 100 g at $1.17 per kilogram, then 15% off.
+    let price = cents(117)
+        .per("kg")
+        .exact_total(Quantity::from_thousandths(100, "kg"))
+        .unwrap();
+    let discount =
+        ExactAmount::from_scaled(price.scaled() * 1_500 / 10_000, price.currency).unwrap();
+
+    let rates = [Rate { revision_id: 7, ppm: 50_000, compound: false }];
+    let bag = ExactLine {
+        amount: price,
+        discount,
+        mode: Mode::Exclusive,
+        treatment: Treatment::Taxable(&rates),
+    };
+    let bags = [bag.clone(), bag];
+    for policy in [RoundAt::Subtotal, RoundAt::Line] {
+        let invoice = calculate_exact(&bags, policy).unwrap();
+        println!("{policy:?}: tax {}, total {}", invoice.tax.minor, invoice.gross.minor);
+    }
+}
+```
+
+```text
+Subtotal: tax 1, total 21
+Line: tax 0, total 20
+```
+
 ## What happens with two rates
 
 Take two tax-exclusive lines at $10.00 each. Apply two ordinary rates, 5% and 9.975%. The $20.00 subtotal produces $1.00 and $1.995 in tax. Together they round to $3.00, making the receipt $23.00.

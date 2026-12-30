@@ -75,4 +75,4 @@ The order used one online unit. The counter still has its beanie.
 
 Press **Ctrl+C** in the terminal running the store. The standalone container demo and native memory mode reset on exit. With PostgreSQL, the order and stock survive a restart with the same catalogue and database. See [how local storage works](../how-to/storage.md) before repeating the exercise.
 
-To explore further, [change the shop’s theme](../how-to/theme.md) or [run a stock decision in Core](stock-decision.md).
+To explore further, [change the shop’s theme](../how-to/theme.md), [run a stock decision in Core](stock-decision.md) or [plan the path to a real shop](../how-to/storefront/launch.md).

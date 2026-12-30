@@ -1,0 +1,121 @@
+# Run background work
+
+Core has no scheduler and no job runner. Nothing happens on a timer until your application calls a function. This guide lists what to call, so mail goes out and old records get removed.
+
+This is a Core integration. The starter Storefront runs none of these jobs.
+
+## Ask your assistant
+
+With the [staff tools](staff-mcp.md) connection and the coupon tools registered, an assistant can propose one of these jobs. It cannot run the others.
+
+```text
+Prepare a cleanup of up to 100 expired single-use coupons for my review.
+```
+
+## Choose the jobs you need
+
+| Job | Call | If nobody runs it |
+| --- | --- | --- |
+| Send queued mail | `baskrel_mail_postgres::worker::process_outbox` | **No mail is sent.** |
+| Ask the provider about unanswered payments | `reconcile_pending_authorization_ops` for holds and voids. `poll_pending_attempts` for captures and refunds, then reconcile each result. Both are in `baskrel_payments_postgres::worker`. | Payments stay pending. |
+| Expire old card authorizations | `mark_expired_authorizations` | Records stay `Open`. |
+| Remove expired checkout sessions | `baskrel_checkout_postgres::purge` | Rows pile up. |
+| Remove expired previews | `baskrel_previews_postgres::purge_expired` | Rows stay until the store issues its next preview. Expired previews are still refused. |
+| Remove expired passkey attempts | `baskrel_passkeys_postgres::expire` | Rows of abandoned attempts stay until the store starts its next one. |
+| Remove expired OAuth codes and tokens | `baskrel_oauth_postgres::prune` | Rows pile up. |
+| Remove expired single-use coupons | `cleanup_expired_single_use`, or `cleanup_expired_anniversary_coupons` | Rows pile up. |
+| Send marketing reminders | [`run_abandoned_cart_with_mail`, `run_winback_with_mail` and the anniversary runners](marketing.md) | No reminders are queued. |
+| Send report digests | [`enqueue_digest_emails`](reports.md) when `DigestPeriod::is_due` | No digest is queued. |
+| Build product feeds | [`FeedScheduler::due_window`](feeds.md), then build and deliver | The feed goes stale. |
+| Remove expired staff sessions and approvals | `Access::expire` inside `baskrel_access_postgres::run` | Rows usually stay until the next sign-in or approval request. Expired ones are still refused. |
+| Save audit events, in-memory `Access` only | `Access::take_audit` | The buffer fills and requests are refused. Sign-out and rejecting a proposal still work. |
+
+The PostgreSQL access adapter saves audit events itself. No function trims that table, so set your own retention rule.
+
+Some things need no job. A stock hold stops counting once its `expires_ms` passes. A scheduled banner or popup is chosen when `load_active` reads it.
+
+## Write one cleanup pass
+
+Call the function from your own timer, such as a systemd timer, cron or a task in your server. Pass a trusted clock that returns milliseconds. The passkey cleanup reads it after taking its lock, so another request can't make the time look old. Use a dedicated connection, outside any open transaction.
+
+```rust
+use sqlx::PgConnection;
+
+/// One pass of routine cleanup. Run it from your own timer.
+pub async fn tidy(
+    db: &mut PgConnection,
+    store: u64,
+    payment_account: &str,
+    clock: impl Fn() -> i64,
+) -> Result<(), String> {
+    let checkouts = baskrel_checkout_postgres::purge(db, 100)
+        .await
+        .map_err(|e| format!("checkouts: {e:?}"))?;
+    let previews = baskrel_postgres::transaction(db, async |tx| {
+        baskrel_previews_postgres::purge_expired(tx, clock(), 100).await
+    })
+    .await
+    .map_err(|e| format!("previews: {e:?}"))?;
+    let ceremonies = baskrel_postgres::transaction(db, async |tx| {
+        baskrel_passkeys_postgres::expire(tx, store, &clock).await
+    })
+    .await
+    .map_err(|e| format!("ceremonies: {e:?}"))?;
+    let authorizations = baskrel_postgres::transaction(db, async |tx| {
+        baskrel_payments_postgres::mark_expired_authorizations(tx, payment_account, clock()).await
+    })
+    .await
+    .map_err(|e| format!("authorizations: {e:?}"))?;
+    let coupons = baskrel_postgres::transaction(db, async |tx| {
+        baskrel_coupons_postgres::cleanup_expired_single_use(tx, store, clock() / 1_000, 100).await
+    })
+    .await
+    .map_err(|e| format!("coupons: {e:?}"))?;
+    println!(
+        "removed {checkouts} checkouts, {previews} previews, {ceremonies} ceremonies, {} coupons; expired {} authorizations",
+        coupons.deleted_ids.len(),
+        authorizations.len(),
+    );
+    Ok(())
+}
+
+use baskrel_mail::{ConsentChecker, MailTransport, RetryPolicy};
+
+/// Send due messages. Your transport and consent checker do the outside work.
+pub async fn send_mail<T: MailTransport, C: ConsentChecker>(
+    db: &mut PgConnection,
+    now_ms: impl FnMut() -> i64,
+    transport: &T,
+    consent: &C,
+) -> Result<(), String> {
+    let report = baskrel_mail_postgres::worker::process_outbox(
+        db,
+        now_ms,
+        50,
+        &RetryPolicy::default(),
+        transport,
+        consent,
+    )
+    .await
+    .map_err(|e| format!("mail: {e:?}"))?;
+    println!("{report:?}");
+    Ok(())
+}
+```
+
+It assumes the matching migrations have run. Drop the calls for adapters you do not use. Most cleanup calls take a limit, so repeat until a pass removes nothing.
+
+## Run more than one worker
+
+The mail worker claims one message at a time with a lease, so another worker can take over an expired claim. The payment poller takes a lock for one account and currency, and a second poller returns an empty report. Read the [payment recovery guide](../selling/payment-recovery.md) before you apply poll results. Discard the database connection if the poller returns an error.
+
+## Watch the results
+
+There is no built-in screen or list of failed jobs. Record what each pass returns and alert on these.
+
+| Sign | Meaning | What to do |
+| --- | --- | --- |
+| `DeliveryReport.dead_lettered` above zero | A message will not be retried. | [Recover delivery](../../reference/operations/delivery.md). |
+| `ReconcileReport.escalated` not empty | A payment needs a person. | Check the provider's own records. |
+| `ReconcileReport.errors` above zero | Some attempts could not be checked, or their result could not be saved. | Look up any IDs in `escalated`. With none, check provider access and the database, then run another pass. |
+| No pass recorded for longer than your interval | Your timer stopped. | Restart it and run one pass by hand. |

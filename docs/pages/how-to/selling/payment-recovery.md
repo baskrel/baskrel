@@ -2,6 +2,14 @@
 
 A buyer reports a charge, but the store still shows an amount due. Pause further payment attempts. Find the original request and establish its outcome before collecting or returning money. These steps apply to a Core integration. The sample pickup checkout has no provider or recovery worker.
 
+## Ask your assistant
+
+The [guide search](../guide.md) connection can explain recovery. It cannot look up an order or a provider record.
+
+```text
+Using the Baskrel guide, explain what a store should do when a connection drops during a payment.
+```
+
 ## Find the original request
 
 Get the order ID through the store's authorized support channel. Ask for a receipt reference if needed. Keep card details, tokens and provider payloads out of the support conversation.
@@ -33,6 +41,103 @@ Run `worker::poll_pending_attempts` with the same connection, account, currency,
 4. Call `baskrel_orders_postgres::reconcile` for a capture or `reconcile_refund` with the original capture ID for a refund. Commit and reload. A matching result already applied by a callback returns the original revision. Stop on conflicting evidence.
 
 A direct capture without an authorization link counts as `still_pending`. The worker has no parent reference for the inquiry. Use the store's original provider correlation and a verified callback or a separate provider lookup. Never guess a parent transaction number.
+
+## Run one recovery pass
+
+This function runs both workers and applies the capture and refund results. It compiles against the adapters, with the `payments` feature of `baskrel-orders-postgres` turned on. Run it on a schedule, once per account and currency. `token_for` returns the temporary token for a pending authorization. `next_command_id` returns an unused command ID for an order. `clock` returns trusted time in milliseconds and is read again at each step.
+
+```rust
+use baskrel_orders::Stamp;
+use baskrel_orders::payments::{Attempt, Kind, Outcome, Resolution};
+use baskrel_orders_postgres::{Currency, Error, load, reconcile, reconcile_refund};
+use baskrel_payments::gateway::{GatewayOutcome, PaymentGateway};
+use baskrel_payments_postgres::worker::{
+    PaymentInquiryPolicy, poll_pending_attempts, reconcile_pending_authorization_ops,
+};
+use baskrel_postgres::transaction;
+use sqlx::PgConnection;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Cad;
+impl Currency for Cad {
+    fn code(self) -> &'static str {
+        "CAD"
+    }
+}
+
+/// One recovery pass. `db` is a dedicated connection with no open transaction.
+/// Drop the connection, do not pool it, if this returns an error or is cancelled.
+async fn recover<G: PaymentGateway<Cad> + Sync>(
+    db: &mut PgConnection,
+    gateway: &G,
+    clock: impl Fn() -> i64,
+    token_for: impl FnMut(u64) -> Option<String>,
+    mut next_command_id: impl FnMut(i64) -> i64,
+) -> Result<Vec<u64>, String> {
+    let account = "sandbox-shop-ca";
+    let policy = PaymentInquiryPolicy::moneris_default();
+
+    // Holds and voids are applied by the worker itself.
+    let holds = reconcile_pending_authorization_ops(
+        db, gateway, account, "CAD", Cad, clock(), policy, token_for,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+
+    // Captures and refunds are only looked up. Apply each one yourself.
+    let (candidates, report) =
+        poll_pending_attempts(db, gateway, account, "CAD", Cad, clock(), policy)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+    for candidate in candidates {
+        let pending = candidate.pending;
+        let (outcome, occurred_ms) = match candidate.outcome {
+            GatewayOutcome::Approved { provider_ref, occurred_ms } => {
+                let reference = provider_ref.encode();
+                let outcome = match pending.kind {
+                    Kind::Capture => Outcome::Captured { reference },
+                    Kind::Refund { .. } => Outcome::Refunded { reference },
+                };
+                (outcome, occurred_ms)
+            }
+            GatewayOutcome::Declined { occurred_ms, .. } => {
+                (Outcome::Declined, occurred_ms)
+            }
+            GatewayOutcome::Uncertain => continue,
+        };
+        let result = Resolution {
+            attempt: Attempt {
+                id: pending.payment_id,
+                account: pending.account,
+                amount: pending.amount,
+            },
+            outcome,
+            occurred_ms,
+        };
+        let order = pending.order_id;
+        let command = next_command_id(order);
+        transaction(db, async |tx| {
+            // Lock the order first, so the stamp is not older than its latest change.
+            load::<Cad, i64>(tx, order, Cad).await?;
+            let stamp = Stamp { actor: 99, at_ms: clock() };
+            match pending.kind {
+                Kind::Capture => {
+                    reconcile::<Cad, i64>(tx, order, command, stamp, result).await
+                }
+                Kind::Refund { capture_id } => {
+                    reconcile_refund::<Cad, i64>(tx, order, command, stamp, capture_id, result)
+                        .await
+                }
+            }
+        })
+        .await
+        .map_err(|e: Error| format!("order {order}: {e:?}"))?;
+    }
+
+    // Give these to a person.
+    Ok(holds.escalated.into_iter().chain(report.escalated).collect())
+}
+```
 
 ## Interpret the report
 

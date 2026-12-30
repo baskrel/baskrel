@@ -1,0 +1,52 @@
+# Which report answers which question
+
+You want last month's revenue, the best seller or the tax you collected. WooCommerce opens a finished report for each. Baskrel gives you a report engine and leaves the rows to your store. This page shows what exists today and where each WooCommerce report would come from.
+
+## How reports work in Core
+
+A report has three parts.
+
+1. A **schema** names the columns of one kind of row, such as one row per sale.
+2. **Facts** are the rows. Your application selects them, checks who may see them and supplies them.
+3. A **definition** picks columns, groups, filters, sorts and calculations. It holds no database query.
+
+`Schema::run` returns a table that you can show as HTML or export as CSV. It never joins datasets. Two facts with the same ID are an error, so build the ID from the sale. The same sale under two IDs still counts twice.
+
+Core has **one built-in dataset**, `register_close_reconciliation`, which compares register closes with the day's completed orders. For every other report you write the schema and build the facts. The starter Storefront has no reports.
+
+## Find the WooCommerce report you know
+
+| WooCommerce report | In Baskrel | What you still supply or lack |
+| --- | --- | --- |
+| Revenue | Your own dataset, one fact per order. Core orders give `totals()` (net, tax, gross), `net_captured()` and a history of credits. | No ready revenue dataset and no call that lists orders by date. |
+| Orders | Same facts, shown without grouping. | No order list or search. Core loads one order by ID. |
+| Products | Your own dataset, one fact per order line. See the [worked example](../how-to/operations/reports.md#report-on-products-and-tax-from-accepted-orders). | No ready dataset. Keep each line's SKU yourself, or with `save_line_metadata` in `baskrel-orders-postgres`. |
+| Variations | Same line facts, keyed by variant SKU. | Same as Products. |
+| Categories | Add a category column from your own mapping. | A product in two categories appears twice if you emit two facts, and totals then count it twice. |
+| Coupons | Your own dataset over orders that used a coupon. | No ready dataset. An order's quote records the discount, not the coupon code. |
+| Taxes | One fact per line and tax component, grouped by rate revision. | No ready dataset. Your store maps a revision ID to a tax name. |
+| Stock | `location_availability` returns every stock balance at one location. | No SKU or product names, no status filter and no low-stock threshold. |
+| Customers | Your own dataset, if your store records who placed each order. | An accepted order carries no customer ID. |
+| Downloads | None. | Core has no downloadable products. |
+| Order attribution | None. | Orders record no channel, source or campaign. `AnalyticsEvent` has a path but no source fields. |
+| Register and tender totals | `register_close_reconciliation`. | Your store supplies the day's completed-order totals. |
+
+## Choose a report
+
+- **"Did the drawer balance?"** Use [register reconciliation](../how-to/operations/reports.md#reconcile-registers).
+- **"What sold, and what tax did we charge?"** Build [line and tax facts](../how-to/operations/reports.md#report-on-products-and-tax-from-accepted-orders).
+- **"How much stock is left?"** Read [availability](../how-to/products/availability.md).
+- **"Send me the numbers every morning."** Schedule a [digest](../how-to/operations/reports.md#schedule-a-digest-and-handle-retries).
+- **"Where did this visitor come from?"** Core can't tell you. Use an analytics service and [send events only with consent](../how-to/operations/analytics.md).
+
+## Decide what a row means before you build
+
+Settle these questions once and write them down.
+
+- **Which date?** Accepted, paid and completed can fall on different days. `order.accepted()` gives the first. The first history entry with status `Completed` gives the completion time.
+- **Which money?** Order totals include returns and corrections made later. An original quote does not. Captured money follows payments, not totals.
+- **Which currency?** Give each report one currency. Core does not convert. In a report you define, it adds the numbers without checking their currency.
+- **Cancelled orders?** WooCommerce lets you exclude statuses. Here you decide which orders become facts.
+- **Who can see it?** The field allowlist hides columns. Your application must choose the rows.
+
+[Report inputs and limits](../reference/operations/reporting.md) lists the exact rules.

@@ -2,7 +2,16 @@
 
 - **Try the shop.** [Run a disposable demo](#try-the-woocommerce-demo-with-podman-or-docker) with the WooCommerce sample and [place a pickup order](../../tutorials/pickup.md#check-the-starting-stock).
 - **Keep a project.** Choose [Compose](#keep-a-local-shop-with-compose) for a container with persistent storage or [native Rust](#check-your-tools-for-native-development) to create a new shop with the CLI. New CLI shops start empty unless you select a catalogue.
+- **Plan a real shop.** [Go from demo to a real shop in five steps](launch.md). The starter is a local preview and takes no payment.
 - **Build with Core.** [Add Core to an existing Rust store](../integrate.md) or [build a small app that pauses backorders](../../tutorials/rust-app.md). You can skip the Storefront setup.
+
+## Ask your assistant
+
+Once a sample shop is running, this needs the [read-only stock connector](stock-agent.md).
+
+```text
+Check the stock for woo-beanie. How many can a shopper order online, and how many are held for walk-ins?
+```
 
 ## Try the WooCommerce demo with Podman or Docker
 

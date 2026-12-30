@@ -2,6 +2,14 @@
 
 A shopper adds two mugs on a phone, signs in on a laptop and sees an earlier quantity. Use `baskrel-carts-postgres` for shared account selections and `baskrel-cart` for a fresh quote. The starter Storefront’s browser cart ends on restart. This guide requires integrating both crates in your application.
 
+## Ask your assistant
+
+The [guide search](../guide.md) connection can explain how saved carts behave. It cannot read a customer's cart.
+
+```text
+Using the Baskrel guide, explain what happens to the total when a customer's cart changes.
+```
+
 ## Keep personal and company carts separate
 
 Run `baskrel_carts_postgres::migrate(&pool)` during database setup. Derive an `Owner` from the authenticated login. Authorize the account, customer and any company membership in the transaction that reads or writes the cart.
@@ -20,7 +28,33 @@ Switching buyer context means loading the other owner’s cart. Supplying a comp
 3. Call `replace(tx, owner, cart.revision, &lines)`. Save the returned revision after commit. Removing variant 90 means omitting it from the next map. An empty map clears the cart and advances its revision.
 4. If both devices read revision 1, only the first replacement can advance it to 2. On `Conflict` roll back and reload. Ask the shopper to resolve discrepancies before sending another complete replacement.
 
-Roll back the transaction on any failed replacement. For `Invalid`, check that all owner IDs are positive, both company fields are present or both absent, and the expected revision is nonnegative. To remove a variant, omit its entry. A quantity of zero fails validation.
+This function adds one bag of variant 90. It compiles against the adapter.
+
+```rust
+use std::collections::BTreeMap;
+
+use baskrel_carts_postgres::{Error, Owner, load, replace};
+
+async fn add_bag(db: &mut sqlx::PgConnection) -> Result<i64, Error> {
+    // Build this from the signed-in session, never from the request body.
+    let owner = Owner {
+        store: 1,
+        account: 20,
+        customer: 42,
+        company: None,
+        membership: None,
+    };
+    baskrel_postgres::transaction(db, async |tx| {
+        let cart = load(tx, owner).await?;
+        let mut lines: BTreeMap<i64, i64> = cart.lines;
+        *lines.entry(90).or_insert(0) += 1_000;
+        Ok(replace(tx, owner, cart.revision, &lines).await?.revision)
+    })
+    .await
+}
+```
+
+`baskrel_postgres::transaction` rolls back when the closure returns an error. Roll back the transaction on any failed replacement. For `Invalid`, check that all owner IDs are positive, both company fields are present or both absent, and the expected revision is nonnegative. To remove a variant, omit its entry. A quantity of zero fails validation.
 
 After clearing a cart, reload it before adding items on another device. If the clear advanced revision 2 to 3, the empty map still belongs to revision 3. Attempting to create it again at revision zero causes a conflict.
 
@@ -35,7 +69,52 @@ Use `RoundAt::Subtotal` as the default for new quotes. Choose the quoting functi
 - For a fixed delivery charge in whole cents, call `quote(&lines, promotion, RoundAt::Subtotal)`.
 - For a [calculated shipping offer](shipping-rates.md#preserve-fractional-delivery-charges-through-tax), put the displayed charge on the shipping line and call `quote_with_shipping(&lines, promotion, RoundAt::Subtotal, shipping_line_id, offer.amount)`. Keep the original exact amount for tax even when two offers display the same price.
 
-After removing the bag, mark both $18.00 mugs eligible for a $2.00 fixed discount. Add $4.00 shipping and apply a single 5% exclusive tax to both rows.
+After removing the bag, mark both $18.00 mugs eligible for a $2.00 fixed discount. Add $4.00 shipping and apply a single 5% exclusive tax to both rows. Add `baskrel-cart`, `baskrel-tax` and `baskrel-values` to run this.
+
+```rust
+use baskrel_cart::{Kind, Line, Promotion, quote};
+use baskrel_tax::{Rate, RoundAt, Treatment};
+use baskrel_values::{Money, Quantity};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Cad;
+
+fn main() {
+    let cents = |amount| Money::from_minor(amount, Cad);
+    let rates = [Rate { revision_id: 7, ppm: 50_000, compound: false }];
+    let lines = [
+        Line {
+            id: 1,
+            kind: Kind::Product {
+                unit_price: cents(1_800).per("mug"),
+                quantity: Quantity::from_thousandths(2_000, "mug"),
+                eligible: true,
+            },
+            treatment: Treatment::Taxable(&rates),
+        },
+        Line {
+            id: 2,
+            kind: Kind::Shipping(cents(400)),
+            treatment: Treatment::Taxable(&rates),
+        },
+    ];
+    let promotion = Promotion::Fixed(cents(200));
+    let cart = quote(&lines, promotion, RoundAt::Subtotal).unwrap();
+    println!(
+        "discount {} net {} tax {} gross {}",
+        cart.totals.discount.minor,
+        cart.totals.net.minor,
+        cart.totals.tax.minor,
+        cart.totals.gross.minor,
+    );
+}
+```
+
+```text
+discount 200 net 3800 tax 190 gross 3990
+```
+
+The amounts are in cents.
 
 | Row | Before discount | Discount | Net | Tax | Gross |
 | --- | ---: | ---: | ---: | ---: | ---: |

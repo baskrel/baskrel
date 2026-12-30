@@ -8,6 +8,31 @@ baskrel import woocommerce /absolute/path/to/products.csv --dry-run --json
 
 Read the exit code first. On failure inspect `error`. On success compare `rows`, `products`, `skipped`, `parents`, `variations`, `sale_prices` and `simulated_stock` with your expectations.
 
+## Look up the error message
+
+Row errors start with `CSV row N:` and quoting errors with `CSV line N:`. The CLI may wrap either one in `Store check failed.`
+
+| Message contains | Fix |
+| --- | --- |
+| `misplaced quote` or `unterminated quoted field` | Export again. Quotes inside a value must be doubled. |
+| `missing field` | Add the named [required column](../../reference/storefront/csv.md#required-columns) with its exact English name. |
+| `found record with` | A row has more or fewer cells than the header. Quote values that contain commas. |
+| `only simple products are supported` | Remove or [convert variable, grouped, external and downloadable rows](migrate.md). |
+| `Sale price is unsupported` | Empty the `Sale price` cell and decide which price goes in `Regular price`. |
+| `backorders are unsupported` | Set `Backorders allowed?` to `0` or empty. |
+| `Sold individually? is unsupported` | Set it to `0` or empty. |
+| `for SKU, starting with a letter or digit` | Use up to 64 ASCII letters, digits, `-` or `_`. |
+| `missing Name` | Fill in the name. |
+| `expected one top-level category` | Keep one category with no `,` or `>`. |
+| `expected a nonnegative integer for Stock` or `invalid Stock` | Enter a counted whole number. An empty cell is rejected. |
+| `expected Regular price` | Use a plain number such as `18.00`. |
+| `expected 0 or 1 for In stock?` | Enter `0` or `1`. |
+| `invalid Published flag` or `invalid Visibility in catalog` | See [skips and errors](../../reference/storefront/csv.md#skips-and-errors). |
+| `duplicate SKU` | Make SKUs unique without regard to case. |
+| `expected a WooCommerce header and product rows` | The file has no product rows. |
+| `Expected a regular WooCommerce CSV` | Check the path. Folders and symlinks are refused. |
+| `A different local/products.csv already exists` | See [handle a previous import](#handle-a-previous-import). |
+
 ## Repair the first rejected row
 
 | Symptom | Check | Repair |

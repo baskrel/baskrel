@@ -1,6 +1,17 @@
 # Offer delivery, pickup and free shipping
 
-After [resolving a shipping zone](shipping-zones.md), use `baskrel_shipping::zones` to compute a customer’s choices. Core evaluates supplied rates. The store handles carrier agreements, pickup capacity, service labels and address collection.
+After [resolving a shipping zone](shipping-zones.md), use `baskrel_shipping::zones` to compute a customer’s choices. Core evaluates supplied rates. The store handles carrier agreements, pickup capacity, service labels and address collection. The starter Storefront offers demo pickup only, so these rates need a custom Core integration.
+
+## Choose a formula
+
+| You want to charge | Use |
+| --- | --- |
+| The same fee for every basket | `RateFormula::Flat` |
+| A share of the merchandise, with a floor and a ceiling | `RateFormula::PercentageClamped` |
+| Nothing above a spend threshold | `RateFormula::FreeThreshold` as a separate service |
+| Collection from a location, free or paid | `RateFormula::LocalPickup` |
+
+There is no formula for a fee per item, per weight or per shipping class. Your application can work out that amount and supply it as a `Flat` fee for this quote.
 
 ## Define the choices
 
@@ -16,6 +27,68 @@ For zone 4, create a `ServiceRate` per option with unique service ID, `kind`, `f
 Pair `ServiceKind::Delivery` with `RateFormula::Flat`, `PercentageClamped` or `FreeThreshold`. For pickup, use `LocalPickup { location_id: 7 }` on the kind and supply the same positive location ID with the fee in the formula. A free pickup fee leaves `waived` false. A qualifying free-threshold offer sets it true.
 
 For service 20, multiply merchandise by `bps / 10_000` and clamp the result to the fee range. On $20.00 the calculated $2.00 rises to the $5.00 minimum. On $150.00 the $15.00 charge falls to $12.00. Keep amounts nonnegative and the minimum at or below the maximum. A currency mismatch or an invalid pickup location fails the entire zone quote with `Error::Invalid`.
+
+This program quotes all four for two baskets. It needs `baskrel-shipping` and `baskrel-values`.
+
+```rust
+use baskrel_shipping::zones::{RateFormula, ServiceKind, ServiceRate, compute_offers};
+use baskrel_values::Money;
+use std::time::{Duration, SystemTime};
+
+fn main() {
+    let cents = |minor| Money::from_minor(minor, "XTS");
+    let now = SystemTime::now();
+    let rate = |service, kind, formula| ServiceRate {
+        zone: 4,
+        service,
+        kind,
+        formula,
+        tax_class: 1,
+        revision: 1,
+        expires_at: now + Duration::from_secs(900),
+    };
+    let rates = [
+        rate(10, ServiceKind::Delivery, RateFormula::Flat { fee: cents(750) }),
+        rate(20, ServiceKind::Delivery, RateFormula::PercentageClamped {
+            bps: 1_000,
+            minimum: cents(500),
+            maximum: cents(1_200),
+        }),
+        rate(30, ServiceKind::LocalPickup { location_id: 7 }, RateFormula::LocalPickup {
+            fee: cents(0),
+            location_id: 7,
+        }),
+        rate(40, ServiceKind::Delivery, RateFormula::FreeThreshold { free_from: cents(5_000) }),
+    ];
+
+    for basket in [4_999, 6_000] {
+        let offers = compute_offers(4, cents(basket), true, &rates, now).unwrap();
+        println!("basket {basket}");
+        for offer in offers {
+            println!(
+                "  service {}: fee {}, waived {}",
+                offer.rate.service,
+                offer.amount.scaled() / 10_000_000_000,
+                offer.waived
+            );
+        }
+    }
+}
+```
+
+```text
+basket 4999
+  service 10: fee 750, waived false
+  service 20: fee 500, waived false
+  service 30: fee 0, waived false
+basket 6000
+  service 10: fee 750, waived false
+  service 20: fee 600, waived false
+  service 30: fee 0, waived false
+  service 40: fee 0, waived true
+```
+
+The paid services stay on offer beside the free one. If your shop hides them once delivery is free, first check that an offer has `waived` set. Then keep every offer whose amount is zero, so free pickup stays too.
 
 ## Exclude oversized items
 
@@ -63,3 +136,5 @@ cargo +stable test --locked -p baskrel-cart --test quote
 ```
 
 Compare the [rate fixtures](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-shipping/tests/zones.rs) with a below-threshold basket, an excluded class and an expired service. Each should remove only the affected options.
+
+If checkout shows the wrong services or fee, [work from the symptom](shipping-troubleshoot.md).

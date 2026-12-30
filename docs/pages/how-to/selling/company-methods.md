@@ -1,6 +1,18 @@
 # Limit delivery and payment options by customer tier
 
-A wholesale account can use invoice terms and a freight service. A retail account can use a card and pickup. Configure these restrictions independently in `baskrel-shipping` and `baskrel-payments`. An application must authenticate the buyer, verify the current company membership and supply an authoritative tier and account standing.
+A wholesale account can use invoice terms and a freight service. A retail account can use a card and pickup. Configure these restrictions independently in `baskrel-shipping` and `baskrel-payments`. An application must authenticate the buyer, verify the current company membership and supply an authoritative tier and account standing. The starter Storefront has no accounts or tiers.
+
+## Ask your assistant
+
+This needs [staff tools](../operations/staff-mcp.md) with the customer account tools registered by your host. They show and assign an account’s tier. No bundled tool edits the allowlists on this page.
+
+```text
+Show me account 11, its tier and whether it is blocked.
+```
+
+```text
+Propose moving account 11 to the wholesale tier for me to confirm.
+```
 
 ## Define separate allowlists
 
@@ -19,6 +31,41 @@ Build a `TierPolicy::active_only` rule per tier and pass the rules to `ShippingE
 2. [Calculate offers](shipping-rates.md) for the destination and current basket. Call `filter_computed_offers` with the tier and standing. A wholesale buyer in a zone offering only 10 and 30 gets pickup alone. Eligibility cannot create freight service where none is offered.
 3. Pass enabled payment candidates to `filter_methods`. For `["invoice", "card", "cash"]` the wholesale result is invoice then card. The retail result is card only.
 4. Bind the selected options to the reviewed buyer and cart. Recheck account standing, membership, service availability, `check_service` and `check_method` before accepting. Separate store credit checks still apply when offering invoice terms.
+
+This program applies both policies. It needs `baskrel-shipping` and `baskrel-payments`. Each crate has its own `AccountStanding` type.
+
+```rust
+use baskrel_payments::eligibility::{
+    AccountStanding as PayStanding, PaymentEligibilityPolicy, PaymentTierPolicy,
+};
+use baskrel_shipping::eligibility::{AccountStanding, ShippingEligibilityPolicy, TierPolicy};
+
+fn main() {
+    let shipping = ShippingEligibilityPolicy::new([
+        TierPolicy::active_only("retail", [10, 30]).unwrap(),
+        TierPolicy::active_only("wholesale", [20, 30]).unwrap(),
+    ])
+    .unwrap();
+    let payments = PaymentEligibilityPolicy::new([
+        PaymentTierPolicy::active_only("retail", ["card"]).unwrap(),
+        PaymentTierPolicy::active_only("wholesale", ["card", "invoice"]).unwrap(),
+    ])
+    .unwrap();
+
+    let candidates = ["invoice", "card", "cash"];
+    println!("{:?}", payments.filter_methods("wholesale", PayStanding::Active, &candidates));
+    println!("{:?}", payments.filter_methods("retail", PayStanding::Active, &candidates));
+    println!("{:?}", shipping.check_service("retail", AccountStanding::Active, 20));
+    println!("{:?}", shipping.check_service("wholesale", AccountStanding::Blocked, 20));
+}
+```
+
+```text
+Ok(["invoice", "card"])
+Ok(["card"])
+Err(Unavailable)
+Err(Unavailable)
+```
 
 ## Handle changed eligibility
 

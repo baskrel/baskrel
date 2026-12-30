@@ -15,6 +15,25 @@ A cap limits the **total** reduction. A fixed $6.00 cart discount on eligible li
 
 For `StoreCredit`, `Rule::credit_limit` returns the smallest of the eligible amount rounded down to whole minor units, the outstanding amount due, the available card balance and any rule cap. A zero result gives `Insufficient`. The rule ID must match the card ID. The calculation places no hold.
 
+## Coming from WooCommerce
+
+| WooCommerce coupon setting | `Rule` field |
+| --- | --- |
+| Percentage, fixed cart, fixed product | `benefit` |
+| Minimum and maximum spend | `minimum`, `maximum` |
+| Individual use only | `individual_use` |
+| Exclude sale items | `exclude_sale_items` |
+| Products and excluded products | `products`, `excluded_products` |
+| Categories and excluded categories | `categories`, `excluded_categories` |
+| Allowed emails | `recipient_required`. Your application decides whether the shopper matches. |
+| Usage limit per coupon and per user | `usage_limit`, `per_customer_limit` |
+| Limit usage to X items | `item_limit` |
+| Coupon expiry date | `expires_at`, an instant in UTC seconds |
+| Allow free shipping | No field |
+| Brand restrictions | No brand field. |
+
+The calculation accepts a list of coupons already applied. The PostgreSQL [usage store](#postgresql-edits-and-reservations) records only one per order.
+
 ## Rule and customer evidence
 
 [`Rule::new`](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-coupons/src/lib.rs) starts with empty lists, no limits and all switches off. A rule needs a positive ID. Fixed benefits and caps must be positive and use the rule currency. Unknown evidence is represented by `None`.

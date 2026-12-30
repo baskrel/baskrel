@@ -2,6 +2,14 @@
 
 A shop wants the open truffle box on its product card and a close-up when someone selects the twelve-piece box. In a **custom Core integration**, use the first photo as the cover and a variant assignment for the close-up. If you use the **starter Storefront**, its sample illustrations are local SVG files registered by exact SKU. Follow [Customize the theme](../theme.md) to change them.
 
+## Ask your assistant
+
+With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can edit an existing gallery. It can't read the gallery, so give it the photo ID and revision. Ask to see the edit first.
+
+```text
+Prepare new alternative text for photo 81 on product 41, gallery revision 1: Closed dark truffle box with a blue ribbon. Show me before saving.
+```
+
 ## Prepare the eligible photos
 
 [Store the approved images](uploads.md). Map each to a positive photo ID in the application and build the eligible photo list from trusted records for this store and product. The gallery records IDs and descriptions. The app turns those IDs into accessible image URLs.

@@ -4,6 +4,24 @@ Use a PostgreSQL outbox to record an order and its notification together. The st
 
 For an existing incident, go to [Investigate a missing invoice](#investigate-a-missing-invoice). For a new installation, run `baskrel_mail_postgres::migrate` on a dedicated migration connection. Test with a recording transport and fictional recipients.
 
+## Ask your assistant
+
+These need the [staff tools](staff-mcp.md) with the email [template tools](../../reference/operations/staff-tools.md#templates) registered by your store. They edit and preview layouts. They can't send mail or read its delivery state.
+
+```text
+Show me the current order-confirmation email layout and which placeholders it can use.
+```
+
+```text
+Preview the order-confirmation email with the subject "River Workshop has your order".
+```
+
+```text
+Prepare publishing that new order-confirmation subject for me to confirm.
+```
+
+To see which messages a shop needs, read [how store email works](../../explanation/email.md). If something didn't arrive, [start from the symptom](mail-troubleshoot.md).
+
 ## Prepare the message
 
 1. Authorize the notification and verify the address against the intended order. Keep the event definition and link destinations under application control. Choose a `baskrel_emails::Template` and call `preview` with its `Definition`. The sample keys define which placeholders are allowed.
@@ -13,6 +31,68 @@ For an existing incident, go to [Investigate a missing invoice](#investigate-a-m
 5. For marketing, supply the exact consent subject. The constructor uses the presence of the unsubscribe URL to select marketing delivery. For sensitive content such as a claim link, select `Sensitivity::RedactedAudit` and keep the link in the body. [Review retained data](../../reference/operations/delivery.md#audit-and-retention) before giving support staff access.
 
 For a measured sale, use the settled quantity text in your own event values. `OrderNotificationLine::quantity` accepts positive whole numbers only. For example, supply `0.294 kg` as display text for a dedicated placeholder in the sample and live values. Keep the original charged amount. If a long `items_summary` exceeds the [paragraph limit](../../reference/operations/delivery.md#template-and-order-values), use a shorter notification and attach the full issued invoice.
+
+This program builds an order confirmation and runs without a database or provider.
+
+```rust
+use baskrel_emails::{Definition, Template, Values, prepare};
+use baskrel_mail::{
+    OrderNotificationContext, OrderNotificationLine, OutboundMessage, Sensitivity,
+};
+
+fn main() {
+    let template = Template {
+        enabled: true,
+        subject: "Order {{order_reference}} received".into(),
+        preheader: "Thanks, {{customer_name}}".into(),
+        heading: "We have your order".into(),
+        paragraphs: vec!["{{items_summary}}".into(), "Total {{total_display}}".into()],
+        action_label: None,
+        footer: "River Workshop".into(),
+        accent: [20, 90, 120],
+    };
+    let order = OrderNotificationContext {
+        order_reference: "820".into(),
+        customer_name: "Robin".into(),
+        customer_tier_label: None,
+        status_label: "Received".into(),
+        total_display: "CA$37.80".into(),
+        lines: vec![OrderNotificationLine {
+            description: "Travel mug".into(),
+            sku: "MUG-1".into(),
+            parent_sku: None,
+            quantity: 2,
+            amount_display: "CA$36.00".into(),
+        }],
+    };
+    let values: Values = order.to_values().unwrap();
+    let event = Definition {
+        key: "order.received",
+        template: template.clone(),
+        sample: values.clone(),
+        action_url: None,
+        opt_in_label: None,
+        unsubscribe_url: None,
+    };
+
+    let rendered = prepare(&event, &template, &values, false).unwrap().unwrap();
+    let message = OutboundMessage::from_rendered(
+        "order:820:received",
+        event.key,
+        Sensitivity::Standard,
+        "orders@shop.example.com",
+        "robin@example.test",
+        None,
+        &rendered,
+    )
+    .unwrap();
+    println!("{:?}: {}", message.category, message.subject);
+}
+```
+
+```text
+Transactional: Order 820 received
+```
 
 ## Attach an issued document
 
@@ -34,6 +114,40 @@ Call `enqueue(tx, store, now_ms, &message)` inside the order transaction. For a 
 After commit, run `baskrel_mail_postgres::worker::process_outbox` on an idle connection. Supply a live millisecond clock, batch limit, retry policy, `MailTransport` and `ConsentChecker`. The worker can claim any due store’s row in this database. Use the store from the dispatch when selecting provider settings.
 
 For marketing, check the store, consent subject, recipient and event immediately before sending. A denial suppresses the message. A lookup error consumes an attempt without sending. `DenyAllMarketingConsent` blocks all marketing delivery. For separate campaign choices, [add the store’s checks](preferences.md#check-a-pending-campaign). Consent can still change between that last check and provider acceptance.
+
+Queue the message in the order transaction, then run the worker from a scheduled job.
+
+```rust
+use baskrel_mail::OutboundMessage;
+use sqlx::{Postgres, Transaction};
+
+pub async fn queue_order_email(
+    tx: &mut Transaction<'_, Postgres>,
+    store: u64,
+    now_ms: i64,
+    message: &OutboundMessage,
+) -> Result<i64, baskrel_mail_postgres::Error> {
+    // Save the order with this same `tx` before committing.
+    let receipt = baskrel_mail_postgres::enqueue(tx, store, now_ms, message).await?;
+    Ok(receipt.outbox_id)
+}
+```
+
+```rust
+use baskrel_mail::{DenyAllMarketingConsent, MailTransport, RetryPolicy};
+use baskrel_mail_postgres::{DeliveryReport, Error, worker::process_outbox};
+use sqlx::PgConnection;
+
+pub async fn send_due_mail<T: MailTransport>(
+    db: &mut PgConnection,
+    now_ms: impl FnMut() -> i64,
+    provider: &T,
+) -> Result<DeliveryReport, Error> {
+    // This consent checker blocks all marketing. Order mail still goes out.
+    process_outbox(db, now_ms, 20, &RetryPolicy::default(), provider, &DenyAllMarketingConsent)
+        .await
+}
+```
 
 ## Connect an SMTP relay or provider API
 

@@ -2,9 +2,34 @@
 
 Use the optional `mcp` feature of **`baskrel-catalog-postgres`** in a store’s authenticated staff integration. These tools require a store host. The [documentation server](../guide.md) reads guides and has no access to your stock or catalogue.
 
+## Ask your assistant
+
+These prompts need the [staff tools](../operations/staff-mcp.md) described on this page, registered by your host.
+
+```text
+Show me product 41, including its current revision.
+```
+
+```text
+Prepare to rename product 41 to Dark Truffles Reserve, keeping everything else, and show me before saving.
+```
+
+```text
+Prepare to archive product 41 at its current revision and send it for my confirmation.
+```
+
 ## Register the allowed actions
 
 Add `baskrel_catalog_postgres::mcp::tools()` to a compatible `baskrel_mcp::Registry`. Use the actor’s authenticated store and selected profile. Start with `CatalogPermission::Read` for a viewer and confirm that discovery returns only `catalog.get_product` among the catalogue tools.
+
+```rust
+use baskrel_catalog_postgres::mcp::{CatalogCommand, CatalogSnapshot, tools};
+use baskrel_mcp::Registry;
+
+fn catalogue_registry() -> Result<Registry<CatalogCommand, CatalogSnapshot>, baskrel_mcp::Error> {
+    Registry::new(tools())
+}
+```
 
 A host loads an authoritative `CatalogSnapshot` for the action, prepares the request and runs the permitted `CatalogAction` against the adapter. Write permission and review are distinct. Review [what an agent can authorize](../../explanation/permissions.md) before enabling mutations. Check the [argument and approval table](../../reference/products/catalogue.md#staff-mcp-tools) for each tool.
 

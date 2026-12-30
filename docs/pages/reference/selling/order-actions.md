@@ -15,16 +15,44 @@
 
 `remaining(id)` returns quantity. `remaining_charge(id)` returns remaining net money for a charge. On $5.00 shipping plus 10% tax, crediting $2.00 net reverses $0.20 tax and leaves $3.00 net. Cancellation can credit the remaining charge without duplicating the first adjustment.
 
+`Completed` and `Cancelled` are final. No action reopens an order.
+
+`Add` takes a new quote, which needs at least one product or custom line. A shipping charge or fee can’t be added on its own. No action credits a free amount against a product line. `CreditCharge` works on shipping and fee lines only.
+
+`Reduce`, `Cancel`, `Add` and `CreditCharge` need a `Reason`: `CustomerRequest`, `OutOfStock` or `Correction`.
+
 ## Payment actions
 
-| Action | Result |
-| --- | --- |
-| `Payment` | Records an already confirmed capture or refund subject to ledger limits. |
-| `RequestCapture` | Starts a pending collection on an open order. |
-| `RequestRefund` | Starts a pending refund against the selected capture and existing credit. |
-| `ResolveCapture`, `ResolveRefund` | Apply verified outcomes against matching requests, including after edits. |
+| Action | Applicable status | Result |
+| --- | --- | --- |
+| `Payment` | Any | Records an already confirmed capture or refund subject to ledger limits. |
+| `RequestCapture` | Open | Starts a pending collection. |
+| `RequestRefund` | Any | Starts a pending refund against the selected capture and existing credit. |
+| `ResolveCapture`, `ResolveRefund` | Any | Apply verified outcomes against matching requests, including after edits. |
 
 A pending payment prevents another payment and completion. It can coexist with a permitted order change. See [payment states](payment-states.md).
+
+## Errors
+
+`baskrel_orders::Error` can gain variants, so keep a fallback arm that refuses the change.
+
+| Error | Returned when |
+| --- | --- |
+| `Stale` | The expected revision doesn’t match the history length. |
+| `Audit` | The actor is zero, or the time is earlier than the previous stamp. |
+| `State` | The action isn’t allowed in this status, or a payment request conflicts with one already made. |
+| `Outstanding` | Completion with a balance or a pending payment. |
+| `Line` | Unknown or reused line ID, or the wrong kind of line for the action. |
+| `Quantity` | Wrong unit, not positive, or more than remains. |
+| `Amount` | Invalid charge credit, or a total that would overflow or go below zero. |
+| `LastItem` | `Reduce` would remove the last remaining quantity. |
+| `Payment(..)` | A [payment ledger rule](payment-states.md) refused the entry. |
+
+## Loading orders
+
+The PostgreSQL adapter loads one order by ID with `load`. It has no function to list, search or filter orders, and no bulk action. To change several orders, apply one command to each, with its own command ID and expected revision.
+
+An order holds its prices, tax and history. It holds no buyer name, email or address. Keep those in your application, keyed by the order ID. Notes are stored separately. Fetch them with `baskrel_orders_postgres::list_notes`, which returns internal and customer-visible notes together, and [filter by visibility](../../how-to/selling/notes.md) before you show them to a buyer.
 
 ## Revision checks
 

@@ -4,6 +4,14 @@ A customer orders two identical boxes. Each box contains three pieces, with up t
 
 Use a **custom Core integration** with Pick-N bundle rules when the customer chooses the contents. The **starter Storefront** import does not create a picker or bundle definitions. A [selling unit](variants.md) is simpler when every box always draws twelve pieces from one SKU.
 
+## Ask your assistant
+
+With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can prepare a pause for a bundle. Pausing needs a person's confirmation.
+
+```text
+Prepare to pause the bundle for parent variant 50, currently at revision 1, and send it for my confirmation.
+```
+
 ## Define the assortment
 
 1. Create a parent variant for the box and distinct child variants for each flavour. List each child only once, even if it is available at two locations. The parent cannot be its own child.
@@ -90,9 +98,9 @@ If using `PgBundleCatalog`, supply three uppercase ASCII letters. Its single-def
 | --- | --- |
 | Three dark pieces | `ChildLimitExceeded`. Ask for another flavour. |
 | Two total slots | `BundleSlotCount`. Fill the third slot. |
-| Two separate rows for the same child | Consolidate into one pick and revalidate limits. |
+| Two separate rows for the same child | `InvalidBundle`. Consolidate into one pick and revalidate limits. |
 | A flavour removed from the recipe | `DisallowedChild`. Reload the current recipe and let the shopper choose again. |
-| One and a half boxes | Use whole bundles. A fractional bundle fails quantity validation. |
+| One and a half boxes | `InvalidQuantity`. Use whole bundles. |
 | One box back from this two-box line | The whole-bundle rule requires the full original line quantity to remain and be returned together. |
 
 Check the original, remaining and requested quantities with `validate_whole_bundle_return`. For this line, 2,000 / 2,000 / 1,000 gives `PartialBundleReturn`. All three must be 2,000 to pass. Use `return_bundle_line` with the orders adapter’s inventory feature for the recorded bundle. For counter sales, follow the [POS return procedure](../selling/pos-returns.md).

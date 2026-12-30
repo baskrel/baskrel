@@ -14,6 +14,25 @@ The default policy is `OversellPolicy::Strict`. For the chosen location and vari
 
 Retain the original keys for retries. An ordinary reservation still requires enough physical stock. Turning off new backorders later leaves existing promises to resolve.
 
+This fragment runs in the order transaction for one channel. `key` is the stock key, `channel_stock` is its current `Balance` and `expires_ms` is saved with the attempt.
+
+```rust
+use baskrel_inventory::{OversellPolicy, split_demand};
+use baskrel_inventory_postgres::{record_obligation, reserve};
+use baskrel_values::Quantity;
+
+let wanted = Quantity::from_thousandths(5000, key);
+let split = split_demand(channel_stock, wanted, OversellPolicy::AllowBackorder)?;
+if split.reserve.thousandths > 0 {
+    reserve(tx, "order-910-now", "web", expires_ms, &[split.reserve]).await?;
+}
+if split.unmet.thousandths > 0 {
+    record_obligation(tx, "order-910-later", "web", split.unmet).await?;
+}
+```
+
+If the channel doesn't allow backorders, a new claim returns `Inventory(Shortage)`. A blocked channel returns `ChannelBlocked`. An exact retry returns the claim already recorded.
+
 ## Receive and assign a shipment
 
 Record physical stock first. For a counted delivery use a [checked correction](counts.md) with the verified new total. In the same transaction call `allocate_restock_to_obligations(tx, delivery_key, received)` for this stock key. The allocation requires enough free physical stock and does not increase on-hand by itself.
@@ -26,6 +45,16 @@ Suppose order 910 needs three boxes and a later order 911 needs two. Four new bo
 | 911 | 2 | 1 | 1 |
 
 The four assigned boxes now count as held. A repeated delivery key with the same stock key and amount returns the recorded allocation list. An empty allocation also has a receipt. Do not reuse that key for a later delivery.
+
+```rust
+use baskrel_inventory_postgres::allocate_restock_to_obligations;
+
+let delivery = Quantity::from_thousandths(4000, key);
+let receipt = allocate_restock_to_obligations(tx, "delivery-77", delivery).await?;
+for (obligation, quantity) in receipt.value {
+    println!("{obligation} gets {}", quantity.thousandths);
+}
+```
 
 ## Dispatch or cancel
 

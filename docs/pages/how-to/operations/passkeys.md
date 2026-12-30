@@ -8,6 +8,35 @@ Choose one HTTPS origin, for example `https://staff.example.com`, and use its ex
 
 Use the shared adapter if a different worker can finish an attempt. In-process clones share a registry within one process only.
 
+You can check your origin settings before building any page. `Passkeys::new` accepts only an HTTPS origin whose host matches the relying party ID. It may end in one `/` but has no other path.
+
+```rust
+use baskrel_passkeys::Passkeys;
+
+fn main() {
+    let clock = || 10;
+    let exact = Passkeys::new(5, "staff.example.com", "https://staff.example.com", clock);
+    let http = Passkeys::new(5, "staff.example.com", "http://staff.example.com", clock);
+    let path = Passkeys::new(
+        5,
+        "staff.example.com",
+        "https://staff.example.com/admin",
+        clock,
+    );
+    println!("https origin: {}", exact.is_ok());
+    println!("plain http: {}", http.is_ok());
+    println!("origin with a path: {}", path.is_ok());
+}
+```
+
+It prints the following.
+
+```text
+https origin: true
+plain http: false
+origin with a path: false
+```
+
 ## Enrol and sign in
 
 1. Verify the person’s identity and fresh authority to enrol. Bind a fresh unpredictable 32-byte value to this authenticated flow separately from its lookup reference.

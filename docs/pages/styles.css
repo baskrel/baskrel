@@ -309,3 +309,6 @@ body[data-md-color-scheme] {
   .md-header__title { visibility: hidden; }
   .trail { gap: .4rem; }
 }
+
+/* Assistant prompts and program output wrap instead of scrolling sideways */
+.md-typeset .language-text code { white-space: pre-wrap; overflow-wrap: anywhere; }

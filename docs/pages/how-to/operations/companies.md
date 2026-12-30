@@ -28,6 +28,42 @@ The scope includes the buyer and choice as well as the membership ID. A colleagu
 
 Use `Purchase::commercial()` to resolve the agreement and company and membership revisions. Personal purchases return `None`. Recalculate prices, discounts and fulfilment for the selected basket. For new quotes, set [`RoundAt::Subtotal`](../../reference/selling/tax-calculation.md) explicitly.
 
+This program has a company record but no approved membership for the buyer. It needs no database.
+
+```rust
+use baskrel_companies::{Agreement, Buyer, Choice, Company, Directory, Period, Standing};
+
+fn main() {
+    let terms = Agreement {
+        id: 5,
+        revision: 1,
+        validity: Period { from_ms: 0, until_ms: Some(2_000) },
+    };
+    let workshop = [Company {
+        store: 3,
+        id: 7,
+        revision: 1,
+        standing: Standing::Active,
+        terms: Some(terms),
+    }];
+    let buyer = Buyer { store: 3, person: 24 };
+    // No approved membership has been loaded.
+    let directory = Directory::new(&workshop, &[], 1_000);
+
+    let home = directory.purchase(buyer, Choice::Personal).unwrap();
+    println!("personal scope: {:?}", home.scope().membership);
+    let company = directory.purchase(buyer, Choice::Company(7));
+    println!("company without membership: {:?}", company.unwrap_err());
+}
+```
+
+```text
+personal scope: None
+company without membership: Access
+```
+
+The buyer can still shop for home. The company choice is refused and Core never switches to personal checkout for them.
+
 ## Reject an out-of-date review
 
 Keep the reviewed `Purchase` server-side alongside the basket and quote the buyer accepted. At order acceptance, verify the session first and call `checkout(tx, 3, buyer, choice, reviewed, now_ms)` in the transaction committing the order. For company purchases, `checkout` takes shared locks on the company and its memberships. The earlier `purchase` call reads a snapshot without holding those locks. The supplied `now_ms` stays fixed during a wait. After waiting, repeat the check with a fresh trusted time before accepting the order. Verify basket contents, quote, stock, required approvals and payment rules separately.

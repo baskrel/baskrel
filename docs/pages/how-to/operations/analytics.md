@@ -48,6 +48,53 @@ Use `page_view`, `view_item`, `add_to_cart` or `begin_checkout` for earlier step
 
 To check an address change, use the [preference example](preferences.md#save-a-change-and-handle-retries). At revision 4, supplying `reader@example.test` alongside the new record should leave the recording sink empty. With separate analytics permission and `new@example.test`, expect one call for `evt_001`. Inspect that call for identifiers or path segments your application should omit.
 
+## Try it with a recording sink
+
+Add `baskrel-feeds` to a new project. The sink keeps event IDs in memory.
+
+```rust
+use baskrel_feeds::Error;
+use baskrel_feeds::analytics::{
+    AnalyticsConsent, AnalyticsEvent, AnalyticsEventKind, AnalyticsItem, AnalyticsSink,
+    dispatch_analytics_event,
+};
+
+struct Recording(Vec<String>);
+
+impl AnalyticsSink for Recording {
+    fn emit(&mut self, event: &AnalyticsEvent) -> Result<(), Error> {
+        self.0.push(event.event_id.clone());
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), Error> {
+    let event = AnalyticsEvent {
+        event_id: "evt_001".into(),
+        kind: AnalyticsEventKind::Purchase,
+        occurred_at_ms: 1_700_000_001_000,
+        path: "/checkout/confirmed".into(),
+        currency: Some("TST".into()),
+        value_minor: Some(1_999),
+        items: vec![AnalyticsItem {
+            item_id: "sku-beanie".into(),
+            quantity: 1,
+            unit_price_minor: 1_999,
+        }],
+    };
+    let mut sink = Recording(Vec::new());
+    let denied = dispatch_analytics_event(&event, &AnalyticsConsent::Denied, &mut sink)?;
+    let anonymous = AnalyticsConsent::Granted { latest_record: None, expected_email: None };
+    let allowed = dispatch_analytics_event(&event, &anonymous, &mut sink)?;
+    println!("denied sent: {denied}, anonymous sent: {allowed}, recorded: {}", sink.0.len());
+    Ok(())
+}
+```
+
+```text
+denied sent: false, anonymous sent: true, recorded: 1
+```
+
 ## Check a discrepancy
 
 - **An event failed despite denied consent.** Validation runs first. Check for a missing currency alongside a value, a path beginning `//`, a zero quantity or too many items. Correct the producer before dispatch.

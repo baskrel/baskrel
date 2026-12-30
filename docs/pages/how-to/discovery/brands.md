@@ -23,6 +23,23 @@ Follow the [category assignment procedure](../products/categories.md) with a `Ta
 3. Read both with `list_product_terms`. Compare unique product and term pairs against the assignment list before committing the batch.
 4. To remove the flask from the brand, call `remove_product_term` for product 42 and term 17. Check that the mug is still assigned and the flask still exists.
 
+This fragment runs in a read-committed transaction with a trusted `store`, `actor` and `now_ms`.
+
+```rust
+use baskrel_catalog_postgres::{TaxonomyTermInput, assign_product_term, upsert_taxonomy_term};
+
+let north_mill = TaxonomyTermInput {
+    term_id: 17,
+    taxonomy: "brand".into(),
+    slug: "north-mill".into(),
+    label: "North Mill".into(),
+};
+upsert_taxonomy_term(tx, store, &north_mill, None, actor, now_ms).await?;
+for product_id in [41, 42] {
+    assign_product_term(tx, store, product_id, 17).await?;
+}
+```
+
 Store descriptions, logo references and hierarchy in your own schema. The term itself stores the taxonomy, slug and label plus identity and revision metadata.
 
 ## Show a brand to shoppers

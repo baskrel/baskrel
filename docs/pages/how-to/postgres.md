@@ -34,6 +34,10 @@ For a change that spans several adapters, run the complete database suite.
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh --workspace --all-features
 ```
 
+## Look up what an adapter creates
+
+The [schema list](../reference/data.md) shows each adapter’s schema, tables and migration ledger.
+
 ## Resolve setup failures
 
 If `initdb` or `pg_ctl` is missing, check that you installed the server tools as well as the client. When `pg_config` points to the correct installation, expose its binaries in the current shell.

@@ -2,6 +2,24 @@
 
 A trade buyer applies at checkout. Save the application, stop the order and let them return after review. This is a custom Core integration using `baskrel-customer-accounts-postgres`. The starter Storefront has no account review screen. Your application verifies identity, manages sessions and decides who can review accounts.
 
+## Ask your assistant
+
+These need the [staff tools](staff-mcp.md) with the [account tools](../../reference/operations/staff-tools.md#customer-accounts) registered by your store.
+
+```text
+List up to 20 customer accounts that are waiting for approval.
+```
+
+```text
+Show me account 11, its tier, approval status and whether it is blocked.
+```
+
+```text
+Prepare approval of account 11 with reason trade_verified for me to confirm.
+```
+
+The tools cover review, tier changes and blocking. They can't create an account or edit its profile. New to the model? Read [how customer accounts work](../../explanation/customers.md).
+
 ## Create the tier and fields
 
 Run the adapter’s `migrate` on a dedicated migration connection. Use [Core transactions](../../reference/transactions.md) at `READ COMMITTED` for definition changes. Supply a trusted store, actor and timestamp.

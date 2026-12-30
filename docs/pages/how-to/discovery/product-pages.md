@@ -2,6 +2,14 @@
 
 Use `baskrel-seo` in the application that serves your public products. Start with the same public price, stock decision, language and photos that a signed-out visitor sees. The local Storefront sample has no SEO administration screen.
 
+## Ask your assistant
+
+This needs [staff tools](../operations/staff-mcp.md), with the [SEO tools](../../reference/discovery/tools.md) registered by your application. The starter has none. They show the metadata your application supplies for a route.
+
+```text
+What title, description and canonical address does /products/travel-mug have now?
+```
+
 ## Render one offer
 
 From the Core root, create a temporary binary using the current checkout. This avoids changing your shop while testing the result.

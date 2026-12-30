@@ -15,6 +15,29 @@ The [worker](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-mail-po
 
 If the row is missing, check the store, outbox ID, original transaction and [invoice trigger](invoices.md#send-on-the-correct-event). A rollback or skipped trigger can explain an absent enqueue. Establish what happened before creating another dispatch.
 
+This reads both in one transaction.
+
+```rust
+use baskrel_mail_postgres::{Error, list_delivery_audit, load_outbox_item};
+use sqlx::{Postgres, Transaction};
+
+pub async fn show_delivery(
+    tx: &mut Transaction<'_, Postgres>,
+    store: u64,
+    outbox_id: i64,
+) -> Result<(), Error> {
+    let Some(row) = load_outbox_item(tx, store, outbox_id).await? else {
+        println!("no queued message with that ID in this store");
+        return Ok(());
+    };
+    println!("{:?}, {} attempts, {:?}", row.status, row.attempts, row.last_error_code);
+    for entry in list_delivery_audit(tx, store, outbox_id).await? {
+        println!("{}: {:?} {:?}", entry.attempt, entry.outcome, entry.error_code);
+    }
+    Ok(())
+}
+```
+
 ## Trace each attempt
 
 Read the audit entries in ascending ID order. Record each attempt number, outcome, `occurred_at_ms` and safe diagnostic code. An `Enqueued` event at attempt zero with `manual_requeue` starts a new sequence of attempts on the same ID. Preserve the earlier history. A claim can expire before a transport call, so the attempt count alone cannot tell you how many messages were sent.

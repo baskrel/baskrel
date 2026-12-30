@@ -4,6 +4,22 @@ Use `baskrel-receipts` for a settled point-of-sale transaction. The crate produc
 
 The starter Storefront’s `/orders/{number}` page shows the matching latest pickup receipt in the browser session. Build the register workflow below in a custom application. For a numbered PDF, use [invoice issuance](invoices.md).
 
+## Ask your assistant
+
+With the [staff tools](staff-mcp.md), an assistant can preview a receipt layout and propose a change. Your host must register the [template tools](../../reference/operations/staff-tools.md#templates) for receipts. Publishing waits for a person to confirm, and it prints nothing.
+
+```text
+Show me the current "counter" receipt layout and a preview of it.
+```
+
+```text
+Preview the "counter" receipt with the footer "Returns within 14 days with this receipt." and 58 mm paper.
+```
+
+```text
+Prepare that footer change to the "counter" receipt for my review. Don't publish it without my confirmation.
+```
+
 ## Choose the paper and visible fields
 
 Set `Template::paper_mm` to 58 or 80 and `font_px` to a value from 10 through 16. Start with 80 mm and 11 px for the [thermal test fixture](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-receipts/tests/thermal.rs). Choose whether to display the cashier, register, customer, logo and regular-price comparison.
@@ -32,6 +48,68 @@ For a discount comparison on the pair, enter 500 as the regular amount and enabl
 Call `render(&snapshot, &template, false)` for a complete HTML document. For an embedded preview use `fragment` and the exported `CSS`. Preview long names, a measured quantity, a second tender and the footer on the real paper width. Save the approved template with the snapshot at issuance.
 
 If the printer jams, check the sale reference and payment record before printing again. Authorize the reprint, load the original inputs and pass `true` for the copy flag. The example retains reference `R-471`, its original date and the simulation notice, and gains the `COPY` mark. A reprint needs no new sale or payment.
+
+## Render from Rust
+
+Add `baskrel-receipts` to a new project. This renders one settled sale and writes the page to a file.
+
+```rust
+use baskrel_receipts::{Amount, Item, Snapshot, Template, render};
+
+fn main() {
+    let template = Template {
+        header: "Demo Coffee".into(),
+        footer: "Thank you".into(),
+        subtotal_label: "Subtotal".into(),
+        total_label: "Total".into(),
+        cashier_label: "Cashier".into(),
+        register_label: "Register".into(),
+        reference_label: "Reference".into(),
+        datetime_label: "Date".into(),
+        client_label: "Client".into(),
+        show_client: false,
+        show_logo: false,
+        show_cashier: true,
+        show_register: true,
+        show_comparison: false,
+        paper_mm: 80,
+        font_px: 11,
+        hide_prices: false,
+    };
+    let row = |label: &str, amount| Amount { label: label.into(), amount };
+    let sale = Snapshot {
+        merchant: "Demo Coffee".into(),
+        notice: "Simulation".into(),
+        copy_label: "COPY".into(),
+        reference: "R-471".into(),
+        datetime: "2026-11-01 10:15".into(),
+        register: "R2".into(),
+        cashier: "Sam".into(),
+        client: String::new(),
+        logo: None,
+        currency: "$".into(),
+        decimal: '.',
+        currency_prefix: true,
+        items: vec![Item {
+            label: "Espresso beans".into(),
+            quantity: "2".into(),
+            unit_price: 220,
+            unit_suffix: String::new(),
+            amount: 440,
+            regular_amount: None,
+        }],
+        subtotal: 440,
+        adjustments: vec![row("Tax", 22)],
+        total: 462,
+        tenders: vec![row("Cash", 500)],
+        change: Some(row("Change", 38)),
+    };
+    let html = render(&sale, &template, false).expect("balanced receipt");
+    std::fs::write("receipt.html", html).expect("write receipt");
+}
+```
+
+Open `receipt.html` in a browser and print from there. The total is $4.62, with $0.38 change from $5.00.
 
 ## Make a gift copy
 

@@ -10,6 +10,54 @@ Assume a $50.00 order paid $20.00 by terminal and $30.00 in cash. The customer r
 
 Lower priority numbers come first. Equal priorities use the lower payment ID first. Each share is limited by the captured amount less prior refunds. A total that exceeds available tender capacity fails with `InsufficientRefundable`. Stop and inspect the payment history.
 
+You can check the split before you touch the database. Add `baskrel-pos` to a new project.
+
+```rust
+use baskrel_pos::tender::{
+    CashRoundingPolicy, SettledCapture, TenderCatalog, TenderKind, TenderSpec,
+    plan_cash_refund_rounding, plan_refund_tenders,
+};
+
+fn main() -> Result<(), baskrel_pos::Error> {
+    let tender = |code: &str, kind, refund_priority| TenderSpec {
+        code: code.into(),
+        kind,
+        label: code.into(),
+        accepts_change: kind == TenderKind::Cash,
+        cash_rounding_eligible: kind == TenderKind::Cash,
+        reclassifiable: false,
+        refund_priority,
+        enabled: true,
+    };
+    let catalog = TenderCatalog::new(vec![
+        tender("terminal", TenderKind::ExternalTerminal, 10),
+        tender("cash", TenderKind::Cash, 30),
+    ])?;
+    let paid = |payment_id, code: &str, captured_minor| SettledCapture {
+        payment_id,
+        tender_code: code.into(),
+        captured_minor,
+        refunded_minor: 0,
+    };
+    let captures = [paid(1, "terminal", 2_000), paid(2, "cash", 3_000)];
+    for share in plan_refund_tenders(&captures, 2_500, &catalog)? {
+        println!("{} {}", share.tender_code, share.amount_minor);
+    }
+
+    // A full reversal of $5.03 in cash that was collected as $5.05.
+    let rounding = CashRoundingPolicy::NearestIncrement { increment_minor: 5 };
+    let (cash, delta) = plan_cash_refund_rounding(rounding, 503, 0, 0, 503, 505)?;
+    println!("hand back {cash}, rounding {delta}");
+    Ok(())
+}
+```
+
+```text
+terminal 2000
+cash 500
+hand back 505, rounding 2
+```
+
 ## Review cash rounding and disposition
 
 Apply `plan_cash_refund_rounding` to the cash share using the original cash settlement and cumulative refunds. A full reversal returns the actual remaining collected amount. For an exact cash share of $5.03 rounded to $5.05 collected, a full cash reversal returns $5.05. A partial refund cannot pay out more cash than remains.
@@ -30,6 +78,8 @@ Execute the operation in one transaction. Preserve tender identities for recover
 For an ordinary POS return, `SaleReceipt.stock_state` is `None`. Check the order return receipt and inventory history for the physical result. Verify the refunded amount for each tender and any automatic variance against the [register close](register-close.md).
 
 A cashier who selected the wrong tender may need `reclassify_tender` with a confirmed `TenderReclassify` permit. This appends a correction and preserves the original payment and refund capacity.
+
+If the return is refused, [work from the symptom](pos-troubleshoot.md#a-return-is-refused).
 
 ```sh
 cargo +stable test --locked -p baskrel-pos --test tender

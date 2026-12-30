@@ -23,6 +23,29 @@ For example, the shelf record shows three units and the order holds two. Staff f
 
 Preview `Action::Cancel(reason)` and verify the remaining merchandise, fees and shipping credits. Obtain approval for the order and stock revisions. In one transaction call `cancel` with the order ID, currency, trusted reservation key, expected stock revision and authorized command. Save the paired receipt and audit facts.
 
+This example cancels order 820. The employee reviewed order revision 2 and reservation revision 1. A reservation that has never been edited is at revision 0.
+
+```rust
+use baskrel_orders::{Action, Reason, Stamp};
+use baskrel_orders_postgres::{CancellationReceipt, Command, Error, cancel};
+use sqlx::{Postgres, Transaction};
+
+pub async fn cancel_order_820(
+    tx: &mut Transaction<'_, Postgres>,
+    at_ms: i64,
+) -> Result<CancellationReceipt, Error> {
+    let command = Command {
+        id: 9001,
+        expected: 2, // the order revision the employee reviewed
+        stamp: Stamp { actor: 17, at_ms },
+        action: Action::<Cad, i64>::Cancel(Reason::CustomerRequest),
+    };
+    cancel(tx, 820, Cad, "order-820", 1, command).await
+}
+```
+
+`Cad` is your currency type, as in [create an order](manual-order.md#save-the-order-and-hold-its-stock).
+
 A released hold does not increase physical on-hand counts. A hold already expired remains expired. A physically captured reservation causes rejection. Roll back the whole command if the stock operation fails. Reuse the original approved identity on an uncertain commit and inspect `replayed`.
 
 ## Check money and stock separately

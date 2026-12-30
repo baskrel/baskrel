@@ -2,6 +2,14 @@
 
 A café buys tea in cases of 24 tins. Give it a lower unit price at five cases and a separate loyalty discount when qualifying spend reaches $120.00. These are two decisions in `baskrel-pricing`. A custom store supplies the offers and qualifying spend. The starter Storefront CSV supplies a regular price only for custom products.
 
+## Ask your assistant
+
+This needs [staff tools](../operations/staff-mcp.md) with the coupon tools registered by your host. They can save a company’s spend discount. No bundled tool edits quantity prices. A small change saves without a separate confirmation, so ask to see it first.
+
+```text
+Draft spend discount schedule 5 for company 7 in CAD, with 12.5% off from 120.00. Ask me for its priority and whether sale items count, and show it to me before you save it.
+```
+
 ## Price the entire line
 
 Set the selling unit to `SellingUnit::new("case", 1_000, 24)`. A step of 1,000 requires whole cases. Set each `QuantityTier` minimum and maximum in thousandths of a **case**, and its price in cents per case.
@@ -15,6 +23,49 @@ Set the selling unit to `SellingUnit::new("case", 1_000, 24)`. A step of 1,000 r
 Construct `QuantitySchedule::new(unit, &bands)`. Reject an invalid schedule before advertising it. Quote again whenever the customer changes quantity. Five cases select offer 42 for **all five**, so the line costs $40.00 and consumes 120 tins. Dropping to four cases restores offer 41 and $36.00. One case falls below the first minimum. Handle `NoMatchingTier` by asking for a permitted quantity or selecting a separately approved offer.
 
 Use the returned `pieces` for stock conversion. A result of 120,000 thousandths represents 120 tins. Preserve the case count for display.
+
+This program builds the three offers and quotes one, four and five cases. It needs `baskrel-pricing` and `baskrel-values`.
+
+```rust
+use baskrel_pricing::{QuantitySchedule, QuantityTier, SellingUnit};
+use baskrel_values::{Money, Quantity, Rounding};
+
+fn main() {
+    let cents = |minor| Money::from_minor(minor, "XTS");
+    let case = SellingUnit::new("case", 1_000, 24).unwrap();
+    let offer = |offer, minimum, maximum, price| QuantityTier {
+        offer,
+        minimum,
+        maximum,
+        price: cents(price),
+    };
+    let bands = [
+        offer(41, 2_000, Some(4_000), 900),
+        offer(42, 5_000, Some(9_000), 800),
+        offer(43, 10_000, None, 750),
+    ];
+    let schedule = QuantitySchedule::new(case, &bands).unwrap();
+
+    for cases in [1, 4, 5] {
+        let quantity = Quantity::from_thousandths(cases * 1_000, "case");
+        match schedule.quote(quantity, Rounding::Exact) {
+            Ok(quote) => println!(
+                "{cases} cases: offer {}, total {}, tins {}",
+                quote.offer,
+                quote.total.minor,
+                quote.pieces.thousandths / 1_000
+            ),
+            Err(error) => println!("{cases} cases: {error:?}"),
+        }
+    }
+}
+```
+
+```text
+1 cases: NoMatchingTier
+4 cases: offer 41, total 3600, tins 96
+5 cases: offer 42, total 4000, tins 120
+```
 
 ## Apply a separate spend threshold
 

@@ -6,6 +6,14 @@ For Compose shops the database lives in the `orders` volume. Back up that volume
 
 A Git clone alone omits the ignored `local/` directory. An archive of a memory-mode project keeps the files but cannot save orders held in the running process.
 
+## Ask your assistant
+
+With the read-only [stock connector](https://github.com/baskrel/baskrel-storefront/blob/main/mcp/README.md), note a count before you stop the shop and compare it after a restore. The connector cannot make or restore a backup.
+
+```text
+How many woo-beanie are on hand right now? I want to compare the number after a restore.
+```
+
 ## Stop writes
 
 1. Record the project path, selected catalogue and [stock for a known SKU](storage.md). Keep the last confirmed order number for comparison.

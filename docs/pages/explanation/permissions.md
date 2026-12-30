@@ -24,4 +24,6 @@ A fresh passkey confirmation binds the person to those terms. If the amount chan
 
 The store consumes the approval once and records the business command in the same transaction. They solve different problems. A one-use proof stops a second use of that signature. A command ID lets the store recognize two proposals for the same refund. The provider’s eventual response belongs to [payment recovery](recovery.md).
 
+For the wider picture, including what your own application must protect, see [how a store stays secure](security.md).
+
 See the [staff workflow test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-access-postgres/tests/staff_workflow.rs) and the decisions on [staff approval](https://github.com/baskrel/baskrel/blob/main/docs/decisions/0008-staff-integration.md) and [customer delegation](https://github.com/baskrel/baskrel/blob/main/docs/decisions/0011-customer-delegation.md).

@@ -30,6 +30,23 @@ For example, replay this sequence for store 7 and subject `buyer-42`. The two ch
 
 If a delayed request conflicts, show the latest decision. Never substitute the retry time for the original occurrence time. See [consent revisions](../../reference/operations/events.md#consent-revisions) for other ties. A withdrawal leaves earlier events in the ledger. Include those records in your store’s data retention review.
 
+An unsubscribe handler is short. Call it in your transaction, after your application has verified the link. Pass the subject that the link names, never one typed into the page.
+
+```rust
+use baskrel_marketing::ConsentRecord;
+use baskrel_marketing_postgres::{Error, record_unsubscribe};
+use sqlx::{Postgres, Transaction};
+
+pub async fn unsubscribe(
+    tx: &mut Transaction<'_, Postgres>,
+    store: u64,
+    consent_subject: &str, // from the verified link, such as "buyer-42"
+    occurred_at_ms: i64,
+) -> Result<ConsentRecord, Error> {
+    record_unsubscribe(tx, store, consent_subject, "unsubscribe_link", occurred_at_ms).await
+}
+```
+
 ## Change the recipient address
 
 **Changing only a profile email can leave the old address eligible.** The worker compares the queued recipient with the marketing ledger. It does not load the customer profile. A preference form checked against the new address can show marketing disabled while mail to the old address still passes.

@@ -2,6 +2,12 @@
 
 A customer wants to pay part by terminal and the rest in cash. Use `baskrel-pos` for the tender plan and `baskrel-pos-postgres` for the durable sale. Your register application supplies the screens, [devices and terminal integration](../../reference/selling/register-hardware.md). The pickup demo has no cash drawer.
 
+## How a counter sale works
+
+A **register** is a device tied to one store, stock location and currency. A **session** runs from opening the drawer to closing it. A **basket** holds what the customer is buying. Committing a fully paid basket creates an order, takes the stock and records each payment. If part of the total is still due, Core holds the stock and any gift card. The stock hold has a deadline, so collect the rest before it passes. Your application draws the screen. Core has no point-of-sale app and no staff tool for the counter.
+
+If something is refused, [work from the symptom](pos-troubleshoot.md).
+
 ## Open the register
 
 1. Register the physical device with `register_device` using a stable store, register ID, stock location and currency.
@@ -13,6 +19,12 @@ A customer wants to pay part by terminal and the rest in cash. Use `baskrel-pos`
 Create a `CounterBasket`. Resolve each barcode in the correct store before adding the quantity, variant, unit price and tax class. For an unstocked service use a custom line with explicit return and discount flags. If the customer leaves the queue, use `save_basket` and `park_basket`. Retrieve it with `list_parked_baskets` and `resume_basket`.
 
 A parked basket reserves no stock or coupon use. Recheck both after resuming. Choose a cashier coupon **or** a manual override. Obtain the required permit for the override. On a fresh sale the checkout adapter also verifies a supplied manual coupon when a company discount wins instead.
+
+Scanning works through the `BarcodeLookup` trait. A USB or Bluetooth scanner usually types the code and presses Enter. Your application passes that text to `lookup(store, code)` and adds the item it returns. The Core catalogue stores a SKU and no separate barcode, so keep the barcode-to-SKU mapping in your store.
+
+- **Price on the spot.** Use a `Custom` line for a repair fee or an item that isn't in the catalogue.
+- **Named customer.** Call `set_customer` on the basket.
+- **Discount.** Call `set_coupon` for one coupon, or `set_manual_override` for a staff discount.
 
 ## Check the amount and change
 
@@ -29,6 +41,83 @@ For a $10.03 order, the customer pays $5.00 by terminal and hands over $10.00 in
 
 Keep the original gross on the order. The drawer gains $5.05. Give change only on a method configured to accept it.
 
+This program scans nothing and charges nothing. It builds a basket, prices it and plans the split above. Add `baskrel-pos`, `baskrel-tax` and `baskrel-values` to a new project.
+
+```rust
+use baskrel_pos::basket::{BasketLine, BasketLineKind, CounterBasket, quote_basket};
+use baskrel_pos::tender::{
+    CashRoundingPolicy, TenderCatalog, TenderKind, TenderSpec, TenderSplitEntry,
+    plan_split_settlement,
+};
+use baskrel_tax::{RoundAt, Treatment};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Dollar;
+
+fn main() -> Result<(), baskrel_pos::Error> {
+    let mut basket = CounterBasket::new(1, 1, 2)?;
+    basket.add_line(BasketLine {
+        line_id: 1,
+        description: "Gift wrapping and ribbon".into(),
+        quantity_units: 1,
+        kind: BasketLineKind::Custom {
+            sku: "WRAP".into(),
+            label: "Wrapping".into(),
+            unit_price_minor: 1_003,
+            tax_class: "zero".into(),
+            discountable: false,
+            returnable: false,
+            unit_id: 1,
+        },
+    })?;
+    let quote = quote_basket::<Dollar, i64>(
+        &basket,
+        Dollar,
+        RoundAt::Subtotal,
+        |_| Ok(Treatment::ZeroRated),
+        None,
+    )?;
+
+    let tender = |code: &str, kind| TenderSpec {
+        code: code.into(),
+        kind,
+        label: code.into(),
+        accepts_change: kind == TenderKind::Cash,
+        cash_rounding_eligible: kind == TenderKind::Cash,
+        reclassifiable: false,
+        refund_priority: 10,
+        enabled: true,
+    };
+    let catalog = TenderCatalog::new(vec![
+        tender("terminal", TenderKind::ExternalTerminal),
+        tender("cash", TenderKind::Cash),
+    ])?;
+    let entry = |payment_id, code: &str, amount_minor| TenderSplitEntry {
+        tender_code: code.into(),
+        amount_minor,
+        external_ref: None,
+        gift_card_digest: None,
+        payment_id,
+    };
+    let plan = plan_split_settlement(
+        quote.cart_quote.totals.gross.minor,
+        &[entry(1, "terminal", 500), entry(2, "cash", 1_000)],
+        &catalog,
+        CashRoundingPolicy::NearestIncrement { increment_minor: 5 },
+    )?;
+    println!("collect {}", plan.cash_collected_minor);
+    println!("change {}", plan.change_minor);
+    println!("settled {}", plan.is_fully_settled);
+    Ok(())
+}
+```
+
+```text
+collect 505
+change 495
+settled true
+```
+
 ## Commit or recover the sale
 
 Call `commit_sale` in a `READ COMMITTED` transaction. Include the reviewed order, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key for retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
@@ -36,6 +125,12 @@ Call `commit_sale` in a `READ COMMITTED` transaction. Include the reviewed order
 - `Completed` means the sale settled. Issue the receipt from committed facts.
 - `OpenPartial` leaves a balance. Use `complete_partial_sale` in an open session with a new key for the second step. If the first step already held gift cards, do not add another card on the second.
 - If abandoning a partial sale, call `abort_partial_sale`. Obtain a confirmed `ProcessReturn` permit with `AbortPaid` terms when refunding captured tender. Verify all releases and refunds.
+
+## Give the customer a receipt
+
+[Render a thermal receipt](../operations/receipts.md) from the committed sale. To email it, put the rendered HTML in a message's `html_body` and [queue the message](../operations/mail.md). Core does not send it on its own.
+
+To find an earlier sale, keep its order ID. Core loads an order by ID and has no list or search of past sales.
 
 Run the [cash and tender tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-pos/tests/tender.rs) and full-shift scenarios.
 

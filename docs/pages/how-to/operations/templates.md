@@ -2,6 +2,22 @@
 
 Use this integration when editors need to change storefront content without editing source files. For the starter store’s HTML and CSS, follow [Edit the theme](../theme.md). Dynamic publication requires the store to connect `baskrel-template-mcp`, template persistence and the storefront’s own rendering code.
 
+## Ask your assistant
+
+This needs [staff tools](staff-mcp.md). Your application must register the template tools from `baskrel-template-mcp` for banners and page blocks, and connect them to your stored content. The starter has neither.
+
+```text
+Show me the current spring-banner and which fields I can change.
+```
+
+```text
+Preview spring-banner with the title "Spring pickup hours" and the body "Collect from 9 to 5 this week."
+```
+
+```text
+Prepare the spring-banner title change to "Spring pickup hours" for my review. Do not publish until I confirm.
+```
+
 ## Define the editable content
 
 Run `baskrel_templates_postgres::migrate`. Choose a stable key per store and kind. For a home page block called `hero`, reserve the slot `home.hero` in your page layout. Set the heading, body text, optional action label and link, and enabled state in `PageBlockContent`. Use `record_page_block` to build the editor record. Keep the slot and allowed fields under host control.
@@ -23,6 +39,56 @@ Read the current revision with `templates.get`. For a banner at revision 1, send
 ```
 
 Open the [private preview](previews.md). Check the heading, placement, target and escaped text. Send the same edit to `templates.publish` and complete the independent staff confirmation. A changed revision requires loading the latest content and reviewing a new draft.
+
+## Try a change in code
+
+`Record::draft` applies a patch and renders the preview without saving. Add path dependencies on `baskrel-template-mcp` and add `serde_json`.
+
+```rust
+use baskrel_template_mcp::content::{ScheduleWindow, ScheduledNoticeContent, record_notice};
+use baskrel_template_mcp::{Identity, Kind};
+use serde_json::json;
+
+fn main() {
+    let identity = Identity {
+        store: 1,
+        id: 21,
+        kind: Kind::Banner,
+        key: "spring-banner".into(),
+        revision: 1,
+    };
+    let current = ScheduledNoticeContent {
+        title: "Pickup hours".into(),
+        body_text: "Collect orders from 9 to 5.".into(),
+        cta_label: None,
+        cta_href: None,
+        placement: "header".into(),
+        dismissible: true,
+        priority: 10,
+        window: ScheduleWindow {
+            start_at_ms: 1_000,
+            end_at_ms: 2_000,
+        },
+        enabled: true,
+    };
+    let record = record_notice(identity, &current, json!({"title": "Short heading"}))
+        .expect("valid notice");
+    let (next, preview) = record
+        .draft(r#"{"title":"Spring pickup hours"}"#)
+        .expect("valid change");
+    println!("{}", next["title"]);
+    println!("{}", preview.content_type());
+    println!("{}", record.draft(r#"{"colour":"red"}"#).is_err());
+}
+```
+
+```text
+"Spring pickup hours"
+text/html; charset=utf-8
+true
+```
+
+The unknown field `colour` is refused.
 
 ## Activate and retire the notice
 

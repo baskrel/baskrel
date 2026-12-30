@@ -24,6 +24,124 @@ Pass the original argument JSON, authenticated staff context, mutable slot and s
 
 If the callback returns 7, the reply’s `structuredContent` is `{"asset":7}`. Release the reply after commit. Use a **separate protected operation** to publish the image in a [gallery](../products/gallery.md) or associate a private attachment with a customer.
 
+## Try the handoff in memory
+
+This program plays the trusted client and the storage step. It saves nothing to disk. Its check on individual records always passes and its verifier is for practice only.
+
+```rust
+use baskrel_access::{
+    Access, Actor, Challenge, Operation, Permission, Profile, Protection, Verifier,
+};
+use baskrel_mcp::Staff;
+use baskrel_mcp::upload::Upload;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Grant {
+    View,
+}
+
+impl Permission for Grant {
+    fn protection(self) -> Protection {
+        match self {
+            Self::View => Protection::Routine,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Command {
+    View { order: u64 },
+}
+
+impl Operation for Command {
+    type Permission = Grant;
+    fn permission(&self) -> Grant {
+        match self {
+            Self::View { .. } => Grant::View,
+        }
+    }
+    fn target(&self) -> u64 {
+        match self {
+            Self::View { order } => *order,
+        }
+    }
+    // A real store checks the person's assignment to this record here.
+    fn in_scope(&self, _: Actor, _: &BTreeSet<Grant>) -> bool {
+        true
+    }
+}
+
+/// For this demonstration only. A real store verifies a passkey.
+struct DemoVerifier;
+impl Verifier for DemoVerifier {
+    type Proof = Challenge;
+    fn verify(&self, challenge: Challenge, proof: &Challenge) -> bool {
+        challenge == *proof
+    }
+}
+
+const PHOTOS: Upload<Command> = Upload {
+    name: "photos.upload",
+    description: "Stage a product photo for review",
+    permission: Grant::View,
+    max_bytes: 5_000_000,
+    command: |order| Command::View { order },
+};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut access = Access::bootstrap(1, 1, [Grant::View], 9, DemoVerifier);
+    let owner = Actor {
+        store: 1,
+        person: 1,
+        profile: Profile::Admin,
+        client: 11,
+    };
+    let session = access
+        .sign_in(owner, 10, 100)
+        .map_err(|e| format!("{e:?}"))?;
+
+    // The trusted client reads the file the person chose.
+    let file = PHOTOS
+        .attach(session, 42, 10, 25, &b"fictional image bytes"[..])
+        .map_err(|e| format!("{e:?}"))?;
+    // The assistant only ever sees the attachment ID.
+    let arguments = format!(r#"{{"target":42,"attachment":"{}"}}"#, file.id());
+    let mut slot = Some(file);
+
+    let staff = Staff {
+        access: Some(&mut access),
+        session,
+        now_ms: 24,
+        expires_ms: 30,
+    };
+    let reply = PHOTOS
+        .stage(
+            staff,
+            &arguments,
+            &mut slot,
+            async |_actor, _target, bytes| {
+                println!("saving {} bytes, unpublished", bytes.len());
+                Ok(7)
+            },
+        )
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    println!("{}", reply.result()["structuredContent"]);
+    println!("slot empty: {}", slot.is_none());
+    Ok(())
+}
+```
+
+With `baskrel-access`, `baskrel-mcp` with the `uploads` feature and `tokio` with the `macros` and `rt` features as dependencies it prints the following.
+
+```text
+saving 21 bytes, unpublished
+{"asset":7}
+slot empty: true
+```
+
 ## Keep local files private
 
 For `LocalMediaStore::new(root, policy)`, give only the trusted service account write access to the root, `sha256` directory and shards. Keep them outside the public web root. The backend rejects symlinks but depends on those directory permissions during concurrent reads and deletes.

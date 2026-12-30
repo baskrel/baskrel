@@ -23,6 +23,26 @@ Configure at least one customer permission. Each must be a unique, nonempty toke
 
 Serve `Server::metadata` at `GET /.well-known/oauth-authorization-server`. Check that the response advertises the configured scopes, `authorization_code`, `client_secret_basic` and `S256`. The customer flow has no refresh grant.
 
+In Rust the registration from the table is a `Server::customer`. Load the secret hash from your configuration.
+
+```rust
+use baskrel_oauth::{Client, Error, Server};
+
+pub fn customer_server(secret_hash: [u8; 32]) -> Result<Server, Error> {
+    Server::customer(
+        "https://accounts.example.com",
+        "https://shop.example.com/customer/mcp",
+        [Client {
+            id: 12,
+            name: "basket_assistant".into(),
+            redirect: "https://assistant.example.com/return".into(),
+            secret_hash,
+        }],
+        &["cart.read", "orders.read"],
+    )
+}
+```
+
 ## Take the buyer through consent
 
 1. Have the client start a fresh flow with state and an S256 PKCE challenge. Keep the verifier with the client service. Send the browser to `GET /authorize` with `response_type=code`, `client_id`, `redirect_uri`, `resource`, `scope`, `state`, `code_challenge_method=S256` and `code_challenge`. Encode the query values once.

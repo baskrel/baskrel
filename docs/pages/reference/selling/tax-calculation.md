@@ -22,6 +22,38 @@ Each line’s discount uses the same price basis as its amount. A $22.00 exclusi
 
 Shipping precision can change the last cent. At 55,555 ppm on nine cents, exclusive line tax rounds to zero, while shipping line tax rounds to one cent. The [invoice tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-tax/tests/invoice.rs) include both results.
 
+The same price gives different results in each direction. This program needs `baskrel-tax` and `baskrel-values`. It applies 20% to 12.00.
+
+```rust
+use baskrel_tax::{Line, Mode, Rate, RoundAt, Treatment, calculate};
+use baskrel_values::Money;
+
+fn main() {
+    let cents = |minor| Money::from_minor(minor, "XTS");
+    let rates = [Rate { revision_id: 7, ppm: 200_000, compound: false }];
+    let price = |mode| Line {
+        amount: cents(1_200),
+        discount: cents(0),
+        mode,
+        treatment: Treatment::Taxable(&rates),
+    };
+    for mode in [Mode::Inclusive, Mode::Exclusive] {
+        let invoice = calculate(&[price(mode)], RoundAt::Subtotal).unwrap();
+        println!(
+            "{mode:?}: net {}, tax {}, gross {}",
+            invoice.net.minor, invoice.tax.minor, invoice.gross.minor
+        );
+    }
+}
+```
+
+```text
+Inclusive: net 1000, tax 200, gross 1200
+Exclusive: net 1200, tax 240, gross 1440
+```
+
+`baskrel-cart` quotes product and fee lines as `Exclusive` and shipping lines as `Shipping`. It has no inclusive option. Orders accept a cart quote, so tax-inclusive catalogue prices cannot go through them today.
+
 ## Treatment and rate order
 
 `Treatment::Taxable` takes a nonempty rate slice. Each `Rate` carries a positive `revision_id` unique within the line, `ppm` and `compound`. Ordinary rates use the discounted basis. Compound rates include ordinary taxes and earlier compound taxes in the supplied order. Intermediate tax amounts retain precision.
@@ -37,4 +69,21 @@ Every call takes an explicit policy. Subtotal mode brings the tax components of 
 
 An `Invoice` contains line assessments plus net, tax and gross totals. Each `Assessment` carries status and components with their original rates. For every settled line, net plus tax equals gross. Currency mismatch, missing rates or inconsistent rounding are errors. Returning a zero tax amount in place of an error would hide the failure.
 
-See [why rounding changes the total](../../explanation/money.md) and [value types](../values.md).
+## Errors
+
+`baskrel_tax::Error` has these variants. `baskrel-cart` returns them inside `Error::Tax`.
+
+| Error | Cause |
+| --- | --- |
+| `Empty` | No lines. |
+| `Currency` | Lines, discounts or the allocated discount use different currencies. |
+| `Amount` | A negative amount or discount, a discount larger than its line, or shares that don’t add up to the allocated discount. |
+| `Rate` | A rate ID of zero or less, `ppm` outside 1 to 1,000,000, a repeated ID on one line, or one ID with two different definitions. |
+| `MissingRate` | `Treatment::Taxable` with an empty slice. |
+| `Overflow` | A value is too large for the integer types. |
+| `CreditRange` | A credit interval is empty, reversed or past the total. |
+| `InconsistentRounding` | The settled amounts cannot reconcile, for example an inclusive line whose rounded tax exceeds its price. |
+
+A rate cannot be 0%. Use `Treatment::ZeroRated` to record a zero-rated line.
+
+See [how taxes work](../../explanation/tax.md), [why rounding changes the total](../../explanation/money.md) and [value types](../values.md).

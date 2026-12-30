@@ -2,6 +2,14 @@
 
 A shop counts six boxes, but the website offers only three. Use **Core’s inventory projection** to reconcile the numbers before changing a count. For a local Storefront preview, start with [Check stock after a restart](../storage.md).
 
+## Ask your assistant
+
+For a starter shop, an assistant with the [read-only stock connector](../storefront/stock-agent.md) can report one SKU's counts. It can't read a Core inventory database.
+
+```text
+How many woo-beanie are on hand, how many can be ordered online and how many are held for walk-ins?
+```
+
 ## Read the affected channel
 
 Map the SKU to its physical location and variant. For a trusted store connection `db`, query the same channel the customer used. In this store the channel identifier is `web`.

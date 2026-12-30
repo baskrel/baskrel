@@ -24,6 +24,46 @@ The key limit is 128 characters. A patch is a JSON object serialized as a string
 
 The preview produces a private path. Publishing changes a layout revision and has no print, issue or delivery effect. See [scheduled content](../../how-to/operations/templates.md) and the [registry](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-template-mcp/src/lib.rs).
 
+## Catalogue
+
+The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. No tool lists products, so the caller supplies an ID. An empty `expected_revision` creates a record, where the tool can create one.
+
+| Tool | Inputs | Permission |
+| --- | --- | --- |
+| `catalog.get_product` | `product_id` | `Read`, routine |
+| `catalog.upsert_product` | `product_id`, `slug`, `title`, `status`, `tax_class`, `expected_revision` | `UpsertProduct`, routine |
+| `catalog.archive_product` | `product_id`, `expected_revision` | `ArchiveProduct`, confirm |
+| `catalog.upsert_variant` | `variant_json`, `expected_revision` | `UpsertVariant`, routine |
+| `catalog.archive_variant` | `variant_id`, `expected_revision` | `ArchiveVariant`, confirm |
+| `catalog.edit_gallery` | `product_id`, `expected_revision`, `edit_json` | `EditGallery`, routine |
+| `catalog.upsert_bundle` | `bundle_json`, `active`, `expected_revision` | `UpsertBundle`, routine |
+| `catalog.deactivate_bundle` | `parent_variant_id`, `expected_revision` | `DeactivateBundle`, confirm |
+| `catalog.upsert_option_group` | `group_json`, `active`, `expected_revision` | `UpsertOptionGroup`, routine |
+| `catalog.deactivate_option_group` | `group_id`, `expected_revision` | `DeactivateOptionGroup`, confirm |
+| `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor`, `expected_revision` | `UpsertFeeOverride`, routine |
+
+A product status is `published`, `hidden` or `archived`. A variant status is `active`, `hidden` or `archived`. The routine upsert tools cannot archive a record. `fee_minor` is text holding an amount in the smallest currency unit. The JSON shapes are in the [catalogue tool source](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs).
+
+## Search engine pages and redirects
+
+The `mcp` feature on `baskrel-seo-postgres` exposes `mcp::seo_tools()`.
+
+| Tool | Inputs | Permission |
+| --- | --- | --- |
+| `seo.inspect` | `path` | `Read`, routine |
+| `seo.preview` | `path`, `expected_revision`, `patch_json` | `Read`, routine |
+| `seo.audit` | none | `Read`, routine |
+| `seo.upsert_editorial` | `path`, `expected_revision`, `patch_json` | `EditEditorial`, confirm |
+| `seo.reset_editorial` | `path`, `expected_revision` | `ResetEditorial`, confirm |
+| `seo.list_redirects` | `include_disabled` | `Read`, routine |
+| `seo.audit_redirects` | none | `Read`, routine |
+| `seo.upsert_redirect` | `rule_json`, `expected_revision` | `ManageRedirects`, confirm |
+| `seo.delete_redirect` | `rule_id`, `expected_revision` | `ManageRedirects`, confirm |
+| `seo.get_site_settings` | none | `Read`, routine |
+| `seo.upsert_site_settings` | `settings_json`, `expected_revision` | `EditSiteSettings`, confirm |
+
+Revisions are decimal text without leading zeros. The JSON shapes are in the [SEO tool source](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-seo-postgres/src/mcp.rs). `settings_json` is a [`SiteSeoSettings`](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-seo/src/editorial.rs).
+
 ## Customer accounts
 
 The `mcp` feature on `baskrel-customer-accounts-postgres` exposes `mcp::tools()`. `AccountSnapshot` supplies current state.

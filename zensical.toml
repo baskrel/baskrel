@@ -10,6 +10,7 @@ extra_css = ["styles.css"]
 nav = [
   { "Home" = "index.md" },
   { "Start here" = "how-to/storefront/start.md" },
+  { "Demo to a real shop" = "how-to/storefront/launch.md" },
 
   { "Learn Baskrel" = [
     { "Storefront tutorials" = [
@@ -21,13 +22,23 @@ nav = [
       { "Stock across channels" = "tutorials/stock-decision.md" },
       { "Your first Rust app" = "tutorials/rust-app.md" },
       { "Your first invoice" = "tutorials/invoice.md" },
+      { "Your first refund" = "tutorials/refund.md" },
     ] },
     { "Explanation" = [
       { "Where shop state lives" = "explanation/storefront.md" },
+      { "Which file changes what" = "explanation/design.md" },
+      { "Products and stock" = "explanation/products.md" },
       { "Product visibility" = "explanation/catalogue-boundaries.md" },
       { "Stock by channel" = "explanation/stock.md" },
       { "Money and rounding" = "explanation/money.md" },
+      { "Taxes" = "explanation/tax.md" },
+      { "Shipping" = "explanation/shipping.md" },
+      { "Order status" = "explanation/order-status.md" },
+      { "Payments" = "explanation/payments.md" },
       { "Payment recovery" = "explanation/recovery.md" },
+      { "Customer accounts" = "explanation/customers.md" },
+      { "Store email" = "explanation/email.md" },
+      { "Security" = "explanation/security.md" },
       { "People with multiple roles" = "explanation/authority.md" },
       { "Agent permissions" = "explanation/permissions.md" },
     ] },
@@ -41,11 +52,15 @@ nav = [
     ] },
     { "Themes and customization" = [
       { "Edit the shop theme" = "how-to/theme.md" },
+      { "Change the catalogue page" = "how-to/storefront/catalogue-page.md" },
+      { "Change the product page" = "how-to/storefront/product-page.md" },
+      { "Change cart and checkout" = "how-to/storefront/checkout-page.md" },
       { "Add a shop rule" = "how-to/storefront/custom.md" },
       { "Run a read-only catalogue" = "how-to/storefront/headless.md" },
       { "Connect a stock assistant" = "how-to/storefront/stock-agent.md" },
     ] },
     { "Troubleshooting" = [
+      { "Get help" = "how-to/help.md" },
       { "Fix startup problems" = "how-to/startup.md" },
       { "Find a missing product" = "how-to/storefront/find-product.md" },
       { "Resolve a cart problem" = "how-to/storefront/cart.md" },
@@ -59,6 +74,7 @@ nav = [
   ] },
 
   { "Catalogue and inventory" = [
+    { "Fix a product problem" = "how-to/products/troubleshoot.md" },
     { "Products and variants" = [
       { "Publish a product" = "how-to/products/publish.md" },
       { "Categories and collections" = "how-to/products/categories.md" },
@@ -98,25 +114,32 @@ nav = [
   ] },
 
   { "Selling and orders" = [
+    { "Fix an order problem" = "how-to/selling/troubleshoot.md" },
     { "Prices, discounts and tax" = [
       { "Set quantity prices" = "how-to/selling/pricing.md" },
       { "Limit coupon use" = "how-to/selling/coupons.md" },
       { "Issue and redeem gift cards" = "how-to/selling/gift-cards.md" },
       { "Change tax rates" = "how-to/selling/tax.md" },
+      { "Fix a tax problem" = "how-to/selling/tax-troubleshoot.md" },
     ] },
     { "Shipping and checkout" = [
       { "Match a shipping zone" = "how-to/selling/shipping-zones.md" },
       { "Delivery and pickup rates" = "how-to/selling/shipping-rates.md" },
       { "Restrict methods by tier" = "how-to/selling/company-methods.md" },
+      { "Fix a shipping problem" = "how-to/selling/shipping-troubleshoot.md" },
       { "Save and reprice a cart" = "how-to/selling/carts.md" },
       { "Accept checkout once" = "how-to/selling/checkout.md" },
+      { "Test an order" = "how-to/selling/test-orders.md" },
+      { "Create an order for a customer" = "how-to/selling/manual-order.md" },
     ] },
     { "Payments and refunds" = [
       { "Authorize and capture" = "how-to/selling/payments.md" },
       { "Connect Moneris" = "how-to/selling/moneris.md" },
+      { "Write a gateway adapter" = "how-to/selling/gateway.md" },
       { "Resolve a timeout" = "how-to/selling/payment-recovery.md" },
       { "Void an authorization" = "how-to/selling/voids.md" },
       { "Issue a partial refund" = "how-to/selling/refunds.md" },
+      { "Limit card testing" = "how-to/selling/card-testing.md" },
     ] },
     { "Fulfilment and returns" = [
       { "Edit an order" = "how-to/selling/edits.md" },
@@ -131,6 +154,7 @@ nav = [
       { "Return a counter sale" = "how-to/selling/pos-returns.md" },
       { "Print a receipt" = "how-to/operations/receipts.md" },
       { "Close a register" = "how-to/selling/register-close.md" },
+      { "Fix a counter problem" = "how-to/selling/pos-troubleshoot.md" },
     ] },
   ] },
 
@@ -161,6 +185,11 @@ nav = [
       { "Schedule reminders" = "how-to/operations/marketing.md" },
       { "Recover failed mail" = "how-to/operations/mail.md" },
       { "Resolve a mail timeout" = "how-to/operations/mail-reconciliation.md" },
+      { "Fix a missing email" = "how-to/operations/mail-troubleshoot.md" },
+    ] },
+    { "Background work and speed" = [
+      { "Run background work" = "how-to/operations/scheduled-work.md" },
+      { "Find what is slow" = "how-to/operations/performance.md" },
     ] },
     { "Feeds and analytics" = [
       { "Export a product feed" = "how-to/operations/feeds.md" },
@@ -168,6 +197,7 @@ nav = [
       { "Record analytics" = "how-to/operations/analytics.md" },
     ] },
     { "Invoices and reports" = [
+      { "Which report to use" = "explanation/reports.md" },
       { "Allocate document numbers" = "how-to/operations/numbering.md" },
       { "Issue a PDF invoice" = "how-to/operations/invoices.md" },
       { "Print a packing slip" = "how-to/operations/packing-slips.md" },
@@ -194,12 +224,17 @@ nav = [
   ] },
 
   { "Reference" = [
+    { "WooCommerce features" = "reference/woocommerce.md" },
+    { "Assistant prompts" = "reference/prompts.md" },
+    { "Questions and answers" = "reference/faq.md" },
+    { "Glossary" = "reference/glossary.md" },
     { "Crates and Rust API" = "reference/crates.md" },
     { "Core libraries" = [
       { "Cargo features" = "reference/features.md" },
       { "Money and quantities" = "reference/values.md" },
       { "Transactions and retries" = "reference/transactions.md" },
       { "Runnable examples" = "reference/examples.md" },
+      { "PostgreSQL tables" = "reference/data.md" },
       { "Release compatibility" = "reference/development/compatibility.md" },
       { "Store comparison reports" = "reference/development/store-cases.md" },
     ] },

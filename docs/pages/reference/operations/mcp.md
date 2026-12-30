@@ -48,4 +48,4 @@ Duplicate JSON keys, parameter headers beginning `Mcp-Param-` and inconsistent m
 
 A missing or invalid token produces HTTP 401 with a challenge pointing to protected resource metadata. A disallowed origin produces 403. A GET at the tool resource produces 405. The application uses `unavailable` when required state cannot be read. Responses disable caching. A successful proposal containing `{"status":"approval_required"}` represents a pending command.
 
-[Staff tool arguments](staff-tools.md) · [Operational events](events.md) · [HTTP binding tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-mcp-http/tests/boundary.rs) · [Connect a staff assistant](../../how-to/operations/staff-mcp.md)
+[Staff tool arguments](staff-tools.md) · [Prompts for your assistant](../prompts.md) · [Operational events](events.md) · [HTTP binding tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-mcp-http/tests/boundary.rs) · [Connect a staff assistant](../../how-to/operations/staff-mcp.md)

@@ -44,6 +44,40 @@ These are positive amounts owed to the buyer. Core records negative adjustments 
 3. Verify the returned `order_revision`, `stock_revision` and `replayed`. Commit the transaction before initiating the [refund](refunds.md). If this is the first mug, check for one remaining unit and one extra available mug.
 4. For the second mug, reload both histories and create a fresh command with the new expected revisions. After committing, confirm that availability stayed unchanged and remaining quantity reached zero. Reject a third return.
 
+This takes back one mug from line 11 of order 820 and puts it back on the shelf. The employee reviewed order revision 3. The reservation was captured when the goods left and has had no edits since it was made, so its revision is 0.
+
+```rust
+use baskrel_inventory::ReturnDisposition;
+use baskrel_inventory_postgres::Key;
+use baskrel_orders::{Action, Stamp};
+use baskrel_orders_postgres::{Command, Error, ReturnReceipt, return_line};
+use baskrel_values::Quantity;
+use sqlx::{Postgres, Transaction};
+
+pub async fn take_back_one_mug(
+    tx: &mut Transaction<'_, Postgres>,
+    at_ms: i64,
+) -> Result<ReturnReceipt, Error> {
+    let command = Command {
+        id: 9003,
+        expected: 3,
+        stamp: Stamp { actor: 17, at_ms },
+        action: Action::<Cad, i64>::Return {
+            line_id: 11,
+            quantity: Quantity::from_thousandths(1_000, 1),
+        },
+    };
+    return_line(
+        tx, 820, Cad, "order-820", 0,
+        ReturnDisposition::Restock, command,
+        |_line, _unit| Key { location: 3, variant: 71 },
+    )
+    .await
+}
+```
+
+`Cad` is your currency type, as in [create an order](manual-order.md#save-the-order-and-hold-its-stock).
+
 ## Receive a complete set
 
 In the [checkout example](checkout.md#preserve-the-original-sale), line 12 contains a mug and two coasters. Check that all three pieces arrived. The two loose mugs on line 11 share the mug variant and remain a separate claim.

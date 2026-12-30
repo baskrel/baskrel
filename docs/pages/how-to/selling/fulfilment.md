@@ -24,6 +24,61 @@ Call `require_terminal(Collected)` to check that every branch has a route to col
 
 If a picker moves Requested to Picking, revision becomes one. A second worker still viewing revision zero receives `Stale`. Reload before continuing. A picker with only Prepare cannot mark an item Ready. If inspection finds a missing item, use [an approved substitution or reduction](edits.md) before marking the revised order Ready.
 
+This program builds that route, moves a ticket to Ready and shows two refusals.
+
+```rust
+use baskrel_order_workflow::{Error, Workflow};
+use baskrel_orders::Stamp;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Stage {
+    Requested,
+    Picking,
+    Ready,
+    Collected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Grant {
+    Prepare,
+    Inspect,
+    Handover,
+}
+
+fn main() -> Result<(), Error> {
+    use {Grant::*, Stage::*};
+    let route = Workflow::new(
+        1,
+        Requested,
+        [
+            (Requested, Picking, Prepare),
+            (Picking, Ready, Inspect),
+            (Ready, Picking, Inspect),
+            (Ready, Collected, Handover),
+        ],
+    )?
+    .require_terminal(Collected)?;
+
+    let at = |actor, at_ms| Stamp { actor, at_ms };
+    let mut ticket = route.start(at(17, 1))?;
+    route.advance(&mut ticket, 0, Picking, Prepare, at(21, 2))?;
+
+    println!("{:?}", route.advance(&mut ticket, 0, Ready, Inspect, at(22, 3)));
+    println!("{:?}", route.advance(&mut ticket, 1, Ready, Prepare, at(21, 3)));
+    route.advance(&mut ticket, 1, Ready, Inspect, at(22, 4))?;
+    println!("{:?} at revision {}", ticket.stage(), ticket.revision());
+    Ok(())
+}
+```
+
+```text
+Err(Stale)
+Err(Permission)
+Ready at revision 2
+```
+
+Core has no database adapter for progress. Your application stores the policy, the starting stamp and each transition.
+
 ## Resume after a restart
 
 Load the original immutable policy version and use `restore(version, started, history)`. Compare the restored revision with the store’s locked record. A missing tail can otherwise resemble a shorter valid history. Stop on a gap, a mismatched stage or a changed policy. Keep old policy versions available for active orders.

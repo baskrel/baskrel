@@ -1,0 +1,376 @@
+# Prompts for your assistant
+
+Copy a prompt, replace the fictional names and numbers with yours and send it to your assistant. This page has one prompt for every MCP tool that ships with Baskrel.
+
+**Staff prompts work only if your store registers the tool.** The starter Storefront has no staff tools. A developer must [connect a staff assistant](../how-to/operations/staff-mcp.md), register each tool and grant your profile its permission. You see only the tools your active profile allows.
+
+**Routine** means the tool can act at once under your permission. **Confirm** means it only records a proposal. Nothing changes until a person approves it on the store's own page with a [passkey](../how-to/operations/passkeys.md). A reply of `approval_required` means exactly that. See [what an agent can authorize](../explanation/permissions.md).
+
+A store may also register its own tools, such as the `orders.view` and `orders.refund` examples in these guides. Those are not part of Baskrel, so they have no prompt here.
+
+## Stock and documentation
+
+These two connections need no staff sign-in. The stock connector reads one local Storefront. [Check stock through the connector](https://github.com/baskrel/baskrel-storefront/blob/main/mcp/README.md). [Guide search](../how-to/guide.md) reads documentation only.
+
+### `get_stock`
+
+Needs the stock connector connection. No staff permission.
+
+```text
+How many woo-beanie are on hand, how many can I sell online and how many are held for walk-ins?
+```
+
+### `guide_search`
+
+Needs the guide search connection. No staff permission.
+
+```text
+Search the Baskrel guide for “gift card”. When one pays part of a bill, what happens to the amount still due? Cite the page ID.
+```
+
+### `guide_read`
+
+Needs the guide search connection. No staff permission.
+
+```text
+Read the Baskrel guide page about updating and list what I must check before installing a release.
+```
+
+## Products and options
+
+Staff tools from `baskrel-catalog-postgres` with the `mcp` feature. The permission is a `CatalogPermission` value. There is no tool that lists products, so give a product ID.
+
+Only products can be read back. No supplied tool shows a variant, gallery, bundle, option group or fee override. To change one, get its current revision and terms from your store’s own screens or a tool your developer adds. Saving a variant, bundle or option group replaces the whole record, so the assistant must have every field.
+
+### `catalog.get_product`
+
+`Read`, routine.
+
+```text
+Show me product 42, including its status and current revision.
+```
+
+### `catalog.upsert_product`
+
+`UpsertProduct`, routine.
+
+```text
+Change the title of product 42 to Canvas Field Tote, keeping its slug, status and tax class.
+```
+
+### `catalog.archive_product`
+
+`ArchiveProduct`, confirm.
+
+```text
+Look up product 42, then prepare to archive it at its current revision for my review.
+```
+
+### `catalog.upsert_variant`
+
+`UpsertVariant`, routine.
+
+```text
+I want to change the regular price of variant 311 on product 42 to 24.00 Canadian dollars. Ask me for its current revision and every other field, then show me the full record before you save it.
+```
+
+### `catalog.archive_variant`
+
+`ArchiveVariant`, confirm.
+
+```text
+Prepare to archive variant 311, currently at revision 4, for my review.
+```
+
+### `catalog.edit_gallery`
+
+`EditGallery`, routine.
+
+```text
+Move photo 7 to the first position in the gallery for product 42, currently at gallery revision 3.
+```
+
+### `catalog.upsert_bundle`
+
+`UpsertBundle`, routine.
+
+```text
+I want to raise the fixed price of the bundle on parent variant 500 to 30.00 Canadian dollars. Ask me for its current revision, choices and limits, then show me the full record before you save it.
+```
+
+### `catalog.deactivate_bundle`
+
+`DeactivateBundle`, confirm.
+
+```text
+Prepare to deactivate the bundle on parent variant 500, currently at revision 2, for my review.
+```
+
+### `catalog.upsert_option_group`
+
+`UpsertOptionGroup`, routine.
+
+```text
+I want to add a Gift wrap choice costing 3.00 Canadian dollars to option group 8. Ask me for its current revision, settings and existing choices, then show me the full group before you save it.
+```
+
+### `catalog.deactivate_option_group`
+
+`DeactivateOptionGroup`, confirm.
+
+```text
+Prepare to deactivate option group 8, currently at revision 2, for my review.
+```
+
+### `catalog.upsert_fee_override`
+
+`UpsertFeeOverride`, routine.
+
+```text
+Make choice 2 in option group 8 free on product 42. It has no fee override yet.
+```
+
+## Coupons and company spend discounts
+
+Staff tools from `baskrel-coupons-postgres` with the `mcp` feature. The permission is a `CouponPermission` value. High-impact changes must use the confirmed tool.
+
+A tier schedule belongs to one company and takes a percentage off once qualifying spend reaches a minimum. Your store decides which spend qualifies. It cannot select a product or a quantity. A rate above 90 percent always needs the confirmed tool. For quantity prices, a developer must [set price breaks](../how-to/selling/pricing.md).
+
+### `coupons.lookup`
+
+`Lookup`, routine.
+
+```text
+Look up coupon SPRING10 and tell me its terms, whether it is active and its revision.
+```
+
+### `coupons.upsert_rule`
+
+`UpsertRule`, routine.
+
+```text
+Create coupon SPRING10 with rule ID 101 for 10 percent off in Canadian dollars, limited to 100 uses, ending on 30 April 2027. Ask me about any other limits, then show me the rule before you save it.
+```
+
+### `coupons.upsert_rule_confirmed`
+
+`ConfirmUpsertRule`, confirm.
+
+```text
+Prepare a change to coupon SPRING10 that raises it to 95 percent off, for my review.
+```
+
+### `coupons.deactivate_rule`
+
+`DeactivateRule`, confirm. This prompt also needs `Lookup`.
+
+```text
+Look up coupon SPRING10, then prepare the deactivation of that coupon at its current revision for my review.
+```
+
+### `coupons.upsert_tier_schedule`
+
+`UpsertTierSchedule`, routine.
+
+```text
+Create spend discount schedule 5 for company 7 in Canadian dollars: nothing off below 250.00 and 5 percent off from 250.00. Ask me for its priority and whether sale items count, then show me before you save it.
+```
+
+### `coupons.upsert_tier_schedule_confirmed`
+
+`ConfirmUpsertTierSchedule`, confirm.
+
+```text
+Prepare a change to spend discount schedule 5 for company 7, currently at revision 1, that takes 95 percent off from 250.00 Canadian dollars, for my review. Ask me for its other terms first.
+```
+
+### `coupons.cleanup_expired`
+
+`CleanupExpired`, confirm.
+
+```text
+Prepare a cleanup of up to 100 expired single-use coupons for my review.
+```
+
+## Customer accounts
+
+Staff tools from `baskrel-customer-accounts-postgres` with the `mcp` feature. The permission is an `AccountPermission` value.
+
+### `accounts.lookup`
+
+`Lookup`, routine.
+
+```text
+Show me customer account 11, its approval status, tier and revision.
+```
+
+### `accounts.list`
+
+`ListDirectory`, routine.
+
+```text
+List up to 20 customer accounts that are still waiting for approval.
+```
+
+### `accounts.set_approval`
+
+`SetApproval`, confirm.
+
+```text
+Prepare the approval of account 11 with reason trade_verified for my review.
+```
+
+### `accounts.assign_tier`
+
+`AssignTier`, confirm.
+
+```text
+Prepare a move of account 11 to the wholesale tier for my review.
+```
+
+### `accounts.block`
+
+`BlockAccount`, confirm.
+
+```text
+Prepare a block on account 11 with reason payment_dispute for my review.
+```
+
+### `accounts.unblock`
+
+`UnblockAccount`, confirm.
+
+```text
+Prepare the unblocking of account 11 for my review.
+```
+
+## Search engine pages and redirects
+
+Staff tools from `baskrel-seo-postgres` with the `mcp` feature, registered with `seo_tools()`. The permission is a `SeoPermission` value.
+
+### `seo.inspect`
+
+`Read`, routine.
+
+```text
+Show me the search title and description for /products/canvas-field-tote.
+```
+
+### `seo.preview`
+
+`Read`, routine.
+
+```text
+Preview /products/canvas-field-tote with the title Canvas Field Tote, hand-finished, without saving it.
+```
+
+### `seo.audit`
+
+`Read`, routine.
+
+```text
+Check the shop's pages for duplicate titles, length problems and missing image descriptions.
+```
+
+### `seo.upsert_editorial`
+
+`EditEditorial`, confirm.
+
+```text
+Prepare a new search description for /products/canvas-field-tote for my review.
+```
+
+### `seo.reset_editorial`
+
+`ResetEditorial`, confirm.
+
+```text
+Prepare the removal of every custom search setting for /products/canvas-field-tote for my review.
+```
+
+### `seo.list_redirects`
+
+`Read`, routine.
+
+```text
+List every redirect, including disabled ones.
+```
+
+### `seo.audit_redirects`
+
+`Read`, routine.
+
+```text
+Check our redirects for loops, chains and rules that hide a live page.
+```
+
+### `seo.upsert_redirect`
+
+`ManageRedirects`, confirm.
+
+```text
+Prepare a permanent redirect from /old-tote to /products/canvas-field-tote for my review.
+```
+
+### `seo.delete_redirect`
+
+`ManageRedirects`, confirm.
+
+```text
+Prepare the deletion of redirect 9 for my review.
+```
+
+### `seo.get_site_settings`
+
+`Read`, routine.
+
+```text
+Show me the shop-wide title template and robots settings.
+```
+
+### `seo.upsert_site_settings`
+
+`EditSiteSettings`, confirm.
+
+```text
+Prepare a shop-wide title template that ends with Riverbend Goods, for my review.
+```
+
+## Documents, emails and notices
+
+Staff tools from `baskrel-template-mcp`. One registry serves one document kind: invoice, receipt, email, page block, banner or popup. The permission is `Inspect(kind)` or `Publish(kind)`. Publishing needs both for the same kind.
+
+### `templates.get`
+
+`Inspect(kind)`, routine.
+
+```text
+Show me the current counter receipt layout, the fields I can change and its revision.
+```
+
+### `templates.preview`
+
+`Inspect(kind)`, routine.
+
+```text
+Preview the counter receipt with its current layout.
+```
+
+### `templates.publish`
+
+`Publish(kind)`, confirm.
+
+```text
+Prepare my previewed change to the counter receipt for my review.
+```
+
+## If the assistant cannot do it
+
+| What you see | Check |
+| --- | --- |
+| It says it has no such tool | Your store did not register it, or your profile lacks the permission. Ask it to list its tools again after a profile switch. |
+| `InvalidArguments` | Ask it to read the record again. The revision may have changed. |
+| `approval_required` | Open your store's approval page. The change has not happened yet. |
+| `Unavailable` | The store could not read your access or the record. Ask the person who runs the store. |
+
+For exact arguments, see [staff tool names and arguments](operations/staff-tools.md).

@@ -39,6 +39,17 @@ pub fn delivery_status(observed: StockStatus, pickup_only: bool) -> StockStatus 
 
 Return the resulting status in the delivery listing. Keep the original observation and reason available to authorized staff. If the inventory lookup fails, withhold the offer until you can verify availability.
 
+## Know what you still build
+
+Core gives you Rust functions and database adapters. Your application supplies these.
+
+| You need | What Baskrel has | You build |
+| --- | --- | --- |
+| Web pages and checkout | The starter Storefront demo | Your live pages |
+| An HTTP API for other systems | Two [read-only routes](../reference/storefront.md#read-only-endpoints) in the starter, and [staff MCP](operations/staff-mcp.md) | Any other routes and their keys |
+| Notices to other systems when an order changes | No webhooks | Your own queue and sender |
+| Timed jobs | Functions to call | [The timer](operations/scheduled-work.md) |
+
 ## Verify the store’s policy
 
 Exercise the listing with an item in stock. Expect `OutOfStock` for pickup-only delivery and `InStock` when delivery is permitted. An unrestricted `OnBackorder` observation should remain `OnBackorder`. Check that the public response contains no staff reason.

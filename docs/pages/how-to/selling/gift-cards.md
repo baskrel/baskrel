@@ -53,6 +53,38 @@ Compare the ledger with these expected balances when no other order touches eith
 
 The last two rows are alternative outcomes. Send the full original set of digests and amounts on either transition. Use a separate request key per operation and keep it for retries. If the process stops between payment and order confirmation, check the allocation state and the [payment outcome](payment-recovery.md) before choosing a transition.
 
+This function places both holds in your checkout transaction. `first` and `second` are the digests your application computed for the two codes.
+
+```rust
+use baskrel_coupons::allocation::{
+    AllocationError, GiftCardAllocationItem, GiftCardAllocationReceipt, GiftCardAllocationRequest,
+    GiftCardAllocator,
+};
+use baskrel_gift_cards_postgres::PgGiftCardAllocator;
+use sqlx::{Postgres, Transaction};
+
+/// Hold $30.00 on one card and $8.00 on another for order 872.
+pub async fn hold_split(
+    tx: &mut Transaction<'_, Postgres>,
+    first: [u8; 32],
+    second: [u8; 32],
+    at_ms: i64,
+) -> Result<GiftCardAllocationReceipt, AllocationError> {
+    let request = GiftCardAllocationRequest {
+        store: 3,
+        order_id: 872,
+        currency: *b"CAD",
+        request_key: "order:872:gift-hold".into(),
+        items: vec![
+            GiftCardAllocationItem { digest: first, amount_minor: 3_000 },
+            GiftCardAllocationItem { digest: second, amount_minor: 800 },
+        ],
+        at_ms,
+    };
+    PgGiftCardAllocator.reserve_allocations(tx, &request).await
+}
+```
+
 ## Return value to the correct card
 
 For a $5.00 credit assigned to the second card, authorize the original order and tender, then use `refund_allocation` with a stable refund identity in the same transaction as the order refund. Expect $17.00 on that card and no change on the first. The original capture stays in history. A replay under the same terms must leave the balance at $17.00.

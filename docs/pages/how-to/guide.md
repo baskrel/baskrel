@@ -2,6 +2,24 @@
 
 Give your coding assistant read-only access to Baskrel’s public product guides. The local server reads Markdown from the Core checkout at startup. It needs Python 3.9 or newer and a client that supports the Model Context Protocol (MCP) over standard input and output.
 
+## Ask your assistant
+
+This needs guide search. [Register the server](#register-the-server) first. Every word in a search must appear on one page, so ask about one topic at a time.
+
+```text
+Search the Baskrel guide for how to import a WooCommerce CSV. Read the page and tell me which products my file may contain. Cite the heading.
+```
+
+```text
+Search the Baskrel guide for a lost connection. What should a store check before asking for payment again? Cite the page ID and heading.
+```
+
+```text
+Search the Baskrel guide for how to update Baskrel. List the checks to run before I upgrade my shop.
+```
+
+The server covers the overview, products, checkout, company buying, invoices and email, SEO, staff and shopping assistants, stable interfaces and updates.
+
 ## Check the public collection
 
 From the Core repository root, confirm Python can load the reviewed pages.
@@ -30,11 +48,7 @@ Keep the public process separate from private guide collections. Every client co
 
 ## Verify search and reading
 
-Reconnect the client and ask your assistant the following question.
-
-> Search the Baskrel guide for “lost connection”. Read the matching page. What should a store check before asking for payment again? Cite the page ID and heading.
-
-Expect a reference to **Handle an interruption** on `core/public/checkout`. The answer should mention checking the original payment attempt with the provider.
+Reconnect the client and ask the [lost connection question](#ask-your-assistant). Expect a reference to **Handle an interruption** on `core/public/checkout`. The answer should mention checking the original payment attempt with the provider.
 
 If the answer lacks a citation, try the tools directly.
 

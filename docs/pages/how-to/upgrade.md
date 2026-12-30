@@ -2,6 +2,14 @@
 
 Use this procedure for a store that pins Core crates in Cargo. Keep a copy of the current manifest, lockfile and deployed revision. Work on a branch and keep store-specific crates, rules, templates and data unchanged.
 
+## Ask your assistant
+
+With [guide search](guide.md) connected, an assistant can read the upgrade instructions to you. It reads documentation only and cannot upgrade your store.
+
+```text
+Read the Baskrel guide page about updating and list what I must check before installing a release.
+```
+
 ## Resolve the release tag
 
 In a trusted Core clone, fetch the chosen tag from the official repository. Replace the example tag with your target.

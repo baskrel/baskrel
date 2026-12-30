@@ -33,6 +33,43 @@ Call `generate_feed` with the chosen `FeedFormat` and snapshot. Expect items ord
 
 Preserve CSV escaping. Core doubles embedded quotes and prefixes formula-like cells with an apostrophe. For example, `=hat` and `'=hat` can produce the same exported ID. Choose distinct, stable public IDs before publishing.
 
+Add `baskrel-feeds` to a new project to check one offer.
+
+```rust
+use baskrel_feeds::Error;
+use baskrel_feeds::catalog_feed::{
+    FeedAvailability, FeedFormat, FeedItem, FeedSchedule, FeedScheduler,
+};
+
+fn main() -> Result<(), Error> {
+    let items = [FeedItem {
+        id: "woo-beanie".into(),
+        title: "Beanie".into(),
+        description: "Ribbed knit hat".into(),
+        url: "https://shop.example/products/woo-beanie".into(),
+        image_url: None,
+        price_minor: 1_800,
+        currency: "TST".into(),
+        currency_scale: 2,
+        availability: FeedAvailability::InStock,
+    }];
+    let scheduler = FeedScheduler::new(FeedSchedule {
+        feed_id: "online-shop".into(),
+        format: FeedFormat::Csv,
+        interval_ms: 3_600_000,
+        anchor_ms: 0,
+    })?;
+    // 10:14 on the first day of the Unix epoch.
+    let (start, end) = scheduler.due_window(36_840_000)?.expect("a finished hour");
+    let (job, csv) = scheduler.build_job(&items, start, end)?;
+    print!("{csv}");
+    println!("{start} to {end}, {} item", job.item_count);
+    Ok(())
+}
+```
+
+`cargo run` prints the CSV file and the window it covers, `32400000 to 36000000`.
+
 ## Schedule repeat exports
 
 1. Create `FeedScheduler` with `FeedScheduler::new` and a `FeedSchedule`. Set `feed_id` to `online-shop`, `format` to `Csv`, `interval_ms` to 3,600,000 and `anchor_ms` to 0 for hourly UTC windows. The interval must be positive and fit a signed 64-bit integer. Anchor and current time must be nonnegative.

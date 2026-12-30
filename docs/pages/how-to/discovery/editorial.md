@@ -2,6 +2,22 @@
 
 Use this in a store that has registered the [SEO staff tools](../../reference/discovery/tools.md). A specialist can preview a title and social card with read access. Publishing requires permission for that change and a confirmed operation.
 
+## Ask your assistant
+
+This needs [staff tools](../operations/staff-mcp.md), with the [SEO tools](../../reference/discovery/tools.md) registered by your application. The starter has none.
+
+```text
+Show the current title and description for /products/canvas-tote and our site title template.
+```
+
+```text
+Preview the title "Canvas Tote with Inside Pocket | North Shop" for /products/canvas-tote.
+```
+
+```text
+Prepare that title change for /products/canvas-tote for my review. Do not apply it until I confirm.
+```
+
 ## Inspect the current route
 
 Call `seo.inspect` with `{"path":"/products/canvas-tote"}`. Record the stored revision, current overrides and effective title. Check `seo.get_site_settings` too. If the template is `{title} | North Shop` and the product title is “Canvas Tote”, the default becomes “Canvas Tote | North Shop”. A supplied title override replaces the whole result.

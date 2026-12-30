@@ -41,6 +41,19 @@ Try this on a disposable store with an empty index. Store 1 uses variant 4101 as
 
 Use `Dictionary::Simple` and `ExtensionConfig::default()` for this check. Set `text` to `Some("truffles".into())` on `SearchQuery::storefront_default(1)`. After republication expect `price_cents == Some(1500)` on the hit. An equal revision only confirms that the revision was recorded. It cannot prove that the document exists, the content matches or the source is still current.
 
+A worker should treat each outcome differently. Here `doc` was read under the document lock.
+
+```rust
+use baskrel_search::Dictionary;
+use baskrel_search_postgres::{ExtensionConfig, UpsertOutcome, upsert};
+
+match upsert(tx, &doc, Dictionary::Simple, &ExtensionConfig::default()).await? {
+    UpsertOutcome::Applied { revision } => println!("wrote revision {revision}"),
+    UpsertOutcome::AlreadyCurrent { revision } => println!("revision {revision} was already recorded"),
+    UpsertOutcome::Stale { current_revision } => println!("superseded by {current_revision}"),
+}
+```
+
 ## Verify what actually committed
 
 Search hits omit revisions. With an authorized read-only connection, compare the store's expected records with both [search tables](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/migrations/0001_search.sql). This example uses store 1. In a larger shop, compare bounded ranges of document IDs and recheck IDs changed during the comparison.

@@ -4,6 +4,22 @@ For [Podman or Docker](storefront/start.md), check the first error in the termin
 
 For a native project, enter the directory with `Cargo.toml` and `baskrel.toml` and run `baskrel doctor --json`. Start with the first failure. After fixing it, repeat the check and run `baskrel dev`.
 
+## Look up the message
+
+| Message contains | Go to |
+| --- | --- |
+| `127.0.0.1:4317 is busy` | [Port 4317 is busy](#port-4317-is-busy) |
+| `This project has saved orders` | [Saved orders require PostgreSQL](#saved-orders-require-postgresql) |
+| `Run this command from a Baskrel project with a regular` | [Command or project missing](#command-or-project-missing) |
+| `already exists. Choose a new directory name` | [Command or project missing](#command-or-project-missing) |
+| `Cannot read baskrel.toml` or `Invalid baskrel.toml` | Fix the file. It accepts `name`, `catalogue` and `headless`. See [settings](../reference/storefront/project.md#shop-settings). |
+| `Set a store name in baskrel.toml` | Give `name` a value. |
+| `Set catalogue in baskrel.toml to demo, empty, or local/products.csv` | Use one of those three values. |
+| `Found local/products.csv` | Restore `baskrel.toml` and select the file. |
+| `Empty local/products.csv` | [Check the import](storefront/import-errors.md) or choose an empty catalogue. |
+
+If none matches, [collect the facts and report it](help.md).
+
 ## Command or project missing
 
 If you chose the native CLI and the shell cannot find `baskrel`, check that Cargo’s binary directory is on your path. Follow the [CLI installation steps](../tutorials/pickup.md) if needed. In a Storefront checkout you can also use the project directly.

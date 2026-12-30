@@ -4,6 +4,14 @@ Use **Core** when one product needs several independently priced SKUs. For examp
 
 The starter **Storefront** accepts simple products with regular prices in a [custom CSV](../import.md). Its bundled sample converts variations to individual offers. A custom import cannot use that conversion to create Core variants.
 
+## Ask your assistant
+
+With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can add a variant. It can't read an existing one, so to change one, give it every field and the current revision. Ask to see the values before it saves.
+
+```text
+Prepare a new hidden variant 4102 for product 41: SKU TRUFFLE-1, currency TST, price 175 minor units, no sale, shipping class parcel, sold by the piece, 1 piece per unit, step 1, minimum 1, no maximum. Show it to me before saving.
+```
+
 ## Choose the stock unit first
 
 If both offers draw from one tray, map both SKUs to that same physical balance in your store. If staff prepack boxes and keep them separate, use distinct balances. The catalogue stores a conversion factor. It cannot infer which inventory the offers share.

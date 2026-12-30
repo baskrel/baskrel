@@ -6,6 +6,18 @@ This guide uses **Core with PostgreSQL**. The starter **Storefront** [imports a 
 
 Already selling this product? [Change one offer](variants.md#change-a-price-without-changing-the-product) or [withdraw the whole listing](#withdraw-or-resolve-an-edit).
 
+## Ask your assistant
+
+With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can read a product, and save products and variants. No supplied tool reads variants. Product saves are routine writes that don't stop for approval, so ask to see the change first.
+
+```text
+Prepare a new hidden product 41 called Dark Truffles, with slug dark-truffles and tax class standard, and show it to me before saving.
+```
+
+```text
+Show me product 41 and its current revision, then prepare to publish it and wait for my go-ahead.
+```
+
 ## Prepare the write
 
 Use the [same reviewed Core revision](../integrate.md) for `baskrel-catalog-postgres` and `baskrel-postgres`. Run the catalogue adapter’s `migrate` once per installation or upgrade on a migration connection. For runtime writes, authorize the editor in your application and use [one transaction](../../reference/transactions.md) for each save.
@@ -93,7 +105,7 @@ Require a published parent and an active variant on every public purchase path, 
 | `Isolation` | Start a new read-committed transaction with the transaction helper. |
 | Commit response was lost | Reload both records by ID. Compare terms, revisions and the store’s command history before retrying. An insert with `None` cannot update an existing record. |
 
-See [catalogue fields and conflicts](../../reference/products/catalogue.md) for other failures.
+See [catalogue fields and conflicts](../../reference/products/catalogue.md) for other failures, or [work from the symptom](troubleshoot.md). For how products, variants and stock relate, read [how products and stock fit together](../../explanation/products.md).
 
 Run the [catalogue integration cases](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/tests/catalog.rs) from the Core root with [disposable PostgreSQL](../postgres.md).
 

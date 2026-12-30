@@ -4,6 +4,14 @@ Use the open browser shop and the read-only stock endpoint to separate a filter 
 
 A new CLI project starts empty. If `/products.json` returns `[]`, [select a catalogue](../import.md) before testing the filters. The examples use the [WooCommerce demo](start.md#try-the-woocommerce-demo-with-podman-or-docker).
 
+## Ask your assistant
+
+This needs the [read-only stock connector](stock-agent.md), running against your local shop. It reads one SKU at a time.
+
+```text
+Look up stock for woo-beanie and tell me if it can be bought online.
+```
+
 ## Clear both filters
 
 On the catalogue page choose **All** and clear the search field. Selecting another category can preserve the current query. The starter combines the two conditions. It trims the search term and looks for a case-insensitive substring of the product name or SKU. Categories must match exactly. Descriptions and brand names are outside this search.

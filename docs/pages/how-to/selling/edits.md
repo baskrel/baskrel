@@ -1,6 +1,6 @@
 # Change a quantity or substitute a product
 
-Use these Core operations while the order is open and the stock reservation is still live. If goods have already left the store, verify receipt and follow the [return process](returns.md). The store application must map each original line and selling unit to its physical stock key.
+Use these Core operations while the order is open and the stock reservation is still live. If goods have already left the store, verify receipt and follow the [return process](returns.md). You can’t add only a shipping charge or a fee to an accepted order, because a quote needs a product or custom line. The store application must map each original line and selling unit to its physical stock key.
 
 ## Preview the exact change
 
@@ -29,6 +29,39 @@ If the additional mug costs $13.00, the three mugs now cost $37.00 before tax. T
 
 Supply exactly one new product on the replacement quote. Map the old and new lines to their distinct stock keys using the same physical scale as the held quantities. The mapping function receives a line ID and unit. Resolve every key before calling the adapter and reject unknown units. The function cannot report a failed lookup.
 
+`Cad` is your currency type and `green` is the new quote. It holds one product line with ID 13.
+
+```rust
+use baskrel_cart::Quote;
+use baskrel_inventory_postgres::Key;
+use baskrel_orders::{Action, Reason, Stamp};
+use baskrel_orders_postgres::{Command, Error, SubstitutionReceipt, substitute};
+use baskrel_values::Quantity;
+use sqlx::{Postgres, Transaction};
+
+pub async fn swap_blue_for_green(
+    tx: &mut Transaction<'_, Postgres>,
+    green: Quote<Cad, i64>,
+    at_ms: i64,
+) -> Result<SubstitutionReceipt, Error> {
+    let command = Command {
+        id: 9004,
+        expected: 4,
+        stamp: Stamp { actor: 17, at_ms },
+        action: Action::Add {
+            quote: Box::new(green),
+            replace: Some((11, Quantity::from_thousandths(1_000, 1))),
+            reason: Reason::CustomerRequest,
+        },
+    };
+    substitute(tx, 820, Cad, "order-820", 1, command, |line, _unit| Key {
+        location: 3,
+        variant: if line == 13 { 72 } else { 71 },
+    })
+    .await
+}
+```
+
 For the green mug exchange above, `Reason::CustomerRequest` or `Reason::Correction` releases one blue mug for resale. Use `Reason::OutOfStock` when staff cannot locate it. The missing disposition quarantines that quantity. Both outcomes claim one green mug.
 
 ### Reduce the hold
@@ -36,6 +69,48 @@ For the green mug exchange above, `Reason::CustomerRequest` or `Reason::Correcti
 1. Preview `Action::Reduce` with the original line ID, a positive quantity in the original unit and the actual reason. If Core returns `LastItem`, review [cancellation](cancellations.md) with the buyer.
 2. In the transaction, call `baskrel_orders_postgres::apply` with the approved command. Then call `baskrel_inventory_postgres::adjust` on the linked reservation. Set `Edit.command` to that command ID, `expected` to the approved inventory revision, `state` to `State::Held` and `quantity` to the reduction expressed in the physical key.
 3. Use `Adjustment::Release` for a normal reduction or `Adjustment::Missing` for a verified shortage. Compare the two replay flags. Propagate any error or mismatch to roll back. Store the paired receipts and the order-to-reservation link in your application.
+
+This removes one of two mugs from line 11. Here the reservation has had one earlier edit. Use 0 if it has had none.
+
+```rust
+use baskrel_inventory::{Adjustment, State};
+use baskrel_inventory_postgres::{Edit, Key, adjust};
+use baskrel_orders::{Action, Reason, Stamp};
+use baskrel_orders_postgres::{Command, Error, apply};
+use baskrel_values::Quantity;
+use sqlx::{Postgres, Transaction};
+
+pub async fn remove_one_mug(
+    tx: &mut Transaction<'_, Postgres>,
+    at_ms: i64,
+) -> Result<(), Error> {
+    let order = apply(tx, 820, Cad, Command {
+        id: 9002,
+        expected: 2,
+        stamp: Stamp { actor: 17, at_ms },
+        action: Action::Reduce {
+            line_id: 11,
+            quantity: Quantity::from_thousandths(1_000, 1_i64),
+            reason: Reason::CustomerRequest,
+        },
+    })
+    .await?;
+    let mug = Key { location: 3, variant: 71 };
+    let stock = adjust(tx, "order-820", Edit {
+        command: 9002,
+        expected: 1,
+        state: State::Held,
+        kind: Adjustment::Release,
+        quantity: Quantity::from_thousandths(1_000, mug),
+    })
+    .await
+    .map_err(Error::Stock)?;
+    if order.replayed != stock.replayed {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+```
 
 ## Save the new line at its own revision
 

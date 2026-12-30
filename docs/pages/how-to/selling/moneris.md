@@ -37,6 +37,68 @@ The parser accepts the single string `"001"` or a one-element array containing t
 
 Reject a mismatched origin, error response or malformed message. The expected origin comes from trusted configuration. A valid temporary token enables an authorization request. It provides no evidence that money moved.
 
+## Put the pieces together
+
+This program uses fictional values and sends nothing. It builds the frame address, reads a sample browser message, builds a preauthorization request and creates the gateway. Add `baskrel-payments`, `baskrel-payments-moneris` and `http = "1"`.
+
+```rust
+use baskrel_payments::gateway::GatewayError;
+use baskrel_payments_moneris::{
+    Credentials, Environment, HostedTokenizationConfig, HttpExchange, MonerisCodec,
+    MonerisGateway, hosted_tokenization_url, parse_tokenization_message,
+};
+use http::{Request, Response};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Cad;
+
+/// Replace the body with your HTTP client. Turn off its automatic retries.
+struct Offline;
+
+impl HttpExchange for Offline {
+    async fn execute(
+        &self,
+        _request: Request<Vec<u8>>,
+    ) -> Result<Response<Vec<u8>>, GatewayError> {
+        Err(GatewayError::Transport("offline example".into()))
+    }
+}
+
+fn main() -> Result<(), baskrel_payments_moneris::Error> {
+    let environment = Environment::Sandbox;
+    let config = HostedTokenizationConfig::new(environment, "htDEMO01");
+    println!("{}", hosted_tokenization_url(&config)?);
+
+    // In your app, the origin and payload come from the browser message event.
+    let origin = environment.hosted_tokenization_origin();
+    let payload = r#"{"responseCode":["001"],"errorMessage":"","dataKey":"ot-demo_701"}"#;
+    let token = parse_tokenization_message(origin, origin, payload)?;
+    println!("{token:?}");
+
+    let codec = MonerisCodec::new(Credentials {
+        store_id: std::env::var("MONERIS_STORE_ID").unwrap_or("store-demo".into()),
+        api_token: std::env::var("MONERIS_API_TOKEN").unwrap_or("not-a-token".into()),
+        environment,
+        timezone_offset_minutes: -300,
+    })?;
+    let request = codec.build_preauth(&token, "ord-1001", 1_250, false)?;
+    println!("{} {}", request.method(), request.uri());
+
+    let gateway = MonerisGateway::new(codec, Offline, "sandbox-shop-ca", Cad)?;
+    println!("gateway for {}", gateway.account());
+    Ok(())
+}
+```
+
+```text
+https://esqa.moneris.com/HPPtoken/index.php?id=htDEMO01&pmmsg=true
+TemporaryToken(<redacted>)
+POST https://esqa.moneris.com/gateway2/servlet/MpgRequest
+gateway for sandbox-shop-ca
+```
+
+In production, `Offline` becomes your HTTPS client, and `gateway` is what you pass to the [payment steps](payments.md). The adapter supports authorize, capture, void, refund and status checks. It has no one-step sale.
+
 ## Match each operation to its receipt
 
 | Store action | Gateway operation | XML action and receipt type | Identity to preserve |

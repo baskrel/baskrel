@@ -21,6 +21,32 @@ Apply the same limits in the form to help visitors fix errors. Lengths are UTF-8
 
 For example, submit a request from Robin at `robin@example.test` for 120 guests on `2028-02-29` with blank notes. Expect validation to pass. Changing the date to `2027-02-29` fails. Core checks the calendar in `YYYY-MM-DD` format. Check future dates and capacity in your application before promising a booking.
 
+The validator runs without a database.
+
+```rust
+use baskrel_forms::{ContactInquiry, InquiryPayload, validate_inquiry};
+
+fn main() {
+    let contact = |email: &str| {
+        InquiryPayload::Contact(ContactInquiry {
+            name: "Robin".into(),
+            email: email.into(),
+            phone: None,
+            subject: "Pickup hours".into(),
+            message: "Are you open on Sunday?".into(),
+        })
+    };
+    let valid = validate_inquiry(contact("Robin@Example.test")).unwrap();
+    println!("kind: {}", valid.kind().as_str());
+    println!("{:?}", validate_inquiry(contact("robin")).err());
+}
+```
+
+```text
+kind: contact
+Some(InvalidEmail)
+```
+
 ## Accept and forward once
 
 1. Enable `mail` on `baskrel-forms-postgres`. Migrate the forms and mail adapters. Configure `ForwardingConfig` with a trusted sender and staff mailbox. The visitor’s address becomes `reply_to`. The plain-text message includes private enquiry details even with `RedactedAudit`.
@@ -30,6 +56,44 @@ For example, submit a request from Robin at `robin@example.test` for 120 guests 
 5. Save the [submission and outbox IDs](../../reference/operations/events.md#form-forwarding) privately. Return a neutral acknowledgement. Run the [mail worker](mail.md) separately.
 
 **Lost response?** Retry with the same store, key, validated input, forwarding mode and message settings. Expect `replayed = true` and the same IDs if both writes committed. Changing the sender, staff recipient or generated message content changes the mail fingerprint and causes a conflict. Switching between storage alone and forwarding also conflicts. Compare the stored records before accepting another submission. A failed notification leaves the enquiry available to staff. Work it from the queue instead of submitting it again.
+
+Steps 3 to 5 fit in one handler. It needs the `mail` feature on `baskrel-forms-postgres`.
+
+```rust
+use baskrel_forms::{AbuseContext, HoneypotAndTimingGuard, ValidatedInquiry};
+use baskrel_forms_postgres::{
+    Error, ForwardingConfig, SubmitWithMailReceipt, submit_checked_with_mail,
+};
+use sqlx::PgConnection;
+
+pub async fn accept(
+    db: &mut PgConnection,
+    inquiry: &ValidatedInquiry,
+    submission_key: &str,
+    client_key_digest: [u8; 32],
+    elapsed_ms: u64,
+    honeypot_triggered: bool,
+    now_ms: i64,
+) -> Result<SubmitWithMailReceipt, Error> {
+    let context = AbuseContext {
+        store: 3,
+        kind: inquiry.kind(),
+        client_key_digest,
+        now_ms,
+        honeypot_triggered,
+        submission_elapsed_ms: Some(elapsed_ms),
+    };
+    let forwarding = ForwardingConfig {
+        from_email: "web@shop.example.com".into(),
+        staff_to_email: "hello@shop.example.com".into(),
+    };
+    let guard = HoneypotAndTimingGuard { min_elapsed_ms: 2_000 };
+    submit_checked_with_mail(
+        db, &guard, &context, 3, submission_key, inquiry, &forwarding, now_ms,
+    )
+    .await
+}
+```
 
 ## Work the queue
 

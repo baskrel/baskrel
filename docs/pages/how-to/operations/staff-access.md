@@ -14,6 +14,116 @@ Model each action as an application `Operation` with a fixed permission and reco
 
 Mark `View` as `Routine` and `Refund` as `Confirm`. In `Operation::in_scope`, check the person’s assignment and the resource. Two profiles assigned to the same person never combine their grants.
 
+## Try the rules in memory
+
+This program creates the support profile and shows that support can view an order but cannot refund it. Its verifier accepts its own challenge, so **use it only for practice**. A real store [verifies a passkey](passkeys.md).
+
+```rust
+use baskrel_access::{
+    Access, Actor, Challenge, Change, Denied, Operation, Permission, Profile, Protection, Request,
+    Verifier,
+};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Grant {
+    View,
+    Refund,
+}
+
+impl Permission for Grant {
+    fn protection(self) -> Protection {
+        match self {
+            Self::View => Protection::Routine,
+            Self::Refund => Protection::Confirm,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Command {
+    View {
+        order: u64,
+    },
+    Refund {
+        order: u64,
+        cents: u64,
+        revision: u64,
+    },
+}
+
+impl Operation for Command {
+    type Permission = Grant;
+    fn permission(&self) -> Grant {
+        match self {
+            Self::View { .. } => Grant::View,
+            Self::Refund { .. } => Grant::Refund,
+        }
+    }
+    fn target(&self) -> u64 {
+        match self {
+            Self::View { order } | Self::Refund { order, .. } => *order,
+        }
+    }
+    // A real store checks the person's assignment to this record here.
+    fn in_scope(&self, _: Actor, _: &BTreeSet<Grant>) -> bool {
+        true
+    }
+}
+
+/// For this demonstration only. A real store verifies a passkey.
+struct DemoVerifier;
+impl Verifier for DemoVerifier {
+    type Proof = Challenge;
+    fn verify(&self, challenge: Challenge, proof: &Challenge) -> bool {
+        challenge == *proof
+    }
+}
+
+fn main() -> Result<(), Denied> {
+    let (store, owner, sam, client) = (1, 1, 2, 11);
+    let mut access = Access::bootstrap(store, owner, [Grant::View, Grant::Refund], 9, DemoVerifier);
+    let actor = |person, profile| Actor {
+        store,
+        person,
+        profile,
+        client,
+    };
+    let admin = access.sign_in(actor(owner, Profile::Admin), 10, 100)?;
+
+    for change in [
+        Change::Create(10, [Grant::View].into()),
+        Change::Assign(sam, Profile::Staff(10)),
+    ] {
+        let request = Request::<Command>::Manage(change);
+        let challenge = access.propose(admin, 10, 30, request.clone())?;
+        access.confirm(admin, 10, challenge, &challenge, request)?;
+    }
+
+    let support = access.sign_in(actor(sam, Profile::Staff(10)), 10, 100)?;
+    println!(
+        "view: {}",
+        access
+            .authorize(support, 10, Command::View { order: 42 })
+            .is_ok()
+    );
+    let refund = Command::Refund {
+        order: 42,
+        cents: 1_800,
+        revision: 7,
+    };
+    println!("refund: {:?}", access.authorize(support, 10, refund).err());
+    Ok(())
+}
+```
+
+With `baskrel-access` as a dependency it prints the following.
+
+```text
+view: true
+refund: Some(Permission)
+```
+
 ## Create the support profile
 
 1. For a new store, verify the initial administrator and establish recovery. Call `Access::bootstrap` once with the store, owner, explicit grants, a fresh globally unique epoch and your verifier. Use [shared authority storage](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-access-postgres/README.md) across workers.
@@ -26,6 +136,18 @@ Mark `View` as `Routine` and `Refund` as `Confirm`. In `Operation::in_scope`, ch
 A switch requires a fresh confirmation. For the [staff gateway](staff-mcp.md), obtain a new authorization request from the same client, use `start_switch` and `approve_switch`, replace the session and refresh tool discovery. The original expiry remains. Pending approvals from the old session cannot carry over.
 
 At handover call `sign_out`, discard credentials and clear the prior operator’s chat and browser state. To remove an assignment permanently, have an administrator confirm `Change::Revoke`. Reassigning the profile later cannot restore the old session.
+
+## Fix a refused request
+
+| Error | Meaning |
+| --- | --- |
+| `Denied::Permission` | The active profile lacks the permission. A switch to the current profile, or to one the person doesn't hold, also gives this. |
+| `Denied::Scope` | The permission is there, but not for this record. |
+| `Denied::ConfirmationRequired` | The action is protected. Propose it and confirm it. |
+| `Denied::Session` | The session expired, was signed out or was removed by a change. Sign in again. At sign-in, check the store, the person's profile and that the expiry is in the future. |
+| `Denied::InvalidChange` | The directory edit is not allowed, such as assigning a profile to yourself. |
+
+No MCP tool creates or assigns profiles. Your application calls `Access` from its own trusted page.
 
 ## Test both profiles
 

@@ -2,6 +2,14 @@
 
 Use this check when an order appears to have disappeared or when you need to know whether a demo can resume tomorrow. Start in the project root.
 
+## Ask your assistant
+
+With the read-only [stock connector](https://github.com/baskrel/baskrel-storefront/blob/main/mcp/README.md) connected to your running local shop, you can compare counts without the terminal.
+
+```text
+How many woo-beanie are on hand, how many can I sell online and how many are held for walk-ins?
+```
+
 ## Identify the running store
 
 For [Compose](storefront/start.md#keep-a-local-shop-with-compose), restart with the same engine and Compose project name. The order history lives in the `orders` volume. Starting a native preview opens separate storage. The standalone container demo always resets on exit.

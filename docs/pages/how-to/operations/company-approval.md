@@ -20,6 +20,32 @@ Include `ManageMembers` explicitly. The bootstrap input accepts a list of permis
 4. In the approval transaction, recheck the target account first. Call `approve_request` with request ID 71, the reviewed request and company revisions, the authenticated manager’s person ID, a verifier and current time. The adapter rebuilds the challenge under locks. Implement `HumanVerifier::consume` to verify a fresh matching decision once and return a unique positive evidence ID. A session or a client flag cannot serve as proof.
 5. Commit. Request 71 moves from `Pending` at revision 1 to `Approved` at revision 2 and creates membership 71 at revision 1. Use the membership revision for any later membership edit. The two records share an ID and have independent revisions. Once active, verify that `authorize` permits buying and denies both managing members and viewing invoices. [Check current terms](companies.md#record-the-agreement) before offering company prices.
 
+Step 1 looks like this in Rust with the PostgreSQL adapter. `now_ms` is your trusted clock.
+
+```rust
+use baskrel_companies::{Channel, Period, Permission};
+use baskrel_companies_postgres::{CreateRequestInput, Error, StoredRequest, create_request};
+use sqlx::{Postgres, Transaction};
+
+/// Invite buyer 24 to purchase for company 7. This grants no access yet.
+pub async fn invite(
+    tx: &mut Transaction<'_, Postgres>,
+    operator: u64,
+    now_ms: i64,
+) -> Result<StoredRequest, Error> {
+    let input = CreateRequestInput {
+        request_id: 71,
+        company_id: 7,
+        buyer_person: 24,
+        channel: Channel::PrivateInvite,
+        validity: Period { from_ms: now_ms, until_ms: None },
+        expires_ms: now_ms + 86_400_000,
+        permissions: vec![Permission::Buy],
+    };
+    create_request(tx, 3, input, operator, now_ms).await
+}
+```
+
 ## Resolve a failed approval
 
 Use `list_requests_for_company` and `list_memberships_for_buyer` privately. After a lost response, look for an approved request and matching membership before collecting another decision.

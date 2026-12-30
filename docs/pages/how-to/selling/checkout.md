@@ -11,6 +11,29 @@ Use `baskrel-checkout-postgres` to share a private review between application wo
 
 For example, a 15-minute session contains a courier offer expiring in four minutes. Activity in minute three can keep the session alive. In minute five the buyer must review another courier quote.
 
+A session from start to finish looks like this. It compiles against the adapter. Generate `secret` with a secure random source and give it only to this buyer.
+
+```rust
+use std::time::Duration;
+
+use baskrel_checkout_postgres::{Error, Key, create, lock, replace};
+
+async fn review(db: &mut sqlx::PgConnection, secret: &[u8; 32]) -> Result<(), Error> {
+    let key = Key::new(1, "web.checkout", secret)?;
+    let idle = Duration::from_secs(15 * 60);
+    let version = create(db, &key, br#"{"order":820,"gross":3990}"#, idle).await?;
+
+    // Later, when the buyer presses "Place order".
+    baskrel_postgres::transaction(db, async |tx| {
+        lock(tx, &key, version).await?;
+        // Check prices and stock and accept the order here.
+        replace(tx, &key, version, br#"{"receipt":820}"#, idle).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+}
+```
+
 ## Finalize the order and session together
 
 Within `baskrel_postgres::transaction`, reauthorize the buyer and call `lock(tx, &key, expected_version)`. Check the saved review against current prices, availability and delivery terms. Require renewed acceptance for material changes.

@@ -2,6 +2,16 @@
 
 Use this guide to integrate `baskrel-reports` into a store. Your application selects authorized orders, compares register closes with completed orders, and decides who can approve the day or receive a summary. For saved reports and scheduled digests, apply the `baskrel-reports-postgres` migrations to your integration database.
 
+If you are looking for a particular WooCommerce report, start with [which report answers which question](../../explanation/reports.md).
+
+## Ask your assistant
+
+In the starter Storefront, the [read-only stock connector](../storefront/stock-agent.md) can answer the stock part of a day-end check. It can't read sales or run reports.
+
+```text
+Use get_stock for woo-beanie. How many are on hand, how many can be ordered online and how many are held for walk-ins?
+```
+
 ## Set up a checkable report
 
 Select one store, currency and reporting period. Use one row per sale. Joining the order total to each line would count a three-line order three times. Give each row its sale ID so duplicate orders fail the run.
@@ -39,6 +49,123 @@ Use this definition to answer “Which region sold more and what was the average
 In a transaction, call `baskrel_reports_postgres::append` with a store-scoped key such as `regional-sales`, expected revision `0`, the actor ID, the definition and a validator such as `|d| schema.validate(d, allow).is_ok()`. Commit the returned revision with the audit record.
 
 For an edit, pass the revision the editor actually read. If two people edit revision 3, the first successful publication creates revision 4. On `Conflict`, roll back, load revision 4 and compare both edits before publishing again. Recheck the reader’s grants and select fresh authorized rows whenever you run a saved definition.
+
+## Report on products and tax from accepted orders
+
+Core has no ready product or tax report. Turn each accepted order into facts, then run your own schema. This program takes one order in memory through payment, completion and the return of one mug, then reports what is left.
+
+Add `baskrel-cart`, `baskrel-orders`, `baskrel-reports`, `baskrel-tax` and `baskrel-values` to a new project.
+
+```rust
+use baskrel_cart::{Kind as LineKind, Line, Promotion, quote};
+use baskrel_orders::payments::{Kind as Tender, Payment};
+use baskrel_orders::{Action, Order, Stamp};
+use baskrel_reports::{Cell, Column, Definition, Fact, Kind, Schema, Sort, render};
+use baskrel_tax::{Rate, RoundAt, Treatment};
+use baskrel_values::{Money, Quantity};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Dollar;
+
+fn main() {
+    let cents = |amount| Money::from_minor(amount, Dollar);
+    let rates = [Rate { revision_id: 7, ppm: 50_000, compound: false }];
+    let line = |id, price, count: i64| Line {
+        id,
+        kind: LineKind::Product {
+            unit_price: cents(price).per("each"),
+            quantity: Quantity::from_thousandths(count * 1_000, "each"),
+            eligible: true,
+        },
+        treatment: Treatment::Taxable(&rates),
+    };
+    let lines = [line(1, 1_800, 2), line(2, 2_500, 1)];
+    let basket = quote(&lines, Promotion::None, RoundAt::Subtotal).unwrap();
+    let mut order = Order::new(basket, Stamp { actor: 11, at_ms: 1 }).unwrap();
+    // Only a completed order can take a return, and this one must be paid first.
+    let amount = order.totals().gross;
+    let charge = Payment { id: 301, kind: Tender::Capture, amount };
+    order.apply(0, Stamp { actor: 11, at_ms: 2 }, Action::Payment(charge)).unwrap();
+    order.apply(1, Stamp { actor: 11, at_ms: 3 }, Action::Complete).unwrap();
+    let one_mug = Quantity::from_thousandths(1_000, "each");
+    let back = Action::Return { line_id: 1, quantity: one_mug };
+    order.apply(2, Stamp { actor: 11, at_ms: 4 }, back).unwrap();
+
+    // Your store knows which SKU each line ID stood for.
+    let sku = |id| if id == 1 { "MUG" } else { "TEAPOT" };
+    let mut sales = Vec::new();
+    let mut taxes = Vec::new();
+    // Lines added by a later edit live in Action::Add quotes. Add them too.
+    for line in &order.original().lines {
+        let mut net = line.assessment.net.minor;
+        let mut parts: Vec<(i64, i64)> = line
+            .assessment
+            .components
+            .iter()
+            .map(|c| (c.rate.revision_id, c.amount.minor))
+            .collect();
+        // Credits from returns and corrections are negative amounts.
+        for credit in order.history().iter().flat_map(|r| &r.credits) {
+            if credit.line_id != line.id {
+                continue;
+            }
+            net += credit.amount.net.minor;
+            for c in &credit.amount.components {
+                if let Some(p) = parts.iter_mut().find(|p| p.0 == c.rate.revision_id) {
+                    p.1 += c.amount.minor;
+                }
+            }
+        }
+        sales.push(Fact {
+            id: format!("order-1:{}", line.id),
+            cells: vec![Cell::Text(sku(line.id).into()), Cell::Number(net)],
+        });
+        for (revision, tax) in parts {
+            taxes.push(Fact {
+                id: format!("order-1:{}:{revision}", line.id),
+                cells: vec![Cell::Text(revision.to_string()), Cell::Number(tax)],
+            });
+        }
+    }
+
+    for (name, key, label, value, facts) in [
+        ("products", "sku", "SKU", "net", sales),
+        ("taxes", "rate", "Rate revision", "tax", taxes),
+    ] {
+        let schema = Schema::new(
+            name,
+            vec![
+                Column::new(key, label, Kind::Text),
+                Column::new(value, value, Kind::Cents),
+            ],
+        )
+        .unwrap();
+        let definition = Definition {
+            dataset: name.into(),
+            columns: vec![key.into(), value.into()],
+            group_by: vec![key.into()],
+            labels: Default::default(),
+            filters: Default::default(),
+            sort: Some(Sort { key: value.into(), descending: true }),
+            calculations: vec![],
+        };
+        let table = schema.run(&definition, |_| true, facts).unwrap();
+        print!("{}", render::csv(&table));
+    }
+}
+```
+
+`cargo run` prints two small CSV files.
+
+```text
+"SKU","net"
+"TEAPOT",25.00
+"MUG",18.00
+"Rate revision","tax"
+"7",2.15
+```
+
+Two mugs at $18.00 became one, so MUG shows $18.00. The tax is 5% of the $43.00 that remains. `|_| true` allows every field. In a store, pass the reader's real permissions.
 
 ## Reconcile registers
 
@@ -87,6 +214,20 @@ At confirmation, lock and reread the source, rebuild the review and call `finali
 4. Commit on success. For email, expect two outbox IDs and check their [delivery state](mail.md). After an uncertain commit, retry with the same inputs. A matching replay returns the original IDs with `replayed: true`.
 
 On `Conflict`, roll back and inspect the current schedule and recorded run before retrying. If a colleague changed the recipients before the first run, review their access and rebuild the digest using the new revision. If a standalone run already claimed this period, the email call conflicts because the run has no outbox IDs. Keep the existing record and handle any one-off distribution through your store’s approval process.
+
+## Troubleshoot a report
+
+| What you see | Likely cause | First check |
+| --- | --- | --- |
+| `Error::Invalid` from `validate` or `run` | An unknown or denied field, a wrong `dataset` name, a text column left out of a `group_by` that isn't empty, or facts whose cells don't match the schema. | Compare `schema.discover(allow)` with the fields in the definition, including both operands of each calculation. |
+| `Error::Duplicate` | Two facts share an ID, even if a filter would drop one. | Make the ID cover the row's grain, such as order and line. |
+| `Error::Limit` | More than 100,000 facts, or more than 10,000 rows or groups. | Select a shorter period. |
+| `Error::Overflow` | A sum left the 64-bit range. | Check the units. Amounts are minor units. |
+| A total is larger than the books | An order total was repeated on each line. | Use one fact per order for order totals. |
+| A filter returns nothing | Filter values match exactly. `east` is not `East`. | Compare with the stored value. |
+| The CSV has no total | CSV output omits the footer. | Read `table.totals` or use `render::html`. |
+| A digest call returns `Invalid` | The schedule is missing or disabled, the period has not ended, or cadence or zone differ. | Reload the schedule and rebuild the period. |
+| A digest call returns `Conflict` | The schedule changed, or the period was already recorded with other content. | Read the [conflict rules](../../reference/operations/reporting.md#run-receipts-and-conflicts). |
 
 ## Verify the integration
 

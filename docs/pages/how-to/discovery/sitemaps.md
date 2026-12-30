@@ -2,6 +2,18 @@
 
 Build the URL list from the store’s final guest routes after [editorial changes](editorial.md). Keep staging, drafts, private prices and duplicate filter combinations outside the public list. Your application serves the files produced by Core.
 
+## Ask your assistant
+
+This needs [staff tools](../operations/staff-mcp.md), with the [SEO tools](../../reference/discovery/tools.md) registered by your application. The starter has none. The tools change what a page says about sitemaps. Your application still builds and serves the files.
+
+```text
+Prepare a change that leaves /products/canvas-tote out of the sitemap, for my review.
+```
+
+```text
+Show our store-wide search settings, including the robots rules.
+```
+
 ## Select canonical routes
 
 For each route compare its visible path, effective canonical, robots policy and `sitemap_exclude`. Omit disabled, redirected and non-indexable pages. A listing under a different canonical should contribute the final public URL once. Use a meaningful modification date from published content. Omit an unknown date.

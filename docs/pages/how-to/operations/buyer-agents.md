@@ -42,6 +42,38 @@ On an explicit browser action, verify the signed-in account revision first and c
 | Wrong browser account or changed selection | Roll back the claim. A rollback preserves the key while the grant and key remain valid. Require the right account and a fresh review of any changed selection. |
 | Grant lock reports SQLSTATE `55P03` | A competing writer holds the grant. Roll back the entire transaction and recheck authorization from the beginning. |
 
+This function runs steps 1 and 2 for a personal basket. Company baskets also need the membership check, and every caller still has to filter records and commit.
+
+```rust
+use baskrel_customer_accounts_postgres::verify_session_revision;
+use baskrel_customer_postgres::{Authority, Delegation};
+use sqlx::{Postgres, Transaction};
+
+/// Returns the grant only if this request may read the basket right now.
+pub async fn basket_grant(
+    tx: &mut Transaction<'_, Postgres>,
+    authority: &Authority<'_>,
+    token: &str,
+) -> Result<Option<Delegation>, String> {
+    let debug = |error| format!("{error:?}");
+    let Some(subject) = authority.peek_token_subject(tx, token).await.map_err(debug)? else {
+        return Ok(None);
+    };
+    // Lock the account before the grant.
+    let account = subject.account.try_into().map_err(|_| "bad account ID")?;
+    let revision = subject.revision.try_into().map_err(|_| "bad revision")?;
+    let verified = verify_session_revision(tx, 3, account, revision)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    // A company grant must not open the personal basket.
+    let personal = subject.company.is_none()
+        && subject.membership.is_none()
+        && i64::try_from(verified.customer_id) == Ok(subject.customer);
+    let grant = authority.lock(tx, token).await.map_err(debug)?;
+    Ok(grant.filter(|g| personal && g.subject() == subject && g.allows("cart.read")))
+}
+```
+
 ## Disconnect and retest
 
 Use `active` on an authenticated customer page to list live grants for the account, customer and revision across contexts, including outstanding codes. An empty list after a profile edit can mean that remaining grants belong to the previous revision. Derive the owner from the session and call `revoke` with the selected grant ID. Allow withdrawal even after membership loss. A committed revocation blocks subsequent reads and leaves unrelated grants usable. It cannot retract records already released.

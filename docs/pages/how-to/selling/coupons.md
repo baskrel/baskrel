@@ -2,6 +2,29 @@
 
 Use this Core workflow to give a customer 10% off eligible merchandise once. The application resolves the code, identifies the customer and controls what they see. The starter pickup shop has no coupon-entry screen.
 
+## Ask your assistant
+
+These need the [staff tools](../operations/staff-mcp.md) with the [coupon tools](../../reference/operations/staff-tools.md#coupons) registered by your store. No tool lists every coupon, so name the code. Creating a modest coupon is a routine action that needs no confirmation, so ask to see it first.
+
+```text
+Look up coupon WELCOME10 and tell me its discount, minimum spend, expiry and whether it is active.
+```
+
+```text
+Prepare coupon WELCOME10 with rule ID 101 for 10% off orders of CA$50 or more, one use per customer, and show it to me before anything is saved.
+```
+
+```text
+Prepare switching off coupon WELCOME10 for me to confirm.
+```
+
+## Know the limits
+
+A rule can restrict minimum and maximum spend, products, categories, sale items, customer roles, recipient, first order, total uses, uses per customer and number of discounted units. See [which fields match](../../reference/selling/discounts.md#coming-from-woocommerce).
+
+- The PostgreSQL usage store keeps **one coupon per order**.
+- A coupon can't make delivery free. Delivery rules are [separate](shipping-rates.md).
+
 ## Define the offer
 
 Use a positive rule ID such as 101 and set `currency` to the store’s three-byte currency code. In `baskrel-coupons` build `Rule::new(101, currency, Benefit::Percent(1_000))`. For a promotion limited to the first 100 customers, set these fields.
@@ -23,6 +46,62 @@ Look up the saved rule with `load_rule_by_code`. The input ` welcome10 ` resolve
 Load the active rule and its revision. Populate `Context` from authenticated evidence, including current time, spend, applied coupons and usage counts. Use `count_active_usage` for the totals. Pass `Rule::quote` one `Line` per item with a stable ID, product, variant, exact amount, quantity and known sale status.
 
 If the store counts all merchandise toward the minimum, $40.00 of regular goods plus $10.00 of sale goods qualifies. Expect reductions of $4.00 and zero, in that order. The tax basis falls to $46.00. At $49.99 qualifying spend the result is `Spend`. A qualifying basket containing only sale items yields `NoEligibleItems`.
+
+Here is the same offer in Rust. It needs no database.
+
+```rust
+use baskrel_coupons::{Benefit, Context, Line, Rule};
+use baskrel_values::{ExactAmount, Money};
+
+fn main() {
+    let cad = *b"CAD";
+    let money = |cents| Money::from_minor(cents, cad);
+    let exact = |cents| ExactAmount::from(money(cents));
+
+    let mut rule = Rule::new(101, cad, Benefit::Percent(1_000));
+    rule.minimum = Some(money(5_000));
+    rule.usage_limit = Some(100);
+    rule.per_customer_limit = Some(1);
+    rule.exclude_sale_items = true;
+    rule.expires_at = Some(1_800_086_400); // one day after the quote below
+    rule.validate().unwrap();
+
+    let line = |id, cents, on_sale| Line {
+        id,
+        product: id,
+        variant: id,
+        categories: Some(&[]),
+        on_sale: Some(on_sale),
+        quantity_thousandths: 1_000,
+        amount: exact(cents),
+    };
+    let lines = [line(1, 4_000, false), line(2, 1_000, true)];
+    let context = |spend| Context {
+        now: 1_800_000_000,
+        roles: Some(&[]),
+        recipient_matches: None,
+        first_order: None,
+        spend: exact(spend),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+
+    let quote = rule.quote(&context(5_000), &lines).unwrap();
+    let cents: Vec<_> = quote
+        .reductions
+        .iter()
+        .map(|r| r.scaled() / ExactAmount::<[u8; 3]>::SCALE)
+        .collect();
+    println!("reductions in cents: {cents:?}");
+    println!("$49.99: {:?}", rule.quote(&context(4_999), &lines).unwrap_err());
+}
+```
+
+```text
+reductions in cents: [400, 0]
+$49.99: Spend
+```
 
 ## Resolve a competing company price
 

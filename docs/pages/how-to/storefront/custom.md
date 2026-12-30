@@ -2,6 +2,14 @@
 
 Add a Rust library to a generated Storefront workspace to keep one travel mug for walk-ins. Use a disposable copy with the [practice catalogue](../import.md). The unmodified `mug` SKU has three online and none held. Stop the preview before starting.
 
+## Ask your assistant
+
+After you connect the rule, the [read-only stock connector](stock-agent.md) can check the result while the preview runs.
+
+```text
+Show the stock for mug, including how many are held for walk-ins.
+```
+
 ## Test the rule independently
 
 Run `cargo +stable new --lib --vcs none custom/counter-rule` from the project root. The container build includes `custom/`. Rebuild the image after wiring in your feature. Replace the generated `custom/counter-rule/src/lib.rs` with this first pass.

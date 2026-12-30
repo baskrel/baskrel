@@ -79,6 +79,22 @@ For a valid balance, `free = on_hand − protected`. The [counter plan](https://
 
 See [Sell a verified extra unit at the counter](../../how-to/products/shortfalls.md) for POS eligibility, evidence and retry steps.
 
+## Errors
+
+The adapter returns [`Error`](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-inventory-postgres/src/lib.rs). The enum is non-exhaustive.
+
+| Variant | Meaning |
+| --- | --- |
+| `Inventory(_)` | A domain rule failed, such as `Shortage`, `Quantity`, `UnitMismatch` or `Conflict`. |
+| `KeyConflict` | A request key or command was reused with different terms, or a batch of returns mixes new commands with ones already recorded. |
+| `Stale` | The expected count or revision no longer matches, or a new return names a reservation that isn't currently `Captured`. |
+| `ChannelBlocked` | The sales channel is blocked for the stock key. |
+| `Isolation` | The transaction isn't read committed. |
+| `InvalidRecord` | A required stored record is missing or unreadable, or a batch of returns is empty, repeats a command or is otherwise malformed. |
+| `Database(_)` | The database call failed. A reservation or correction naming a missing balance gives `RowNotFound`. |
+
+For what to do next, see [fix a product or stock problem](../../how-to/products/troubleshoot.md).
+
 ## Receipt semantics
 
 | Operation | Meaning of the returned value |

@@ -1,6 +1,6 @@
 # Route an address to a shipping zone
 
-Use this Core integration to offer a local courier within a postal prefix and a different service elsewhere. The sample Storefront checkout offers pickup only. A delivery integration supplies the zone table, service catalogue and address form.
+Use this Core integration to offer a local courier within a postal prefix and a different service elsewhere. The sample Storefront checkout offers pickup only. A delivery integration supplies the zone table, service catalogue and address form. Core keeps the table in memory, so your application also stores it. See [how shipping works](../../explanation/shipping.md).
 
 ## Build the coverage table
 
@@ -46,6 +46,56 @@ For the second address expect `MatchKind::PostalPrefix { len: 3 }`. A postal mat
 
 To limit local service to QC, set the region on **both** zones 4 and 5. Otherwise the exact match can still win outside QC. Test a missing region with `H2X 1Y4` after making the change. Only the unrestricted metro prefix in zone 3 still matches that postal code.
 
+## Run the table
+
+This program builds the five zones above with `baskrel-shipping` and tries five addresses.
+
+```rust
+use baskrel_shipping::zones::{Destination, PostalPattern, Zone, ZoneRule, ZoneTable};
+
+fn main() {
+    let rule = |region: Option<&str>, postal: Option<&str>| ZoneRule {
+        country: "CA".into(),
+        region: region.map(Into::into),
+        postal: postal.map(|p| PostalPattern::parse(p).unwrap()),
+    };
+    let zone = |id: u64, rule| Zone { id, priority: id as u32, rules: vec![rule] };
+    let table = ZoneTable::new([
+        zone(1, rule(None, None)),
+        zone(2, rule(Some("QC"), None)),
+        zone(3, rule(None, Some("H2*"))),
+        zone(4, rule(None, Some("H2X*"))),
+        zone(5, rule(None, Some("H2X1Y4"))),
+    ])
+    .unwrap();
+
+    let to = |country: &str, region: Option<&str>, postal: Option<&str>| Destination {
+        country: country.into(),
+        region: region.map(Into::into),
+        postal_code: postal.map(Into::into),
+    };
+    for destination in [
+        to("CA", Some("QC"), Some("h2x 1y4")),
+        to("CA", Some("QC"), Some("H2X 9Z9")),
+        to("CA", Some("QC"), None),
+        to("US", None, None),
+        to("CA", Some(""), None),
+    ] {
+        println!("{:?}", table.resolve(&destination));
+    }
+}
+```
+
+```text
+Ok(ZoneResolution { zone: 5, matched: PostalExact })
+Ok(ZoneResolution { zone: 4, matched: PostalPrefix { len: 3 } })
+Ok(ZoneResolution { zone: 2, matched: Region })
+Err(Unavailable)
+Err(Invalid)
+```
+
+The last address has an empty region. Pass `None` instead.
+
 ## Break a tie between overlapping rules
 
 Suppose you keep zone 4 unrestricted and add zone 6 for CA, QC, `H2X*`. Both prefixes match QC, H2X 9Z9. A region condition controls eligibility without increasing the rank. Set zone 6’s priority to 3 to beat zone 4’s priority of 4. If both have priority 4, the lower zone ID wins, so service stays in zone 4. Reordering the table has no effect.
@@ -62,3 +112,5 @@ Run the [zone scenarios](https://github.com/baskrel/baskrel/blob/main/crates/bas
 ```sh
 cargo +stable test --locked -p baskrel-shipping --test zones
 ```
+
+There is no catch-all zone. Every rule names one country, so add a rule for each country you serve. For other symptoms, see [fix a shipping problem](shipping-troubleshoot.md).

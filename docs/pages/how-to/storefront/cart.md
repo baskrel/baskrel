@@ -2,6 +2,14 @@
 
 In the default local shop, a browser has one cart and access to its latest receipt. Use a separate browser profile to simulate another customer. Two tabs in the same profile usually share a cart.
 
+## Ask your assistant
+
+This needs the [read-only stock connector](stock-agent.md), running against your local shop. It reads one SKU at a time.
+
+```text
+How many woo-beanie units are available online, and how many are held for walk-ins?
+```
+
 ## Adjust an order before checkout
 
 Open **Cart**. The minus control reduces the quantity, and reducing one to zero removes the line. **Remove** clears it directly. The plus control stops at the current online limit. Check the subtotal and the total before choosing **Checkout**.

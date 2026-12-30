@@ -8,6 +8,8 @@ List the public routes, staff actions, fulfilment options and external providers
 
 Review the [Core components](../reference/crates.md) used by the application. Remove demo stock assumptions and sample prices. Verify currency, tax policy, stock holds and pickup capacity against the store’s own rules. Compare a sample of imported SKUs with the source system.
 
+Read [what you must supply to keep a store secure](../explanation/security.md), and plan who will [run background work](operations/scheduled-work.md). Both are easy to miss, because a shop can seem to work while no mail is leaving.
+
 ## Rehearse in staging
 
 1. Pin [one reviewed Core revision](upgrade.md). Build the store from its committed lockfile. For a Rust application run `cargo +stable test --locked --workspace` and `cargo +stable build --release --locked` from its root.

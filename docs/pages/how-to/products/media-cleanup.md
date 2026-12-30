@@ -49,6 +49,18 @@ For a small deployment, schedule a maintenance window. Pause all writers that ca
 3. For `LocalMediaStore` or `MemoryMediaStore`, call `delete(digest)` once per confirmed orphan. `Ok(true)` means the object was removed. `Ok(false)` means the backend found no object. Check `exists(digest)` returns `Ok(false)` before closing the cleanup record.
 4. Record the outcome with the internal asset identifier. Keep filenames, signed links and private contents out of logs. Resume writers after reconciling any uncertain deletions. A new binding must ensure its bytes are present even if the same digest was stored in the past.
 
+The removal itself is short. Everything above it decides whether to run it. `digest` is a confirmed orphan and writers are paused.
+
+```rust
+use baskrel_media_store::{Error, MediaDigest, MediaStore};
+
+fn remove_orphan(store: &impl MediaStore, digest: MediaDigest) -> Result<bool, Error> {
+    let removed = store.delete(digest)?;
+    assert!(!store.exists(digest)?);
+    Ok(removed)
+}
+```
+
 For S3-compatible storage, the host sends the request from `S3Codec::build_delete`. `parse_delete` returns `Ok(true)` on HTTP 200 or 204 and `Ok(false)` on 404. Check the current object with `build_head` and `parse_head`. A 404 means absent, a 200 means present and other statuses give `Error::Http`. Older versions, backups and cached copies require separate provider or store policies.
 
 ## Recover from an interrupted cleanup

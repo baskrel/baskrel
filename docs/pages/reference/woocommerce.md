@@ -1,0 +1,123 @@
+# WooCommerce features in Baskrel
+
+Look up a WooCommerce feature to see what replaces it and who provides it.
+
+- **Starter** works in a new [Storefront project](../how-to/storefront/start.md).
+- **Core** is a Rust library. Your application adds the screens, routes and permissions. See [how to integrate Core](../how-to/integrate.md).
+- **Not included** means Baskrel has no feature for it. Keep your current service or build your own. A **Tracked** link opens the GitHub issue for that gap.
+
+To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
+
+## Products and stock
+
+| WooCommerce | Baskrel | Provided by |
+| --- | --- | --- |
+| Simple products | [CSV import](../how-to/import.md) or [saved products](../how-to/products/publish.md) | Starter, Core |
+| Variable products | [Variants](../how-to/products/variants.md). For the starter, list each variation as its own simple product. | Core |
+| Categories and tags | One [browsing category](storefront/csv.md) per item in the starter, or [several per product](../how-to/products/categories.md) | Starter, Core |
+| Brands | [Brand records](../how-to/discovery/brands.md) | Core |
+| Product add-ons | [Paid options and artwork](../how-to/products/options.md) | Core |
+| Bundles | [Fixed-price bundles](../how-to/products/bundles.md) | Core |
+| Upsells and cross-sells | [Recommendations](../how-to/products/recommendations.md) | Core |
+| Galleries | [Gallery and cover photos](../how-to/products/gallery.md) | Core |
+| Bulk editing | [Bulk price changes](../how-to/products/bulk.md) | Core |
+| Stock management | [Counts](../how-to/products/counts.md) and [reservations](../how-to/products/reservations.md) | Core |
+| Backorders | [Backorder claims](../how-to/products/backorders.md) | Core |
+| Product search and filters | Name and SKU search in the starter, or [ranked search with filters](../how-to/products/search.md) | Starter, Core |
+| Reviews | None. [Tracked](https://github.com/baskrel/baskrel/issues/14) | Not included |
+| Downloadable products | None. [Tracked](https://github.com/baskrel/baskrel/issues/15) | Not included |
+| Subscriptions | None. WooCommerce sells this as an extension. | Not included |
+| Cost of goods sold | None. [Tracked](https://github.com/baskrel/baskrel/issues/16) | Not included |
+| Product descriptions | The starter reads a short description from its CSV. Core stores none. [Tracked](https://github.com/baskrel/baskrel/issues/19) | Starter |
+| Attributes and variation choices | None. [Tracked](https://github.com/baskrel/baskrel/issues/20) | Not included |
+| Weight and dimensions | None. [Tracked](https://github.com/baskrel/baskrel/issues/21) | Not included |
+| GTIN and barcode | None. [Tracked](https://github.com/baskrel/baskrel/issues/22) | Not included |
+| Scheduled sale prices | None. [Tracked](https://github.com/baskrel/baskrel/issues/28) | Not included |
+| Featured products | None. [Tracked](https://github.com/baskrel/baskrel/issues/26) | Not included |
+| On-sale product lists | None. [Tracked](https://github.com/baskrel/baskrel/issues/82) | Not included |
+| Automatic related products | None. [Tracked](https://github.com/baskrel/baskrel/issues/30) | Not included |
+| Sorting by popularity | None. [Tracked](https://github.com/baskrel/baskrel/issues/27) | Not included |
+| Grouped products | None. Use [fixed-price bundles](../how-to/products/bundles.md) or link items in your templates. | Not included |
+| External products | None. Link out from your storefront templates. | Not included |
+| Low-stock alerts | None. [Tracked](https://github.com/baskrel/baskrel/issues/18) | Not included |
+| Back-in-stock notices | None. Not planned for Core. | Not included |
+| Product CSV export | None. [Tracked](https://github.com/baskrel/baskrel-storefront/issues/9) | Not included |
+
+## Prices, tax and delivery
+
+| WooCommerce | Baskrel | Provided by |
+| --- | --- | --- |
+| Coupons | [Limited-use coupons](../how-to/selling/coupons.md) | Core |
+| Gift cards | [Stored value](../how-to/selling/gift-cards.md) | Core |
+| Quantity discounts | [Quantity prices](../how-to/selling/pricing.md) | Core |
+| Tax rates and classes | [Dated tax rates](../how-to/selling/tax.md). You supply the rates. | Core |
+| Shipping zones | [Zones by country, region and postal code](../how-to/selling/shipping-zones.md) | Core |
+| Flat rate and free shipping | [Delivery rates](../how-to/selling/shipping-rates.md) | Core |
+| Local pickup | [Pickup checkout](../tutorials/pickup.md) in the starter, or [pickup rates](../how-to/selling/shipping-rates.md) | Starter, Core |
+| Live carrier rates and labels | None. Your application connects to the carrier. | Not included |
+| Tax-inclusive prices | The [tax calculation](selling/tax-calculation.md#price-modes) accepts them. Carts and orders do not. [Tracked](https://github.com/baskrel/baskrel/issues/37) | Core |
+| Several coupons on one order | One coupon per order. [Tracked](https://github.com/baskrel/baskrel/issues/63) | Not included |
+| Free-shipping coupons | None. [Tracked](https://github.com/baskrel/baskrel/issues/45) | Not included |
+| Fees by item or shipping class | Your application computes the fee. [Tracked](https://github.com/baskrel/baskrel/issues/44) | Not included |
+| Zone for everywhere else | None. [Tracked](https://github.com/baskrel/baskrel/issues/43) | Not included |
+| Shipment tracking | None. [Tracked](https://github.com/baskrel/baskrel/issues/48) | Not included |
+
+## Checkout, orders and payments
+
+| WooCommerce | Baskrel | Provided by |
+| --- | --- | --- |
+| Cart | A browser cart in the starter, or [saved account carts](../how-to/selling/carts.md) | Starter, Core |
+| Checkout | A demo pickup checkout, or [checkout shared by several workers](../how-to/selling/checkout.md) | Starter, Core |
+| Payment gateways | A [gateway interface](../how-to/selling/gateway.md) and a [Moneris adapter for Canada](../how-to/selling/moneris.md). There’s no Stripe or PayPal adapter. | Core |
+| Order statuses | [Separate status, balance and fulfilment](../explanation/order-status.md) | Core |
+| Order notes | [Staff and customer notes](../how-to/selling/notes.md) | Core |
+| Editing an order | [Quantity changes and substitutions](../how-to/selling/edits.md) | Core |
+| Refunds | [Partial refunds](../how-to/selling/refunds.md) | Core |
+| Point of sale | [Split-payment sales](../how-to/selling/pos.md) and [register close](../how-to/selling/register-close.md) | Core |
+| Invoices and packing slips | [PDF invoices](../how-to/operations/invoices.md) and [packing slips](../how-to/operations/packing-slips.md) | Core |
+| Bank transfer, cheque and cash on delivery | [Record the money when it arrives](../how-to/selling/payments.md#record-money-received-another-way). There is no checkout choice. [Tracked](https://github.com/baskrel/baskrel/issues/50) | Not included |
+| Order list and search | Core loads one order by its ID. [Tracked](https://github.com/baskrel/baskrel/issues/54) | Not included |
+| Payment link for an order | None. [Tracked](https://github.com/baskrel/baskrel/issues/52) | Not included |
+| Refund of any amount | Refunds follow a return, reduction or charge credit by design. | Not included |
+| Automatic cancellation of unpaid orders | None. [Tracked](https://github.com/baskrel/baskrel/issues/53) | Not included |
+| Order withdrawal requests | None. [Tracked](https://github.com/baskrel/baskrel/issues/56) | Not included |
+
+## Customers, staff and marketing
+
+| WooCommerce | Baskrel | Provided by |
+| --- | --- | --- |
+| Customer accounts | [Account approval and profiles](../how-to/operations/accounts.md). You supply customer sign-in. | Core |
+| Customer order history | Your application keeps the link from customer to order. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Not included |
+| Billing and shipping addresses | None. [Tracked](https://github.com/baskrel/baskrel/issues/68) | Not included |
+| B2B accounts | [Company baskets and membership](../how-to/operations/companies.md) | Core |
+| Staff roles | [Staff permissions](../how-to/operations/staff-access.md) | Core |
+| Staff passwords | [Passkeys](../how-to/operations/passkeys.md) | Core |
+| Order emails | [Mail queue](../how-to/operations/mail.md). [You write each message](../explanation/email.md) and supply the mail provider. [Ready-made order emails](https://github.com/baskrel/baskrel/issues/70) are tracked. | Core |
+| Abandoned-cart reminders | [Scheduled reminders](../how-to/operations/marketing.md) | Core |
+| Product feeds | [CSV, XML and JSON:API exports](../how-to/operations/feeds.md) | Core |
+| Analytics reports | A report engine. [Your application supplies the rows](../explanation/reports.md). [Ready-made sales reports](https://github.com/baskrel/baskrel/issues/73) are tracked. | Core |
+| Order attribution | None. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
+
+## Site and development
+
+| WooCommerce | Baskrel | Provided by |
+| --- | --- | --- |
+| Theme files | [HTML and CSS templates](../how-to/theme.md) | Starter |
+| Content blocks and store notice | [Page blocks and banners](../how-to/operations/templates.md) | Core |
+| Settings screens | The [`baskrel.toml` file](storefront/project.md) | Starter |
+| WordPress dashboard | None. Staff can use [tools through an assistant](../how-to/operations/staff-mcp.md), or you can build screens. | Core |
+| Action and filter hooks | [A Rust rule in your own shop](../how-to/storefront/custom.md) | Starter, Core |
+| REST API | Two [read-only routes](storefront.md#read-only-endpoints). Staff operate over MCP with passkeys; your application adds any custom HTTP routes. | Starter, Core |
+| Webhooks | None. [Tracked](https://github.com/baskrel/baskrel/issues/17) | Not included |
+| Coming-soon page | None. Handle maintenance gates in your host or reverse proxy. | Not included |
+| Translations | None. [Tracked](https://github.com/baskrel/baskrel/issues/92) | Not included |
+| Scheduled actions | [Functions you call from your own timer](../how-to/operations/scheduled-work.md). [Tracked](https://github.com/baskrel/baskrel/issues/86) | Not included |
+| Personal data export and erasure | None. [Tracked](https://github.com/baskrel/baskrel/issues/87) | Not included |
+| System status report | `baskrel doctor` checks the starter’s tools, catalogue and checkout. A Core shop has no report. [Tracked](https://github.com/baskrel/baskrel/issues/89) | Not included |
+| Permalinks and redirects | [Redirect rules](../how-to/discovery/redirects.md) | Core |
+| SEO plugins | [Page metadata](../how-to/discovery/product-pages.md) and [sitemaps](../how-to/discovery/sitemaps.md) | Core |
+| Plugin updates | [Upgrade every Core crate together](../how-to/upgrade.md) | Core |
+
+The [full list of tracked gaps](https://github.com/baskrel/baskrel/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement) also covers staff tools, reports and smaller settings.
+
+These tables compare features by purpose. They don’t mean an import carries the data across. The starter imports products from a CSV and leaves orders, customers and settings behind.
