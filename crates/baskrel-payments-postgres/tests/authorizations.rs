@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use baskrel_orders::payments::{Attempt, Kind, Outcome, Resolution};
 use baskrel_payments::gateway::{
@@ -1981,4 +1981,613 @@ async fn real_moneris_gateway_recovers_ops_attempts_and_enforces_guards() {
     assert_eq!(report2.errors, 3);
     assert_eq!(report2.escalated, vec![57021, 57032, 57041]);
     assert!(gateway.exchange().take_bodies().is_empty());
+}
+
+struct PanicFirstGateway {
+    panic_on_id: u64,
+    calls: Arc<Mutex<Vec<u64>>>,
+}
+
+impl PaymentGateway<u8> for PanicFirstGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        self.calls.lock().unwrap().push(request.attempt_id);
+        if request.attempt_id == self.panic_on_id {
+            panic!("simulated mid-batch panic on {}", request.attempt_id);
+        }
+        Ok(StatusResult::PendingOrUnknown)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn poll_pending_attempts_claims_inquiry_budget_per_item_on_mid_batch_panic() {
+    let mut db = database().await;
+    let account = "worker-panic-attempt/shop";
+    let policy = OverCapturePolicy::none();
+
+    create_open_auth(&mut db, 58001, account, 500, 10_000).await;
+    create_open_auth(&mut db, 58003, account, 600, 10_000).await;
+    let id1 = 58002u64;
+    let id2 = 58004u64;
+
+    transaction(&mut db, async |tx| {
+        start_capture_from_authorization(
+            tx,
+            58001,
+            2,
+            "CAD",
+            58001,
+            &Attempt {
+                id: id1,
+                account: account.into(),
+                amount: cad(500),
+            },
+            cad(500),
+            cad(0),
+            policy,
+            200,
+        )
+        .await?;
+        start_capture_from_authorization(
+            tx,
+            58003,
+            2,
+            "CAD",
+            58003,
+            &Attempt {
+                id: id2,
+                account: account.into(),
+                amount: cad(600),
+            },
+            cad(600),
+            cad(0),
+            policy,
+            200,
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gateway = PanicFirstGateway {
+        panic_on_id: id1,
+        calls: Arc::clone(&calls),
+    };
+    // Run on a dedicated current-thread runtime because rustc's higher-ranked Send check
+    // currently rejects `poll_pending_attempts` directly inside `tokio::spawn` due to
+    // `baskrel_postgres::transaction`'s `AsyncFnOnce` + `sqlx::Acquire` bound.
+    let handle = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let mut worker_db = database().await;
+                let _ = poll_pending_attempts(
+                    &mut worker_db,
+                    &gateway,
+                    account,
+                    "CAD",
+                    1,
+                    300,
+                    PaymentInquiryPolicy::single_shot(),
+                )
+                .await;
+            });
+    });
+
+    let err = handle.await.unwrap_err();
+    assert!(err.is_panic(), "expected spawned worker task to panic");
+    assert_eq!(*calls.lock().unwrap(), vec![id1]);
+
+    let mut verify_db = database().await;
+    let first: Option<i32> = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(id1.to_string())
+    .fetch_optional(&mut verify_db)
+    .await
+    .unwrap();
+    let second: Option<i32> = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(id2.to_string())
+    .fetch_optional(&mut verify_db)
+    .await
+    .unwrap();
+    assert_eq!(first, Some(1), "item 1 must be claimed before HTTP");
+    assert!(
+        matches!(second, None | Some(0)),
+        "item 2 must not be claimed when item 1 panics, got {second:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn reconcile_pending_authorization_ops_claims_inquiry_budget_per_item_on_mid_batch_panic() {
+    let mut db = database().await;
+    let account = "worker-panic-auth/shop";
+    let op1 = 58101u64;
+    let op2 = 58102u64;
+
+    transaction(&mut db, async |tx| {
+        for op_id in [op1, op2] {
+            start_authorize(
+                tx,
+                op_id as i64,
+                op_id,
+                account,
+                "CAD",
+                cad(500),
+                cad(500),
+                0,
+                &format!("ord-{op_id}"),
+                100,
+                10_000,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gateway = PanicFirstGateway {
+        panic_on_id: op1,
+        calls: Arc::clone(&calls),
+    };
+    // Run on a dedicated current-thread runtime because rustc's higher-ranked Send check
+    // currently rejects `reconcile_pending_authorization_ops` directly inside `tokio::spawn`
+    // due to `baskrel_postgres::transaction`'s `AsyncFnOnce` + `sqlx::Acquire` bound.
+    let handle = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let mut worker_db = database().await;
+                let _ = reconcile_pending_authorization_ops(
+                    &mut worker_db,
+                    &gateway,
+                    account,
+                    "CAD",
+                    1,
+                    300,
+                    PaymentInquiryPolicy::single_shot(),
+                    |id| Some(format!("ot-panic-{id}")),
+                )
+                .await;
+            });
+    });
+
+    let err = handle.await.unwrap_err();
+    assert!(err.is_panic(), "expected spawned worker task to panic");
+    assert_eq!(*calls.lock().unwrap(), vec![op1]);
+
+    let mut verify_db = database().await;
+    let first: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.authorization_operations
+         WHERE operation_id = $1::text::numeric",
+    )
+    .bind(op1.to_string())
+    .fetch_one(&mut verify_db)
+    .await
+    .unwrap();
+    let second: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.authorization_operations
+         WHERE operation_id = $1::text::numeric",
+    )
+    .bind(op2.to_string())
+    .fetch_one(&mut verify_db)
+    .await
+    .unwrap();
+    assert_eq!(first, 1, "op 1 must be claimed before HTTP");
+    assert_eq!(second, 0, "op 2 must not be claimed when op 1 panics");
+}
+
+struct ResolveOnFirstAttemptGateway {
+    db_url: String,
+    trigger_id: u64,
+    account: String,
+    concurrent_capture_id: u64,
+    concurrent_capture_order: i64,
+    concurrent_refund_id: u64,
+    concurrent_refund_order: i64,
+    concurrent_refund_capture_id: u64,
+    calls: Mutex<Vec<u64>>,
+}
+
+impl PaymentGateway<u8> for ResolveOnFirstAttemptGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        self.calls.lock().unwrap().push(request.attempt_id);
+        if request.attempt_id == self.trigger_id {
+            let mut other = PgConnection::connect(&self.db_url).await.unwrap();
+            let cap_id = self.concurrent_capture_id;
+            let cap_order = self.concurrent_capture_order;
+            let ref_id = self.concurrent_refund_id;
+            let ref_order = self.concurrent_refund_order;
+            let parent_cap_id = self.concurrent_refund_capture_id;
+            let account = self.account.clone();
+            transaction(&mut other, async |tx| {
+                resolve_payment(
+                    tx,
+                    cap_order,
+                    3,
+                    "CAD",
+                    Kind::Capture,
+                    &Resolution {
+                        attempt: Attempt {
+                            id: cap_id,
+                            account: account.clone(),
+                            amount: cad(600),
+                        },
+                        occurred_ms: 250,
+                        outcome: Outcome::Captured {
+                            reference: pref(&format!("ord-{cap_order}"), &format!("cap-{cap_id}"))
+                                .encode(),
+                        },
+                    },
+                )
+                .await?;
+                resolve_payment(
+                    tx,
+                    ref_order,
+                    4,
+                    "CAD",
+                    Kind::Refund {
+                        capture_id: parent_cap_id,
+                    },
+                    &Resolution {
+                        attempt: Attempt {
+                            id: ref_id,
+                            account,
+                            amount: cad(150),
+                        },
+                        occurred_ms: 260,
+                        outcome: Outcome::Declined,
+                    },
+                )
+                .await?;
+                Ok::<_, Error>(())
+            })
+            .await
+            .unwrap();
+            other.close().await.unwrap();
+            return Ok(StatusResult::Final(GatewayOutcome::Approved {
+                provider_ref: pref(&request.provider_order_id, "cap-58202"),
+                occurred_ms: 250,
+            }));
+        }
+        Ok(StatusResult::PendingOrUnknown)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn poll_pending_attempts_skips_concurrently_resolved_attempts_without_claiming() {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = database().await;
+    let account = "worker-concurrent-attempt/shop";
+    let policy = OverCapturePolicy::none();
+
+    create_open_auth(&mut db, 58201, account, 500, 10_000).await;
+    create_open_auth(&mut db, 58203, account, 600, 10_000).await;
+    let id1 = 58202u64;
+    let id2 = 58204u64;
+    let parent_cap_id = 58205u64;
+    let id3 = 58206u64;
+
+    transaction(&mut db, async |tx| {
+        start_capture_from_authorization(
+            tx,
+            58201,
+            2,
+            "CAD",
+            58201,
+            &Attempt {
+                id: id1,
+                account: account.into(),
+                amount: cad(500),
+            },
+            cad(500),
+            cad(0),
+            policy,
+            200,
+        )
+        .await?;
+        start_capture_from_authorization(
+            tx,
+            58203,
+            2,
+            "CAD",
+            58203,
+            &Attempt {
+                id: id2,
+                account: account.into(),
+                amount: cad(600),
+            },
+            cad(600),
+            cad(0),
+            policy,
+            200,
+        )
+        .await?;
+        let parent_cap = Attempt {
+            id: parent_cap_id,
+            account: account.into(),
+            amount: cad(400),
+        };
+        start_payment(tx, 58205, 1, "CAD", Kind::Capture, &parent_cap).await?;
+        resolve_payment(
+            tx,
+            58205,
+            2,
+            "CAD",
+            Kind::Capture,
+            &Resolution {
+                attempt: parent_cap,
+                occurred_ms: 150,
+                outcome: Outcome::Captured {
+                    reference: pref("ord-58205", "cap-58205").encode(),
+                },
+            },
+        )
+        .await?;
+        start_payment(
+            tx,
+            58205,
+            3,
+            "CAD",
+            Kind::Refund {
+                capture_id: parent_cap_id,
+            },
+            &Attempt {
+                id: id3,
+                account: account.into(),
+                amount: cad(150),
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let gateway = ResolveOnFirstAttemptGateway {
+        db_url: url,
+        trigger_id: id1,
+        account: account.into(),
+        concurrent_capture_id: id2,
+        concurrent_capture_order: 58203,
+        concurrent_refund_id: id3,
+        concurrent_refund_order: 58205,
+        concurrent_refund_capture_id: parent_cap_id,
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let (candidates, report) = poll_pending_attempts(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![id1]);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].pending.payment_id, id1);
+    assert_eq!(report.approved, 1);
+    assert_eq!(report.declined, 0);
+    assert_eq!(report.still_pending, 0);
+    assert_eq!(report.errors, 0);
+    assert!(report.escalated.is_empty());
+
+    let id2_attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(id2.to_string())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    let id3_attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries
+         WHERE payment_id = $1::text::numeric",
+    )
+    .bind(id3.to_string())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        id2_attempts,
+        Some(0),
+        "resolved capture must not burn inquiry budget"
+    );
+    assert_eq!(
+        id3_attempts, None,
+        "resolved refund must not insert attempt_inquiries row"
+    );
+}
+
+struct ResolveOnFirstAuthOpGateway {
+    db_url: String,
+    trigger_op: u64,
+    concurrent_op: u64,
+    calls: Mutex<Vec<u64>>,
+}
+
+impl PaymentGateway<u8> for ResolveOnFirstAuthOpGateway {
+    async fn authorize(
+        &self,
+        _request: AuthorizeRequest<u8>,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn capture(&self, _request: CaptureRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn void(&self, _request: VoidRequest) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn refund(&self, _request: RefundRequest<u8>) -> Result<GatewayOutcome, GatewayError> {
+        unreachable!("worker must only call inquire_status")
+    }
+
+    async fn inquire_status(
+        &self,
+        request: StatusInquiryRequest<u8>,
+    ) -> Result<StatusResult, GatewayError> {
+        self.calls.lock().unwrap().push(request.attempt_id);
+        if request.attempt_id == self.trigger_op {
+            let mut other = PgConnection::connect(&self.db_url).await.unwrap();
+            let op2 = self.concurrent_op;
+            transaction(&mut other, async |tx| {
+                resolve_authorize(
+                    tx,
+                    op2,
+                    "CAD",
+                    1,
+                    &GatewayOutcome::Approved {
+                        provider_ref: pref(&format!("ord-{op2}"), &format!("txn-{op2}")),
+                        occurred_ms: 250,
+                    },
+                )
+                .await?;
+                Ok::<_, Error>(())
+            })
+            .await
+            .unwrap();
+            other.close().await.unwrap();
+            return Ok(StatusResult::Final(GatewayOutcome::Approved {
+                provider_ref: pref(&request.provider_order_id, "txn-58301"),
+                occurred_ms: 250,
+            }));
+        }
+        Ok(StatusResult::PendingOrUnknown)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn reconcile_pending_authorization_ops_skips_concurrently_resolved_op_without_claiming() {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = database().await;
+    let account = "worker-concurrent-auth/shop";
+    let op1 = 58301u64;
+    let op2 = 58302u64;
+
+    transaction(&mut db, async |tx| {
+        for op_id in [op1, op2] {
+            start_authorize(
+                tx,
+                op_id as i64,
+                op_id,
+                account,
+                "CAD",
+                cad(500),
+                cad(500),
+                0,
+                &format!("ord-{op_id}"),
+                100,
+                10_000,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let gateway = ResolveOnFirstAuthOpGateway {
+        db_url: url,
+        trigger_op: op1,
+        concurrent_op: op2,
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let report = reconcile_pending_authorization_ops(
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        300,
+        PaymentInquiryPolicy::single_shot(),
+        |id| Some(format!("ot-concurrent-{id}")),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(*gateway.calls.lock().unwrap(), vec![op1]);
+    assert_eq!(report.approved, 1);
+    assert_eq!(report.declined, 0);
+    assert_eq!(report.still_pending, 0);
+    assert_eq!(report.errors, 0);
+    assert!(report.escalated.is_empty());
+
+    let op2_attempts: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.authorization_operations
+         WHERE operation_id = $1::text::numeric",
+    )
+    .bind(op2.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(op2_attempts, 0, "resolved op must not burn inquiry budget");
 }
