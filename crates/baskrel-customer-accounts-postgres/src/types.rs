@@ -171,13 +171,25 @@ pub struct StoredProfileFieldDef {
     pub updated_at_ms: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RegistrationInput {
     pub account_id: u64,
     pub customer_id: u64,
     pub request_key: String,
     pub tier_key: String,
     pub profile: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for RegistrationInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistrationInput")
+            .field("account_id", &self.account_id)
+            .field("customer_id", &self.customer_id)
+            .field("request_key_len", &self.request_key.len())
+            .field("tier_key", &self.tier_key)
+            .field("profile_field_count", &self.profile.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

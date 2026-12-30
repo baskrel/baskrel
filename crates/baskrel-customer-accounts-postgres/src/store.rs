@@ -207,6 +207,12 @@ fn check_replay(row: AccountRow, fingerprint: &[u8; 32]) -> Result<RegisterRecei
     })
 }
 
+/// Insert or optimistically update a tier definition.
+///
+/// Changing `approval_required` from `false` to `true` on an existing tier does
+/// **not** bulk-rewrite existing accounts already assigned to that tier. Hosts
+/// requiring retroactive gating must explicitly transition affected accounts
+/// via [`set_approval_status`].
 pub async fn upsert_tier_def(
     tx: &mut Tx<'_>,
     store: u64,
@@ -517,6 +523,19 @@ pub async fn enforce_login_standing(
     Ok(account)
 }
 
+/// Verify that an account's persisted revision matches `expected_revision` and
+/// that its standing permits access, acquiring `accounts FOR SHARE`.
+///
+/// # Canonical account-first delegated-read protocol
+///
+/// When validating a delegated token alongside the customer account, avoid
+/// lock-order inversion with `block_account_and_revoke_delegations`
+/// (`accounts FOR UPDATE` -> `grants FOR UPDATE`) by:
+/// 1. Calling `baskrel_customer_postgres::Authority::peek_token_subject(tx, token)` (unlocked).
+/// 2. Calling `verify_session_revision(tx, store, subject.account, subject.revision)`
+///    (`accounts FOR SHARE`).
+/// 3. Calling `authority.lock(tx, token)` (`grants FOR SHARE`) and verifying
+///    `grant.subject() == subject`.
 pub async fn verify_session_revision(
     tx: &mut Tx<'_>,
     store: u64,
@@ -608,6 +627,18 @@ pub async fn set_approval_status(
     CustomerAccount::try_from(row)
 }
 
+/// Assign an account to a distinct active tier.
+///
+/// # Approval-status state matrix
+///
+/// | Current `approval_status` | Target `tier.approval_required` | Resulting `approval_status` | Event `from_status` / `to_status` |
+/// |---|---|---|---|
+/// | `Exempt` | `true` | `Pending` | `Some(Exempt)` / `Some(Pending)` |
+/// | `Exempt` | `false` | `Exempt` | `None` / `None` |
+/// | `Approved` | `true` or `false` | `Approved` (unchanged) | `None` / `None` |
+/// | `Pending` | `true` or `false` | `Pending` (unchanged) | `None` / `None` |
+/// | `Disapproved` | `true` or `false` | `Disapproved` (unchanged) | `None` / `None` |
+/// | `Unknown` | `true` or `false` | `Unknown` (unchanged) | `None` / `None` |
 pub async fn assign_tier(
     tx: &mut Tx<'_>,
     store: u64,
@@ -633,15 +664,26 @@ pub async fn assign_tier(
     if now_ms < current.created_at_ms || current.tier_key == next_tier {
         return Err(Error::Invalid);
     }
-    let _tier = lock_active_tier_for_share(tx, store_i, next_tier).await?;
+    let tier = lock_active_tier_for_share(tx, store_i, next_tier).await?;
+    let (next_status, from_status, to_status) =
+        if current.approval_status == ApprovalStatus::Exempt && tier.approval_required {
+            (
+                ApprovalStatus::Pending,
+                Some(ApprovalStatus::Exempt),
+                Some(ApprovalStatus::Pending),
+            )
+        } else {
+            (current.approval_status, None, None)
+        };
 
     let row = sqlx::query_as::<_, AccountRow>(
         "UPDATE baskrel_customer_accounts.accounts
          SET tier_key = $3,
-             revision = $4,
-             updated_at_ms = $5,
-             updated_by = $6
-         WHERE store = $1 AND account_id = $2 AND revision = $7
+             approval_status = $4,
+             revision = $5,
+             updated_at_ms = $6,
+             updated_by = $7
+         WHERE store = $1 AND account_id = $2 AND revision = $8
          RETURNING store, account_id, customer_id, request_fingerprint, tier_key,
                    approval_status, blocked, blocked_reason_code, revision,
                    profile_json::text AS profile_json,
@@ -650,6 +692,7 @@ pub async fn assign_tier(
     .bind(store_i)
     .bind(account_i)
     .bind(next_tier)
+    .bind(next_status.as_str())
     .bind(next_i)
     .bind(now_ms)
     .bind(actor_i)
@@ -664,8 +707,8 @@ pub async fn assign_tier(
             account_i,
             revision_i: next_i,
             kind: AccountEventKind::TierChanged,
-            from_status: None,
-            to_status: None,
+            from_status,
+            to_status,
             from_tier: Some(&current.tier_key),
             to_tier: Some(next_tier),
             reason_code: None,
@@ -749,6 +792,19 @@ pub async fn update_profile(
     CustomerAccount::try_from(row)
 }
 
+/// Mark an account as blocked and increment its revision.
+///
+/// Blocking only updates `baskrel_customer_accounts.accounts` and appends an
+/// event. For full buyer suspension across adapters, run
+/// [`block_account_and_revoke_delegations`] together with
+/// `baskrel_companies_postgres::revoke_all_for_buyer` inside the same
+/// `READ COMMITTED` transaction (canonical lock order: `accounts FOR UPDATE` ->
+/// `grants FOR UPDATE` -> `companies` -> `memberships`). Coordinate
+/// `bootstrap_initial_manager`, `approve_request`, and suspension on the same
+/// buyer account lock and recheck current buyer standing after acquiring it.
+/// Note that `revoke_all_for_buyer` leaves pending `requests` rows untouched;
+/// callers must cancel pending requests or recheck buyer standing in
+/// `approve_request`.
 pub async fn block_account(
     tx: &mut Tx<'_>,
     store: u64,
@@ -886,6 +942,21 @@ pub async fn unblock_account(
     CustomerAccount::try_from(row)
 }
 
+/// Atomically block an account and revoke all open customer OAuth delegations.
+///
+/// Acquires locks in canonical `accounts FOR UPDATE` -> `grants FOR UPDATE`
+/// order. Delegated read callers must follow the account-first protocol on
+/// `baskrel_customer_postgres::Authority::peek_token_subject` to avoid
+/// lock-order deadlocks.
+///
+/// For full buyer suspension when `baskrel-companies-postgres` is adopted, run
+/// `block_account_and_revoke_delegations` **and**
+/// `baskrel_companies_postgres::revoke_all_for_buyer` in the same
+/// `READ COMMITTED` transaction (`accounts` -> `grants` -> `companies` ->
+/// `memberships`). Coordinate `bootstrap_initial_manager`, `approve_request`,
+/// and suspension on the same buyer account lock and recheck buyer standing.
+/// `revoke_all_for_buyer` leaves pending `requests` rows untouched; callers
+/// must cancel pending requests or recheck buyer standing in `approve_request`.
 #[cfg(feature = "customer")]
 pub async fn block_account_and_revoke_delegations(
     tx: &mut Tx<'_>,

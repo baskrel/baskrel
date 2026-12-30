@@ -720,3 +720,48 @@ async fn revoke_membership_grants_leaves_personal_and_other_memberships_active()
             .is_some()
     );
 }
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn revoke_helpers_require_read_committed_and_peek_token_subject_is_unlocked() {
+    let pool = setup().await;
+    let s = server(2);
+    let auth = Authority::new(434, &s);
+    let (tok, _) = redeem_for(&pool, &auth, OWNER, 1).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        auth.peek_token_subject(&mut tx, &tok).await.unwrap(),
+        Some(OWNER)
+    );
+    assert!(
+        auth.peek_token_subject(&mut tx, "bad-token")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.rollback().await.unwrap();
+
+    for iso in [
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    ] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(iso).execute(&mut *tx).await.unwrap();
+        assert!(
+            matches!(
+                revoke_account_grants(&mut tx, 434, OWNER.account, OWNER.customer).await,
+                Err(baskrel_customer_postgres::Error::Isolation)
+            ),
+            "iso={iso}"
+        );
+        assert!(
+            matches!(
+                revoke_membership_grants(&mut tx, 434, 7, 8).await,
+                Err(baskrel_customer_postgres::Error::Isolation)
+            ),
+            "iso={iso}"
+        );
+        tx.rollback().await.unwrap();
+    }
+}

@@ -218,6 +218,33 @@ async fn profile_validation_and_pii_safe_debug() {
     assert!(receipt.account.is_permitted_for_checkout());
 
     // PII-safe Debug prints profile_field_count only and never profile keys or values.
+    let input_debug = format!("{input:?}");
+    assert!(
+        input_debug.contains("profile_field_count: 2"),
+        "input_debug={input_debug}"
+    );
+    assert!(
+        input_debug.contains("request_key_len: 12"),
+        "input_debug={input_debug}"
+    );
+    assert!(
+        !input_debug.contains("req-valid-11"),
+        "input_debug={input_debug}"
+    );
+    assert!(
+        !input_debug.contains("Alice Secret Example"),
+        "input_debug={input_debug}"
+    );
+    assert!(
+        !input_debug.contains("555-0199"),
+        "input_debug={input_debug}"
+    );
+    assert!(
+        !input_debug.contains("display_name"),
+        "input_debug={input_debug}"
+    );
+    assert!(!input_debug.contains("phone"), "input_debug={input_debug}");
+
     let debug = format!("{:?}", receipt.account);
     assert!(debug.contains("profile_field_count: 2"), "debug={debug}");
     assert!(!debug.contains("Alice Secret Example"), "debug={debug}");
@@ -479,6 +506,185 @@ async fn approval_status_gates_all_five_states_and_tier_changes() {
     .unwrap();
     assert_eq!(moved.tier_key, "retail");
     assert_eq!(moved.revision, 5);
+    assert_eq!(moved.approval_status, ApprovalStatus::Approved);
+
+    // Moving an Exempt account to an approval-required tier transitions Exempt -> Pending
+    // and blocks login/checkout until explicitly approved (C1).
+    let exempt_acct = transaction(&mut db, async |tx| {
+        register_account(
+            tx,
+            store,
+            &reg(3, 30, "req-exempt-move", "retail", &[]),
+            1,
+            T0 + 11,
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .account;
+    assert_eq!(exempt_acct.approval_status, ApprovalStatus::Exempt);
+    let escalated = transaction(&mut db, async |tx| {
+        assign_tier(tx, store, 3, 1, "wholesale", 9, T0 + 12).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(escalated.tier_key, "wholesale");
+    assert_eq!(escalated.approval_status, ApprovalStatus::Pending);
+    assert_eq!(escalated.revision, 2);
+    assert!(!escalated.is_permitted_to_sign_in());
+    assert!(!escalated.is_permitted_for_checkout());
+    assert!(matches!(
+        transaction(&mut db, async |tx| {
+            enforce_login_standing(tx, store, 3, T0 + 13).await
+        })
+        .await
+        .unwrap_err(),
+        Error::ApprovalRequired(ApprovalStatus::Pending)
+    ));
+    assert!(matches!(
+        transaction(&mut db, async |tx| {
+            verify_session_revision(tx, store, 3, 2).await
+        })
+        .await
+        .unwrap_err(),
+        Error::ApprovalRequired(ApprovalStatus::Pending)
+    ));
+    let esc_events = transaction(&mut db, async |tx| list_account_events(tx, store, 3).await)
+        .await
+        .unwrap();
+    let tier_ev = esc_events.last().unwrap();
+    assert_eq!(tier_ev.kind, AccountEventKind::TierChanged);
+    assert_eq!(tier_ev.from_status, Some(ApprovalStatus::Exempt));
+    assert_eq!(tier_ev.to_status, Some(ApprovalStatus::Pending));
+
+    // Approved -> approval-required stays Approved; Pending/Disapproved/Unknown -> exempt stay blocked.
+    let reapproved = transaction(&mut db, async |tx| {
+        set_approval_status(tx, store, 3, 2, ApprovalStatus::Approved, None, 9, T0 + 14).await
+    })
+    .await
+    .unwrap();
+    seed_tier(&mut db, store, "wholesale.gold", true, true).await;
+    for bad_key in [
+        ".bad",
+        "-bad",
+        "_bad",
+        "BadTier",
+        "has space",
+        &"a".repeat(65),
+    ] {
+        let err = transaction(&mut db, async |tx| {
+            upsert_tier_def(
+                tx,
+                store,
+                TierDefInput {
+                    tier_key: bad_key.to_owned(),
+                    approval_required: false,
+                    active: true,
+                },
+                None,
+                9,
+                T0 + 15,
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Invalid), "bad_key={bad_key}: {err:?}");
+    }
+    let stayed_approved = transaction(&mut db, async |tx| {
+        assign_tier(
+            tx,
+            store,
+            3,
+            reapproved.revision,
+            "wholesale.gold",
+            9,
+            T0 + 16,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(stayed_approved.tier_key, "wholesale.gold");
+    assert_eq!(stayed_approved.approval_status, ApprovalStatus::Approved);
+
+    let pending_acct = transaction(&mut db, async |tx| {
+        register_account(
+            tx,
+            store,
+            &reg(4, 40, "req-blocked-move", "wholesale", &[]),
+            1,
+            T0 + 17,
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .account;
+    let still_pending = transaction(&mut db, async |tx| {
+        assign_tier(tx, store, 4, pending_acct.revision, "retail", 9, T0 + 18).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still_pending.approval_status, ApprovalStatus::Pending);
+    let disapproved_acct = transaction(&mut db, async |tx| {
+        set_approval_status(
+            tx,
+            store,
+            4,
+            still_pending.revision,
+            ApprovalStatus::Disapproved,
+            None,
+            9,
+            T0 + 19,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let still_disapproved = transaction(&mut db, async |tx| {
+        assign_tier(
+            tx,
+            store,
+            4,
+            disapproved_acct.revision,
+            "wholesale.gold",
+            9,
+            T0 + 20,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        still_disapproved.approval_status,
+        ApprovalStatus::Disapproved
+    );
+    sqlx::query(
+        "UPDATE baskrel_customer_accounts.accounts
+         SET approval_status = 'unknown'
+         WHERE store = $1 AND account_id = 4",
+    )
+    .bind(store as i64)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let still_unknown = transaction(&mut db, async |tx| {
+        assign_tier(
+            tx,
+            store,
+            4,
+            still_disapproved.revision,
+            "retail",
+            9,
+            T0 + 21,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still_unknown.approval_status, ApprovalStatus::Unknown);
 
     let events = transaction(&mut db, async |tx| list_account_events(tx, store, 2).await)
         .await
@@ -1160,4 +1366,174 @@ async fn block_account_atomically_revokes_oauth_grants_and_company_memberships()
         .unwrap_err(),
         Error::Blocked
     ));
+}
+
+#[cfg(feature = "customer")]
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn concurrent_block_and_account_first_delegated_read_serialize_without_deadlock() {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL},
+    };
+    use baskrel_customer_accounts_postgres::block_account_and_revoke_delegations;
+    use baskrel_customer_postgres::{Authority, Subject};
+    use baskrel_oauth::{Client, Server};
+    use http::Request;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let pool = sqlx::PgPool::connect(&std::env::var("BASKREL_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    migrate(&mut pool.acquire().await.unwrap()).await.unwrap();
+    baskrel_customer_postgres::migrate(&pool).await.unwrap();
+
+    let store = 810_901u64;
+    let account_id = 901u64;
+    let customer_id = 902u64;
+    let mut db = pool.acquire().await.unwrap();
+    seed_tier(&mut db, store, "retail", false, true).await;
+    let account = transaction(&mut db, async |tx| {
+        register_account(
+            tx,
+            store,
+            &reg(account_id, customer_id, "req-contention-901", "retail", &[]),
+            1,
+            T0,
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .account;
+
+    let issuer = "https://shop.example.org";
+    let resource = "https://shop.example.org/mcp";
+    let callback = "https://client.example.org/return";
+    let server = Arc::new(
+        Server::customer(
+            issuer,
+            resource,
+            [Client {
+                id: 1,
+                name: "agent".into(),
+                redirect: callback.into(),
+                secret_hash: Sha256::digest(URL.encode([2; 32])).into(),
+            }],
+            &["orders.read"],
+        )
+        .unwrap(),
+    );
+    let authority = Authority::new(store as i64, &server);
+    let subject = Subject {
+        account: account_id as i64,
+        customer: customer_id as i64,
+        revision: account.revision as i64,
+        company: None,
+        membership: None,
+    };
+    let challenge = URL.encode(Sha256::digest(URL.encode([6; 32])));
+    let auth = server
+        .authorize(
+            &Request::get(format!(
+                "/authorize?response_type=code&client_id=agent&redirect_uri={callback}&scope=orders.read&state=x&code_challenge_method=S256&code_challenge={challenge}&resource={resource}"
+            ))
+            .body(vec![])
+            .unwrap(),
+        )
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let code = authority
+        .issue(&mut tx, subject, &auth, "orders.read", 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let basic = STANDARD.encode(format!("agent:{}", URL.encode([2; 32])));
+    let token_req = Request::post("/token")
+        .header("authorization", format!("Basic {basic}"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(
+            format!(
+                "grant_type=authorization_code&code={code}&redirect_uri={callback}&resource={resource}&code_verifier={}",
+                URL.encode([6; 32])
+            )
+            .into_bytes(),
+        )
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let issued = authority
+        .exchange(&mut tx, &token_req)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Run blocking (accounts FOR UPDATE -> grants FOR UPDATE) concurrently with the
+    // canonical account-first delegated read (peek -> accounts FOR SHARE -> grants FOR SHARE).
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier.clone();
+    let p1 = pool.clone();
+    let p2 = pool.clone();
+    let s1 = server.clone();
+    let tok = issued.token.clone();
+
+    let writer = tokio::spawn(async move {
+        let mut tx = p1.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        b1.wait().await;
+        let res = block_account_and_revoke_delegations(
+            &mut tx,
+            store,
+            account_id,
+            account.revision,
+            Some("review"),
+            9,
+            T0 + 50,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        res
+    });
+
+    let reader = tokio::spawn(async move {
+        let authority = Authority::new(store as i64, &s1);
+        let mut tx = p2.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let peeked = authority.peek_token_subject(&mut tx, &tok).await.unwrap();
+        b2.wait().await;
+        let outcome = if let Some(subj) = peeked {
+            match verify_session_revision(&mut tx, store, subj.account as u64, subj.revision as u64)
+                .await
+            {
+                Ok(_) => authority
+                    .lock(&mut tx, &tok)
+                    .await
+                    .unwrap()
+                    .filter(|g| g.subject() == subj)
+                    .map(|_| ()),
+                Err(Error::Conflict | Error::Blocked) => None,
+                Err(err) => panic!("unexpected reader error: {err:?}"),
+            }
+        } else {
+            None
+        };
+        tx.rollback().await.unwrap();
+        outcome
+    });
+
+    let (writer_res, reader_res) = tokio::join!(writer, reader);
+    let (blocked, revoked) = writer_res.unwrap();
+    assert!(blocked.blocked);
+    assert_eq!(revoked, 1);
+    let _ = reader_res.unwrap();
 }

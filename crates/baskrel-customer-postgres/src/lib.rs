@@ -17,6 +17,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[non_exhaustive]
 pub enum Error {
     Invalid,
+    Isolation,
     Storage(sqlx::Error),
     Protocol(baskrel_oauth::Error),
 }
@@ -133,14 +134,29 @@ async fn revoke_locked(tx: &mut Tx<'_>, store: i64, ids: Vec<i64>) -> Result<u64
     .rows_affected())
 }
 
+async fn require_read_committed(tx: &mut Tx<'_>) -> Result<()> {
+    let read_committed: bool =
+        sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !read_committed {
+        return Err(Error::Isolation);
+    }
+    Ok(())
+}
+
 /// Revoke all open grants for `(store, account, customer)`, locking rows in
 /// ascending `id` order before stamping `revoked_ms`.
+///
+/// Requires a `READ COMMITTED` transaction (returns [`Error::Isolation`]
+/// otherwise) so the locked grant set reflects committed state.
 pub async fn revoke_account_grants(
     tx: &mut Tx<'_>,
     store: i64,
     account: i64,
     customer: i64,
 ) -> Result<u64> {
+    require_read_committed(tx).await?;
     require_positive(&[store, account, customer])?;
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM baskrel_customer.grants
@@ -157,12 +173,16 @@ pub async fn revoke_account_grants(
 
 /// Revoke all open grants scoped to `(store, company, membership)`, locking
 /// rows in ascending `id` order before stamping `revoked_ms`.
+///
+/// Requires a `READ COMMITTED` transaction (returns [`Error::Isolation`]
+/// otherwise) so the locked grant set reflects committed state.
 pub async fn revoke_membership_grants(
     tx: &mut Tx<'_>,
     store: i64,
     company: i64,
     membership: i64,
 ) -> Result<u64> {
+    require_read_committed(tx).await?;
     require_positive(&[store, company, membership])?;
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM baskrel_customer.grants
@@ -308,7 +328,49 @@ impl<'a> Authority<'a> {
         }))
     }
 
+    /// Perform an unlocked read-only lookup of the live subject bound to `token`.
+    ///
+    /// Returns `Ok(None)` for invalid, unredeemed, revoked, or expired tokens.
+    ///
+    /// # Canonical account-first delegated-read protocol
+    ///
+    /// To prevent lock-order deadlocks with concurrent account blocking
+    /// (`accounts FOR UPDATE` -> `grants FOR UPDATE`), callers that validate a
+    /// customer account alongside a delegated token must:
+    /// 1. Call `peek_token_subject(tx, token)` (unlocked).
+    /// 2. Lock and verify the account row first via
+    ///    `baskrel_customer_accounts_postgres::verify_session_revision(tx, store, subject.account, subject.revision)`
+    ///    (`accounts FOR SHARE`).
+    /// 3. Lock the grant row via [`Self::lock`] (`grants FOR SHARE`) and verify
+    ///    `grant.subject() == subject` (retrying or rejecting on mismatch).
+    pub async fn peek_token_subject(
+        &self,
+        tx: &mut Tx<'_>,
+        token: &str,
+    ) -> Result<Option<Subject>> {
+        if token.len() != 43 || URL.decode(token).is_err() {
+            return Ok(None);
+        }
+        let grant = sqlx::query_as::<_, Delegation>(
+            "SELECT * FROM baskrel_customer.grants
+             WHERE store=$1 AND token_hash=$2 AND revoked_ms IS NULL AND redeemed_ms IS NOT NULL",
+        )
+        .bind(self.store)
+        .bind(hash(token).as_slice())
+        .fetch_optional(&mut **tx)
+        .await?;
+        let at = now(tx).await?;
+        Ok(grant
+            .filter(|g| g.live(self.server, at))
+            .map(|g| g.subject()))
+    }
+
     /// Locks against revocation. Never cache the result across requests.
+    ///
+    /// When combining with customer account locking (`baskrel_customer_accounts_postgres`),
+    /// follow the canonical account-first protocol documented on
+    /// [`Self::peek_token_subject`] so both delegated reads and account blocking
+    /// acquire locks in `accounts` -> `grants` order.
     pub async fn lock(&self, tx: &mut Tx<'_>, token: &str) -> Result<Option<Delegation>> {
         if token.len() != 43 || URL.decode(token).is_err() {
             return Ok(None);
