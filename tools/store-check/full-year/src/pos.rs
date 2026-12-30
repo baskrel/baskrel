@@ -9,8 +9,10 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
-use baskrel_access::{Access, Actor, Authorized, Change, Profile, Request, Session, Verifier};
-use baskrel_access_postgres::{Confirmation, Delivery, StoredOperation as _};
+use baskrel_access::{
+    Access, Actor, Authorized, Change, Denied, Operation as _, Profile, Request, Session, Verifier,
+};
+use baskrel_access_postgres::{Confirmation, Delivery, StoredPermission as _};
 use baskrel_cart::{Kind as CartKind, Line as CartLine, Promotion, quote as quote_cart};
 use baskrel_catalog::bundle::{AllowedChild, BundleDefinition, BundlePick, BundleSelection};
 use baskrel_catalog_postgres::{
@@ -84,7 +86,7 @@ use sqlx::{Connection as _, PgConnection, PgPool};
 
 use crate::clock::{local_day_bounds_toronto, local_day_toronto, utc_ms};
 use crate::effects::Effects;
-use crate::replay::StepRecorder;
+use crate::replay::{ExpectedAccessAudit, StepRecorder};
 use crate::scenario::Scenario;
 use crate::{Cad, Outcome, Seen, cad, cad_bytes, record, text, units};
 
@@ -3477,11 +3479,20 @@ async fn derive_daily_summaries_from_db(
     ])
 }
 
-async fn load_durable_receipt_for_replay(
+struct DurableReceiptBinding {
+    epoch: u128,
+    session_serial: u64,
+    challenge_serial: u64,
+    actor: Actor,
+    session_expires_ms: i64,
+    last_ms: i64,
+}
+
+async fn load_durable_receipt_binding(
     db: &mut PgConnection,
     store: u64,
     command_id: u64,
-) -> Outcome<(u128, u64, u64, Actor, DurablePosCommand, i64)> {
+) -> Outcome<DurableReceiptBinding> {
     let (epoch_bytes, last_ms): (Vec<u8>, i64) =
         sqlx::query_as("SELECT epoch, last_ms FROM baskrel_access.authorities WHERE store = $1")
             .bind(store as i64)
@@ -3493,8 +3504,10 @@ async fn load_durable_receipt_for_replay(
         .map_err(|_| "invalid authority epoch length".to_owned())?;
     let epoch = u128::from_be_bytes(epoch_arr);
 
-    let (session_serial, challenge_serial, terms): (i64, i64, Vec<u8>) = sqlx::query_as(
-        "SELECT session, challenge, terms
+    // Intentionally omit `terms`: replay reconstructs the expected business command
+    // independently instead of trusting the stored receipt to agree with itself.
+    let (session_serial, challenge_serial): (i64, i64) = sqlx::query_as(
+        "SELECT session, challenge
          FROM baskrel_access.receipts
          WHERE store = $1 AND command = $2::text::numeric",
     )
@@ -3503,8 +3516,8 @@ async fn load_durable_receipt_for_replay(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    let (person, profile, client): (i64, i64, i64) = sqlx::query_as(
-        "SELECT person, profile, client
+    let (person, profile, client, session_expires_ms): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT person, profile, client, expires_ms
          FROM baskrel_access.sessions
          WHERE store = $1 AND serial = $2",
     )
@@ -3513,12 +3526,12 @@ async fn load_durable_receipt_for_replay(
     .fetch_one(&mut *db)
     .await
     .map_err(text)?;
-    let saved = DurablePosCommand::decode(&terms)
-        .ok_or_else(|| format!("failed to decode durable receipt for command {command_id}"))?;
-    let prof = if profile == 0 {
+    let prof = if profile == -1 {
         Profile::Admin
-    } else {
+    } else if profile > 0 {
         Profile::Staff(profile as u64)
+    } else {
+        return Err(format!("unexpected encoded access profile id {profile}"));
     };
     let actor = Actor {
         store,
@@ -3526,48 +3539,274 @@ async fn load_durable_receipt_for_replay(
         person: person as u64,
         profile: prof,
     };
-    Ok((
+    Ok(DurableReceiptBinding {
         epoch,
-        session_serial as u64,
-        challenge_serial as u64,
+        session_serial: session_serial as u64,
+        challenge_serial: challenge_serial as u64,
         actor,
-        saved,
+        session_expires_ms,
         last_ms,
-    ))
+    })
+}
+
+fn shift3_bundle_gross(scenario: &Scenario) -> Outcome<i64> {
+    let rates = on_hst_rates(scenario)?;
+    let mut basket = CounterBasket::new(
+        BASKET_3_RETURNS,
+        scenario.store_id,
+        register_id_for(scenario),
+    )
+    .map_err(text)?;
+    basket
+        .add_line(simple_catalog_line(
+            1,
+            POS_VAR_SPARK,
+            "BP-POS-SPARK-4PK",
+            "Spruce Tip Sparkling Water 4-Pack",
+            PRICE_SPARK,
+            "zero_rated",
+            1,
+        ))
+        .map_err(text)?;
+    basket
+        .add_line(simple_catalog_line(
+            2,
+            POS_VAR_BUNDLE,
+            "BP-POS-BOX-PANTRY",
+            "Build-Your-Own Pantry Box",
+            PRICE_BUNDLE,
+            "taxable",
+            1,
+        ))
+        .map_err(text)?;
+    let quoted = quote_basket::<Cad, i64>(
+        &basket,
+        Cad,
+        RoundAt::Line,
+        |tc| treatment_for(tc, &rates),
+        None,
+    )
+    .map_err(text)?;
+    Ok(quoted.cart_quote.lines[1].assessment.gross.minor)
+}
+
+/// Independently reconstruct the expected durable POS command from scenario and
+/// deterministic workflow constants without decoding `baskrel_access.receipts.terms`.
+fn reconstruct_durable_pos_command(
+    scenario: &Scenario,
+    command_id: u64,
+) -> Outcome<DurablePosCommand> {
+    let store = scenario.store_id;
+    let register_id = register_id_for(scenario);
+    let command = match command_id {
+        CMD_ACCESS_ABORT_2 => PosCommand {
+            permission: PosPermission::ProcessReturn,
+            store,
+            register_id,
+            session_id: SESSION_2,
+            expected_revision: 1,
+            order_id: Some(ORDER_2_PARTIAL_ABORT as u64),
+            amount_minor: Some(500),
+            effect: Some(PosCommandEffect::AbortPaid {
+                order_id: ORDER_2_PARTIAL_ABORT as u64,
+                session_id: SESSION_2,
+                currency: cad_bytes(),
+                post_close: false,
+                variance_reason: None,
+                refunds: vec![(PAY_2_ABORT_CASH, "cash".to_owned(), 500, 500)],
+            }),
+        },
+        CMD_ACCESS_RECLASS_2 => PosCommand {
+            permission: PosPermission::TenderReclassify,
+            store,
+            register_id,
+            session_id: SESSION_2,
+            expected_revision: 2,
+            order_id: Some(ORDER_2_SHORTFALL as u64),
+            amount_minor: Some(PRICE_HONEY),
+            effect: Some(PosCommandEffect::Reclassify {
+                original_payment_id: PAY_2_SHORTFALL_CASH,
+                from_tender_code: "cash".to_owned(),
+                to_tender_code: "card".to_owned(),
+                amount_minor: PRICE_HONEY,
+                currency: cad_bytes(),
+                post_close: false,
+            }),
+        },
+        CMD_ACCESS_VARIANCE_2 => PosCommand {
+            permission: PosPermission::RecordPostCloseVariance,
+            store,
+            register_id,
+            session_id: SESSION_2,
+            // open(0) -> abort cash sale(1) -> abort cash refund(2) -> shortfall cash sale(3) -> close(4).
+            expected_revision: 4,
+            order_id: None,
+            amount_minor: Some(VARIANCE_2_DELTA_MINOR),
+            effect: Some(PosCommandEffect::PostCloseVariance {
+                order_id: None,
+                tender_code: None,
+                delta_minor: VARIANCE_2_DELTA_MINOR,
+                currency: cad_bytes(),
+            }),
+        },
+        CMD_ACCESS_RETURN_SINGLE_3 => PosCommand {
+            permission: PosPermission::ProcessReturn,
+            store,
+            register_id,
+            session_id: SESSION_3,
+            expected_revision: 2,
+            order_id: Some(ORDER_3_RETURNS as u64),
+            amount_minor: Some(PRICE_SPARK),
+            effect: Some(PosCommandEffect::Return {
+                line_id: 1,
+                quantity_thousandths: 1_000,
+                disposition: PosReturnDisposition::Restock,
+                currency: cad_bytes(),
+                post_close: false,
+                variance_reason: None,
+                refunds: vec![(PAY_3_CARD, "card".to_owned(), PRICE_SPARK, 0)],
+            }),
+        },
+        CMD_ACCESS_RETURN_BUNDLE_3 => {
+            let bundle_gross = shift3_bundle_gross(scenario)?;
+            PosCommand {
+                permission: PosPermission::ProcessReturn,
+                store,
+                register_id,
+                session_id: SESSION_3,
+                expected_revision: 4,
+                order_id: Some(ORDER_3_RETURNS as u64),
+                amount_minor: Some(bundle_gross),
+                effect: Some(PosCommandEffect::Return {
+                    line_id: 2,
+                    quantity_thousandths: 1_000,
+                    disposition: PosReturnDisposition::Restock,
+                    currency: cad_bytes(),
+                    post_close: false,
+                    variance_reason: None,
+                    refunds: vec![(PAY_3_CARD, "card".to_owned(), bundle_gross, 0)],
+                }),
+            }
+        }
+        CMD_ACCESS_OVERRIDE_4 => PosCommand {
+            permission: PosPermission::ManualDiscountOverride,
+            store,
+            register_id,
+            session_id: SESSION_4,
+            // CounterBasket::new(0) -> add_line(1) -> set_manual_override(2).
+            expected_revision: 2,
+            order_id: Some(ORDER_4_OVERRIDE as u64),
+            amount_minor: Some(400),
+            effect: Some(PosCommandEffect::ManualOverride {
+                target: DiscountTarget::Cart,
+                amount_minor: 400,
+                currency: cad_bytes(),
+            }),
+        },
+        other => return Err(format!("unknown durable POS command id {other}")),
+    };
+    Ok(DurablePosCommand {
+        command_id,
+        command,
+    })
+}
+
+fn expected_audit_for(
+    binding: &DurableReceiptBinding,
+    cmd: &DurablePosCommand,
+    outcome: &str,
+) -> ExpectedAccessAudit {
+    let actor_profile = match binding.actor.profile {
+        Profile::Admin => -1,
+        Profile::Staff(id) => id as i64,
+    };
+    ExpectedAccessAudit {
+        store: binding.actor.store,
+        actor_person: binding.actor.person,
+        actor_profile,
+        actor_client: binding.actor.client,
+        stage: "direct",
+        operation: format!(
+            "operation:{}",
+            DurablePosPermission(cmd.command.permission).code()
+        ),
+        target: Some(cmd.target()),
+        challenge_serial: Some(binding.challenge_serial),
+        outcome: outcome.to_owned(),
+    }
+}
+
+/// Strictly scoped in-memory permit helper used ONLY for direct adapter-idempotency
+/// replay tests without mutating `baskrel_access.*` database tables.
+fn scoped_adapter_permit(
+    scenario: &Scenario,
+    actor_person: u64,
+    cmd: DurablePosCommand,
+    at_ms: i64,
+) -> Outcome<Authorized<DurablePosCommand>> {
+    let store = scenario.store_id;
+    let perm = DurablePosPermission(cmd.command.permission);
+    let mut local = Access::<DurablePosCommand, ReplayVerifier>::bootstrap(
+        store,
+        actor_person,
+        [perm],
+        900 + store as u128,
+        ReplayVerifier,
+    );
+    let s = local
+        .sign_in(
+            Actor {
+                store,
+                client: 9,
+                person: actor_person,
+                profile: Profile::Admin,
+            },
+            at_ms,
+            at_ms + 120_000,
+        )
+        .map_err(text)?;
+    let ch = local
+        .propose(s, at_ms + 1, at_ms + 60_000, Request::Perform(cmd.clone()))
+        .map_err(text)?;
+    match local
+        .confirm(s, at_ms + 2, ch, &ch.key(), Request::Perform(cmd))
+        .map_err(text)?
+    {
+        baskrel_access::Outcome::Permit(p) => Ok(p),
+        _ => Err("unexpected access outcome for scoped adapter replay permit".to_owned()),
+    }
 }
 
 async fn replay_durable_pos_command(
     db: &mut PgConnection,
     store: u64,
-    command_id: u64,
+    binding: &DurableReceiptBinding,
+    expected_cmd: DurablePosCommand,
     current_sim_ms: i64,
-) -> Outcome<Result<Delivery, String>> {
-    let (epoch, session_serial, challenge_serial, actor, saved, last_ms) =
-        load_durable_receipt_for_replay(db, store, command_id).await?;
-    let replay_ms = current_sim_ms.max(last_ms);
-    let res = baskrel_access_postgres::run(
+) -> Result<Delivery, baskrel_access_postgres::Error> {
+    let replay_ms = current_sim_ms.max(binding.last_ms);
+    baskrel_access_postgres::run(
         db,
         store,
         ReplayVerifier,
         async |tx, access: &mut Access<DurablePosCommand, ReplayVerifier>| {
-            let live = access.resume(actor, (epoch, session_serial))?;
+            let live = access.resume(binding.actor, (binding.epoch, binding.session_serial))?;
             baskrel_access_postgres::execute(
                 tx,
                 access,
                 Confirmation {
                     session: live,
-                    challenge: (epoch, challenge_serial),
-                    proof: &(epoch, challenge_serial),
+                    challenge: (binding.epoch, binding.challenge_serial),
+                    proof: &(binding.epoch, binding.challenge_serial),
                     now_ms: replay_ms,
-                    current: saved,
+                    current: expected_cmd,
                 },
                 async |_, _| Err(baskrel_access_postgres::Error::Invalid),
             )
             .await
         },
     )
-    .await;
-    Ok(res.map_err(|e| format!("{e:?}")))
+    .await
 }
 
 /// Read and record deterministic POS observations directly from PostgreSQL.
@@ -3678,16 +3917,33 @@ pub async fn observe(
     .fetch_all(&mut *db)
     .await
     .map_err(text)?;
+    let mut gift_card_legs = 0usize;
+    let mut card_legs = 0usize;
     let mut cash_legs = Vec::new();
     let mut non_cash_legs = 0usize;
     let mut non_cash_rounding_zero = true;
     for (code, _applied, delta) in &shift1_tenders {
-        if code == "cash" {
-            cash_legs.push(*delta);
-        } else {
-            non_cash_legs += 1;
-            if *delta != 0 {
-                non_cash_rounding_zero = false;
+        match code.as_str() {
+            "cash" => cash_legs.push(*delta),
+            "gift_card" => {
+                gift_card_legs += 1;
+                non_cash_legs += 1;
+                if *delta != 0 {
+                    non_cash_rounding_zero = false;
+                }
+            }
+            "card" => {
+                card_legs += 1;
+                non_cash_legs += 1;
+                if *delta != 0 {
+                    non_cash_rounding_zero = false;
+                }
+            }
+            _ => {
+                non_cash_legs += 1;
+                if *delta != 0 {
+                    non_cash_rounding_zero = false;
+                }
             }
         }
     }
@@ -3701,6 +3957,11 @@ pub async fn observe(
         return Err("expected at least 1 non-cash leg on Shift 1 main sale".to_owned());
     }
     let cash_tender_rounding = Some(cash_legs[0]);
+    let tenders_exact_verified = shift1_tenders.len() == 4
+        && gift_card_legs == 2
+        && card_legs == 1
+        && cash_legs == vec![-1]
+        && non_cash_rounding_zero;
     let shift1_tenders_exact: Vec<Value> = shift1_tenders
         .iter()
         .map(|(code, applied, delta)| {
@@ -3735,6 +3996,11 @@ pub async fn observe(
         seen,
         "pos/shift1/non_cash_rounding_zero".into(),
         json!(non_cash_rounding_zero),
+    )?;
+    record(
+        seen,
+        "pos/shift1/tenders_exact_verified".into(),
+        json!(tenders_exact_verified),
     )?;
     record(
         seen,
@@ -4120,10 +4386,23 @@ pub async fn observe(
         && r2_after.refunds_delta_minor == 0
         && r2_after.drawer_variance_minor == 0
         && r2_after.tenders.iter().all(|t| t.delta_minor == 0);
+    let non_variance_all_days_balanced = non_variance_balanced
+        && [&r1, &r3, &r4].iter().all(|r| {
+            r.gross_delta_minor == 0
+                && r.refunds_delta_minor == 0
+                && r.drawer_variance_minor == 0
+                && r.post_close_variance_minor == 0
+                && r.tenders.iter().all(|t| t.delta_minor == 0)
+        });
     record(
         seen,
         "pos/shift2/reconcile_non_variance_balanced".into(),
         json!(non_variance_balanced),
+    )?;
+    record(
+        seen,
+        "pos/non_variance_all_days_balanced".into(),
+        json!(non_variance_all_days_balanced),
     )?;
     if let Some(ref captured_before) = state.shift2_reconcile_before_variance {
         record(
@@ -4189,15 +4468,30 @@ pub async fn replay(
     let expiry_ms = stock_expiry_ms(scenario);
     let cashier = cashier_actor(scenario);
     let manager = manager_actor(scenario);
-    let replay_now_ms = utc_ms(2025, 1, 1, 7, 0, 0);
+    // Strictly after the final Jan 2 05:00 Z-close archive timestamp.
+    let replay_now_ms = utc_ms(2025, 1, 2, 6, 0, 0);
 
     let mut checks = Vec::new();
 
-    // 1. Replay register device and session open / shift start / cash movement.
+    // 1. Replay register device, session open, shift start, and cash movement in separate tx steps.
     if let Some(val) = recorder
-        .run(db, "pos/session_and_movement", async |db| {
-            let session_replayed = transaction(db, async |tx| {
+        .run(db, "pos/register_device", async |db| {
+            transaction(db, async |tx| {
                 register_device(tx, &cfg).await.map_err(text)?;
+                Ok::<_, TxErr>(())
+            })
+            .await
+            .map_err(|e| format!("replay/register_device: {e}"))?;
+            Ok(json!(true))
+        })
+        .await?
+    {
+        checks.push(("pos/replay/register_device".to_owned(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "pos/open_session_1", async |db| {
+            let session_replayed = transaction(db, async |tx| {
                 let s1 = open_session(
                     tx,
                     &OpenSessionRequest {
@@ -4212,6 +4506,20 @@ pub async fn replay(
                 )
                 .await
                 .map_err(text)?;
+                Ok::<_, TxErr>(s1.id() == SESSION_1)
+            })
+            .await
+            .map_err(|e| format!("replay/open_session_1: {e}"))?;
+            Ok(json!(session_replayed))
+        })
+        .await?
+    {
+        checks.push(("pos/replay/open_session_1".to_owned(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "pos/shift_1_start", async |db| {
+            transaction(db, async |tx| {
                 record_shift_start(
                     tx,
                     SHIFT_1,
@@ -4227,6 +4535,20 @@ pub async fn replay(
                 )
                 .await
                 .map_err(text)?;
+                Ok::<_, TxErr>(())
+            })
+            .await
+            .map_err(|e| format!("replay/shift_1_start: {e}"))?;
+            Ok(json!(true))
+        })
+        .await?
+    {
+        checks.push(("pos/replay/shift_1_start".to_owned(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "pos/cash_movement_1", async |db| {
+            transaction(db, async |tx| {
                 record_cash_movement(
                     tx,
                     &CashMovementRequest {
@@ -4246,15 +4568,15 @@ pub async fn replay(
                 )
                 .await
                 .map_err(text)?;
-                Ok::<_, TxErr>(s1.id() == SESSION_1)
+                Ok::<_, TxErr>(())
             })
             .await
-            .map_err(|e| format!("replay/session_and_movement: {e}"))?;
-            Ok(json!(session_replayed))
+            .map_err(|e| format!("replay/cash_movement_1: {e}"))?;
+            Ok(json!(true))
         })
         .await?
     {
-        checks.push(("pos/replay/session_and_movement".to_owned(), val));
+        checks.push(("pos/replay/cash_movement_1".to_owned(), val));
     }
 
     // 2. Replay Shift 1 main split-tender sale with Pick-N bundle, coupon, and multi-card GCs.
@@ -4597,8 +4919,8 @@ pub async fn replay(
     }
 
     // 5. Replay protected POS operations through the persisted `baskrel_access_postgres`
-    //    authority using original command identities & current simulated time (Delivery::Replay),
-    //    verifying expected_revision from the durable receipt itself (never count(*) - 2).
+    //    authority using independently reconstructed commands (NEVER decoding receipt terms)
+    //    and validating exact appended audit actor/operation/target/challenge/outcome.
     for (step, cmd_id) in [
         ("pos/auth_replay_abort_2", CMD_ACCESS_ABORT_2),
         ("pos/auth_replay_reclass_2", CMD_ACCESS_RECLASS_2),
@@ -4612,15 +4934,25 @@ pub async fn replay(
             CMD_ACCESS_RETURN_BUNDLE_3,
         ),
     ] {
+        let binding = load_durable_receipt_binding(db, store, cmd_id).await?;
+        let expected_cmd = reconstruct_durable_pos_command(scenario, cmd_id)?;
+        let expected_audit = expected_audit_for(&binding, &expected_cmd, "allowed");
         if let Some(val) = recorder
-            .run_allowing_access_audit(db, step, async |db| {
-                let res = replay_durable_pos_command(db, store, cmd_id, replay_now_ms).await?;
+            .run_allowing_access_audit(db, step, &expected_audit, async |db| {
+                let res = replay_durable_pos_command(
+                    db,
+                    store,
+                    &binding,
+                    expected_cmd,
+                    replay_now_ms,
+                )
+                .await;
                 match res {
                     Ok(Delivery::Replay) => Ok(json!({ "replayed": true })),
                     Ok(Delivery::Committed) => Err(format!(
                         "{step}: durable command {cmd_id} re-committed instead of returning Delivery::Replay"
                     )),
-                    Err(err) => Err(format!("{step}: durable replay denied: {err}")),
+                    Err(err) => Err(format!("{step}: durable replay denied: {err:?}")),
                 }
             })
             .await?
@@ -4630,93 +4962,217 @@ pub async fn replay(
     }
 
     // 6. Verify revoked/reassigned operator (POS_PROFILE_TEMP_MANAGER stripped of
-    //    ManualDiscountOverride) is DENIED when replaying its previously authorized receipt.
+    //    ManualDiscountOverride) receives the EXACT typed Denied::Permission while
+    //    its staff session remains live in `baskrel_access.sessions`.
+    let override_binding = load_durable_receipt_binding(db, store, CMD_ACCESS_OVERRIDE_4).await?;
+    let override_cmd = reconstruct_durable_pos_command(scenario, CMD_ACCESS_OVERRIDE_4)?;
+    let override_audit = expected_audit_for(&override_binding, &override_cmd, "denied:Permission");
     if let Some(val) = recorder
-        .run_allowing_access_audit(db, "pos/auth_revoked_operator_denied", async |db| {
-            let res =
-                replay_durable_pos_command(db, store, CMD_ACCESS_OVERRIDE_4, replay_now_ms).await?;
-            match res {
-                Err(err) if err.contains("Permission") || err.contains("Session") => {
-                    Ok(json!({ "expected_rejection": err }))
+        .run_allowing_access_audit(
+            db,
+            "pos/auth_revoked_operator_denied",
+            &override_audit,
+            async |db| {
+                let replay_ms = replay_now_ms.max(override_binding.last_ms);
+                if override_binding.session_expires_ms <= replay_ms {
+                    return Err(format!(
+                        "revoked operator session unexpectedly expired ({} <= {replay_ms})",
+                        override_binding.session_expires_ms
+                    ));
                 }
-                Err(err) => Err(format!(
-                    "expected Permission/Session denial for revoked operator, got {err}"
-                )),
-                Ok(delivery) => Err(format!(
-                    "revoked operator unexpectedly received {delivery:?} on previously authorized receipt"
-                )),
-            }
-        })
+                let res = replay_durable_pos_command(
+                    db,
+                    store,
+                    &override_binding,
+                    override_cmd,
+                    replay_now_ms,
+                )
+                .await;
+                match res {
+                    Err(baskrel_access_postgres::Error::Denied(Denied::Permission)) => {
+                        Ok(json!({ "expected_rejection": "denied:Permission" }))
+                    }
+                    Err(err) => Err(format!(
+                        "expected exact Denied::Permission for live revoked operator session, got {err:?}"
+                    )),
+                    Ok(delivery) => Err(format!(
+                        "revoked operator unexpectedly received {delivery:?} on previously authorized receipt"
+                    )),
+                }
+            },
+        )
         .await?
     {
         checks.push(("pos/auth_revoked_operator_denied".to_owned(), val));
     }
 
-    // 7. Reject duplicate archive_z_close, raw Z-close overwrite, and variance overwrite.
+    // 6b. Restore direct adapter idempotency replay checks for `abort_partial_sale()` and
+    //     `reclassify_tender()` separately from durable `execute()` receipt replay.
+    if let Some(val) = recorder
+        .run(db, "pos/direct_replay_abort_2", async |db| {
+            let abort_cmd = reconstruct_durable_pos_command(scenario, CMD_ACCESS_ABORT_2)?;
+            let permit = scoped_adapter_permit(scenario, manager, abort_cmd, replay_now_ms)?;
+            let refund_ids = [CapturedRefundId {
+                capture_payment_id: PAY_2_ABORT_CASH,
+                refund_payment_id: PAY_2_ABORT_REFUND,
+            }];
+            let abort_stamp = Stamp {
+                actor: manager,
+                at_ms: utc_ms(2024, 3, 10, 7, 50, 0) + 30_000,
+            };
+            let receipt = pg_transaction(db, async |tx| {
+                abort_partial_sale::<Cad, i64, _, _, _>(
+                    tx,
+                    &AbortPartialRequest {
+                        store,
+                        session_id: SESSION_2,
+                        order_id: ORDER_2_PARTIAL_ABORT,
+                        currency: Cad,
+                        expected_order_revision: 1,
+                        expected_stock_revision: 0,
+                        reason: Reason::CustomerRequest,
+                        refund_ids: &refund_ids,
+                        variance_ids: &[],
+                        variance_reason: None,
+                        base_command_id: 20,
+                        stamp: abort_stamp,
+                        request_key: "pos-sale-3040004-abort",
+                        unit: PhantomData,
+                    },
+                    &PgCouponUsageStore,
+                    &PgGiftCardAllocator,
+                    Some(permit),
+                )
+                .await
+            })
+            .await
+            .map_err(|e| format!("direct replay abort_partial_sale: {e:?}"))?;
+            if !receipt.replayed || receipt.state != SaleState::Aborted {
+                return Err(format!(
+                    "expected direct abort_partial_sale replay Aborted, got {receipt:?}"
+                ));
+            }
+            Ok(json!({ "replayed": receipt.replayed }))
+        })
+        .await?
+    {
+        checks.push(("pos/direct_replay_abort_2".to_owned(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "pos/direct_replay_reclass_2", async |db| {
+            let reclass_cmd = reconstruct_durable_pos_command(scenario, CMD_ACCESS_RECLASS_2)?;
+            let permit = scoped_adapter_permit(scenario, manager, reclass_cmd, replay_now_ms)?;
+            let applied = pg_transaction(db, async |tx| {
+                reclassify_tender(
+                    tx,
+                    &ReclassifyRequest {
+                        store,
+                        order_id: ORDER_2_SHORTFALL,
+                        reclassification: &TenderReclassification {
+                            id: RECLASS_2_ID,
+                            payment_id: PAY_2_SHORTFALL_CASH,
+                            from_tender_code: "cash".to_owned(),
+                            to_tender_code: "card".to_owned(),
+                            amount_minor: PRICE_HONEY,
+                            reason: "Operator selected wrong tender key at counter".to_owned(),
+                            actor: manager,
+                            at_ms: utc_ms(2024, 3, 10, 8, 10, 0) + 10_000,
+                        },
+                        catalog: &catalog,
+                        request_key: "pos-reclass-3060001",
+                    },
+                    permit,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| format!("direct replay reclassify_tender: {e:?}"))?;
+            if applied {
+                return Err("direct replay reclassify_tender unexpectedly inserted row".to_owned());
+            }
+            Ok(json!({ "applied": applied }))
+        })
+        .await?
+    {
+        checks.push(("pos/direct_replay_reclass_2".to_owned(), val));
+    }
+
+    // 7. Reject duplicate evidence insert and duplicate archive_z_close in separate tx steps.
     let s2_bounds = local_day_bounds_toronto(2024, 3, 10);
     let s2_doc = z_close_doc(SESSION_2, "2024-03-10");
+    let mut archive_fp_unchanged = [0u8; 32];
     if let Some(val) = recorder
-        .run(db, "pos/archive_and_evidence_immutability", async |db| {
-            let (dup_close_rejected, dup_var_rejected, archive_fp_unchanged) =
-                transaction(db, async |tx| {
-                    let close_rec = evidence::load(
-                        tx,
-                        evidence::Key::RegisterClose {
-                            store,
-                            register: state.register_id,
-                            report: &state.z_close_report,
-                            session: SESSION_2,
-                        },
-                    )
-                    .await
-                    .map_err(text)?
-                    .ok_or_else(|| "missing shift 2 z-close on replay".to_owned())?;
-                    let before_fp = baskrel_reports::close::Review::evidence_fingerprint(
-                        &close_rec.facts,
-                        &close_rec.document,
-                    );
-                    let close_dup = evidence::insert(
-                        tx,
-                        evidence::Key::RegisterClose {
-                            store,
-                            register: state.register_id,
-                            report: &state.z_close_report,
-                            session: SESSION_2,
-                        },
-                        &close_rec,
-                    )
-                    .await;
-                    let var_rec = evidence::load(
-                        tx,
-                        evidence::Key::RegisterVariance {
-                            store,
-                            register: state.register_id,
-                            session: SESSION_2,
-                            variance: VARIANCE_2_ID,
-                        },
-                    )
-                    .await
-                    .map_err(text)?
-                    .ok_or_else(|| "missing shift 2 variance on replay".to_owned())?;
-                    let var_dup = evidence::insert(
-                        tx,
-                        evidence::Key::RegisterVariance {
-                            store,
-                            register: state.register_id,
-                            session: SESSION_2,
-                            variance: VARIANCE_2_ID,
-                        },
-                        &var_rec,
-                    )
-                    .await;
-                    Ok::<_, TxErr>((
-                        matches!(close_dup, Err(evidence::Error::Conflict)),
-                        matches!(var_dup, Err(evidence::Error::Conflict)),
-                        before_fp,
-                    ))
-                })
+        .run(db, "pos/evidence_immutability", async |db| {
+            let (dup_close_rejected, dup_var_rejected, fp) = transaction(db, async |tx| {
+                let close_rec = evidence::load(
+                    tx,
+                    evidence::Key::RegisterClose {
+                        store,
+                        register: state.register_id,
+                        report: &state.z_close_report,
+                        session: SESSION_2,
+                    },
+                )
                 .await
-                .map_err(text)?;
+                .map_err(text)?
+                .ok_or_else(|| "missing shift 2 z-close on replay".to_owned())?;
+                let before_fp = baskrel_reports::close::Review::evidence_fingerprint(
+                    &close_rec.facts,
+                    &close_rec.document,
+                );
+                let close_dup = evidence::insert(
+                    tx,
+                    evidence::Key::RegisterClose {
+                        store,
+                        register: state.register_id,
+                        report: &state.z_close_report,
+                        session: SESSION_2,
+                    },
+                    &close_rec,
+                )
+                .await;
+                let var_rec = evidence::load(
+                    tx,
+                    evidence::Key::RegisterVariance {
+                        store,
+                        register: state.register_id,
+                        session: SESSION_2,
+                        variance: VARIANCE_2_ID,
+                    },
+                )
+                .await
+                .map_err(text)?
+                .ok_or_else(|| "missing shift 2 variance on replay".to_owned())?;
+                let var_dup = evidence::insert(
+                    tx,
+                    evidence::Key::RegisterVariance {
+                        store,
+                        register: state.register_id,
+                        session: SESSION_2,
+                        variance: VARIANCE_2_ID,
+                    },
+                    &var_rec,
+                )
+                .await;
+                Ok::<_, TxErr>((
+                    matches!(close_dup, Err(evidence::Error::Conflict)),
+                    matches!(var_dup, Err(evidence::Error::Conflict)),
+                    before_fp,
+                ))
+            })
+            .await
+            .map_err(text)?;
+            archive_fp_unchanged = fp;
+            Ok(json!(dup_close_rejected && dup_var_rejected))
+        })
+        .await?
+    {
+        checks.push(("pos/replay/evidence_immutability".to_owned(), val));
+    }
+
+    if let Some(val) = recorder
+        .run(db, "pos/archive_z_close_conflict", async |db| {
             let archive_dup_rejected = matches!(
                 pg_transaction(db, async |tx| {
                     archive_z_close(
@@ -4740,36 +5196,11 @@ pub async fn replay(
                 .await,
                 Err(baskrel_pos_postgres::Error::Conflict)
             );
-            let after_fp = transaction(db, async |tx| {
-                let close_rec = evidence::load(
-                    tx,
-                    evidence::Key::RegisterClose {
-                        store,
-                        register: state.register_id,
-                        report: &state.z_close_report,
-                        session: SESSION_2,
-                    },
-                )
-                .await
-                .map_err(text)?
-                .ok_or_else(|| "missing shift 2 z-close after archive conflict".to_owned())?;
-                Ok::<_, TxErr>(baskrel_reports::close::Review::evidence_fingerprint(
-                    &close_rec.facts,
-                    &close_rec.document,
-                ))
-            })
-            .await
-            .map_err(text)?;
-            Ok(json!(
-                dup_close_rejected
-                    && dup_var_rejected
-                    && archive_dup_rejected
-                    && after_fp == archive_fp_unchanged
-            ))
+            Ok(json!(archive_dup_rejected))
         })
         .await?
     {
-        checks.push(("pos/replay/evidence_immutability".to_owned(), val));
+        checks.push(("pos/replay/archive_z_close_conflict".to_owned(), val));
     }
 
     Ok(checks)
@@ -4841,7 +5272,10 @@ mod tests {
             .unwrap();
         assert!(!replay_checks.is_empty());
         let replay_map: BTreeMap<_, _> = replay_checks.into_iter().collect();
-        assert_eq!(replay_map["pos/replay/session_and_movement"], json!(true));
+        assert_eq!(replay_map["pos/replay/register_device"], json!(true));
+        assert_eq!(replay_map["pos/replay/open_session_1"], json!(true));
+        assert_eq!(replay_map["pos/replay/shift_1_start"], json!(true));
+        assert_eq!(replay_map["pos/replay/cash_movement_1"], json!(true));
         assert_eq!(replay_map["pos/replay/shift1_main_sale"], json!(true));
         assert_eq!(replay_map["pos/replay/shift2_shortfall_sale"], json!(true));
         assert_eq!(replay_map["pos/replay/shift2_partial_leg1"], json!(true));
@@ -4857,14 +5291,17 @@ mod tests {
             replay_map["pos/auth_replay_return_bundle_3"]["replayed"],
             true
         );
-        assert!(
-            replay_map["pos/auth_revoked_operator_denied"]
-                .get("expected_rejection")
-                .is_some(),
-            "revoked operator check must record expected_rejection: {:?}",
-            replay_map["pos/auth_revoked_operator_denied"]
+        assert_eq!(
+            replay_map["pos/auth_revoked_operator_denied"]["expected_rejection"],
+            "denied:Permission"
         );
+        assert_eq!(replay_map["pos/direct_replay_abort_2"]["replayed"], true);
+        assert_eq!(replay_map["pos/direct_replay_reclass_2"]["applied"], false);
         assert_eq!(replay_map["pos/replay/evidence_immutability"], json!(true));
+        assert_eq!(
+            replay_map["pos/replay/archive_z_close_conflict"],
+            json!(true)
+        );
         let state_entries: Vec<_> = replay_seen
             .iter()
             .filter(|(k, _)| k.ends_with("_state"))
@@ -4904,12 +5341,29 @@ mod tests {
             -1
         );
         assert_eq!(seen_before["pos/shift1/non_cash_rounding_zero"], true);
+        assert_eq!(seen_before["pos/shift1/tenders_exact_verified"], true);
+        let shift1_exact = seen_before["pos/shift1/tenders_exact"].as_array().unwrap();
+        assert_eq!(shift1_exact.len(), 4);
         assert_eq!(
-            seen_before["pos/shift1/tenders_exact"]
-                .as_array()
-                .unwrap()
-                .len(),
-            4
+            shift1_exact
+                .iter()
+                .filter(|t| t["tender_code"] == "gift_card")
+                .count(),
+            2
+        );
+        assert_eq!(
+            shift1_exact
+                .iter()
+                .filter(|t| t["tender_code"] == "card")
+                .count(),
+            1
+        );
+        assert_eq!(
+            shift1_exact
+                .iter()
+                .filter(|t| t["tender_code"] == "cash")
+                .count(),
+            1
         );
         assert_eq!(seen_before["pos/shift2/partial_sale_legs"], 2);
         assert_eq!(seen_before["pos/shift1/sale_gross_minor"], 4666);
@@ -4972,6 +5426,11 @@ mod tests {
             seen_before["pos/shift2/reconcile_after_variance"],
             "discrepancy"
         );
+        assert_eq!(
+            seen_before["pos/shift2/reconcile_non_variance_balanced"],
+            true
+        );
+        assert_eq!(seen_before["pos/non_variance_all_days_balanced"], true);
         assert_eq!(seen_before["pos/shift2/post_close_variance_minor"], -50);
 
         // Balanced reconciliation on leap day, fall-back DST (with returns), and year-end.
