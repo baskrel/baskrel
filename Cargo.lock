@@ -214,6 +214,8 @@ dependencies = [
  "baskrel-pricing",
  "baskrel-tax",
  "baskrel-values",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

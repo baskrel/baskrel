@@ -60,6 +60,14 @@ After clearing a cart, reload it before adding items on another device. If the c
 
 The adapter stores a single quantity per variant. If gift messages or custom options distinguish two lines of the same variant, preserve those selections separately under store control.
 
+## Keep two sizes of one SKU separate
+
+Use `baskrel_cart::selections::Items` in memory when the lines share selling terms. Resolve all choices first, including defaults. Save the product, reviewed revision and complete values in `Some(Selection)` on each configured `Item`. Use `None` for plain merchandise. Preserve these items in your own storage if you use the variant map above. Loading that map alone loses the sizes.
+
+Validate restored items with `Items::from_lines`. It rejects duplicate IDs and duplicate merchandise. Recheck stale choices against the catalogue before combining lines. Keep distinct prices or other selling terms on separate quote lines.
+
+For example, give red S line 7 and red M line 8. Pass a fresh ID to `put` for another red S. Even if S came from a default, the quantity on line 7 increases. To edit line 8, call `put` with ID 8 and the new total quantity in thousandths. If the shopper changes M to S, resolve the new choice first. The quantities combine on line 7, `put` returns 7 and `remove(8)` now fails. Use the returned ID for further edits.
+
 ## Rebuild the quote
 
 Resolve current catalogue prices, units, stock and [customer discounts](coupons.md). Assign distinct row IDs and a tax treatment to each `Line`. Use tax-exclusive prices. A `Kind::Product` bears stock. A `Kind::Custom` can be discountable or returnable but carries no stock. Use separate `Shipping` and `Fee` rows for charges.
