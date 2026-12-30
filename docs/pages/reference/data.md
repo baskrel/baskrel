@@ -326,6 +326,8 @@ Created by `baskrel-search-postgres`.
 | `offers` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `sku`, `title`, `price_cents`, `availability`, `updated_at_ms`, `attributes`, `choice_text`, `ordinary_text`, `ordinary_vector`, `normalized_text`, `trigrams`, `search_vector` |
 | `offer_groups` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `ordinal`, `attributes` |
 | `refresh_work` | `id`, `store`, `channel`, `currency`, `product`, `withdrawal`, `variant`, `created_at_ms` |
+| `search_builds` | `store`, `channel`, `currency`, `live`, `staging`, `scan_complete` |
+| `product_generations` | `store`, `channel`, `currency`, `product`, `generation`, `withdrawn` |
 
 ## baskrel_seo
 

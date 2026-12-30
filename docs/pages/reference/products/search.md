@@ -55,13 +55,13 @@ Migration [0003_catalogue_index.sql](https://github.com/baskrel/baskrel/blob/mai
 3. For configured products, pass `Some(&prepared)` from all assignments, including hidden ones. Omit hidden offers from `variants`. If a hidden variant owns red XL, a wildcard cannot inherit it. A sold-out public winner stays indexed. Variants with no winning groups drop out.
 4. Call `baskrel_search_postgres::publish(tx, &projection, dictionary, &extensions)` in a short `READ COMMITTED` transaction. Roll back on error. Advance the generation for every contributing change, including stock and prices. Publishing no winning offers withdraws the product. The generation marker prevents older or equal retries from restoring it.
 
-Grant the publisher `USAGE` on `baskrel_search`, `SELECT`, `INSERT` and `UPDATE` on `product_revisions`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `products`, and `SELECT` and `INSERT` on `offers` and `offer_groups`. The application supplies the publication job and keeps withdrawals current.
+Apply search migrations through `0005_search_builds.sql` first. Grant the publisher `USAGE` on `baskrel_search`, `SELECT` on `search_builds`, `SELECT`, `INSERT` and `UPDATE` on both `product_revisions` and `product_generations`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `products`, and `SELECT` and `INSERT` on `offers` and `offer_groups`. The application supplies the publication job and keeps withdrawals current.
 
 Each publication refreshes the product summary from public offers and winning groups in the same transaction. If an earlier publisher left summaries incomplete, stop that publisher and republish the affected products at a higher generation before enabling catalogue reads.
 
 ## Refresh changed products
 
-Apply `0004_refresh_work.sql` before enabling catalogue traffic. Give each role schema `USAGE`. Source writers need `INSERT` on `baskrel_search.refresh_work`. Give the maintenance worker the publisher grants, `UPDATE` on `offers`, `SELECT`, `UPDATE` for row locking and `DELETE` on `refresh_work`, and permission to reread the source.
+Apply `0004_refresh_work.sql` and `0005_search_builds.sql` before enabling catalogue traffic. Give each role schema `USAGE`. Source writers need `INSERT` on `baskrel_search.refresh_work`. Give the maintenance worker the publisher grants, `UPDATE` on `offers`, `SELECT`, `UPDATE` for row locking and `DELETE` on `refresh_work`, and permission to reread the source.
 
 In the transaction that changes the source, call `enqueue(tx, &context, product, change).await?` for each affected context. Roll back the source change if enqueue fails.
 
@@ -71,13 +71,49 @@ In the transaction that changes the source, call `enqueue(tx, &context, product,
 | Withdrawal, hidden variant or newly private text | `Change::Withdraw` hides the whole product from both modes, totals and buckets at commit until a fresh public projection commits. |
 | Price or stock | `Change::Offer(variant_id)` for **each** affected offer, including all variants sharing a balance. Displayed values may lag. Recheck them at checkout. |
 
-Run a separate bounded maintenance pool. In one short `READ COMMITTED` transaction, call `claim(tx, limit).await?` once. The limit counts events. Locked work can be skipped. For each returned `Work`, reread current source data **after** claiming, build the complete public projection with `work.generation` and call `finish(tx, &work, &projection, dictionary, &extensions).await?`. Pass no winning offers for a withdrawn product. Offer-only batches update existing offers and one summary, preserving choice groups and deletions.
+Run a separate bounded maintenance pool. In one short `READ COMMITTED` transaction, call `claim(tx, limit).await?` once. The limit counts events. Locked work can be skipped. For each returned `Work`, reread current source data **after** claiming, build the complete public projection with `work.generation` and call `finish(tx, &work, &projection, dictionary, &extensions).await?`. Pass no winning offers for a withdrawn product. Offer-only batches update existing offers and their product summary in each build, preserving choice groups and withdrawals. During a rebuild the worker also uses the complete projection to initialize a missing staging product.
 
 Commit the whole batch or roll it back on any error. On a later attempt, claim and reread again. Discard previous work and projections. Event IDs can commit out of order. Never use the last processed ID as a cursor. Keep generic search documents current separately.
 
+## Rebuild during catalogue traffic
+
+How can I switch to a new index while checkout keeps recording changes? Use the bounded maintenance pool and short `READ COMMITTED` transactions. Pause bulk work under checkout pressure. Give the authorized rebuild host the maintenance grants plus `INSERT` and `UPDATE` on `search_builds` and `DELETE` on `product_revisions`. Keep those extra grants away from ordinary workers.
+
+1. Commit `begin_build(tx, &context)` before scanning. Save the returned build ID and read `live` from that context’s `search_builds` row. Build 1 serves until the first switch. Only one staging build can run per context. Publications and refreshes now update both builds.
+2. Scan in bounded batches. For each product call `lock_for_stage(tx, &context, build, product)`, then reread the authoritative data and construct a projection with the returned generation. Call `stage(tx, build, &projection, dictionary, &extensions)` in that transaction. An already refreshed generation stays in place. Roll back on error and discard that batch’s projections.
+3. Check every source page and [compare the staging results](#check-a-staging-build) with authoritative data. Only then commit `complete_scan(tx, &context, build)`. This records the host’s verification and closes the scan. Core cannot check the source on the host’s behalf.
+4. Keep draining changes. `freshness(tx, &context)` returns the pending count and oldest event time in Unix milliseconds. An empty queue gives `Ok((0, None))`. Commit `activate(tx, &context, expected_live, build)` when caught up. The switch checks the live and staging IDs, verification marker and absence of committed work together. Each query reads the live ID and pending withdrawals in the same snapshot as its results.
+5. Call `retire(tx, &context, old_build, limit)` in small transactions. It removes up to that many old product revisions including their offers and groups, skipping locked rows. Check again after other cleanup workers finish. Product generations survive retirement, including withdrawals omitted by the scan.
+
+### Check a staging build
+
+`SearchPool::catalogue` always reads the live build. Run this check on the maintenance connection before `complete_scan`. Bind the trusted store, channel, currency and staging ID as `$1` through `$4`. Bind the last product and variant IDs as `$5` and `$6`, starting with zero for both.
+
+```sql
+WITH visible AS (
+    SELECT p.*
+    FROM baskrel_search.products p
+    WHERE (p.store, p.channel, p.currency, p.build) = ($1, $2, $3, $4)
+      AND NOT EXISTS (
+          SELECT FROM baskrel_search.refresh_work w
+          WHERE w.withdrawal AND (w.store, w.channel, w.currency, w.product)
+                               = (p.store, p.channel, p.currency, p.product)
+      )
+)
+SELECT p.product, p.representative_variant, p.price_cents AS card_price,
+       o.variant, o.price_cents AS variant_price, o.availability
+FROM visible p
+JOIN baskrel_search.offers o USING (store, channel, currency, build, product)
+WHERE (p.product, o.variant) > ($5, $6)
+ORDER BY p.product, o.variant
+LIMIT 200;
+```
+
+Page to exhaustion, carrying the last pair forward. For product mode count each distinct product once across page boundaries and compare the representative ID and card price. For variant mode count each offer and compare its ID, price and availability. Use the same ID order and withdrawal exclusions for the authoritative source. If writes change the comparison, reconcile the affected keys and check again before marking the scan complete.
+
 ## Browse the public catalogue
 
-Give the dedicated search reader schema access and `SELECT` on `baskrel_search.search_limits`, `products`, `offers`, `offer_groups` and `refresh_work`. Pass a trusted context to `baskrel_search::catalogue::CatalogueQuery::storefront(context)`. Set structured filters on `q.query.facets` and call `pool.catalogue(&q, &extensions).await?` under the [same search limits](#store-search-limits). A different store or currency, hidden or archived access and invalid query limits fail validation.
+Give the dedicated search reader schema access and `SELECT` on `baskrel_search.search_limits`, `products`, `offers`, `offer_groups`, `refresh_work` and `search_builds`. Pass a trusted context to `baskrel_search::catalogue::CatalogueQuery::storefront(context)`. Set structured filters on `q.query.facets` and call `pool.catalogue(&q, &extensions).await?` under the [same search limits](#store-search-limits). A different store or currency, hidden or archived access and invalid query limits fail validation.
 
 Set `q.query.text` for [text search](#text-matching-and-ranking). The default `TextScope::All` searches shared and variant fields, including SKUs and winning choice values. Set `q.text_scope = TextScope::Shared` to search only the shared document. Both scopes apply all structured filters. Use the same extension configuration when publishing and searching. With extensions, the publisher needs access to `show_trgm(text)` as well as `unaccent` in the extension schema. Republish at a higher generation after changing configuration.
 
@@ -160,7 +196,7 @@ Extension schemas and custom dictionary names use `validate_sql_ident`. Names co
 | --- | --- |
 | `Busy` | Local permits or database slots are full, or a policy edit blocks admission. Offer a retryable response. A policy edit also returns this error if its transaction holds a search slot. |
 | `Timeout` | A managed request, pool acquisition or admission ran out of time, or PostgreSQL cancelled a statement or timed out waiting for a lock. Check long transactions and query costs. |
-| `Conflict` | No policy row matched the expected revision. Roll back, reload the policy and review the change before submitting again. |
+| `Conflict` | A policy revision or rebuild precondition failed. Roll back and check the current policy or the build IDs, generation, scan marker and pending work before proceeding. |
 | `Invalid` | Wraps the domain error. For example, price sorting without a currency gives `Invalid(InvalidFacet)`. Correct the input before retrying. |
 | `ExtensionSchemaMismatch` | At least one extension is elsewhere. This check takes precedence over a missing extension. Inspect both locations. |
 | `MissingExtension` | One or both extensions are absent with no placement conflict. See [degraded operation](../../how-to/products/search.md#keep-browsing-during-a-failure). |

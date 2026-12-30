@@ -1,3 +1,4 @@
+use crate::refresh::{builds, lock_product};
 use crate::{
     Error, ExtensionConfig, Tx, UpsertOutcome, currency_to_string, parse_positive_u64,
     positive_i64, regconfig_sql, upsert_vector_sql, validated_and_probed_schema,
@@ -12,7 +13,6 @@ use serde::Serialize;
 use sqlx::{AssertSqlSafe, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const LIVE_BUILD: i64 = 1;
 pub(super) const REPRESENTATIVE_ORDER: &str =
     "CASE availability WHEN 'in_stock' THEN 1 WHEN 'backorder' THEN 2 ELSE 3 END,
      price_cents NULLS LAST, variant";
@@ -25,16 +25,84 @@ pub async fn publish(
     dict: Dictionary,
     ext: &ExtensionConfig,
 ) -> Result<UpsertOutcome, Error> {
+    let (live, staging, _) = builds(tx, p.context()).await?;
+    lock_product(tx, p.context(), p.product(), true).await?;
+    let outcome = advance(tx, p, Some(p.offers().is_empty())).await?;
+    if matches!(outcome, UpsertOutcome::Applied { .. }) {
+        replace(tx, live, p, &dict, ext).await?;
+        if let Some(build) = staging {
+            replace(tx, build, p, &dict, ext).await?;
+        }
+    }
+    Ok(outcome)
+}
+
+// Compare once per product, including withdrawals omitted by later rebuilds.
+pub(super) async fn advance(
+    tx: &mut Tx<'_>,
+    p: &Projection,
+    withdrawn: Option<bool>,
+) -> Result<UpsertOutcome, Error> {
+    let ctx = p.context();
+    let store = positive_i64(ctx.store)?;
+    let currency = currency_to_string(ctx.currency);
+    let product = positive_i64(p.product())?;
+    let applied = sqlx::query(
+        "INSERT INTO baskrel_search.product_generations AS g
+            (store,channel,currency,product,generation,withdrawn) VALUES ($1,$2,$3,$4,$5,coalesce($6,false))
+         ON CONFLICT (store,channel,currency,product) DO UPDATE
+            SET generation=excluded.generation, withdrawn=coalesce($6,g.withdrawn)
+            WHERE g.generation < excluded.generation",
+    )
+    .bind(store)
+    .bind(&ctx.channel)
+    .bind(&currency)
+    .bind(product)
+    .bind(positive_i64(p.generation())?)
+    .bind(withdrawn)
+    .execute(&mut **tx)
+    .await?;
+    if applied.rows_affected() == 1 {
+        return Ok(UpsertOutcome::Applied {
+            revision: p.generation(),
+        });
+    }
+    let current = sqlx::query_scalar(
+        "SELECT generation FROM baskrel_search.product_generations
+         WHERE (store,channel,currency,product)=($1,$2,$3,$4)",
+    )
+    .bind(store)
+    .bind(&ctx.channel)
+    .bind(&currency)
+    .bind(product)
+    .fetch_one(&mut **tx)
+    .await?;
+    let revision = parse_positive_u64(current)?;
+    Ok(if revision == p.generation() {
+        UpsertOutcome::AlreadyCurrent { revision }
+    } else {
+        UpsertOutcome::Stale {
+            current_revision: revision,
+        }
+    })
+}
+
+pub(super) async fn replace(
+    tx: &mut Tx<'_>,
+    build: i64,
+    p: &Projection,
+    dict: &Dictionary,
+    ext: &ExtensionConfig,
+) -> Result<(), Error> {
     let context = p.context();
     let store = positive_i64(context.store)?;
     let channel = &context.channel;
     let currency = currency_to_string(context.currency);
     let product = positive_i64(p.product())?;
     let generation = positive_i64(p.generation())?;
-    let regconfig = regconfig_sql(&dict)?;
+    let regconfig = regconfig_sql(dict)?;
     let schema = validated_and_probed_schema(tx, ext).await?;
 
-    crate::refresh::lock_product(tx, context, p.product(), true).await?;
     let applied = sqlx::query(
         "INSERT INTO baskrel_search.product_revisions AS r
             (store,channel,currency,build,product,generation,deleted)
@@ -46,35 +114,16 @@ pub async fn publish(
     .bind(store)
     .bind(channel)
     .bind(&currency)
-    .bind(LIVE_BUILD)
+    .bind(build)
     .bind(product)
     .bind(generation)
     .bind(p.offers().is_empty())
     .execute(&mut **tx)
     .await?;
+    // A refresh can populate staging before the scan reaches this product.
     if applied.rows_affected() == 0 {
-        // The conflict locked the row. Read its committed generation in a fresh snapshot.
-        let current = sqlx::query_scalar(
-            "SELECT generation FROM baskrel_search.product_revisions
-             WHERE (store,channel,currency,build,product)=($1,$2,$3,$4,$5)",
-        )
-        .bind(store)
-        .bind(channel)
-        .bind(&currency)
-        .bind(LIVE_BUILD)
-        .bind(product)
-        .fetch_one(&mut **tx)
-        .await?;
-        let revision = parse_positive_u64(current)?;
-        return Ok(if revision == p.generation() {
-            UpsertOutcome::AlreadyCurrent { revision }
-        } else {
-            UpsertOutcome::Stale {
-                current_revision: revision,
-            }
-        });
+        return Ok(());
     }
-
     sqlx::query(
         "DELETE FROM baskrel_search.products
         WHERE (store,channel,currency,build,product)=($1,$2,$3,$4,$5)",
@@ -82,15 +131,12 @@ pub async fn publish(
     .bind(store)
     .bind(channel)
     .bind(&currency)
-    .bind(LIVE_BUILD)
+    .bind(build)
     .bind(product)
     .execute(&mut **tx)
     .await?;
-    let outcome = UpsertOutcome::Applied {
-        revision: p.generation(),
-    };
     if p.offers().is_empty() {
-        return Ok(outcome);
+        return Ok(());
     }
 
     let shared = p.shared();
@@ -112,7 +158,7 @@ pub async fn publish(
         .bind(store)
         .bind(channel)
         .bind(&currency)
-        .bind(LIVE_BUILD)
+        .bind(build)
         .bind(product)
         .bind(generation)
         .bind(&shared.title)
@@ -166,13 +212,12 @@ pub async fn publish(
         .bind(store)
         .bind(channel)
         .bind(&currency)
-        .bind(LIVE_BUILD)
+        .bind(build)
         .bind(product)
         .bind(Json(rows))
         .execute(&mut **tx)
         .await?;
-    refresh_summary(tx, p, LIVE_BUILD).await?;
-    Ok(outcome)
+    refresh_summary(tx, p, build).await
 }
 
 pub(super) async fn refresh_offers(

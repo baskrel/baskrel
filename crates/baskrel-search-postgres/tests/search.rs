@@ -9,9 +9,9 @@ use baskrel_search::{
     SortOrder, Visibility,
 };
 use baskrel_search_postgres::{
-    Change, Error, ExtensionConfig, SearchPool, UpsertOutcome, claim, delete, enqueue, finish,
-    install_extensions, migrate, probe_extensions, publish, search, search_limits,
-    set_search_limits, upsert,
+    Change, Error, ExtensionConfig, SearchPool, UpsertOutcome, activate, begin_build, claim,
+    complete_scan, delete, enqueue, finish, freshness, install_extensions, lock_for_stage, migrate,
+    probe_extensions, publish, retire, search, search_limits, set_search_limits, stage, upsert,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
@@ -1839,7 +1839,8 @@ async fn projection_is_atomic_and_scoped() {
     sqlx::raw_sql(
         "CREATE ROLE catalogue_publisher;
         GRANT USAGE ON SCHEMA baskrel_search TO catalogue_publisher;
-        GRANT SELECT, INSERT, UPDATE ON baskrel_search.product_revisions TO catalogue_publisher;
+        GRANT SELECT, INSERT, UPDATE ON baskrel_search.product_revisions, baskrel_search.product_generations TO catalogue_publisher;
+        GRANT SELECT ON baskrel_search.search_builds TO catalogue_publisher;
         GRANT SELECT, INSERT, UPDATE, DELETE ON baskrel_search.products TO catalogue_publisher;
         GRANT SELECT, INSERT ON baskrel_search.offers, baskrel_search.offer_groups TO catalogue_publisher;
         SET LOCAL ROLE catalogue_publisher",
@@ -2118,7 +2119,7 @@ async fn summary_matches_grouped_results() {
     sqlx::raw_sql(
         "CREATE ROLE summary_reader;
         GRANT USAGE ON SCHEMA baskrel_search TO summary_reader;
-        GRANT SELECT ON baskrel_search.search_limits, baskrel_search.products, baskrel_search.refresh_work TO summary_reader",
+        GRANT SELECT ON baskrel_search.search_limits, baskrel_search.products, baskrel_search.refresh_work, baskrel_search.search_builds TO summary_reader",
     )
     .execute(&mut db)
     .await
@@ -2937,6 +2938,16 @@ async fn event_ids_are_not_commit_order() {
         .unwrap();
     worker.commit().await.unwrap();
 
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT price_cents FROM baskrel_search.offers WHERE variant=4102"
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap(),
+        800
+    );
+
     let mut worker = maintenance.begin().await.unwrap();
     let batch = claim(&mut worker, 1).await.unwrap();
     assert_eq!(batch[0].events.len(), 1);
@@ -2986,4 +2997,319 @@ async fn event_ids_are_not_commit_order() {
             .iter()
             .all(|v| v.hit.availability == Availability::Backorder)
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cutover_preserves_late_deletions() {
+    let (url, mut db) = connect_isolated("search_cutover").await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let reader = SearchPool::new(pool.clone());
+    let ext = ExtensionConfig::default();
+    let (ctx, shared, mut offers, choices) = shirt();
+    let shirt = |generation, variants| {
+        Projection::from_catalogue(
+            ctx.clone(),
+            generation,
+            shared.clone(),
+            variants,
+            Some(&choices),
+        )
+        .unwrap()
+    };
+    let hat = |generation, visible| {
+        let doc = SearchDocument {
+            doc_id: 42,
+            title: "Hat".into(),
+            ..shared.clone()
+        };
+        let offers = if visible { vec![doc.clone()] } else { vec![] };
+        Projection::from_catalogue(ctx.clone(), generation, doc, offers, None).unwrap()
+    };
+    let both = async || {
+        let mut q = CatalogueQuery::storefront(ctx.clone());
+        let cards = reader.catalogue(&q, &ext).await.unwrap();
+        q.mode = Mode::Variant;
+        (cards, reader.catalogue(&q, &ext).await.unwrap())
+    };
+    let previous = shirt(5, offers.clone());
+    index_product(&mut db, previous.clone()).await;
+    let mut authoritative = both().await;
+    authoritative.0.hits[0].hit.price_cents = Some(1100);
+    authoritative
+        .1
+        .hits
+        .iter_mut()
+        .find(|h| h.variant == 4101)
+        .unwrap()
+        .hit
+        .price_cents = Some(1100);
+    index_product(&mut db, hat(1, true)).await;
+    let before = both().await;
+    let original_live = 1;
+    let mut tx = db.begin().await.unwrap();
+    let build = begin_build(&mut tx, &ctx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    let generation = lock_for_stage(&mut tx, &ctx, build, 42).await.unwrap();
+    let old = hat(generation, true);
+    stage(&mut tx, build, &old, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(both().await, before);
+    let mut tx = db.begin().await.unwrap();
+    let premature = activate(&mut tx, &ctx, original_live, build).await;
+    tx.rollback().await.unwrap();
+    for protected in [original_live, build] {
+        let mut tx = db.begin().await.unwrap();
+        assert!(retire(&mut tx, &ctx, protected, 1).await.is_err());
+        tx.rollback().await.unwrap();
+    }
+
+    // A price event reaches a product the scan has not yet visited.
+    offers[0].price_cents = Some(1100);
+    let mut source = pool.begin().await.unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Offer(4101))
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    let mut worker = pool.begin().await.unwrap();
+    let work = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    finish(
+        &mut worker,
+        &work,
+        &shirt(work.generation, offers.clone()),
+        Dictionary::Simple,
+        &ext,
+    )
+    .await
+    .unwrap();
+    worker.commit().await.unwrap();
+    let prices: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT build,price_cents FROM baskrel_search.products WHERE product=41 ORDER BY build",
+    )
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(prices, [(original_live, 1100), (build, 1100)]);
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        stage(&mut tx, build, &previous, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let generation = lock_for_stage(&mut tx, &ctx, build, 41).await.unwrap();
+    stage(
+        &mut tx,
+        build,
+        &shirt(generation, offers),
+        Dictionary::Simple,
+        &ext,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut source = pool.begin().await.unwrap();
+    enqueue(&mut source, &ctx, 42, Change::Withdraw)
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    assert_eq!(both().await, authoritative);
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        freshness(&mut tx, &ctx).await.unwrap(),
+        (1, Some(_))
+    ));
+    complete_scan(&mut tx, &ctx, build).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(activate(&mut tx, &ctx, original_live, build).await.is_err());
+    tx.rollback().await.unwrap();
+
+    let mut worker = pool.begin().await.unwrap();
+    let deletion = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    finish(
+        &mut worker,
+        &deletion,
+        &hat(deletion.generation, false),
+        Dictionary::Simple,
+        &ext,
+    )
+    .await
+    .unwrap();
+    worker.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        stage(&mut tx, build, &old, Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(both().await, authoritative);
+    let mut tx = db.begin().await.unwrap();
+    activate(&mut tx, &ctx, original_live, build).await.unwrap();
+    tx.rollback().await.unwrap();
+    let live = async |db: &mut PgConnection| {
+        sqlx::query_scalar::<_, i64>("SELECT live FROM baskrel_search.search_builds")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    let live_after_abort = live(&mut db).await;
+    let mut tx = db.begin().await.unwrap();
+    let stale_switch = activate(&mut tx, &ctx, build, build).await;
+    tx.rollback().await.unwrap();
+    assert!(premature.is_err() && stale_switch.is_err());
+    assert_eq!(live_after_abort, original_live);
+    let mut tx = db.begin().await.unwrap();
+    activate(&mut tx, &ctx, original_live, build).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(live(&mut db).await, build);
+    assert_eq!(both().await, authoritative);
+    for n in [1, 1, 0] {
+        let mut tx = db.begin().await.unwrap();
+        assert_eq!(retire(&mut tx, &ctx, original_live, 1).await.unwrap(), n);
+        tx.commit().await.unwrap();
+    }
+    index_product(&mut db, old).await;
+    let after_switch = both().await;
+    let mut tx = db.begin().await.unwrap();
+    let lag = freshness(&mut tx, &ctx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(after_switch, authoritative);
+    assert_eq!(lag, (0, None));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn first_build_distinguishes_unseen_products_from_old_withdrawals() {
+    let (url, mut db) = connect_isolated("search_first_build").await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let reader = SearchPool::new(pool.clone());
+    let ext = ExtensionConfig::default();
+    let (ctx, shared, offers, choices) = shirt();
+    let q = CatalogueQuery::storefront(ctx.clone());
+    let old = |generation, visible| {
+        let doc = SearchDocument {
+            doc_id: 42,
+            ..shared.clone()
+        };
+        let variants = if visible { vec![doc.clone()] } else { vec![] };
+        Projection::from_catalogue(ctx.clone(), generation, doc, variants, None).unwrap()
+    };
+    index_product(&mut db, old(9, false)).await;
+
+    let stock_update = async || {
+        let mut source = pool.begin().await.unwrap();
+        enqueue(&mut source, &ctx, 41, Change::Offer(4101))
+            .await
+            .unwrap();
+        source.commit().await.unwrap();
+        let mut worker = pool.begin().await.unwrap();
+        let work = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+        let p = Projection::from_catalogue(
+            ctx.clone(),
+            work.generation,
+            shared.clone(),
+            offers.clone(),
+            Some(&choices),
+        )
+        .unwrap();
+        finish(&mut worker, &work, &p, Dictionary::Simple, &ext)
+            .await
+            .unwrap();
+        worker.commit().await.unwrap();
+        assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+    };
+    stock_update().await;
+    let mut tx = db.begin().await.unwrap();
+    let build = begin_build(&mut tx, &ctx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        stage(&mut tx, build, &old(9, true), Dictionary::Simple, &ext)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+
+    stock_update().await;
+    let mut tx = db.begin().await.unwrap();
+    let generation = lock_for_stage(&mut tx, &ctx, build, 41).await.unwrap();
+    let p = Projection::from_catalogue(
+        ctx.clone(),
+        generation,
+        shared.clone(),
+        offers,
+        Some(&choices),
+    )
+    .unwrap();
+    stage(&mut tx, build, &p, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    complete_scan(&mut tx, &ctx, build).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    activate(&mut tx, &ctx, 1, build).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM baskrel_search.products WHERE build=$1 AND product=41"
+        )
+        .bind(build)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap(),
+        1
+    );
+    // Checkout can still commit a withdrawal while cutover holds the context lock.
+    let mut source = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='500ms'")
+        .execute(&mut *source)
+        .await
+        .unwrap();
+    enqueue(&mut source, &ctx, 41, Change::Withdraw)
+        .await
+        .unwrap();
+    source.commit().await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
+    let mut worker = pool.begin().await.unwrap();
+    let withdrawal = claim(&mut worker, 1).await.unwrap().pop().unwrap();
+    let withdrawn = Projection::from_catalogue(
+        ctx.clone(),
+        withdrawal.generation,
+        shared.clone(),
+        vec![],
+        Some(&choices),
+    )
+    .unwrap();
+    finish(
+        &mut worker,
+        &withdrawal,
+        &withdrawn,
+        Dictionary::Simple,
+        &ext,
+    )
+    .await
+    .unwrap();
+    worker.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    retire(&mut tx, &ctx, 1, 8).await.unwrap();
+    assert_eq!(
+        publish(&mut tx, &old(8, true), Dictionary::Simple, &ext)
+            .await
+            .unwrap(),
+        UpsertOutcome::Stale {
+            current_revision: 9
+        }
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(reader.catalogue(&q, &ext).await.unwrap().total, 0);
 }

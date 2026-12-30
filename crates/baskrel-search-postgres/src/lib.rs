@@ -26,7 +26,10 @@ mod refresh;
 pub use limits::{SearchLimits, search_limits, set_search_limits};
 pub use pool::SearchPool;
 pub use projection::publish;
-pub use refresh::{Change, Work, claim, enqueue, finish};
+pub use refresh::{
+    Change, Work, activate, begin_build, claim, complete_scan, enqueue, finish, freshness,
+    lock_for_stage, retire, stage,
+};
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -53,7 +56,7 @@ impl fmt::Display for Error {
             Self::Invalid(err) => write!(f, "invalid search input: {err}"),
             Self::Busy => f.write_str("search capacity is occupied"),
             Self::Timeout => f.write_str("search timed out"),
-            Self::Conflict => f.write_str("search limits revision conflict"),
+            Self::Conflict => f.write_str("search revision or build conflict"),
             Self::InvalidState => f.write_str("invalid persisted search state"),
             Self::MissingExtension => f.write_str("required search extension is not installed"),
             Self::ExtensionSchemaMismatch => {

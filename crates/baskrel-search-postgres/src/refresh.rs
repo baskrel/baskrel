@@ -1,4 +1,4 @@
-use crate::projection::{LIVE_BUILD, refresh_offers};
+use crate::projection::{advance, refresh_offers, replace};
 use crate::{
     Error, ExtensionConfig, Tx, UpsertOutcome, currency_to_string, decode_currency,
     parse_positive_u64, positive_i64, publish,
@@ -117,12 +117,12 @@ pub async fn claim(tx: &mut Tx<'_>, limit: u16) -> Result<Vec<Work>, Error> {
             channel,
             currency: decode_currency(Some(currency))?.ok_or(Error::InvalidState)?,
         };
-        context.validate()?;
+        lock_context(tx, &context, false).await?;
         let product = parse_positive_u64(product)?;
         if !lock_product(tx, &context, product, false).await? {
             continue;
         }
-        let (generation, transaction) = next_generation(tx, &context, product, LIVE_BUILD).await?;
+        let (generation, transaction) = next_generation(tx, &context, product).await?;
         result.push(Work {
             context,
             product,
@@ -137,22 +137,20 @@ pub async fn claim(tx: &mut Tx<'_>, limit: u16) -> Result<Vec<Work>, Error> {
 }
 
 // Read in a new statement after obtaining the product lock.
-pub(super) async fn next_generation(
+async fn next_generation(
     tx: &mut Tx<'_>,
     context: &Context,
     product: u64,
-    build: i64,
 ) -> Result<(u64, String), Error> {
     let (generation, transaction): (i64, String) = sqlx::query_as(
         "SELECT coalesce(max(generation),0)+1, pg_current_xact_id()::text
-         FROM baskrel_search.product_revisions
-         WHERE (store,channel,currency,product,build)=($1,$2,$3,$4,$5)",
+         FROM baskrel_search.product_generations
+         WHERE (store,channel,currency,product)=($1,$2,$3,$4)",
     )
     .bind(positive_i64(context.store)?)
     .bind(&context.channel)
     .bind(currency_to_string(context.currency))
     .bind(positive_i64(product)?)
-    .bind(build)
     .fetch_one(&mut **tx)
     .await?;
     Ok((parse_positive_u64(generation)?, transaction))
@@ -177,7 +175,35 @@ pub async fn finish(
         })
         .collect();
     if let Some(variants) = variants {
-        refresh_offers(tx, p, LIVE_BUILD, &variants).await?;
+        let (live, staging, _) = builds(tx, p.context()).await?;
+        if !matches!(advance(tx, p, None).await?, UpsertOutcome::Applied { .. }) {
+            return Err(Error::InvalidState);
+        }
+        refresh_offers(tx, p, live, &variants).await?;
+        if let Some(build) = staging {
+            let ctx = p.context();
+            // A stock update can arrive before the first publication. Only an
+            // actual withdrawal forbids backfilling that unseen product.
+            let backfill: bool = sqlx::query_scalar(
+                "SELECT NOT withdrawn AND NOT EXISTS (
+                    SELECT FROM baskrel_search.product_revisions
+                    WHERE (store,channel,currency,build,product)=($1,$2,$3,$4,$5))
+                 FROM baskrel_search.product_generations
+                 WHERE (store,channel,currency,product)=($1,$2,$3,$5)",
+            )
+            .bind(positive_i64(ctx.store)?)
+            .bind(&ctx.channel)
+            .bind(currency_to_string(ctx.currency))
+            .bind(build)
+            .bind(positive_i64(p.product())?)
+            .fetch_one(&mut **tx)
+            .await?;
+            if backfill {
+                replace(tx, build, p, &dict, ext).await?;
+            } else {
+                refresh_offers(tx, p, build, &variants).await?;
+            }
+        }
     } else if !matches!(
         publish(tx, p, dict, ext).await?,
         UpsertOutcome::Applied { .. }
@@ -222,4 +248,204 @@ async fn validate_claim(tx: &mut Tx<'_>, work: &Work, p: &Projection) -> Result<
         }
     }
     Ok(())
+}
+
+// Protect even a context's first registration. Publication takes this before the product lock.
+async fn lock_context(tx: &mut Tx<'_>, ctx: &Context, exclusive: bool) -> Result<(), Error> {
+    ctx.validate()?;
+    let sql = if exclusive {
+        "SELECT pg_advisory_xact_lock(hashtextextended($1,762))"
+    } else {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1,762))"
+    };
+    sqlx::query(sql)
+        .bind(format!(
+            "search:{}:{}:{}",
+            ctx.store,
+            ctx.channel,
+            currency_to_string(ctx.currency)
+        ))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn builds(
+    tx: &mut Tx<'_>,
+    ctx: &Context,
+) -> Result<(i64, Option<i64>, bool), Error> {
+    lock_context(tx, ctx, false).await?;
+    Ok(sqlx::query_as(
+        "SELECT live,staging,scan_complete FROM baskrel_search.search_builds
+         WHERE (store,channel,currency)=($1,$2,$3)",
+    )
+    .bind(positive_i64(ctx.store)?)
+    .bind(&ctx.channel)
+    .bind(currency_to_string(ctx.currency))
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or((1, None, false)))
+}
+
+/// Register one shadow build for this context. Commit before scanning.
+pub async fn begin_build(tx: &mut Tx<'_>, ctx: &Context) -> Result<i64, Error> {
+    lock_context(tx, ctx, true).await?;
+    sqlx::query_scalar(
+        "INSERT INTO baskrel_search.search_builds AS b (store,channel,currency,staging)
+         VALUES ($1,$2,$3,2)
+         ON CONFLICT (store,channel,currency) DO UPDATE SET staging=b.live+1
+         WHERE b.staging IS NULL RETURNING staging",
+    )
+    .bind(positive_i64(ctx.store)?)
+    .bind(&ctx.channel)
+    .bind(currency_to_string(ctx.currency))
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Conflict)
+}
+
+/// Lock before rereading this product's authoritative state in this transaction.
+/// Use the returned generation for the projection passed to [stage].
+pub async fn lock_for_stage(
+    tx: &mut Tx<'_>,
+    ctx: &Context,
+    build: i64,
+    product: u64,
+) -> Result<u64, Error> {
+    let state = scan_state(tx, ctx, build, product).await?;
+    parse_positive_u64(state.map_or(1, |(generation, _)| generation))
+}
+
+async fn scan_state(
+    tx: &mut Tx<'_>,
+    ctx: &Context,
+    build: i64,
+    product: u64,
+) -> Result<Option<(i64, bool)>, Error> {
+    let (_, staging, complete) = builds(tx, ctx).await?;
+    if staging != Some(build) || complete {
+        return Err(Error::Conflict);
+    }
+    lock_product(tx, ctx, product, true).await?;
+    Ok(sqlx::query_as(
+        "SELECT generation,withdrawn FROM baskrel_search.product_generations
+         WHERE (store,channel,currency,product)=($1,$2,$3,$4)",
+    )
+    .bind(positive_i64(ctx.store)?)
+    .bind(&ctx.channel)
+    .bind(currency_to_string(ctx.currency))
+    .bind(positive_i64(product)?)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Backfill one locked product. Reject obsolete scans and never restore a withdrawal.
+pub async fn stage(
+    tx: &mut Tx<'_>,
+    build: i64,
+    p: &Projection,
+    dict: Dictionary,
+    ext: &ExtensionConfig,
+) -> Result<(), Error> {
+    match scan_state(tx, p.context(), build, p.product()).await? {
+        Some((generation, withdrawn))
+            if generation == positive_i64(p.generation())?
+                && (!withdrawn || p.offers().is_empty()) => {}
+        None if p.generation() == 1 => {
+            advance(tx, p, Some(p.offers().is_empty())).await?;
+        }
+        _ => return Err(Error::Conflict),
+    }
+    replace(tx, build, p, &dict, ext).await
+}
+
+/// Record the authorized host's verification of the full scan, counts and pages.
+/// This marker does not perform that verification.
+pub async fn complete_scan(tx: &mut Tx<'_>, ctx: &Context, build: i64) -> Result<(), Error> {
+    lock_context(tx, ctx, true).await?;
+    let result = sqlx::query(
+        "UPDATE baskrel_search.search_builds SET scan_complete=true
+         WHERE (store,channel,currency,staging)=($1,$2,$3,$4)",
+    )
+    .bind(positive_i64(ctx.store)?)
+    .bind(&ctx.channel)
+    .bind(currency_to_string(ctx.currency))
+    .bind(build)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+/// Switch only the verified staging build with no committed work outstanding.
+pub async fn activate(
+    tx: &mut Tx<'_>,
+    ctx: &Context,
+    expected_live: i64,
+    build: i64,
+) -> Result<(), Error> {
+    lock_context(tx, ctx, true).await?;
+    let result = sqlx::query(
+        "UPDATE baskrel_search.search_builds SET live=staging,staging=NULL,scan_complete=false
+         WHERE (store,channel,currency,live,staging)=($1,$2,$3,$4,$5) AND scan_complete
+           AND NOT EXISTS (SELECT FROM baskrel_search.refresh_work
+                           WHERE (store,channel,currency)=($1,$2,$3))",
+    )
+    .bind(positive_i64(ctx.store)?)
+    .bind(&ctx.channel)
+    .bind(currency_to_string(ctx.currency))
+    .bind(expected_live)
+    .bind(build)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+/// Delete up to `limit` obsolete products (including their offers, groups and revisions).
+pub async fn retire(tx: &mut Tx<'_>, ctx: &Context, build: i64, limit: u16) -> Result<u64, Error> {
+    let (live, _, _) = builds(tx, ctx).await?;
+    if build <= 0 || build >= live {
+        return Err(Error::Conflict);
+    }
+    Ok(sqlx::query(
+        "WITH batch AS (
+            SELECT product FROM baskrel_search.product_revisions
+            WHERE (store,channel,currency,build)=($1,$2,$3,$4)
+            ORDER BY product LIMIT $5 FOR UPDATE SKIP LOCKED
+         ), removed AS (
+            DELETE FROM baskrel_search.products USING batch
+            WHERE (store,channel,currency,build)=($1,$2,$3,$4)
+              AND products.product=batch.product
+         )
+         DELETE FROM baskrel_search.product_revisions USING batch
+         WHERE (store,channel,currency,build)=($1,$2,$3,$4)
+           AND product_revisions.product=batch.product",
+    )
+    .bind(positive_i64(ctx.store)?)
+    .bind(&ctx.channel)
+    .bind(currency_to_string(ctx.currency))
+    .bind(build)
+    .bind(i64::from(limit))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+/// Return committed pending event count and oldest event timestamp in Unix milliseconds.
+pub async fn freshness(tx: &mut Tx<'_>, ctx: &Context) -> Result<(i64, Option<i64>), Error> {
+    ctx.validate()?;
+    Ok(sqlx::query_as(
+        "SELECT count(*),min(created_at_ms) FROM baskrel_search.refresh_work
+         WHERE (store,channel,currency)=($1,$2,$3)",
+    )
+    .bind(positive_i64(ctx.store)?)
+    .bind(&ctx.channel)
+    .bind(currency_to_string(ctx.currency))
+    .fetch_one(&mut **tx)
+    .await?)
 }

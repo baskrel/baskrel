@@ -2,7 +2,7 @@
 
 Start with the search your shop uses. The **starter Storefront** filters its loaded catalogue. A **custom Core integration** can index products with `baskrel-search` and `baskrel-search-postgres` for ranked matches, typo tolerance and counts by filter.
 
-If your shop already has an index, [rebuild it during catalogue edits](reindex.md), [investigate a missing result](#diagnose-a-missing-result) or [check a stock reading](freshness.md).
+For existing indexes, [rebuild generic search documents](reindex.md) or [stage a rebuild for `SearchPool::catalogue`](../../reference/products/search.md#rebuild-during-catalogue-traffic). You can also [investigate a missing result](#diagnose-a-missing-result) or [check a stock reading](freshness.md).
 
 ## Try the starter catalogue
 

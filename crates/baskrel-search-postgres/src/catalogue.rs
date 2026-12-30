@@ -7,9 +7,8 @@ use sqlx::{Postgres, QueryBuilder, Row, types::Json};
 
 use super::{
     Error, ExtensionConfig, Tx, currency_to_string, decode_search_result, jaccard_overlap_sql,
-    order_by_sql, parse_positive_u64,
-    projection::{LIVE_BUILD, REPRESENTATIVE_ORDER},
-    regconfig_sql, upsert_vector_sql,
+    order_by_sql, parse_positive_u64, projection::REPRESENTATIVE_ORDER, regconfig_sql,
+    upsert_vector_sql,
 };
 
 pub(super) async fn search(
@@ -24,9 +23,10 @@ pub(super) async fn search(
         .push_bind(&q.context.channel)
         .push("::text AS channel, ")
         .push_bind(currency_to_string(q.context.currency))
-        .push("::text AS currency, ")
-        .push_bind(LIVE_BUILD)
-        .push("::bigint AS build), ");
+        .push(
+            "::text AS currency, coalesce((SELECT live FROM baskrel_search.search_builds
+             WHERE (store,channel,currency)=($1,$2,$3)),1) AS build), ",
+        );
     sql.push(
         "products AS NOT MATERIALIZED (
             SELECT p.* FROM baskrel_search.products p JOIN scope USING (store,channel,currency,build)
