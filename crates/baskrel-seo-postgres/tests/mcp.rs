@@ -14,13 +14,14 @@ use baskrel_seo::editorial::{
 };
 use baskrel_seo::redirects::{RedirectKind, RedirectRule, RedirectStatus};
 use baskrel_seo::schema::{MerchantEntity, MerchantKind};
-use baskrel_seo::social::TwitterCard;
+use baskrel_seo::social::{ImageMeta, SocialMeta, TwitterCard};
 use baskrel_seo_postgres::mcp::{
     SeoAction, SeoCommand, SeoPermission, SeoResult, SeoSnapshot, execute, render_preview,
     seo_tools,
 };
 use baskrel_seo_postgres::{
-    Error, StoredEditorial, StoredRedirect, load_editorial, load_redirects, migrate,
+    Error, StoredEditorial, StoredRedirect, load_editorial, load_redirects, load_site_settings,
+    migrate,
 };
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -794,6 +795,128 @@ fn preview_tool_returns_escaped_html_document_without_persisting() {
     }
 }
 
+#[test]
+fn render_preview_rejects_mismatched_base_page_canonical_path() {
+    let mut snapshot = base_snapshot();
+    snapshot.base_page = Some(base_page(
+        "/products/linen-apron",
+        "Linen Apron",
+        "Breathable linen kitchen apron with adjustable neck strap.",
+    ));
+    let cmd = prepare_tool(
+        "seo.preview",
+        &snapshot,
+        &json!({
+            "path": "/products/canvas-tote",
+            "expected_revision": "0",
+            "patch_json": "{}"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        render_preview(&snapshot, &cmd).err(),
+        Some(McpError::InvalidArguments)
+    );
+
+    snapshot.base_page = Some(base_page(
+        "/products/canvas-tote?variant=2",
+        "Canvas Tote",
+        "Durable everyday cotton canvas tote bag.",
+    ));
+    let query_cmd = prepare_tool(
+        "seo.preview",
+        &snapshot,
+        &json!({
+            "path": "/products/canvas-tote?variant=1",
+            "expected_revision": "0",
+            "patch_json": "{}"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        render_preview(&snapshot, &query_cmd).err(),
+        Some(McpError::InvalidArguments)
+    );
+}
+
+#[test]
+fn mcp_tools_reject_nested_unknown_site_settings_keys_and_prefix_loops_or_cycles() {
+    let mut snapshot = base_snapshot();
+    for bad_settings in [
+        r#"{"robots_txt":{"rules":[{"user_agent":"*","allow":[],"disallow":["/cart"],"crawl_delay_secs":null,"disalow":["/cart"]}],"sitemaps":[]}}"#,
+        r#"{"merchant_entity":{"kind":"Store","name":"Shop","url":"https://shop.example/","logo":null,"telephone":null,"email":null,"address":null,"same_as":[],"opening_hours":[],"search_action_target":null,"search_action_url":"https://shop.example/search?q={q}"}}"#,
+    ] {
+        let err = prepare_tool(
+            "seo.upsert_site_settings",
+            &snapshot,
+            &json!({
+                "settings_json": bad_settings,
+                "expected_revision": "0"
+            })
+            .to_string(),
+        )
+        .expect_err("nested unknown key must fail");
+        assert_eq!(
+            err,
+            McpError::InvalidArguments,
+            "bad_settings={bad_settings}"
+        );
+    }
+
+    // Minimal nested objects still deserialize cleanly.
+    let minimal = r#"{"robots_txt":{"rules":[{"user_agent":"*","disallow":["/cart"]}]},"merchant_entity":{"kind":"Store","name":"Shop","url":"https://shop.example/"}}"#;
+    let cmd = prepare_tool(
+        "seo.upsert_site_settings",
+        &snapshot,
+        &json!({
+            "settings_json": minimal,
+            "expected_revision": "0"
+        })
+        .to_string(),
+    )
+    .expect("minimal nested site settings must succeed");
+    assert!(matches!(cmd.action, SeoAction::UpsertSiteSettings { .. }));
+
+    // Prefix self-loop rejected.
+    let err = prepare_tool(
+        "seo.upsert_redirect",
+        &snapshot,
+        &json!({
+            "rule_json": r#"{"id":50,"pattern":"/old/","kind":"prefix","status":301,"target":"/old/nested","priority":0,"enabled":true}"#,
+            "expected_revision": "0"
+        })
+        .to_string(),
+    )
+    .expect_err("prefix self-loop must fail");
+    assert_eq!(err, McpError::InvalidArguments);
+
+    // Prefix-to-prefix cycle rejected.
+    snapshot.redirects = vec![stored_redirect(
+        redirect_rule(
+            51,
+            "/legacy-a/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("/legacy-b/"),
+            true,
+        ),
+        1,
+    )];
+    let err = prepare_tool(
+        "seo.upsert_redirect",
+        &snapshot,
+        &json!({
+            "rule_json": r#"{"id":52,"pattern":"/legacy-b/","kind":"prefix","status":301,"target":"/legacy-a/","priority":0,"enabled":true}"#,
+            "expected_revision": "0"
+        })
+        .to_string(),
+    )
+    .expect_err("prefix cycle must fail");
+    assert_eq!(err, McpError::InvalidArguments);
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn disposable_pg_mcp_end_to_end_editorial_keywords_redirects_audits_and_site_settings() {
@@ -1346,4 +1469,289 @@ async fn disposable_pg_upsert_redirect_rejects_staggered_and_concurrent_cycle_or
         .unwrap();
     let ids: Vec<u64> = persisted.into_iter().map(|r| r.rule.id).collect();
     assert_eq!(ids, vec![201, 203, 205]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn disposable_pg_inspect_social_fields_canonical_match_and_execute_origin_checks() {
+    let (_url, mut db) = connect_isolated("seo_mcp_final_fixes").await;
+    let mut access = Access::bootstrap(STORE, 1, all_permissions(), 201, TestVerifier(true));
+    let session = access
+        .sign_in(actor(STORE, 1), NOW_MS, SESSION_EXPIRES_MS)
+        .unwrap();
+
+    // 1. seo.inspect surfaces social.og_image when base_page.image is None plus all social fields.
+    let mut social_snapshot = base_snapshot();
+    social_snapshot.base_page = Some(base_page(
+        "/products/canvas-tote",
+        "Canvas Tote",
+        "Durable everyday cotton canvas tote bag.",
+    ));
+    social_snapshot.base_options.social = Some(SocialMeta {
+        og_title: Some("OG Canvas Tote".to_owned()),
+        og_description: Some("OG Tote Description".to_owned()),
+        og_image: Some(ImageMeta {
+            url: "https://cdn.example/og-tote.webp".to_owned(),
+            alt: Some("OG Tote Alt".to_owned()),
+            width: Some(1200),
+            height: Some(630),
+        }),
+        twitter_card: Some(TwitterCard::SummaryLargeImage),
+        twitter_site: Some("@exampleshop".to_owned()),
+        twitter_creator: Some("@designer".to_owned()),
+        twitter_title: Some("Twitter Canvas Tote".to_owned()),
+        twitter_description: Some("Twitter Tote Description".to_owned()),
+        twitter_image: Some(ImageMeta {
+            url: "https://cdn.example/tw-tote.webp".to_owned(),
+            alt: Some("TW Tote Alt".to_owned()),
+            width: Some(1200),
+            height: Some(600),
+        }),
+    });
+    let inspect_cmd = prepare_tool(
+        "seo.inspect",
+        &social_snapshot,
+        &json!({ "path": "/products/canvas-tote" }).to_string(),
+    )
+    .unwrap();
+    let inspect_permit = access.authorize(session, NOW_MS, inspect_cmd).unwrap();
+    let inspected = transaction(&mut db, async |tx| {
+        execute(tx, inspect_permit, &social_snapshot, NOW_MS).await
+    })
+    .await
+    .unwrap();
+    let eff = extract_untrusted_json(inspected)["effective"].clone();
+    assert_eq!(eff["og_image"], "https://cdn.example/og-tote.webp");
+    assert_eq!(eff["og_image_alt"], "OG Tote Alt");
+    assert_eq!(eff["twitter_image"], "https://cdn.example/tw-tote.webp");
+    assert_eq!(eff["twitter_image_alt"], "TW Tote Alt");
+    assert_eq!(eff["twitter_site"], "@exampleshop");
+    assert_eq!(eff["twitter_creator"], "@designer");
+
+    // Verify twitter_image fallback: social.twitter_image -> social.og_image -> page.image.
+    social_snapshot
+        .base_options
+        .social
+        .as_mut()
+        .unwrap()
+        .twitter_image = None;
+    let inspect_fb_cmd = prepare_tool(
+        "seo.inspect",
+        &social_snapshot,
+        &json!({ "path": "/products/canvas-tote" }).to_string(),
+    )
+    .unwrap();
+    let inspect_fb_permit = access
+        .authorize(session, NOW_MS + 1, inspect_fb_cmd)
+        .unwrap();
+    let inspected_fb = transaction(&mut db, async |tx| {
+        execute(tx, inspect_fb_permit, &social_snapshot, NOW_MS + 1).await
+    })
+    .await
+    .unwrap();
+    let eff_fb = extract_untrusted_json(inspected_fb)["effective"].clone();
+    assert_eq!(eff_fb["twitter_image"], "https://cdn.example/og-tote.webp");
+    assert_eq!(eff_fb["twitter_image_alt"], "OG Tote Alt");
+
+    social_snapshot.base_options.social = None;
+    social_snapshot.base_page.as_mut().unwrap().image =
+        Some("https://cdn.example/page-tote.webp".to_owned());
+    let inspect_page_cmd = prepare_tool(
+        "seo.inspect",
+        &social_snapshot,
+        &json!({ "path": "/products/canvas-tote" }).to_string(),
+    )
+    .unwrap();
+    let inspect_page_permit = access
+        .authorize(session, NOW_MS + 2, inspect_page_cmd)
+        .unwrap();
+    let inspected_page = transaction(&mut db, async |tx| {
+        execute(tx, inspect_page_permit, &social_snapshot, NOW_MS + 2).await
+    })
+    .await
+    .unwrap();
+    let eff_page = extract_untrusted_json(inspected_page)["effective"].clone();
+    assert_eq!(eff_page["og_image"], "https://cdn.example/page-tote.webp");
+    assert_eq!(eff_page["og_image_alt"], Value::Null);
+    assert_eq!(
+        eff_page["twitter_image"],
+        "https://cdn.example/page-tote.webp"
+    );
+    assert_eq!(eff_page["twitter_image_alt"], Value::Null);
+
+    // 2. seo.inspect and execute(Preview) reject base_page canonical path mismatch.
+    let mut mismatch_snapshot = base_snapshot();
+    mismatch_snapshot.base_page = Some(base_page(
+        "/products/b",
+        "Product B",
+        "Description for product B.",
+    ));
+    let mismatch_inspect = SeoCommand {
+        store: STORE,
+        action: SeoAction::Inspect {
+            canonical_path: "/products/a".to_owned(),
+        },
+    };
+    let mismatch_inspect_permit = access
+        .authorize(session, NOW_MS + 3, mismatch_inspect)
+        .unwrap();
+    let err = transaction(&mut db, async |tx| {
+        execute(tx, mismatch_inspect_permit, &mismatch_snapshot, NOW_MS + 3).await
+    })
+    .await
+    .err()
+    .expect("mismatched base_page canonical path must fail in seo.inspect");
+    assert!(matches!(err, Error::Invalid), "got {err:?}");
+
+    let mismatch_preview = SeoCommand {
+        store: STORE,
+        action: SeoAction::Preview {
+            canonical_path: "/products/a".to_owned(),
+            expected_revision: 0,
+            candidate: Box::new(EditorialOverride::for_path("/products/a")),
+        },
+    };
+    let mismatch_preview_permit = access
+        .authorize(session, NOW_MS + 4, mismatch_preview)
+        .unwrap();
+    let err = transaction(&mut db, async |tx| {
+        execute(tx, mismatch_preview_permit, &mismatch_snapshot, NOW_MS + 4).await
+    })
+    .await
+    .err()
+    .expect("mismatched base_page canonical path must fail in execute(Preview)");
+    assert!(matches!(err, Error::Invalid), "got {err:?}");
+
+    // 3. execute re-validates snapshot.site_origin and same-origin invariants for
+    //    UpsertEditorial and UpsertSiteSettings even when commands bypass prepare.
+    let confirm_direct =
+        |access: &mut Access<SeoCommand, TestVerifier>, cmd: SeoCommand, now_ms: i64| {
+            let ch = access
+                .propose(
+                    session,
+                    now_ms,
+                    now_ms + 60_000,
+                    Request::Perform(cmd.clone()),
+                )
+                .unwrap();
+            match access
+                .confirm(session, now_ms + 1, ch, &(), Request::Perform(cmd))
+                .unwrap()
+            {
+                Outcome::Permit(permit) => permit,
+                _ => panic!("expected Permit"),
+            }
+        };
+
+    let snapshot = base_snapshot();
+    let mut evil_editorial_entry = EditorialOverride::for_path("/products/canvas-tote");
+    evil_editorial_entry.canonical_url_override =
+        Some("https://evil.example/products/canvas-tote".to_owned());
+    let evil_editorial_permit = confirm_direct(
+        &mut access,
+        SeoCommand {
+            store: STORE,
+            action: SeoAction::UpsertEditorial {
+                entry: Box::new(evil_editorial_entry),
+                expected_revision: 0,
+            },
+        },
+        NOW_MS + 5,
+    );
+    let err = transaction(&mut db, async |tx| {
+        execute(tx, evil_editorial_permit, &snapshot, NOW_MS + 6).await
+    })
+    .await
+    .err()
+    .expect("cross-origin canonical_url_override must fail in execute");
+    assert!(matches!(err, Error::Invalid), "got {err:?}");
+
+    let evil_settings = SiteSeoSettings {
+        merchant_entity: Some(MerchantEntity {
+            kind: MerchantKind::Store,
+            name: "Example Shop".to_owned(),
+            url: "https://evil.example/".to_owned(),
+            logo: None,
+            telephone: None,
+            email: None,
+            address: None,
+            same_as: Vec::new(),
+            opening_hours: Vec::new(),
+            search_action_target: None,
+        }),
+        ..SiteSeoSettings::default()
+    };
+    let evil_settings_permit = confirm_direct(
+        &mut access,
+        SeoCommand {
+            store: STORE,
+            action: SeoAction::UpsertSiteSettings {
+                settings: Box::new(evil_settings),
+                expected_revision: 0,
+            },
+        },
+        NOW_MS + 7,
+    );
+    let err = transaction(&mut db, async |tx| {
+        execute(tx, evil_settings_permit, &snapshot, NOW_MS + 8).await
+    })
+    .await
+    .err()
+    .expect("cross-origin merchant_entity.url must fail in execute");
+    assert!(matches!(err, Error::Invalid), "got {err:?}");
+
+    let mut http_snapshot = snapshot.clone();
+    http_snapshot.site_origin = "http://shop.example/".to_owned();
+    let ok_editorial_permit = confirm_direct(
+        &mut access,
+        SeoCommand {
+            store: STORE,
+            action: SeoAction::UpsertEditorial {
+                entry: Box::new(EditorialOverride::for_path("/products/canvas-tote")),
+                expected_revision: 0,
+            },
+        },
+        NOW_MS + 9,
+    );
+    let err = transaction(&mut db, async |tx| {
+        execute(tx, ok_editorial_permit, &http_snapshot, NOW_MS + 10).await
+    })
+    .await
+    .err()
+    .expect("non-HTTPS site_origin must fail in UpsertEditorial execute");
+    assert!(matches!(err, Error::Invalid), "got {err:?}");
+
+    let ok_settings_permit = confirm_direct(
+        &mut access,
+        SeoCommand {
+            store: STORE,
+            action: SeoAction::UpsertSiteSettings {
+                settings: Box::new(SiteSeoSettings::default()),
+                expected_revision: 0,
+            },
+        },
+        NOW_MS + 11,
+    );
+    let err = transaction(&mut db, async |tx| {
+        execute(tx, ok_settings_permit, &http_snapshot, NOW_MS + 12).await
+    })
+    .await
+    .err()
+    .expect("non-HTTPS site_origin must fail in UpsertSiteSettings execute");
+    assert!(matches!(err, Error::Invalid), "got {err:?}");
+
+    assert!(
+        transaction(&mut db, async |tx| {
+            load_editorial(tx, STORE, "/products/canvas-tote").await
+        })
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        transaction(&mut db, async |tx| load_site_settings(tx, STORE).await)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

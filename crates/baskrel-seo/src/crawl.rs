@@ -15,8 +15,11 @@ const MAX_CRAWL_DELAY_SECS: u32 = 3600;
 
 /// Optional same-origin pagination relations emitted as `<link rel="prev">` / `<link rel="next">`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PaginationLinks {
+    #[serde(default)]
     pub prev: Option<String>,
+    #[serde(default)]
     pub next: Option<String>,
 }
 
@@ -34,17 +37,24 @@ impl PaginationLinks {
 
 /// One `User-agent` group inside a `robots.txt` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RobotsRule {
     pub user_agent: String,
+    #[serde(default)]
     pub allow: Vec<String>,
+    #[serde(default)]
     pub disallow: Vec<String>,
+    #[serde(default)]
     pub crawl_delay_secs: Option<u32>,
 }
 
 /// Validated `robots.txt` generator for staging and production storefronts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RobotsTxt {
+    #[serde(default)]
     pub rules: Vec<RobotsRule>,
+    #[serde(default)]
     pub sitemaps: Vec<String>,
 }
 

@@ -269,6 +269,11 @@ pub enum SeoAction {
         include_disabled: bool,
     },
     AuditRedirects,
+    /// Upsert a redirect rule.
+    ///
+    /// Live graph re-validation in [`execute`] acquires `pg_advisory_xact_lock`
+    /// and reloads persisted rules, which assumes PostgreSQL's default
+    /// `READ COMMITTED` transaction isolation.
     UpsertRedirect {
         rule: RedirectRule,
         expected_revision: u64,
@@ -508,6 +513,11 @@ pub async fn execute(
             entry,
             expected_revision,
         } => {
+            validate_https_origin(&snapshot.site_origin).map_err(|_| Error::Invalid)?;
+            if let Some(canonical_override) = &entry.canonical_url_override {
+                validate_same_origin(canonical_override, &snapshot.site_origin)
+                    .map_err(|_| Error::Invalid)?;
+            }
             let stored =
                 upsert_editorial(tx, command.store, &entry, expected_revision, now_ms).await?;
             Ok(SeoResult::Output(format_editorial_output(&stored)?))
@@ -573,6 +583,11 @@ pub async fn execute(
             settings,
             expected_revision,
         } => {
+            validate_https_origin(&snapshot.site_origin).map_err(|_| Error::Invalid)?;
+            if let Some(entity) = &settings.merchant_entity {
+                validate_same_origin(&entity.url, &snapshot.site_origin)
+                    .map_err(|_| Error::Invalid)?;
+            }
             let stored =
                 upsert_site_settings(tx, command.store, &settings, expected_revision, now_ms)
                     .await?;
@@ -583,6 +598,11 @@ pub async fn execute(
     }
 }
 
+/// Acquire the per-store advisory transaction lock for redirect graph checks.
+///
+/// Reloading live redirects after acquiring this lock assumes PostgreSQL's
+/// default `READ COMMITTED` transaction isolation so commits made by the
+/// previous lock holder are visible.
 async fn acquire_redirect_lock(tx: &mut Tx<'_>, store: u64) -> Result<(), Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 750))")
         .bind(format!("baskrel_seo:redirects:{store}"))
@@ -963,6 +983,32 @@ fn reject_blocking_redirect_conflicts(
     Ok(())
 }
 
+fn canonical_path_matches(canonical_url: &str, canonical_path: &str) -> bool {
+    let Some(rest) = canonical_url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some(slash_idx) = rest.find('/') else {
+        return false;
+    };
+    let url_path_and_query = &rest[slash_idx..];
+    if canonical_path.contains('?') {
+        url_path_and_query == canonical_path
+    } else {
+        let url_path = url_path_and_query
+            .split_once('?')
+            .map_or(url_path_and_query, |(path, _)| path);
+        url_path == canonical_path
+    }
+}
+
+fn validate_base_page(page: &Page, site_origin: &str, canonical_path: &str) -> Result<(), Error> {
+    validate_same_origin(&page.canonical, site_origin).map_err(|_| Error::Invalid)?;
+    if !canonical_path_matches(&page.canonical, canonical_path) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 fn render_preview_inner(
     snapshot: &SeoSnapshot,
     canonical_path: &str,
@@ -979,7 +1025,7 @@ fn render_preview_inner(
 
     let base_page = match &snapshot.base_page {
         Some(page) => {
-            validate_same_origin(&page.canonical, &snapshot.site_origin)?;
+            validate_base_page(page, &snapshot.site_origin, canonical_path)?;
             page.clone()
         }
         None => synthetic_base_page(&snapshot.site_origin, canonical_path, candidate)?,
@@ -1047,7 +1093,7 @@ fn format_inspect(
 ) -> Result<Output<SeoPermission>, Error> {
     let effective = match &snapshot.base_page {
         Some(base_page) => {
-            validate_same_origin(&base_page.canonical, &snapshot.site_origin)?;
+            validate_base_page(base_page, &snapshot.site_origin, canonical_path)?;
             let (page, options) = apply_editorial_with_options(
                 base_page,
                 &snapshot.base_options,
@@ -1060,6 +1106,14 @@ fn format_inspect(
                 None => "noindex, nofollow".to_owned(),
             };
             let social = options.social.as_ref();
+            let og_image = social.and_then(|s| s.og_image.as_ref());
+            let tw_image = social.and_then(|s| s.twitter_image.as_ref()).or(og_image);
+            let og_image_url = og_image
+                .map(|img| img.url.as_str())
+                .or(page.image.as_deref());
+            let tw_image_url = tw_image
+                .map(|img| img.url.as_str())
+                .or(page.image.as_deref());
             Some(json!({
                 "title": page.title,
                 "description": page.description,
@@ -1067,12 +1121,17 @@ fn format_inspect(
                 "indexable": page.indexable,
                 "robots": robots,
                 "meta_keywords": options.meta_keywords,
-                "og_image": page.image,
+                "og_image": og_image_url,
+                "og_image_alt": og_image.and_then(|img| img.alt.as_deref()),
                 "og_title": social.and_then(|s| s.og_title.as_deref()),
                 "og_description": social.and_then(|s| s.og_description.as_deref()),
                 "twitter_card": social.and_then(|s| s.twitter_card.map(TwitterCard::as_str)),
+                "twitter_site": social.and_then(|s| s.twitter_site.as_deref()),
+                "twitter_creator": social.and_then(|s| s.twitter_creator.as_deref()),
                 "twitter_title": social.and_then(|s| s.twitter_title.as_deref()),
                 "twitter_description": social.and_then(|s| s.twitter_description.as_deref()),
+                "twitter_image": tw_image_url,
+                "twitter_image_alt": tw_image.and_then(|img| img.alt.as_deref()),
             }))
         }
         None => None,

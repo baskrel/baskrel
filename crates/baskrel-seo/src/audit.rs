@@ -199,6 +199,11 @@ pub fn audit_routes(routes: &[AuditedRoute]) -> RouteAuditReport {
 
 /// Audit redirect rules against `live_paths` for invalid rules, self-loops,
 /// live-route shadowing, chains, cycles, and missing destinations.
+///
+/// Enabled `Exact` and `Prefix` rules with relative or same-origin HTTPS targets
+/// are statically traced for live-route shadowing, self-loops, chains, cycles,
+/// and missing destinations. `Regex` rules are validated individually, but their
+/// target reachability is not statically traced.
 pub fn audit_redirects(
     live_paths: &BTreeSet<String>,
     rules: &[RedirectRule],
@@ -245,7 +250,7 @@ pub fn audit_redirects(
                 if let Some(target) = rule.target.as_deref()
                     && let Some(local_target) = local_target_path(target, &site)
                 {
-                    trace_exact_target(
+                    trace_target(
                         rule,
                         local_target,
                         live_paths,
@@ -262,6 +267,29 @@ pub fn audit_redirects(
                         RedirectConflictKind::ShadowsLiveRoute,
                         format!("prefix rule shadows live route {shadowed}"),
                     ));
+                }
+                if let Some(target) = rule.target.as_deref()
+                    && let Some(local_target) = local_target_path(target, &site)
+                {
+                    if local_target.starts_with(&rule.pattern) {
+                        conflicts.push(conflict(
+                            rule,
+                            RedirectConflictKind::SelfLoop,
+                            format!(
+                                "prefix rule {} redirects into itself ({local_target})",
+                                rule.pattern
+                            ),
+                        ));
+                    } else {
+                        trace_target(
+                            rule,
+                            local_target,
+                            live_paths,
+                            &compiled,
+                            &site,
+                            &mut conflicts,
+                        );
+                    }
                 }
             }
             RedirectKind::Regex => {}
@@ -361,7 +389,7 @@ fn strip_query(path_with_query: &str) -> &str {
         .map_or(path_with_query, |(path, _)| path)
 }
 
-fn trace_exact_target(
+fn trace_target(
     rule: &RedirectRule,
     initial_target: String,
     live_paths: &BTreeSet<String>,

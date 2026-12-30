@@ -599,6 +599,275 @@ fn redirect_audit_detects_live_route_shadowing_missing_targets_chains_and_cycles
 }
 
 #[test]
+fn nested_site_settings_structs_reject_unknown_keys_and_accept_partial_json() {
+    use baskrel_seo::crawl::PaginationLinks;
+    use baskrel_seo::schema::{OpeningHours, PostalAddress};
+
+    // Unknown nested keys must fail closed (include all required fields so failure is solely due to unknown key).
+    assert!(
+        serde_json::from_str::<RobotsRule>(
+            r#"{"user_agent":"*","allow":[],"disallow":[],"crawl_delay_secs":null,"disalow":["/cart"]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<RobotsTxt>(
+            r#"{"rules":[],"sitemaps":[],"sitemap":["https://shop.example/sitemap.xml"]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PaginationLinks>(
+            r#"{"previous":"https://shop.example/collections?page=1"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PostalAddress>(r#"{"country":"CA","city":"Montreal"}"#).is_err()
+    );
+    assert!(
+        serde_json::from_str::<OpeningHours>(
+            r#"{"days":["Monday"],"open":"09:00","closes":"17:00"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<MerchantEntity>(
+            r#"{"kind":"Store","name":"Corner","url":"https://shop.example/","search_action_url":"https://shop.example/search?q={q}"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<SiteSeoSettings>(
+            r#"{"robots_txt":{"rules":[{"user_agent":"*","disalow":["/cart"]}]}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<SiteSeoSettings>(
+            r#"{"merchant_entity":{"kind":"Store","name":"Corner","url":"https://shop.example/","search_action_url":"https://shop.example/search?q={q}"}}"#
+        )
+        .is_err()
+    );
+
+    // Valid partial JSON must still deserialize cleanly.
+    let partial_rule: RobotsRule =
+        serde_json::from_str(r#"{"user_agent":"*","disallow":["/cart"]}"#).unwrap();
+    assert_eq!(partial_rule.user_agent, "*");
+    assert!(partial_rule.allow.is_empty());
+    assert_eq!(partial_rule.disallow, vec!["/cart"]);
+    assert_eq!(partial_rule.crawl_delay_secs, None);
+
+    let partial_robots: RobotsTxt =
+        serde_json::from_str(r#"{"rules":[{"user_agent":"*","disallow":["/cart"]}]}"#).unwrap();
+    assert_eq!(partial_robots.rules.len(), 1);
+    assert!(partial_robots.sitemaps.is_empty());
+
+    let partial_pagination: PaginationLinks =
+        serde_json::from_str(r#"{"next":"https://shop.example/collections?page=2"}"#).unwrap();
+    assert_eq!(partial_pagination.prev, None);
+    assert_eq!(
+        partial_pagination.next.as_deref(),
+        Some("https://shop.example/collections?page=2")
+    );
+
+    let partial_addr: PostalAddress = serde_json::from_str(r#"{"country":"CA"}"#).unwrap();
+    assert_eq!(partial_addr.country, "CA");
+    assert_eq!(partial_addr.street, None);
+
+    let partial_merchant: MerchantEntity =
+        serde_json::from_str(r#"{"kind":"Store","name":"Corner","url":"https://shop.example/"}"#)
+            .unwrap();
+    assert_eq!(partial_merchant.name, "Corner");
+    assert!(partial_merchant.same_as.is_empty());
+    assert!(partial_merchant.opening_hours.is_empty());
+    assert_eq!(partial_merchant.search_action_target, None);
+}
+
+#[test]
+fn redirect_audit_traces_prefix_self_loops_cycles_chains_and_missing_destinations() {
+    use baskrel_seo::audit::{RedirectConflictKind, audit_redirects};
+
+    let live: BTreeSet<String> = ["/", "/products/mug", "/products/cup"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    let rules = vec![
+        rule(
+            1,
+            "/old/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("/old/nested"),
+            1,
+            true,
+        ),
+        rule(
+            2,
+            "/old-abs/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("https://shop.example/old-abs/nested"),
+            1,
+            true,
+        ),
+        rule(
+            3,
+            "/old-norm/",
+            RedirectKind::Prefix,
+            RedirectStatus::Found,
+            Some("/old-norm/a/../b"),
+            1,
+            true,
+        ),
+        rule(
+            4,
+            "/old-escape/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("/old-escape/../products/mug"),
+            1,
+            true,
+        ),
+        rule(
+            5,
+            "/a/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("/b/"),
+            1,
+            true,
+        ),
+        rule(
+            6,
+            "/b/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("/a/"),
+            1,
+            true,
+        ),
+        rule(
+            7,
+            "/x/",
+            RedirectKind::Prefix,
+            RedirectStatus::Found,
+            Some("/y/sub"),
+            1,
+            true,
+        ),
+        rule(
+            8,
+            "/y/",
+            RedirectKind::Prefix,
+            RedirectStatus::Found,
+            Some("/x/sub"),
+            1,
+            true,
+        ),
+        rule(
+            9,
+            "/chain-prefix/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("/mid"),
+            1,
+            true,
+        ),
+        rule(
+            10,
+            "/mid",
+            RedirectKind::Exact,
+            RedirectStatus::MovedPermanently,
+            Some("/products/mug"),
+            1,
+            true,
+        ),
+        rule(
+            11,
+            "/dead-prefix/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("/does-not-exist"),
+            1,
+            true,
+        ),
+        rule(
+            12,
+            "/gone-prefix/",
+            RedirectKind::Prefix,
+            RedirectStatus::MovedPermanently,
+            Some("/retired"),
+            1,
+            true,
+        ),
+        rule(
+            13,
+            "/retired",
+            RedirectKind::Exact,
+            RedirectStatus::Gone,
+            None,
+            1,
+            true,
+        ),
+        rule(
+            14,
+            "/retired-prefix/",
+            RedirectKind::Prefix,
+            RedirectStatus::Gone,
+            None,
+            1,
+            true,
+        ),
+        rule(
+            15,
+            "/ext/",
+            RedirectKind::Prefix,
+            RedirectStatus::Found,
+            Some("https://other.example/landing"),
+            1,
+            true,
+        ),
+    ];
+
+    let report = audit_redirects(&live, &rules, "https://shop.example/").unwrap();
+    let kinds_for = |id: u64| -> Vec<RedirectConflictKind> {
+        report
+            .conflicts
+            .iter()
+            .filter(|c| c.rule_id == id)
+            .map(|c| c.kind)
+            .collect()
+    };
+
+    assert_eq!(kinds_for(1), vec![RedirectConflictKind::SelfLoop]);
+    assert_eq!(kinds_for(2), vec![RedirectConflictKind::SelfLoop]);
+    assert_eq!(kinds_for(3), vec![RedirectConflictKind::SelfLoop]);
+    assert!(
+        kinds_for(4).is_empty(),
+        "escaped prefix normalizes to live route"
+    );
+    assert_eq!(kinds_for(5), vec![RedirectConflictKind::Cycle]);
+    assert_eq!(kinds_for(6), vec![RedirectConflictKind::Cycle]);
+    assert_eq!(kinds_for(7), vec![RedirectConflictKind::Cycle]);
+    assert_eq!(kinds_for(8), vec![RedirectConflictKind::Cycle]);
+    assert_eq!(kinds_for(9), vec![RedirectConflictKind::Chain]);
+    assert!(kinds_for(10).is_empty());
+    assert_eq!(
+        kinds_for(11),
+        vec![RedirectConflictKind::MissingDestination]
+    );
+    assert_eq!(
+        kinds_for(12),
+        vec![RedirectConflictKind::MissingDestination]
+    );
+    assert!(kinds_for(13).is_empty());
+    assert!(kinds_for(14).is_empty());
+    assert!(kinds_for(15).is_empty());
+}
+
+#[test]
 fn serp_preview_renders_csp_safe_escaped_html_with_serp_social_keywords_and_schema_summary() {
     use baskrel_seo::preview::{PreviewMeta, render_serp_preview};
 

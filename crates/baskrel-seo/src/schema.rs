@@ -182,10 +182,15 @@ impl MerchantKind {
 
 /// Structured postal address for a merchant or retail location.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PostalAddress {
+    #[serde(default)]
     pub street: Option<String>,
+    #[serde(default)]
     pub locality: Option<String>,
+    #[serde(default)]
     pub region: Option<String>,
+    #[serde(default)]
     pub postal_code: Option<String>,
     pub country: String,
 }
@@ -219,6 +224,7 @@ impl DayOfWeek {
 
 /// Opening hours range (`HH:MM`, 24-hour clock) for one or more days.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpeningHours {
     pub days: Vec<DayOfWeek>,
     pub opens: String,
@@ -227,16 +233,24 @@ pub struct OpeningHours {
 
 /// Storefront organization, local business, or retail store identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MerchantEntity {
     pub kind: MerchantKind,
     pub name: String,
     pub url: String,
+    #[serde(default)]
     pub logo: Option<String>,
+    #[serde(default)]
     pub telephone: Option<String>,
+    #[serde(default)]
     pub email: Option<String>,
+    #[serde(default)]
     pub address: Option<PostalAddress>,
+    #[serde(default)]
     pub same_as: Vec<String>,
+    #[serde(default)]
     pub opening_hours: Vec<OpeningHours>,
+    #[serde(default)]
     pub search_action_target: Option<String>,
 }
 
