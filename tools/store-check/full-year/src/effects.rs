@@ -530,14 +530,21 @@ const fn event_kind_str(kind: AnalyticsEventKind) -> &'static str {
 }
 
 fn capture_https_urls(text: &str, out: &mut BTreeSet<String>) {
-    for token in text.split_whitespace() {
-        let Some(start) = token.find("https://") else {
-            continue;
-        };
-        let trimmed = token[start..].trim_end_matches(['.', ',', ')', '>', '"', '\'', ';']);
-        if trimmed.len() > "https://".len() {
+    const SCHEME: &str = "https://";
+    let mut rest = text;
+    while let Some(start) = rest.find(SCHEME) {
+        let after_scheme = &rest[start + SCHEME.len()..];
+        let end = after_scheme
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ';' | ',')
+            })
+            .unwrap_or(after_scheme.len());
+        let candidate = &rest[start..start + SCHEME.len() + end];
+        let trimmed = candidate.trim_end_matches('.');
+        if trimmed.len() > SCHEME.len() {
             out.insert(trimmed.to_owned());
         }
+        rest = &after_scheme[end..];
     }
 }
 
@@ -1074,25 +1081,43 @@ mod tests {
         effects
             .mail
             .record_secret_for_audit_check("manual-secret-token-42");
-        let msg = test_dispatch(
+        let mut msg = test_dispatch(
             "idem-gc-1",
             Sensitivity::RedactedAudit,
-            &format!("Claim your gift card at {}.", claim.as_str()),
+            &format!(
+                "Claim at {} or visit https://borealpantry.example/claim/gc-tok-a,https://borealpantry.example/claim/gc-tok-b; https://.",
+                claim.as_str()
+            ),
+        );
+        msg.message.html_body = Some(
+            r#"<p><a href="https://borealpantry.example/claim/gc-tok-html">Redeem</a><img src="https://borealpantry.example/claim/gc-tok-img" alt="x"/></p>"#
+                .to_owned(),
         );
         let receipt = effects.mail.send(&msg).await.unwrap();
         assert_eq!(receipt.provider_message_id, "bp-mail-000001");
 
         let snap = effects.mail.snapshot();
+        for expected in [
+            "https://borealpantry.example/claim/gc-tok-98765",
+            "https://borealpantry.example/claim/gc-tok-a",
+            "https://borealpantry.example/claim/gc-tok-b",
+            "https://borealpantry.example/claim/gc-tok-html",
+            "https://borealpantry.example/claim/gc-tok-img",
+            "manual-secret-token-42",
+        ] {
+            assert!(
+                snap.recorded_secret_substrings
+                    .contains(&expected.to_owned()),
+                "missing {expected} in {:?}",
+                snap.recorded_secret_substrings
+            );
+        }
         assert!(
-            snap.recorded_secret_substrings
-                .contains(&"https://borealpantry.example/claim/gc-tok-98765".to_owned()),
-            "{:?}",
-            snap.recorded_secret_substrings
-        );
-        assert!(
-            snap.recorded_secret_substrings
-                .contains(&"manual-secret-token-42".to_owned()),
-            "{:?}",
+            !snap
+                .recorded_secret_substrings
+                .iter()
+                .any(|s| s == "https://" || s == "https://." || s.contains("\">")),
+            "unexpected corrupted URL in {:?}",
             snap.recorded_secret_substrings
         );
     }
