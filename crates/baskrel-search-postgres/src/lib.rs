@@ -19,9 +19,11 @@ use sqlx::{AssertSqlSafe, Executor, PgConnection, Postgres, QueryBuilder, Row, T
 
 mod limits;
 mod pool;
+mod projection;
 
 pub use limits::{SearchLimits, search_limits, set_search_limits};
 pub use pool::SearchPool;
+pub use projection::publish;
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -281,7 +283,7 @@ pub async fn upsert(
                      dictionary = EXCLUDED.dictionary,
                      search_vector = EXCLUDED.search_vector,
                      updated_at_ms = EXCLUDED.updated_at_ms",
-                upsert_vector_sql(&regconfig, ext_schema, 16)
+                upsert_vector_sql(&regconfig, ext_schema, "$16")
             );
             // SAFETY: `regconfig` and `ext_schema` are validated identifiers only; all data is bound.
             sqlx::query(AssertSqlSafe(upsert_doc_sql))
@@ -344,7 +346,7 @@ pub async fn upsert(
                      $9, $10, $11, $12, $13, $14,
                      $15, {}, $17
                  )",
-                upsert_vector_sql(&regconfig, ext_schema, 16)
+                upsert_vector_sql(&regconfig, ext_schema, "$16")
             );
             // SAFETY: `regconfig` and `ext_schema` are validated identifiers only; all data is bound.
             sqlx::query(AssertSqlSafe(insert_sql))
@@ -1012,12 +1014,12 @@ fn flatten_attributes(
     (keys, values)
 }
 
-fn upsert_vector_sql(regconfig: &str, ext_schema: Option<&str>, param_idx: usize) -> String {
+fn upsert_vector_sql(regconfig: &str, ext_schema: Option<&str>, input: &'static str) -> String {
     match ext_schema {
         Some(schema) => format!(
-            "pg_catalog.to_tsvector({regconfig}, \"{schema}\".unaccent('\"{schema}\".unaccent'::pg_catalog.regdictionary, ${param_idx}))"
+            "pg_catalog.to_tsvector({regconfig}, \"{schema}\".unaccent('\"{schema}\".unaccent'::pg_catalog.regdictionary, {input}))"
         ),
-        None => format!("pg_catalog.to_tsvector({regconfig}, ${param_idx})"),
+        None => format!("pg_catalog.to_tsvector({regconfig}, {input})"),
     }
 }
 

@@ -1,0 +1,210 @@
+use crate::{
+    Error, ExtensionConfig, Tx, UpsertOutcome, currency_to_string, parse_positive_u64,
+    positive_i64, regconfig_sql, upsert_vector_sql, validated_and_probed_schema,
+};
+use baskrel_catalog::choices::Group;
+use baskrel_search::{
+    Dictionary,
+    catalogue::{Offer, Projection},
+    normalize_text, trigrams,
+};
+use serde::Serialize;
+use sqlx::{AssertSqlSafe, types::Json};
+use std::collections::BTreeSet;
+
+const LIVE_BUILD: i64 = 1;
+
+/// Replace the complete public product or withdraw it if no offers remain.
+/// Use a READ COMMITTED transaction and roll back on every error.
+pub async fn publish(
+    tx: &mut Tx<'_>,
+    p: &Projection,
+    dict: Dictionary,
+    ext: &ExtensionConfig,
+) -> Result<UpsertOutcome, Error> {
+    let context = p.context();
+    let store = positive_i64(context.store)?;
+    let channel = &context.channel;
+    let currency = currency_to_string(context.currency);
+    let product = positive_i64(p.product())?;
+    let generation = positive_i64(p.generation())?;
+    let regconfig = regconfig_sql(&dict)?;
+    let schema = validated_and_probed_schema(tx, ext).await?;
+
+    let applied = sqlx::query(
+        "INSERT INTO baskrel_search.product_revisions AS r
+            (store,channel,currency,build,product,generation,deleted)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT (store,channel,currency,build,product) DO UPDATE
+            SET generation=excluded.generation, deleted=excluded.deleted
+            WHERE r.generation < excluded.generation",
+    )
+    .bind(store)
+    .bind(channel)
+    .bind(&currency)
+    .bind(LIVE_BUILD)
+    .bind(product)
+    .bind(generation)
+    .bind(p.offers().is_empty())
+    .execute(&mut **tx)
+    .await?;
+    if applied.rows_affected() == 0 {
+        // The conflict locked the row. Read its committed generation in a fresh snapshot.
+        let current = sqlx::query_scalar(
+            "SELECT generation FROM baskrel_search.product_revisions
+             WHERE (store,channel,currency,build,product)=($1,$2,$3,$4,$5)",
+        )
+        .bind(store)
+        .bind(channel)
+        .bind(&currency)
+        .bind(LIVE_BUILD)
+        .bind(product)
+        .fetch_one(&mut **tx)
+        .await?;
+        let revision = parse_positive_u64(current)?;
+        return Ok(if revision == p.generation() {
+            UpsertOutcome::AlreadyCurrent { revision }
+        } else {
+            UpsertOutcome::Stale {
+                current_revision: revision,
+            }
+        });
+    }
+
+    sqlx::query(
+        "DELETE FROM baskrel_search.products
+        WHERE (store,channel,currency,build,product)=($1,$2,$3,$4,$5)",
+    )
+    .bind(store)
+    .bind(channel)
+    .bind(&currency)
+    .bind(LIVE_BUILD)
+    .bind(product)
+    .execute(&mut **tx)
+    .await?;
+    let outcome = UpsertOutcome::Applied {
+        revision: p.generation(),
+    };
+    if p.offers().is_empty() {
+        return Ok(outcome);
+    }
+
+    let shared = p.shared();
+    let text = shared.combined_text();
+    let normalized = normalize_text(&text);
+    let vector = upsert_vector_sql(&regconfig, schema, "$14");
+    let summary = format!(
+        "INSERT INTO baskrel_search.products
+            (store,channel,currency,build,product,generation,title,categories,tags,
+             updated_at_ms,dictionary,normalized_text,trigrams,search_vector)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,{vector})"
+    );
+    sqlx::query(AssertSqlSafe(summary))
+        .bind(store)
+        .bind(channel)
+        .bind(&currency)
+        .bind(LIVE_BUILD)
+        .bind(product)
+        .bind(generation)
+        .bind(&shared.title)
+        .bind(shared.categories.iter().collect::<Vec<_>>())
+        .bind(shared.tags.iter().collect::<Vec<_>>())
+        .bind(shared.updated_at_ms)
+        .bind(dict.pg_config()?)
+        .bind(&normalized)
+        .bind(trigrams(&text).into_iter().collect::<Vec<_>>())
+        .bind(if schema.is_some() { &text } else { &normalized })
+        .execute(&mut **tx)
+        .await?;
+
+    let rows: Vec<_> = p
+        .offers()
+        .iter()
+        .map(|offer| OfferRow::new(offer, &text, schema.is_some()))
+        .collect();
+    // Only validated regconfig and schema identifiers and fixed column names enter SQL.
+    let ordinary = upsert_vector_sql(&regconfig, schema, "coalesce(ordinary,ordinary_text)");
+    let candidate = upsert_vector_sql(&regconfig, schema, "coalesce(candidate,normalized_text)");
+    let bulk = format!(
+        "WITH input AS (
+            SELECT * FROM jsonb_to_recordset($6) AS r(
+                variant bigint, sku text, title text, price_cents bigint, availability text,
+                updated_at_ms bigint, attributes jsonb, ordinary text, ordinary_text text, normalized_text text,
+                trigrams text[], candidate text, groups jsonb)
+         ), inserted AS (
+            INSERT INTO baskrel_search.offers
+                (store,channel,currency,build,product,variant,sku,title,price_cents,availability,
+                 updated_at_ms,attributes,ordinary_text,ordinary_vector,normalized_text,trigrams,search_vector)
+            SELECT $1,$2,$3,$4,$5,variant,sku,title,price_cents,availability,
+                   updated_at_ms,attributes,ordinary_text,{ordinary},normalized_text,trigrams,{candidate}
+            FROM input
+         )
+         INSERT INTO baskrel_search.offer_groups
+             (store,channel,currency,build,product,variant,ordinal,attributes)
+         SELECT $1,$2,$3,$4,$5,variant,g.ordinal,g.value
+         FROM input
+         CROSS JOIN LATERAL jsonb_array_elements(input.groups) WITH ORDINALITY AS g(value,ordinal)"
+    );
+    sqlx::query(AssertSqlSafe(bulk))
+        .bind(store)
+        .bind(channel)
+        .bind(&currency)
+        .bind(LIVE_BUILD)
+        .bind(product)
+        .bind(Json(rows))
+        .execute(&mut **tx)
+        .await?;
+    Ok(outcome)
+}
+
+#[derive(Serialize)]
+struct OfferRow<'a> {
+    variant: u64,
+    sku: Option<&'a str>,
+    title: &'a str,
+    price_cents: Option<i64>,
+    availability: &'static str,
+    updated_at_ms: i64,
+    attributes: &'a Group,
+    ordinary: Option<String>,
+    ordinary_text: String,
+    normalized_text: String,
+    trigrams: BTreeSet<String>,
+    candidate: Option<String>,
+    groups: &'a [Group],
+}
+
+impl<'a> OfferRow<'a> {
+    fn new(offer: &'a Offer, shared: &str, extensions: bool) -> Self {
+        let doc = offer.document();
+        let ordinary = format!("{shared} {}", doc.combined_text());
+        let mut candidate = ordinary.clone();
+        let values: BTreeSet<_> = offer
+            .groups()
+            .iter()
+            .flatten()
+            .filter(|(key, _)| !doc.attributes.contains_key(*key))
+            .flat_map(|(_, values)| values)
+            .collect();
+        for value in values {
+            candidate.push(' ');
+            candidate.push_str(value);
+        }
+        let normalized_text = normalize_text(&candidate);
+        Self {
+            variant: doc.doc_id,
+            sku: doc.sku.as_deref(),
+            title: &doc.title,
+            price_cents: doc.price_cents,
+            availability: doc.availability.as_str(),
+            updated_at_ms: doc.updated_at_ms,
+            attributes: &doc.attributes,
+            groups: offer.groups(),
+            ordinary_text: normalize_text(&ordinary),
+            ordinary: extensions.then_some(ordinary),
+            trigrams: trigrams(&candidate),
+            candidate: extensions.then_some(candidate),
+            normalized_text,
+        }
+    }
+}

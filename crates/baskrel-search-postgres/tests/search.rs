@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use baskrel_catalog::choices::{Attribute, Prepared, VariantChoice};
 use baskrel_postgres::transaction;
+use baskrel_search::catalogue::{Context, Projection};
 use baskrel_search::{
     Availability, Dictionary, FacetCount, FacetFilter, SearchDocument, SearchQuery, SortOrder,
     Visibility,
 };
 use baskrel_search_postgres::{
     Error, ExtensionConfig, SearchPool, UpsertOutcome, delete, install_extensions, migrate,
-    probe_extensions, search, search_limits, set_search_limits, upsert,
+    probe_extensions, publish, search, search_limits, set_search_limits, upsert,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
@@ -1718,4 +1720,323 @@ async fn delete_tombstones_block_stale_and_current_upserts_and_serialize_concurr
     .await
     .unwrap();
     assert_eq!(final_count, 0);
+}
+
+fn shirt() -> (Context, SearchDocument, Vec<SearchDocument>, Prepared) {
+    let context = Context {
+        store: 1,
+        channel: "web".into(),
+        currency: *b"TST",
+    };
+    let shared = doc(
+        1,
+        41,
+        1,
+        None,
+        "Shirt",
+        "",
+        Visibility::Public,
+        Availability::InStock,
+        None,
+        &["clothing"],
+        &["summer"],
+        &[],
+        5,
+    );
+    let wildcard = SearchDocument {
+        doc_id: 4101,
+        sku: Some("SHIRT".into()),
+        price_cents: Some(1200),
+        currency: Some(*b"TST"),
+        ..shared.clone()
+    };
+    let exact = SearchDocument {
+        doc_id: 4102,
+        sku: Some("SHIRT-RED-XL".into()),
+        price_cents: Some(900),
+        availability: Availability::OutOfStock,
+        ..wildcard.clone()
+    };
+    let axis = |key: &str, values: &[&str]| Attribute {
+        key: key.into(),
+        values: values.iter().map(|v| (*v).into()).collect(),
+        default: None,
+        global: false,
+    };
+    let choices = Prepared::new(
+        41,
+        &[
+            axis("colour", &["red", "blue"]),
+            axis("size", &["S", "M", "XL"]),
+        ],
+        &[
+            VariantChoice {
+                variant_id: 4101,
+                values: BTreeMap::new(),
+            },
+            VariantChoice {
+                variant_id: 4102,
+                values: BTreeMap::from([
+                    ("colour".into(), "red".into()),
+                    ("size".into(), "XL".into()),
+                ]),
+            },
+        ],
+    )
+    .unwrap();
+    (context, shared, vec![wildcard, exact], choices)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn projection_is_atomic_and_scoped() {
+    async fn snapshot(db: &mut PgConnection, channel: &str) -> Option<(i64, i64, i64, i64)> {
+        sqlx::query_as(
+            "SELECT generation,count(DISTINCT variant),count(ordinal),count(DISTINCT product)
+            FROM baskrel_search.products
+            LEFT JOIN baskrel_search.offers USING (store,channel,currency,build,product)
+            LEFT JOIN baskrel_search.offer_groups USING (store,channel,currency,build,product,variant)
+            WHERE channel=$1 AND store=1 AND currency='TST' AND build=1 AND product=41
+            GROUP BY generation",
+        )
+        .bind(channel)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    }
+    let (_, mut db) = connect_isolated("search_projection").await;
+    let (context, shared, variants, choices) = shirt();
+    let projection = |context: Context, generation, variants| {
+        Projection::from_catalogue(
+            context,
+            generation,
+            shared.clone(),
+            variants,
+            Some(&choices),
+        )
+    };
+    let web = projection(context.clone(), 1, variants.clone()).unwrap();
+    let other = projection(
+        Context {
+            channel: "shop".into(),
+            ..context.clone()
+        },
+        1,
+        variants.clone(),
+    )
+    .unwrap();
+    let ext = ExtensionConfig::default();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE catalogue_publisher;
+        GRANT USAGE ON SCHEMA baskrel_search TO catalogue_publisher;
+        GRANT SELECT, INSERT, UPDATE ON baskrel_search.product_revisions TO catalogue_publisher;
+        GRANT SELECT, INSERT, DELETE ON baskrel_search.products TO catalogue_publisher;
+        GRANT INSERT ON baskrel_search.offers, baskrel_search.offer_groups TO catalogue_publisher;
+        SET LOCAL ROLE catalogue_publisher",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for p in [&web, &other] {
+        assert_eq!(
+            publish(&mut tx, p, Dictionary::Simple, &ext).await.unwrap(),
+            UpsertOutcome::Applied { revision: 1 }
+        );
+    }
+    tx.commit().await.unwrap();
+    let before = snapshot(&mut db, "web").await;
+    let before_other = snapshot(&mut db, "shop").await;
+    let (_, variant_rows, group_rows, summary_rows) = before.unwrap();
+    assert_eq!((variant_rows, group_rows, summary_rows), (2, 3, 1));
+    assert_eq!(before_other, before);
+
+    // The hidden exception still wins red XL, so the wildcard cannot sell it.
+    let hidden = projection(
+        context.clone(),
+        2,
+        vec![SearchDocument {
+            attributes: attrs(&[("fabric", &["cotton"])]),
+            ..variants[0].clone()
+        }],
+    )
+    .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    // Simulate an older summary that highlighted the now-hidden exception.
+    sqlx::query(
+        r#"UPDATE baskrel_search.products SET representative_variant=4102,
+        sku='SHIRT-RED-XL', price_cents=900, availability='out_of_stock',
+        availability_buckets=ARRAY['out_of_stock'], attributes='{"fabric":["silk"]}'
+        WHERE channel='web'"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    publish(&mut tx, &hidden, Dictionary::English, &ext)
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&mut tx, "web").await, Some((2, 1, 2, 1)));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            r#"SELECT title='Shirt' AND search_vector @@ to_tsquery('english','shirt')
+        AND NOT (search_vector @@ to_tsquery('english','red | cotton'))
+        AND representative_variant IS DISTINCT FROM 4102
+        AND NOT ('out_of_stock'=ANY(availability_buckets))
+        AND NOT (attributes @> '{"fabric":["silk"]}')
+        FROM baskrel_search.products WHERE channel='web'"#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            r#"SELECT search_vector @@ to_tsquery('english','red & cotton')
+        AND ordinary_text LIKE '%cotton%' AND ordinary_text NOT LIKE '%red%'
+        AND ordinary_vector @@ to_tsquery('english','cotton')
+        AND NOT (ordinary_vector @@ to_tsquery('english','red'))
+        AND attributes @> '{"fabric":["cotton"]}' AND price_cents=1200 AND availability='in_stock'
+        FROM baskrel_search.offers WHERE channel='web'"#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            r#"SELECT EXISTS(SELECT FROM baskrel_search.offer_groups
+        WHERE channel='web' AND attributes @> '{"colour":["red"],"size":["XL"]}')"#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    let after_rollback = snapshot(&mut db, "web").await;
+    assert_eq!(after_rollback, before);
+
+    let withdrawal = projection(context.clone(), 3, vec![]).unwrap();
+    let mut tx = db.begin().await.unwrap();
+    publish(&mut tx, &withdrawal, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert_eq!(
+        publish(&mut tx, &web, Dictionary::Simple, &ext)
+            .await
+            .unwrap(),
+        UpsertOutcome::Stale {
+            current_revision: 3
+        }
+    );
+    assert_eq!(
+        publish(&mut tx, &withdrawal, Dictionary::Simple, &ext)
+            .await
+            .unwrap(),
+        UpsertOutcome::AlreadyCurrent { revision: 3 }
+    );
+    tx.commit().await.unwrap();
+    let after_old_retry = snapshot(&mut db, "web").await;
+    let untouched_channel = snapshot(&mut db, "shop").await;
+    assert_eq!(after_old_retry, None);
+    assert_eq!(untouched_channel, before_other);
+
+    let rejected = |variant| projection(context.clone(), 4, vec![variant]);
+    let private = rejected(SearchDocument {
+        visibility: Visibility::Hidden,
+        ..variants[0].clone()
+    });
+    let mixed_currency = rejected(SearchDocument {
+        currency: Some(*b"USD"),
+        ..variants[0].clone()
+    });
+    assert!(private.is_err() && mixed_currency.is_err());
+    let simple =
+        Projection::from_catalogue(context, 4, shared.clone(), vec![shared], None).unwrap();
+    assert_eq!(simple.offers()[0].groups(), &[BTreeMap::new()]);
+    install_extensions(&mut db, "search_ext").await.unwrap();
+    let extensions = ExtensionConfig::with_schema("search_ext").unwrap();
+    let mut tx = db.begin().await.unwrap();
+    publish(&mut tx, &simple, Dictionary::Simple, &extensions)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot(&mut db, "web").await, Some((4, 1, 1, 1)));
+}
+
+#[test]
+fn projection_preserves_choice_ownership() {
+    let (context, shared, variants, choices) = shirt();
+    let projection = |context: Context, generation, variants| {
+        Projection::from_catalogue(
+            context,
+            generation,
+            shared.clone(),
+            variants,
+            Some(&choices),
+        )
+    };
+    let rejected = |variant| projection(context.clone(), 4, vec![variant]);
+    assert!(
+        rejected(SearchDocument {
+            attributes: attrs(&[("size", &["S"])]),
+            ..variants[0].clone()
+        })
+        .is_err()
+    );
+    assert!(
+        rejected(SearchDocument {
+            tags: set(&["different"]),
+            ..variants[0].clone()
+        })
+        .is_err()
+    );
+    assert!(projection(context.clone(), 4, vec![variants[0].clone(); 2]).is_err());
+    assert!(
+        Projection::from_catalogue(
+            context.clone(),
+            4,
+            SearchDocument {
+                doc_id: 42,
+                ..shared.clone()
+            },
+            variants.clone(),
+            Some(&choices)
+        )
+        .is_err()
+    );
+
+    let shadow = Prepared::new(
+        41,
+        &[Attribute {
+            key: "size".into(),
+            values: vec!["XL".into()],
+            default: None,
+            global: false,
+        }],
+        &[
+            VariantChoice {
+                variant_id: 4101,
+                values: BTreeMap::new(),
+            },
+            VariantChoice {
+                variant_id: 4102,
+                values: BTreeMap::from([("size".into(), "XL".into())]),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(
+        Projection::from_catalogue(
+            context.clone(),
+            4,
+            shared.clone(),
+            vec![variants[0].clone()],
+            Some(&shadow)
+        )
+        .unwrap()
+        .offers()
+        .is_empty()
+    );
 }

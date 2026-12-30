@@ -46,6 +46,17 @@ Facet values are nonblank, contain no control characters and occupy up to 128 by
 
 `SearchDocument::validate` checks the input before storage. `combined_text` joins SKU, title, body, categories, tags and attribute **values** in that order, skipping empty fields. Attribute names, prices and availability are outside the text. The adapter stores a single full-text vector for the combined text with no separate title or SKU boost.
 
+## Publish a public product
+
+Migration [0003_catalogue_index.sql](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-search-postgres/migrations/0003_catalogue_index.sql) creates a separate index. Existing `search` and `SearchPool::documents` still read only generic documents. Keep publishing those documents for existing readers.
+
+1. Choose a trusted `baskrel_search::catalogue::Context` with a store, a nonblank single-line channel of at most 128 bytes and a three-letter uppercase currency. Use positive IDs and generations that fit signed 64-bit integers.
+2. Call `Projection::from_catalogue(context, generation, shared, variants, choices)`. The public shared document ID identifies the product. Supply public variants with unique IDs in the context, matching store, currency when priced, categories, tags and shared attributes. Keep choice keys out of document attributes. Pass `None` for a plain product, with one offer even if its attributes are empty.
+3. For configured products, pass `Some(&prepared)` from all assignments, including hidden ones. Omit hidden offers from `variants`. If a hidden variant owns red XL, a wildcard cannot inherit it. A sold-out public winner stays indexed. Variants with no winning groups drop out.
+4. Call `baskrel_search_postgres::publish(tx, &projection, dictionary, &extensions)` in a short `READ COMMITTED` transaction. Roll back on error. Advance the generation for every contributing change, including stock and prices. Publishing no winning offers withdraws the product. The generation marker prevents older or equal retries from restoring it.
+
+Grant the publisher `USAGE` on `baskrel_search`, `SELECT`, `INSERT` and `UPDATE` on `product_revisions`, `SELECT`, `INSERT` and `DELETE` on `products`, and `INSERT` on `offers` and `offer_groups`. The application supplies the publication job and keeps withdrawals current.
+
 ## Storefront query defaults
 
 `SearchQuery::storefront_default(store)` selects public documents across all availability states. It uses the simple dictionary, relevance order, no text or facet restriction, 20 results, zero offset and no fuzzy threshold.
