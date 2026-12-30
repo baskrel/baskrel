@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 
 use baskrel_gift_cards_postgres::{Card as GiftCard, balance as gift_card_balance};
-use baskrel_orders::Balance as OrderBalance;
+use baskrel_orders::{Action as OrderAction, Balance as OrderBalance, payments};
 use baskrel_orders_postgres::load as load_order;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,12 +15,22 @@ use crate::web::WebState;
 use crate::{Cad, Outcome, text};
 
 /// Snapshot of external effect ledgers used to assert zero duplicate side effects on replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Excludes the test-side `recorded_secret_substrings` audit registry so equality matches
+/// `diff_json()` and external-effect semantics exactly.
+#[derive(Debug, Clone, Default)]
 pub struct EffectsCheckpoint {
     pub moneris: MonerisSnapshot,
     pub mail: MailSnapshot,
     pub analytics: Vec<String>,
 }
+
+impl PartialEq for EffectsCheckpoint {
+    fn eq(&self, other: &Self) -> bool {
+        verify_effects_unchanged(self, other).is_ok()
+    }
+}
+
+impl Eq for EffectsCheckpoint {}
 
 impl EffectsCheckpoint {
     pub fn capture(effects: &Effects) -> Self {
@@ -59,6 +69,7 @@ pub struct InvariantSummary {
     pub secrets_checked: usize,
     pub mail_audit_rows_checked: usize,
     pub mail_outbox_rows_checked: usize,
+    pub mail_attachments_checked: usize,
     pub sequence_counters_checked: usize,
     pub sequence_allocations_checked: i64,
     pub evidence_rows_checked: i64,
@@ -91,16 +102,29 @@ impl InvariantReport {
     }
 }
 
-/// Assert zero duplicate external charges, mail deliveries, or analytics dispatches across replay.
+/// Assert exact equality across every Moneris, mail, and analytics ledger field
+/// (including `http_calls`, `inquiries`, and `transport_attempts`).
 pub fn verify_effects_unchanged(
     before: &EffectsCheckpoint,
     after: &EffectsCheckpoint,
 ) -> Outcome<()> {
     let mut violations = Vec::new();
+    if after.moneris.http_calls != before.moneris.http_calls {
+        violations.push(format!(
+            "moneris http_calls changed across replay: {} -> {}",
+            before.moneris.http_calls, after.moneris.http_calls
+        ));
+    }
     if after.moneris.unique_charges != before.moneris.unique_charges {
         violations.push(format!(
             "moneris unique_charges changed across replay: {} -> {}",
             before.moneris.unique_charges, after.moneris.unique_charges
+        ));
+    }
+    if after.moneris.inquiries != before.moneris.inquiries {
+        violations.push(format!(
+            "moneris inquiries changed across replay: {} -> {}",
+            before.moneris.inquiries, after.moneris.inquiries
         ));
     }
     if after.moneris.captures_by_order != before.moneris.captures_by_order {
@@ -111,6 +135,12 @@ pub fn verify_effects_unchanged(
     }
     if after.moneris.refunds_by_order != before.moneris.refunds_by_order {
         violations.push("moneris refunds_by_order changed across replay".to_owned());
+    }
+    if after.mail.transport_attempts != before.mail.transport_attempts {
+        violations.push(format!(
+            "mail transport_attempts changed across replay: {} -> {}",
+            before.mail.transport_attempts, after.mail.transport_attempts
+        ));
     }
     if after.mail.unique_deliveries != before.mail.unique_deliveries {
         violations.push(format!(
@@ -229,9 +259,7 @@ async fn check_inventory(
                 "inventory balance ({loc}, {variant}): negative on_hand {on_hand}"
             ));
         }
-        let reserved = held
-            .saturating_add(quarantined)
-            .saturating_add(uncaptured);
+        let reserved = held.saturating_add(quarantined).saturating_add(uncaptured);
         if on_hand < reserved {
             violations.push(format!(
                 "inventory balance ({loc}, {variant}): on_hand {on_hand} < reserved {reserved} (held={held}, quarantined={quarantined}, uncaptured={uncaptured})"
@@ -249,7 +277,11 @@ async fn check_inventory(
     .map_err(text)?;
     summary.obligations_checked = obligations.len();
     for (key, loc, variant, requested, fulfilled, settled_or_cancelled) in obligations {
-        if requested <= 0 || fulfilled < 0 || settled_or_cancelled < 0 || settled_or_cancelled > requested {
+        if requested <= 0
+            || fulfilled < 0
+            || settled_or_cancelled < 0
+            || settled_or_cancelled > requested
+        {
             violations.push(format!(
                 "inventory obligation {key} ({loc}, {variant}): invalid totals requested={requested}, fulfilled={fulfilled}"
             ));
@@ -285,6 +317,12 @@ struct AuditRow {
 #[derive(FromRow)]
 struct OutboxRow {
     id: i64,
+    idempotency_key: String,
+    event_key: String,
+    from_email: String,
+    to_email: String,
+    reply_to: String,
+    consent_subject: String,
     status: String,
     sensitivity: String,
     subject: String,
@@ -343,7 +381,6 @@ async fn check_orders(
     .await
     .map_err(text)?;
     summary.quotes_checked = quotes.len();
-    let mut max_gross_by_order = std::collections::BTreeMap::<i64, i64>::new();
     for row in quotes {
         let expected_net = i128::from(row.merchandise) - i128::from(row.discount)
             + i128::from(row.shipping)
@@ -355,10 +392,6 @@ async fn check_orders(
                 row.order_id, row.revision
             ));
         }
-        max_gross_by_order
-            .entry(row.order_id)
-            .and_modify(|cur| *cur = (*cur).max(row.gross))
-            .or_insert(row.gross);
     }
 
     let lines: Vec<(i64, i64, i32, i64, i64, i64)> = sqlx::query_as(
@@ -395,34 +428,74 @@ async fn check_orders(
         }
     }
 
-    let orders: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT order_id, currency FROM baskrel_orders.orders ORDER BY order_id",
-    )
-    .fetch_all(&mut *db)
-    .await
-    .map_err(text)?;
+    let orders: Vec<(i64, String)> =
+        sqlx::query_as("SELECT order_id, currency FROM baskrel_orders.orders ORDER BY order_id")
+            .fetch_all(&mut *db)
+            .await
+            .map_err(text)?;
     summary.orders_checked = orders.len();
 
     let mut tx = db.begin().await.map_err(text)?;
     for (order_id, currency) in orders {
         if currency != "CAD" {
-            violations.push(format!(
-                "order {order_id}: unexpected currency {currency}"
-            ));
+            violations.push(format!("order {order_id}: unexpected currency {currency}"));
             continue;
         }
         match load_order::<Cad, i64>(&mut tx, order_id, Cad).await {
             Ok(order) => {
                 let net_captured = order.net_captured().minor;
                 let gross = order.totals().gross.minor;
-                let max_gross = max_gross_by_order
-                    .get(&order_id)
-                    .copied()
-                    .unwrap_or(order.original().totals.gross.minor)
-                    .max(gross);
-                if net_captured < 0 || net_captured > max_gross {
+                let mut running_captured: i128 = 0;
+                for (rev_idx, rev) in order.history().iter().enumerate() {
+                    let rev_gross = i128::from(rev.totals.gross.minor);
+                    match &rev.action {
+                        OrderAction::Payment(p) if p.kind == payments::Kind::Capture => {
+                            running_captured += i128::from(p.amount.minor);
+                            if running_captured > rev_gross {
+                                violations.push(format!(
+                                    "order {order_id} rev {}: capture {running_captured} exceeds gross at capture time {rev_gross}",
+                                    rev_idx + 1
+                                ));
+                            }
+                        }
+                        OrderAction::Payment(p)
+                            if matches!(p.kind, payments::Kind::Refund { .. }) =>
+                        {
+                            running_captured -= i128::from(p.amount.minor);
+                        }
+                        OrderAction::ResolveCapture(res)
+                            if matches!(res.outcome, payments::Outcome::Captured { .. }) =>
+                        {
+                            running_captured += i128::from(res.attempt.amount.minor);
+                            if running_captured > rev_gross {
+                                violations.push(format!(
+                                    "order {order_id} rev {}: resolved capture {running_captured} exceeds gross at capture time {rev_gross}",
+                                    rev_idx + 1
+                                ));
+                            }
+                        }
+                        OrderAction::ResolveRefund { result, .. }
+                            if matches!(result.outcome, payments::Outcome::Refunded { .. }) =>
+                        {
+                            running_captured -= i128::from(result.attempt.amount.minor);
+                        }
+                        _ => {}
+                    }
+                    if running_captured < 0 {
+                        violations.push(format!(
+                            "order {order_id} rev {}: negative running net_captured {running_captured}",
+                            rev_idx + 1
+                        ));
+                    }
+                }
+                if net_captured < 0 {
                     violations.push(format!(
-                        "order {order_id}: net_captured {net_captured} outside [0, {max_gross}]"
+                        "order {order_id}: negative net_captured {net_captured}"
+                    ));
+                }
+                if i128::from(net_captured) != running_captured {
+                    violations.push(format!(
+                        "order {order_id}: net_captured {net_captured} != revision ledger {running_captured}"
                     ));
                 }
                 let balance_ok = match order.balance() {
@@ -511,6 +584,12 @@ async fn check_mail_secrets(
 
     let outbox_rows: Vec<OutboxRow> = sqlx::query_as(
         "SELECT id,
+                idempotency_key,
+                event_key,
+                from_email,
+                to_email,
+                COALESCE(reply_to, '') AS reply_to,
+                COALESCE(consent_subject, '') AS consent_subject,
                 status,
                 sensitivity,
                 subject,
@@ -549,6 +628,12 @@ async fn check_mail_secrets(
             ));
         }
         let haystacks = [
+            ("idempotency_key", row.idempotency_key.as_str()),
+            ("event_key", row.event_key.as_str()),
+            ("from_email", row.from_email.as_str()),
+            ("to_email", row.to_email.as_str()),
+            ("reply_to", row.reply_to.as_str()),
+            ("consent_subject", row.consent_subject.as_str()),
             ("subject", row.subject.as_str()),
             ("text_body", row.text_body.as_str()),
             ("html_body", row.html_body.as_str()),
@@ -564,6 +649,25 @@ async fn check_mail_secrets(
                         row.id
                     ));
                 }
+            }
+        }
+    }
+
+    let attachment_rows: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT id, outbox_id, filename
+         FROM baskrel_mail.attachments
+         ORDER BY id",
+    )
+    .fetch_all(&mut *db)
+    .await
+    .map_err(text)?;
+    summary.mail_attachments_checked = attachment_rows.len();
+    for (att_id, outbox_id, filename) in &attachment_rows {
+        for secret in &secrets {
+            if filename.contains(secret.as_str()) {
+                violations.push(format!(
+                    "mail attachment id={att_id} outbox_id={outbox_id} column=filename: leaked secret substring"
+                ));
             }
         }
     }
@@ -712,11 +816,17 @@ async fn check_gift_cards_and_coupons(
             ));
         }
         let Ok(currency_arr): Result<[u8; 3], _> = row.currency.try_into() else {
-            violations.push(format!("gift card store={}: invalid currency length", row.store));
+            violations.push(format!(
+                "gift card store={}: invalid currency length",
+                row.store
+            ));
             continue;
         };
         let Ok(digest_arr): Result<[u8; 32], _> = row.digest.try_into() else {
-            violations.push(format!("gift card store={}: invalid digest length", row.store));
+            violations.push(format!(
+                "gift card store={}: invalid digest length",
+                row.store
+            ));
             continue;
         };
         let card = GiftCard {

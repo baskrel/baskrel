@@ -171,7 +171,10 @@ fn ensure(condition: bool, message: impl Into<String>) -> Outcome<()> {
 }
 
 fn non_empty(value: &str, label: &str) -> Outcome<()> {
-    ensure(!value.trim().is_empty(), format!("{label} must not be empty"))
+    ensure(
+        !value.trim().is_empty(),
+        format!("{label} must not be empty"),
+    )
 }
 
 impl Scenario {
@@ -189,7 +192,8 @@ impl Scenario {
         ensure(self.register_id > 0, "register_id must be positive")?;
         non_empty(&self.merchant_name, "merchant_name")?;
         ensure(
-            self.merchant_domain.ends_with(".example") && self.merchant_domain.len() > ".example".len(),
+            self.merchant_domain.ends_with(".example")
+                && self.merchant_domain.len() > ".example".len(),
             "merchant_domain must use a reserved .example domain",
         )?;
         let province_codes = self.validate_provinces()?;
@@ -215,7 +219,10 @@ impl Scenario {
             )?;
             ensure(
                 !province.rates.is_empty(),
-                format!("province {} must declare at least one tax rate", province.code),
+                format!(
+                    "province {} must declare at least one tax rate",
+                    province.code
+                ),
             )?;
         }
         Ok(codes)
@@ -233,8 +240,14 @@ impl Scenario {
             non_empty(&product.title_en, "product.title_en")?;
             non_empty(&product.title_fr, "product.title_fr")?;
             non_empty(&product.tax_class, "product.tax_class")?;
-            ensure(product.unit_price_minor > 0, "unit_price_minor must be positive")?;
-            ensure(product.initial_on_hand >= 0, "initial_on_hand must be non-negative")?;
+            ensure(
+                product.unit_price_minor > 0,
+                "unit_price_minor must be positive",
+            )?;
+            ensure(
+                product.initial_on_hand >= 0,
+                "initial_on_hand must be non-negative",
+            )?;
             ensure(
                 by_sku.insert(product.sku.as_str(), product).is_none(),
                 format!("duplicate SKU {}", product.sku),
@@ -312,7 +325,10 @@ impl Scenario {
                 groups.insert(group.group_key.as_str()),
                 format!("duplicate option group {}", group.group_key),
             )?;
-            ensure(!group.choices.is_empty(), "option group choices must not be empty")?;
+            ensure(
+                !group.choices.is_empty(),
+                "option group choices must not be empty",
+            )?;
             let mut choices = BTreeSet::new();
             for choice in &group.choices {
                 non_empty(&choice.choice_key, "option_choice.choice_key")?;
@@ -334,7 +350,10 @@ impl Scenario {
                 format!("duplicate coupon code {}", coupon.code),
             )?;
             ensure(coupon.value > 0, "coupon.value must be positive")?;
-            ensure(coupon.min_spend_minor >= 0, "coupon.min_spend_minor must be non-negative")?;
+            ensure(
+                coupon.min_spend_minor >= 0,
+                "coupon.min_spend_minor must be non-negative",
+            )?;
             ensure(coupon.max_uses > 0, "coupon.max_uses must be positive")?;
             ensure(
                 coupon.valid_from_ms < coupon.valid_until_ms,
@@ -356,10 +375,16 @@ impl Scenario {
                 products_by_sku.contains_key(schedule.sku.as_str()),
                 format!("tier schedule SKU {} not found", schedule.sku),
             )?;
-            ensure(!schedule.tiers.is_empty(), "tier schedule tiers must not be empty")?;
+            ensure(
+                !schedule.tiers.is_empty(),
+                "tier schedule tiers must not be empty",
+            )?;
             for tier in &schedule.tiers {
                 ensure(tier.min > 0, "tier.min must be positive")?;
-                ensure(tier.unit_price_minor > 0, "tier.unit_price_minor must be positive")?;
+                ensure(
+                    tier.unit_price_minor > 0,
+                    "tier.unit_price_minor must be positive",
+                )?;
                 if let Some(max) = tier.max {
                     ensure(max >= tier.min, "tier.max must be >= tier.min")?;
                 }
@@ -371,6 +396,14 @@ impl Scenario {
     fn validate_people(&self, province_codes: &BTreeSet<&str>) -> Outcome<()> {
         let domain_suffix = format!("@{}", self.merchant_domain);
         ensure(!self.buyers.is_empty(), "buyers must not be empty")?;
+        ensure(
+            self.buyers.len() >= 6,
+            "buyers must include at least 6 entries (indices 0..=5)",
+        )?;
+        ensure(
+            self.buyers[5].company.is_some(),
+            "buyer at index 5 must declare a company for the B2B workflow",
+        )?;
         let mut buyer_emails = BTreeSet::new();
         let mut buyer_ids = BTreeSet::new();
         for buyer in &self.buyers {
@@ -392,11 +425,19 @@ impl Scenario {
         }
 
         ensure(!self.staff.is_empty(), "staff must not be empty")?;
+        ensure(
+            self.staff.len() >= 4,
+            "staff must include at least 4 members (owner, cashier, fulfillment, finance)",
+        )?;
         let mut staff_emails = BTreeSet::new();
         let mut actor_ids = BTreeSet::new();
+        let mut staff_roles = BTreeSet::new();
         for member in &self.staff {
             ensure(member.actor_id > 0, "staff actor_id must be positive")?;
-            ensure(actor_ids.insert(member.actor_id), "duplicate staff actor_id")?;
+            ensure(
+                actor_ids.insert(member.actor_id),
+                "duplicate staff actor_id",
+            )?;
             ensure(
                 member.email.ends_with(&domain_suffix),
                 format!("staff email {} must use {domain_suffix}", member.email),
@@ -406,7 +447,21 @@ impl Scenario {
                 format!("duplicate staff email {}", member.email),
             )?;
             non_empty(&member.role, "staff.role")?;
+            staff_roles.insert(member.role.as_str());
         }
+        for required_role in ["owner", "cashier", "fulfillment", "finance"] {
+            ensure(
+                staff_roles.contains(required_role),
+                format!("staff must include role {required_role}"),
+            )?;
+        }
+        ensure(
+            self.staff[0].role == "owner"
+                && self.staff[1].role == "cashier"
+                && self.staff[2].role == "fulfillment"
+                && self.staff[3].role == "finance",
+            "staff indices 0..=3 must have roles owner, cashier, fulfillment, finance",
+        )?;
         Ok(())
     }
 
@@ -419,10 +474,17 @@ impl Scenario {
             && m.nov_dst_fall < m.dec_yearend
             && m.dec_yearend < m.next_year_open;
         ensure(ordered, "milestones must be strictly ordered across 2024")?;
-        ensure(
-            m.month_ends.len() == 12,
-            "milestones must include all 12 month ends",
-        )
+        for (idx, &(year, month, day)) in m.month_ends.iter().enumerate() {
+            let expected_month = u8::try_from(idx + 1).expect("month index");
+            let expected_day = crate::clock::days_in_month(2024, expected_month);
+            ensure(
+                year == 2024 && month == expected_month && day == expected_day,
+                format!(
+                    "month_ends[{idx}] must be (2024, {expected_month}, {expected_day}), got ({year}, {month}, {day})"
+                ),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -482,8 +544,24 @@ mod tests {
         bad_buyer_email.buyers[0].email = "buyer@other.example".into();
         assert!(bad_buyer_email.validate().is_err());
 
-        let mut unknown_option = scenario;
+        let mut unknown_option = scenario.clone();
         unknown_option.bundles[0].slots[0].options[0].sku = "BP-MISSING".into();
         assert!(unknown_option.validate().is_err());
+
+        let mut too_few_buyers = scenario.clone();
+        too_few_buyers.buyers.truncate(5);
+        assert!(too_few_buyers.validate().is_err());
+
+        let mut no_b2b_buyer = scenario.clone();
+        no_b2b_buyer.buyers[5].company = None;
+        assert!(no_b2b_buyer.validate().is_err());
+
+        let mut bad_role = scenario.clone();
+        bad_role.staff[2].role = "guest".into();
+        assert!(bad_role.validate().is_err());
+
+        let mut bad_month_end = scenario;
+        bad_month_end.milestones.month_ends[1] = (2024, 2, 28);
+        assert!(bad_month_end.validate().is_err());
     }
 }

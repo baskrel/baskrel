@@ -340,7 +340,10 @@ mod tests {
     async fn starts_cluster_migrates_all_schemas_and_round_trips_dump() {
         let cluster = Cluster::start().await.unwrap();
         assert!(
-            cluster.directory.to_string_lossy().starts_with("/tmp/baskrel-fy."),
+            cluster
+                .directory
+                .to_string_lossy()
+                .starts_with("/tmp/baskrel-fy."),
             "{}",
             cluster.directory.display()
         );
