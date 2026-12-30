@@ -1,15 +1,20 @@
 use baskrel_search::{
     SortOrder,
-    catalogue::{CatalogueHit, CatalogueQuery, CatalogueResult, Mode},
+    catalogue::{CatalogueHit, CatalogueQuery, CatalogueResult, Mode, TextScope},
+    query_tokens, trigrams,
 };
 use sqlx::{Postgres, QueryBuilder, Row, types::Json};
 
 use super::{
-    Error, Tx, currency_to_string, decode_search_result, order_by_sql, parse_positive_u64,
-    projection::LIVE_BUILD,
+    Error, ExtensionConfig, Tx, currency_to_string, decode_search_result, jaccard_overlap_sql,
+    order_by_sql, parse_positive_u64, projection::LIVE_BUILD, regconfig_sql, upsert_vector_sql,
 };
 
-pub(super) async fn search(tx: &mut Tx<'_>, q: &CatalogueQuery) -> Result<CatalogueResult, Error> {
+pub(super) async fn search(
+    tx: &mut Tx<'_>,
+    q: &CatalogueQuery,
+    ext: &ExtensionConfig,
+) -> Result<CatalogueResult, Error> {
     let mut sql = QueryBuilder::<Postgres>::new("WITH scope AS NOT MATERIALIZED (SELECT ");
     sql.push_bind(q.context.store as i64)
         .push("::bigint AS store, ")
@@ -34,17 +39,40 @@ pub(super) async fn search(tx: &mut Tx<'_>, q: &CatalogueQuery) -> Result<Catalo
         .push_bind(facets.tags.iter().collect::<Vec<_>>())
         .push("::text[] AS tags, ")
         .push_bind(Json(&facets.attributes))
-        .push("::jsonb AS attributes), matched AS MATERIALIZED (SELECT ");
+        .push("::jsonb AS attributes), ");
+    push_choice_text(&mut sql, q, ext)?;
+    push_page(&mut sql, q);
+    push_buckets(&mut sql);
+    let rows = sql.build().fetch_all(&mut **tx).await?;
+    let (hits, total, facets) = decode_search_result(rows, |row, hit| {
+        Ok(CatalogueHit {
+            product: parse_positive_u64(row.try_get("product")?)?,
+            variant: parse_positive_u64(row.try_get("variant")?)?,
+            hit,
+        })
+    })?;
+    Ok(CatalogueResult {
+        hits,
+        total,
+        facets,
+    })
+}
+
+fn push_candidates(sql: &mut QueryBuilder<Postgres>, q: &CatalogueQuery, fields: &'static str) {
+    let facets = &q.query.facets;
+    sql.push("candidates AS NOT MATERIALIZED (SELECT ");
     sql.push(match q.mode {
         Mode::Product => "o.product",
         Mode::Variant => "o.variant",
     });
     sql.push(
         " AS doc_id, o.product, o.variant, g.ordinal, o.price_cents, o.availability,
-                o.updated_at_ms, 0.0::float8 AS score
-         FROM offers o JOIN products p USING (product)
+                o.updated_at_ms, ",
+    );
+    sql.push(fields).push(
+        " FROM offers o JOIN products p USING (product)
          JOIN groups g USING (product,variant)
-         CROSS JOIN filters f
+         CROSS JOIN filters f CROSS JOIN params t
          WHERE (cardinality(f.categories)=0 OR p.categories && f.categories)
            AND (cardinality(f.tags)=0 OR p.tags && f.tags)",
     );
@@ -75,21 +103,190 @@ pub(super) async fn search(tx: &mut Tx<'_>, q: &CatalogueQuery) -> Result<Catalo
             .push_bind(allowed.iter().collect::<Vec<_>>())
             .push("::text[]");
     }
-    push_page(&mut sql, q);
-    push_buckets(&mut sql);
-    let rows = sql.build().fetch_all(&mut **tx).await?;
-    let (hits, total, facets) = decode_search_result(rows, |row, hit| {
-        Ok(CatalogueHit {
-            product: parse_positive_u64(row.try_get("product")?)?,
-            variant: parse_positive_u64(row.try_get("variant")?)?,
-            hit,
-        })
-    })?;
-    Ok(CatalogueResult {
-        hits,
-        total,
-        facets,
-    })
+}
+
+fn push_choice_text(
+    sql: &mut QueryBuilder<Postgres>,
+    q: &CatalogueQuery,
+    ext: &ExtensionConfig,
+) -> Result<(), Error> {
+    let raw = q.query.text.as_deref().unwrap_or_default();
+    let tokens = query_tokens(raw)?;
+    if tokens.is_empty() {
+        sql.push("params AS (SELECT 1), ");
+        push_candidates(sql, q, "0.0::float8 AS score, NULL::jsonb AS eligible");
+        sql.push("), matched AS MATERIALIZED (SELECT * FROM candidates");
+        if !raw.trim().is_empty() {
+            sql.push(" WHERE FALSE");
+        }
+        return Ok(());
+    }
+    let config = regconfig_sql(&q.query.dictionary)?;
+    let schema = ext.validated_schema()?;
+    let fuzzy = q.query.fuzzy_threshold;
+    sql.push(format!(
+        "params AS (SELECT pg_catalog.to_tsquery({config}, "
+    ))
+    .push_bind(tokens.join(" & "))
+    .push(") AS tsq, ")
+    .push_bind(&tokens)
+    .push("::text[] AS tokens");
+    if let Some(threshold) = fuzzy {
+        let normalized = tokens.join(" ");
+        sql.push(", ")
+            .push_bind(threshold)
+            .push("::float8 AS threshold, ")
+            .push_bind(trigrams(&normalized).into_iter().collect::<Vec<_>>())
+            .push("::text[] AS q_tri, ")
+            .push_bind(&normalized)
+            .push("::text AS norm_q");
+    }
+    sql.push("), ");
+    let shared = q.text_scope == TextScope::Shared;
+    if shared {
+        push_candidates(sql, q, "p.search_vector, p.normalized_text, p.trigrams");
+        sql.push(" AND (p.search_vector @@ t.tsq");
+        if fuzzy.is_some() {
+            sql.push(" OR p.trigrams && t.q_tri");
+        }
+    } else {
+        sql.push(format!(
+            "terms AS MATERIALIZED (
+            SELECT 1 << (i::int-1) AS bit, pg_catalog.to_tsquery({config}, token) AS term
+            FROM params, unnest(tokens) WITH ORDINALITY AS query(token,i)
+        ), "
+        ));
+        push_candidates(
+            sql,
+            q,
+            "o.ordinary_vector, o.ordinary_text, o.choice_text,
+            g.attributes AS choices, f.attributes AS selected,
+            (CASE WHEN p.dictionary IN ('simple','english','french','spanish','german')
+                  THEN 'pg_catalog.' || p.dictionary ELSE pg_catalog.quote_ident(p.dictionary)
+             END)::pg_catalog.regconfig AS dictionary",
+        );
+        sql.push(" AND (o.search_vector @@ t.tsq");
+        if fuzzy.is_some() {
+            sql.push(" OR o.trigrams && t.q_tri");
+        }
+    }
+    sql.push(
+        ")), verified AS (SELECT c.doc_id, c.product, c.variant, c.ordinal, c.price_cents,
+        c.availability, c.updated_at_ms, ",
+    );
+    if shared {
+        sql.push(
+            "NULL::jsonb AS eligible, c.search_vector @@ t.tsq AS exact,
+            c.search_vector, c.normalized_text,
+            ARRAY(SELECT x FROM unnest(c.trigrams) x ORDER BY x COLLATE \"C\" LIMIT 512) AS trigrams
+            FROM candidates c CROSS JOIN params t",
+        );
+    } else {
+        push_compatible_values(sql, schema, fuzzy.is_some());
+    }
+    push_scores(sql, schema, fuzzy.is_some(), shared);
+    Ok(())
+}
+
+fn push_scores(sql: &mut QueryBuilder<Postgres>, schema: Option<&str>, fuzzy: bool, shared: bool) {
+    sql.push("), scored AS (SELECT d.doc_id, d.product, d.variant, d.ordinal, d.price_cents,
+        d.availability, d.updated_at_ms, d.eligible, d.exact,
+        CASE WHEN d.exact THEN pg_catalog.ts_rank_cd(d.search_vector, p.tsq)::float8 ELSE 0 END AS rank");
+    if !fuzzy {
+        sql.push(
+            " FROM verified d CROSS JOIN params p),
+            matched AS MATERIALIZED (SELECT *, rank AS score FROM scored WHERE exact",
+        );
+        return;
+    }
+    // A fuzzy-only group cannot broaden the buckets of an exact variant.
+    if !shared {
+        sql.push(", bool_or(d.exact) OVER (PARTITION BY d.variant) AS has_exact");
+    }
+    sql.push(", GREATEST(").push(jaccard_overlap_sql());
+    if let Some(schema) = schema {
+        sql.push(format!(
+            r#", "{schema}".similarity(d.normalized_text, p.norm_q)::float8"#
+        ));
+    }
+    sql.push(
+        ") AS similarity, p.threshold FROM verified d CROSS JOIN params p),
+        matched AS MATERIALIZED (SELECT *, rank+similarity AS score FROM scored WHERE exact OR (",
+    );
+    if !shared {
+        sql.push("NOT has_exact AND ");
+    }
+    sql.push("similarity >= threshold)");
+}
+
+fn push_compatible_values(sql: &mut QueryBuilder<Postgres>, schema: Option<&str>, fuzzy: bool) {
+    let value = if schema.is_some() {
+        "v.raw"
+    } else {
+        "c.choice_text ->> v.raw"
+    };
+    let vector = upsert_vector_sql("c.dictionary", schema, value);
+    let eligible = upsert_vector_sql("c.dictionary", schema, "e.content");
+    sql.push(format!(
+        "e.eligible, e.exact, c.ordinary_vector || {eligible} AS search_vector"
+    ));
+    if fuzzy {
+        sql.push(
+            ", content.normalized_text,
+            ARRAY(SELECT DISTINCT substr('  ' || word || ' ', i, 3) COLLATE \"C\"
+                  FROM unnest(string_to_array(content.normalized_text, ' ')) word,
+                       generate_series(1,length(word)+1) i
+                  WHERE word <> '' ORDER BY 1 LIMIT 512) AS trigrams",
+        );
+    }
+    // Each key advances a 16-bit coverage mask once. Trace successful paths back
+    // through the deduplicated states to keep only values that can participate.
+    sql.push(format!(
+        " FROM candidates c CROSS JOIN params t
+        CROSS JOIN LATERAL (
+            WITH RECURSIVE residual AS (
+                SELECT * FROM terms WHERE numnode(term)>0 AND NOT c.ordinary_vector @@ term
+            ), options AS (
+                SELECT dense_rank() OVER (ORDER BY a.key) AS n, a.key, v.raw, {value} AS content,
+                    coalesce((SELECT bit_or(bit) FROM residual WHERE {vector} @@ term),0) AS mask
+                FROM jsonb_each(c.choices) a, jsonb_array_elements_text(a.value) v(raw)
+                WHERE c.choice_text ? v.raw AND
+                    (NOT c.selected ? a.key OR (c.selected -> a.key) ? v.raw)
+            ), steps AS (
+                SELECT DISTINCT n, mask FROM options
+            ), reachable(n, mask) AS (
+                VALUES (0::bigint, 0)
+                UNION
+                SELECT s.n, r.mask | s.mask FROM reachable r JOIN steps s ON s.n=r.n+1
+            ), complete AS (
+                SELECT * FROM reachable WHERE n=coalesce((SELECT max(n) FROM steps),0)
+                  AND mask=coalesce((SELECT bit_or(bit) FROM residual),0) AND numnode(t.tsq)>0
+            ), accepted(n, mask) AS (
+                SELECT * FROM complete
+                UNION
+                SELECT r.* FROM accepted b JOIN steps s USING (n)
+                JOIN reachable r ON r.n=b.n-1 AND (r.mask | s.mask)=b.mask
+            ), allowed AS (
+                SELECT a.* FROM options a
+                WHERE EXISTS (SELECT 1 FROM reachable r JOIN accepted b ON b.n=r.n+1
+                              WHERE b.n=a.n AND (r.mask | a.mask)=b.mask)"
+    ));
+    if fuzzy {
+        sql.push(" OR NOT EXISTS (SELECT 1 FROM complete)");
+    }
+    sql.push(
+        ")
+            SELECT EXISTS (SELECT 1 FROM complete) AS exact,
+              (SELECT jsonb_object_agg(key,vals) FROM
+                  (SELECT key,jsonb_agg(raw) vals FROM allowed GROUP BY key) grouped) AS eligible,
+              coalesce(string_agg(DISTINCT content,' ' ORDER BY content),'') AS content,
+              string_agg(DISTINCT c.choice_text ->> raw,' ') AS normalized
+            FROM allowed
+        ) e",
+    );
+    if fuzzy {
+        sql.push(" CROSS JOIN LATERAL (SELECT concat_ws(' ', c.ordinary_text, e.normalized) AS normalized_text) content");
+    }
 }
 
 fn push_page(sql: &mut QueryBuilder<Postgres>, q: &CatalogueQuery) {
@@ -158,7 +355,7 @@ fn push_buckets(sql: &mut QueryBuilder<Postgres>) {
             SELECT 'tag', NULL, v FROM unnest(p.tags) v
             WHERE cardinality(f.tags)=0 OR v=ANY(f.tags)
             UNION ALL
-            SELECT 'attribute', a.key, v FROM jsonb_each(o.attributes || g.attributes) a
+            SELECT 'attribute', a.key, v FROM jsonb_each(o.attributes || coalesce(m.eligible,g.attributes)) a
             CROSS JOIN LATERAL jsonb_array_elements_text(a.value) v
             WHERE NOT (f.attributes ? a.key) OR (f.attributes -> a.key) ? v
          ) b(kind,key,value)

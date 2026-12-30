@@ -10,7 +10,7 @@ use baskrel_search::{
 };
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, types::Json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const LIVE_BUILD: i64 = 1;
 
@@ -93,11 +93,16 @@ pub async fn publish(
     let text = shared.combined_text();
     let normalized = normalize_text(&text);
     let vector = upsert_vector_sql(&regconfig, schema, "$14");
+    // Extension similarity can use trigrams beyond the 512 used for Jaccard.
+    let shared_trigrams = schema.map_or_else(
+        || "$13".to_owned(),
+        |schema| format!(r#"coalesce($13::text[], "{schema}".show_trgm($12))"#),
+    );
     let summary = format!(
         "INSERT INTO baskrel_search.products
             (store,channel,currency,build,product,generation,title,categories,tags,
              updated_at_ms,dictionary,normalized_text,trigrams,search_vector)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,{vector})"
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,{shared_trigrams},{vector})"
     );
     sqlx::query(AssertSqlSafe(summary))
         .bind(store)
@@ -112,7 +117,11 @@ pub async fn publish(
         .bind(shared.updated_at_ms)
         .bind(dict.pg_config()?)
         .bind(&normalized)
-        .bind(trigrams(&text).into_iter().collect::<Vec<_>>())
+        .bind(
+            schema
+                .is_none()
+                .then(|| trigrams(&text).into_iter().collect::<Vec<_>>()),
+        )
         .bind(if schema.is_some() { &text } else { &normalized })
         .execute(&mut **tx)
         .await?;
@@ -125,18 +134,22 @@ pub async fn publish(
     // Only validated regconfig and schema identifiers and fixed column names enter SQL.
     let ordinary = upsert_vector_sql(&regconfig, schema, "coalesce(ordinary,ordinary_text)");
     let candidate = upsert_vector_sql(&regconfig, schema, "coalesce(candidate,normalized_text)");
+    let offer_trigrams = schema.map_or_else(
+        || "trigrams".to_owned(),
+        |schema| format!(r#""{schema}".show_trgm(normalized_text)"#),
+    );
     let bulk = format!(
         "WITH input AS (
             SELECT * FROM jsonb_to_recordset($6) AS r(
                 variant bigint, sku text, title text, price_cents bigint, availability text,
-                updated_at_ms bigint, attributes jsonb, ordinary text, ordinary_text text, normalized_text text,
+                updated_at_ms bigint, attributes jsonb, choice_text jsonb, ordinary text, ordinary_text text, normalized_text text,
                 trigrams text[], candidate text, groups jsonb)
          ), inserted AS (
             INSERT INTO baskrel_search.offers
                 (store,channel,currency,build,product,variant,sku,title,price_cents,availability,
-                 updated_at_ms,attributes,ordinary_text,ordinary_vector,normalized_text,trigrams,search_vector)
+                 updated_at_ms,attributes,choice_text,ordinary_text,ordinary_vector,normalized_text,trigrams,search_vector)
             SELECT $1,$2,$3,$4,$5,variant,sku,title,price_cents,availability,
-                   updated_at_ms,attributes,ordinary_text,{ordinary},normalized_text,trigrams,{candidate}
+                   updated_at_ms,attributes,choice_text,ordinary_text,{ordinary},normalized_text,{offer_trigrams},{candidate}
             FROM input
          )
          INSERT INTO baskrel_search.offer_groups
@@ -166,10 +179,11 @@ struct OfferRow<'a> {
     availability: &'static str,
     updated_at_ms: i64,
     attributes: &'a Group,
+    choice_text: BTreeMap<&'a str, String>,
     ordinary: Option<String>,
     ordinary_text: String,
     normalized_text: String,
-    trigrams: BTreeSet<String>,
+    trigrams: Option<BTreeSet<String>>,
     candidate: Option<String>,
     groups: &'a [Group],
 }
@@ -186,7 +200,14 @@ impl<'a> OfferRow<'a> {
             .filter(|(key, _)| !doc.attributes.contains_key(*key))
             .flat_map(|(_, values)| values)
             .collect();
+        let mut choice_text = BTreeMap::new();
+        let mut candidate_trigrams = (!extensions).then(|| trigrams(&ordinary));
         for value in values {
+            choice_text.insert(value.as_str(), normalize_text(value));
+            // Filtering can promote a value's trigrams past the combined 512-trigram cut.
+            if let Some(candidate) = &mut candidate_trigrams {
+                candidate.extend(trigrams(value));
+            }
             candidate.push(' ');
             candidate.push_str(value);
         }
@@ -202,7 +223,8 @@ impl<'a> OfferRow<'a> {
             groups: offer.groups(),
             ordinary_text: normalize_text(&ordinary),
             ordinary: extensions.then_some(ordinary),
-            trigrams: trigrams(&candidate),
+            trigrams: candidate_trigrams,
+            choice_text,
             candidate: extensions.then_some(candidate),
             normalized_text,
         }

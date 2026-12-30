@@ -179,7 +179,6 @@ impl CatalogueQuery {
         if self.query.store != self.context.store
             || self.query.include_hidden
             || self.query.include_archived
-            || self.query.text.is_some()
         {
             return Err(Error::InvalidQuery);
         }

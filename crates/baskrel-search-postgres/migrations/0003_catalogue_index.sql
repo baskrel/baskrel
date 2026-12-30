@@ -54,6 +54,7 @@ CREATE TABLE baskrel_search.offers (
     availability text NOT NULL CHECK (availability IN ('in_stock','out_of_stock','backorder')),
     updated_at_ms bigint NOT NULL,
     attributes jsonb NOT NULL,
+    choice_text jsonb NOT NULL DEFAULT '{}',
     ordinary_text text NOT NULL,
     ordinary_vector tsvector NOT NULL,
     normalized_text text NOT NULL,

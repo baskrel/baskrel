@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use baskrel_catalog::choices::{Attribute, Prepared, VariantChoice};
 use baskrel_postgres::transaction;
-use baskrel_search::catalogue::{CatalogueQuery, Context, Mode, Projection};
+use baskrel_search::catalogue::{CatalogueQuery, Context, Mode, Projection, TextScope};
 use baskrel_search::{
     Availability, Dictionary, FacetBuckets, FacetCount, FacetFilter, SearchDocument, SearchQuery,
     SortOrder, Visibility,
@@ -1766,12 +1766,18 @@ fn shirt() -> (Context, SearchDocument, Vec<SearchDocument>, Prepared) {
         availability: Availability::OutOfStock,
         ..wildcard.clone()
     };
-    let choices = Prepared::new(
+    (
+        context,
+        shared,
+        vec![wildcard, exact],
+        shirt_choices(&["red", "blue"]),
+    )
+}
+
+fn shirt_choices(colours: &[&str]) -> Prepared {
+    Prepared::new(
         41,
-        &[
-            axis("colour", &["red", "blue"]),
-            axis("size", &["S", "M", "XL"]),
-        ],
+        &[axis("colour", colours), axis("size", &["S", "M", "XL"])],
         &[
             VariantChoice {
                 variant_id: 4101,
@@ -1786,8 +1792,7 @@ fn shirt() -> (Context, SearchDocument, Vec<SearchDocument>, Prepared) {
             },
         ],
     )
-    .unwrap();
-    (context, shared, vec![wildcard, exact], choices)
+    .unwrap()
 }
 
 #[tokio::test]
@@ -2170,7 +2175,7 @@ async fn catalogue_rejects_unsafe_scope_before_admission() {
         |q: &mut SearchQuery| q.store = 2,
         |q: &mut SearchQuery| q.facets.currency = Some(*b"USD"),
         |q: &mut SearchQuery| q.limit = 201,
-        |q: &mut SearchQuery| q.text = Some("shirt".into()),
+        |q: &mut SearchQuery| q.text = Some("shirt ".repeat(17)),
     ] {
         let mut invalid = q.clone();
         edit(&mut invalid.query);
@@ -2403,5 +2408,176 @@ async fn enumerated_answers_match_both_modes() {
                 assert_eq!((actual_ids, result.total, result.facets), expected);
             }
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn text_requires_compatible_values() {
+    let (url, mut db) = connect_isolated("search_choice_text").await;
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    install_extensions(&mut db, "search_ext").await.unwrap();
+    let choices = shirt_choices(&["red", "blue", "Crème Roses", "rose"]);
+    let (context, mut shared, mut variants, _) = shirt();
+    variants[1].sku = Some("SPECIAL".into());
+    let mut generation = 0;
+    for ext in [
+        ExtensionConfig::default(),
+        ExtensionConfig::with_schema("search_ext").unwrap(),
+    ] {
+        for dictionary in [Dictionary::Simple, Dictionary::English] {
+            let mut q = CatalogueQuery::storefront(context.clone());
+            q.query.dictionary = dictionary.clone();
+            let search = async |q: &CatalogueQuery, text: &str| {
+                let mut query = q.clone();
+                query.query.text = Some(text.into());
+                pool.catalogue(&query, &ext).await.unwrap()
+            };
+            let mut project = async |generation, title: &str| {
+                shared.title = title.into();
+                let projection = Projection::from_catalogue(
+                    context.clone(),
+                    generation,
+                    shared.clone(),
+                    variants.clone(),
+                    Some(&choices),
+                )
+                .unwrap();
+                let mut tx = db.begin().await.unwrap();
+                publish(&mut tx, &projection, dictionary.clone(), &ext)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            };
+            generation += 2;
+            project(generation - 1, "Shirt").await;
+            q.query.facets.attributes = attrs(&[("colour", &["blue"])]);
+            let red_with_blue_filter = search(&q, "red").await;
+            q.query.facets.attributes.clear();
+            let red_and_blue = search(&q, "red blue").await;
+            assert_eq!((red_with_blue_filter.total, red_and_blue.total), (0, 0));
+            let red_xl = search(&q, "red XL").await;
+            let sixteen = format!("{}red XL", "shirt ".repeat(14));
+            assert_eq!(search(&q, &sixteen).await.hits[0].variant, 4102);
+            assert_eq!(red_xl.hits[0].variant, 4102);
+            let red = search(&q, "red").await;
+            assert_eq!(
+                red.facets.attributes["colour"],
+                [FacetCount {
+                    value: "red".into(),
+                    count: 1
+                }]
+            );
+            assert!(red.hits[0].hit.score > 0.0);
+            let text = if dictionary == Dictionary::English {
+                "the shirt creme rose"
+            } else {
+                "shirt creme roses"
+            };
+            let multiword = search(&q, text).await;
+            assert_eq!(
+                multiword.facets.attributes["colour"][0].value,
+                "Crème Roses"
+            );
+            q.query.facets.attributes = attrs(&[("colour", &["Crème Roses"])]);
+            assert_eq!(
+                search(&q, text).await.hits[0].hit.score,
+                multiword.hits[0].hit.score
+            );
+            q.query.dictionary = Dictionary::English;
+            assert_eq!(
+                search(&q, "rose").await.total,
+                u64::from(dictionary == Dictionary::English)
+            );
+            q.query.dictionary = dictionary.clone();
+            q.query.facets.attributes.clear();
+            assert_eq!(search(&q, "special").await.hits[0].variant, 4102);
+            q.text_scope = TextScope::Shared;
+            assert_eq!(search(&q, "special").await.total, 0);
+            q.text_scope = TextScope::All;
+            q.query.dictionary = Dictionary::Custom("unused_missing_config".into());
+            let no_tokens = search(&q, "!!!").await;
+            q.query.dictionary = dictionary.clone();
+            assert_eq!(search(&q, "rroses").await.total, 0);
+            q.query.fuzzy_threshold = Some(0.05);
+            q.mode = Mode::Variant;
+            assert_eq!(search(&q, text).await.total, 2);
+            q.query.facets.availability.insert(Availability::InStock);
+            let fuzzy_multiword = search(&q, text).await;
+            assert_eq!(
+                fuzzy_multiword.facets.attributes["colour"],
+                multiword.facets.attributes["colour"]
+            );
+            q.mode = Mode::Product;
+            q.query.facets.availability.clear();
+            assert_eq!(search(&q, "rroses").await.total, 1);
+            q.query.facets.attributes = attrs(&[("colour", &["blue"])]);
+            assert_eq!(search(&q, "rroses").await.total, 0);
+            q.query.facets.attributes = attrs(&[("colour", &["red"]), ("size", &["XL"])]);
+            q.query.facets.availability.insert(Availability::InStock);
+            let fuzzy_with_impossible_filters = search(&q, "shirtt").await;
+            assert_eq!(
+                (no_tokens.total, fuzzy_with_impossible_filters.total),
+                (0, 0)
+            );
+            q.query.facets = FacetFilter::default();
+            q.query.fuzzy_threshold = None;
+            project(generation, "Red Blue Shirt").await;
+            let shared_title = search(&q, "red blue").await;
+            assert_eq!((multiword.total, shared_title.total), (1, 1));
+            q.text_scope = TextScope::Shared;
+            assert_eq!(search(&q, "red blue").await.total, 1);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn catalogue_extension_similarity_beyond_trigram_cap() {
+    let (url, mut db) = connect_isolated("search_long_text").await;
+    let pool = SearchPool::new(sqlx::PgPool::connect(&url).await.unwrap());
+    install_extensions(&mut db, "search_ext").await.unwrap();
+    let ext = ExtensionConfig::with_schema("search_ext").unwrap();
+    let (context, mut shared, _, _) = shirt();
+    shared.body = (0..1000).map(|i| format!("{i} ")).collect();
+    shared.body.push_str("zucchini");
+    let projection = Projection::from_catalogue(
+        context.clone(),
+        1,
+        shared.clone(),
+        vec![shared.clone()],
+        None,
+    )
+    .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    publish(&mut tx, &projection, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    upsert(&mut tx, &shared, Dictionary::Simple, &ext)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut q = CatalogueQuery::storefront(context);
+    q.query.text = Some("xucchini".into());
+    q.query.fuzzy_threshold = Some(0.001);
+    let tokens = baskrel_search::query_tokens(q.query.text.as_deref().unwrap())
+        .unwrap()
+        .join(" ");
+    let postgres: Vec<String> = sqlx::query_scalar("SELECT search_ext.show_trgm($1)")
+        .bind(&tokens)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(
+        postgres.into_iter().collect::<BTreeSet<_>>(),
+        baskrel_search::trigrams(&tokens)
+    );
+    let documents = pool.documents(&q.query, &ext).await.unwrap();
+    assert_eq!(documents.total, 1);
+    for scope in [TextScope::Shared, TextScope::All] {
+        q.text_scope = scope;
+        let result = pool.catalogue(&q, &ext).await.unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.hits[0].hit.score, documents.hits[0].score);
     }
 }

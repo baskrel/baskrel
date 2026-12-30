@@ -48,7 +48,7 @@ impl SearchPool {
         .await
     }
 
-    /// Browse public products or variants with structured filters. Text is unsupported.
+    /// Search public products or variants by text and structured filters.
     pub async fn catalogue(
         &self,
         q: &CatalogueQuery,
@@ -59,7 +59,7 @@ impl SearchPool {
         let schema = ext.validated_schema()?;
         self.managed(deadline, async |tx| {
             limits::with_admission(tx, Some(deadline), schema, async |tx| {
-                catalogue::search(tx, q).await
+                catalogue::search(tx, q, ext).await
             })
             .await
         })

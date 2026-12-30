@@ -323,7 +323,7 @@ Created by `baskrel-search-postgres`.
 | `search_limits` | `singleton`, `max_concurrent`, `statement_timeout_ms`, `revision` |
 | `product_revisions` | `store`, `channel`, `currency`, `build`, `product`, `generation`, `deleted` |
 | `products` | `store`, `channel`, `currency`, `build`, `product`, `generation`, `title`, `representative_variant`, `sku`, `price_cents`, `availability`, `availability_buckets`, `attributes`, `categories`, `tags`, `updated_at_ms`, `dictionary`, `normalized_text`, `trigrams`, `search_vector` |
-| `offers` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `sku`, `title`, `price_cents`, `availability`, `updated_at_ms`, `attributes`, `ordinary_text`, `ordinary_vector`, `normalized_text`, `trigrams`, `search_vector` |
+| `offers` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `sku`, `title`, `price_cents`, `availability`, `updated_at_ms`, `attributes`, `choice_text`, `ordinary_text`, `ordinary_vector`, `normalized_text`, `trigrams`, `search_vector` |
 | `offer_groups` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `ordinal`, `attributes` |
 
 ## baskrel_seo
