@@ -1035,8 +1035,147 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
     assert_eq!(base_suffix, rep_suffix);
     assert_eq!(projected[base_sym_keys[0]], projected[rep_sym_keys[0]]);
 
-    // (g) All 4 shared semantic false passes from codex-recheck-4.md §3 MUST exit 1
-    //     before the comparator runs.
+    // (g) Round 6 confidentiality & type-preserving projection regressions from
+    //     codex-recheck-5.md §3 through verify-report --write-sanitized ->
+    //     baskrel-store-compare in BOTH directions (zero leak on either stream).
+    let hex_marker = "a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234567890abcdef";
+    let num_marker = 9_182_736_455_061_728_u64;
+    let num_marker_text = num_marker.to_string();
+    let round6_leak_vectors: Vec<AsymmetricVector<'_>> = vec![
+        (
+            "r6-hex-custom-label",
+            hex_marker,
+            true,
+            Box::new(move |m| {
+                m.insert(
+                    "new-data/boreal-pantry/backoffice/order/custom_label".into(),
+                    serde_json::json!(hex_marker),
+                );
+            }),
+        ),
+        (
+            "r6-hex-gift-card-claim",
+            hex_marker,
+            true,
+            Box::new(move |m| {
+                m.insert(
+                    "new-data/boreal-pantry/gift_cards/claim".into(),
+                    serde_json::json!(hex_marker),
+                );
+            }),
+        ),
+        (
+            "r6-hex-captures-by-order",
+            hex_marker,
+            true,
+            Box::new(move |m| {
+                m.insert(
+                    "new-data/boreal-pantry/payments/captures_by_order".into(),
+                    serde_json::json!(hex_marker),
+                );
+            }),
+        ),
+        (
+            "r6-num-custom-label",
+            num_marker_text.as_str(),
+            true,
+            Box::new(move |m| {
+                m.insert(
+                    "new-data/boreal-pantry/backoffice/order/custom_label".into(),
+                    serde_json::json!(num_marker),
+                );
+            }),
+        ),
+    ];
+    for (label, sentinel, expect_compared, mutate) in round6_leak_vectors {
+        let mut mutated = base_ok.clone();
+        mutate(&mut mutated);
+        for (dir_label, left, right) in [("fwd", &base_ok, &mutated), ("rev", &mutated, &base_ok)] {
+            let case = format!("{label}-{dir_label}");
+            let (code, stdout, stderr, compared) = run_pipeline(&case, left, right);
+            assert_eq!(code, Some(1), "{case}: expected exit 1");
+            assert_eq!(compared, expect_compared, "{case}: unexpected compare flag");
+            assert!(
+                !stdout.contains(sentinel),
+                "{case}: leaked stdout: {stdout}"
+            );
+            assert!(
+                !stderr.contains(sentinel),
+                "{case}: leaked stderr: {stderr}"
+            );
+        }
+    }
+
+    // (h) JSON type preservation: array vs JSON-stringified array MUST NOT collide
+    //     either cross-revision or replay-only.
+    let notes_arr = serde_json::json!([{ "body_len": 8, "visibility": "internal" }]);
+    let notes_str = serde_json::json!(serde_json::to_string(&notes_arr).expect("stringify notes"));
+    let mut with_arr = base_ok.clone();
+    with_arr.insert(
+        "new-data/boreal-pantry/backoffice/order/notes".into(),
+        notes_arr.clone(),
+    );
+    let mut with_str = base_ok.clone();
+    with_str.insert(
+        "new-data/boreal-pantry/backoffice/order/notes".into(),
+        notes_str.clone(),
+    );
+    let (code, _, _, compared) = run_pipeline("r6-notes-arr-vs-str", &with_arr, &with_str);
+    assert_eq!(code, Some(1), "notes array vs string must exit 1");
+    assert!(compared, "expected comparator to detect type mismatch");
+    let mut replay_type_drift = with_arr.clone();
+    replay_type_drift.insert(
+        "new-data/replayed/boreal-pantry/backoffice/order/notes".into(),
+        notes_str.clone(),
+    );
+    let (code, _, _, compared) = run_pipeline(
+        "r6-notes-replay-drift",
+        &replay_type_drift,
+        &replay_type_drift,
+    );
+    assert_eq!(code, Some(1), "replay-only notes type drift must exit 1");
+    assert!(compared, "expected comparator to detect replay type drift");
+
+    let mut type_proj_in = base_ok.clone();
+    type_proj_in.insert(
+        "new-data/boreal-pantry/backoffice/order/notes".into(),
+        notes_arr,
+    );
+    type_proj_in.insert(
+        "new-data/replayed/boreal-pantry/backoffice/order/notes".into(),
+        notes_str,
+    );
+    type_proj_in.insert(
+        "new-data/boreal-pantry/backoffice/order/custom_label".into(),
+        serde_json::json!(hex_marker),
+    );
+    type_proj_in.insert(
+        "new-data/boreal-pantry/orders/totals_gross_minor".into(),
+        serde_json::json!(num_marker),
+    );
+    let type_proj = baskrel_store_full_year::replay::project_sanitized_observations(&type_proj_in);
+    let arr_val = type_proj["new-data/boreal-pantry/backoffice/order/notes"]
+        .as_str()
+        .expect("projected notes array string");
+    let str_val = type_proj["new-data/replayed/boreal-pantry/backoffice/order/notes"]
+        .as_str()
+        .expect("projected notes string");
+    let hex_val = type_proj["new-data/boreal-pantry/backoffice/order/custom_label"]
+        .as_str()
+        .expect("projected hex label");
+    let num_val = type_proj["new-data/boreal-pantry/orders/totals_gross_minor"]
+        .as_str()
+        .expect("projected numeric marker");
+    assert!(arr_val.starts_with("arr:sha256:"), "{arr_val}");
+    assert!(str_val.starts_with("str:sha256:"), "{str_val}");
+    assert_ne!(arr_val, str_val);
+    assert!(hex_val.starts_with("str:sha256:"), "{hex_val}");
+    assert!(!hex_val.contains(hex_marker), "{hex_val}");
+    assert!(num_val.starts_with("num:sha256:"), "{num_val}");
+    assert!(!num_val.contains(&num_marker_text), "{num_val}");
+
+    // (i) Shared semantic false passes from codex-recheck-4.md §3 and
+    //     codex-recheck-5.md §3 MUST exit 1 before the comparator runs.
     let state_diff = serde_json::json!({
         "db": [{
             "table": "baskrel_orders.orders",
@@ -1047,6 +1186,9 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
             "symmetric_diff_rows": 1,
         }]
     });
+    let state_diff_for_unknown = state_diff.clone();
+    let state_diff_for_paired = state_diff.clone();
+    let state_diff_for_partial = state_diff.clone();
     type SharedFailureVector<'a> = (&'a str, Box<dyn Fn(&mut serde_json::Map<String, Value>)>);
     let shared_failures: Vec<SharedFailureVector<'_>> = vec![
         (
@@ -1117,6 +1259,73 @@ fn sentinel_secrets_never_leak_through_comparator_or_verifier_streams() {
                         "formatted": "CN-000000",
                     }),
                 );
+            }),
+        ),
+        (
+            "r6-unknown-state-base-only",
+            Box::new(move |m| {
+                m.insert(
+                    "new-data/boreal-pantry/pos/unknown_state".into(),
+                    state_diff_for_unknown.clone(),
+                );
+            }),
+        ),
+        (
+            "r6-unknown-state-paired",
+            Box::new(move |m| {
+                m.insert(
+                    "new-data/boreal-pantry/pos/unknown_state".into(),
+                    state_diff_for_paired.clone(),
+                );
+                m.insert(
+                    "new-data/replayed/boreal-pantry/pos/unknown_state".into(),
+                    state_diff_for_paired.clone(),
+                );
+            }),
+        ),
+        (
+            "r6-partial-completed-state-diff-obj",
+            Box::new(move |m| {
+                m.insert(
+                    "new-data/boreal-pantry/pos/shift2/partial_completed_state".into(),
+                    state_diff_for_partial.clone(),
+                );
+            }),
+        ),
+        (
+            "r6-existing-inv-moneris-nonzero",
+            Box::new(|m| {
+                m.get_mut("existing-data/boreal-pantry/invariants")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .get_mut("summary")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert("effects_moneris_charges".into(), serde_json::json!(1));
+            }),
+        ),
+        (
+            "r6-existing-inv-mail-nonzero",
+            Box::new(|m| {
+                m.get_mut("existing-data/boreal-pantry/invariants")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .get_mut("summary")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert("effects_mail_deliveries".into(), serde_json::json!(1));
+            }),
+        ),
+        (
+            "r6-existing-inv-analytics-nonzero",
+            Box::new(|m| {
+                m.get_mut("existing-data/replayed/boreal-pantry/invariants")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .get_mut("summary")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert("effects_analytics_events".into(), serde_json::json!(1));
             }),
         ),
     ];
