@@ -219,7 +219,7 @@ async fn mcp_discovery_upsert_confirm_and_denial_flows() {
                 panic!("unexpected action");
             };
             let stored = transaction(&mut db, async |tx| {
-                upsert_rule(
+                upsert_rule_unexhausted(
                     tx,
                     cmd.store,
                     &code,
@@ -2137,4 +2137,131 @@ async fn routine_upsert_rejects_exhausting_usage_limit_edit() {
         .await
         .unwrap();
     assert_eq!(unrelated_reply.result()["structuredContent"]["revision"], 4);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn upsert_rule_unexhausted_waits_for_pending_reservation_and_conflicts() {
+    let mut db_a = connect().await;
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db_b = PgConnection::connect(&url).await.unwrap();
+    let mut db_obs = PgConnection::connect(&url).await.unwrap();
+
+    let store = 741_305_u64;
+    let admin_person = 7_u64;
+    let coupon_id = 711_u64;
+    let mut rule =
+        baskrel_coupons::Rule::new(coupon_id, *b"CAD", baskrel_coupons::Benefit::Percent(1_000));
+    rule.usage_limit = Some(10);
+    rule.expires_at = Some(1_000);
+
+    let created = transaction(&mut db_a, async |tx| {
+        upsert_rule(tx, store, "RACELIM", &rule, true, None, admin_person, 1_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(created.revision, 1);
+    assert_eq!(created.rule.usage_limit, Some(10));
+
+    // Connection A holds an uncommitted READ COMMITTED reservation (and the rules FOR UPDATE lock).
+    let mut tx_a = db_a.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx_a)
+        .await
+        .unwrap();
+    PgCouponUsageStore
+        .reserve_usage(
+            &mut tx_a,
+            &CouponUsageRequest {
+                store,
+                order_id: 911,
+                coupon_id,
+                customer_id: None,
+                expected_rule_revision: Some(1),
+                request_key: "racelim-res-1".into(),
+                at_ms: 1_100,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut tightened = rule.clone();
+    tightened.usage_limit = Some(1);
+    let b_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut db_b)
+        .await
+        .unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let mut tx_b = db_b.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx_b)
+            .await
+            .unwrap();
+        let _ = started_tx.send(());
+        let res = upsert_rule_unexhausted(
+            &mut tx_b,
+            store,
+            "RACELIM",
+            &tightened,
+            true,
+            Some(1),
+            admin_person,
+            1_200,
+        )
+        .await;
+        if res.is_ok() {
+            tx_b.commit().await.unwrap();
+        } else {
+            tx_b.rollback().await.unwrap();
+        }
+        res
+    });
+
+    started_rx.await.unwrap();
+    let mut saw_lock_wait = false;
+    for _ in 0..400 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE pid = $1
+                   AND state = 'active'
+                   AND wait_event_type = 'Lock'
+             )",
+        )
+        .bind(b_pid)
+        .fetch_one(&mut db_obs)
+        .await
+        .unwrap();
+        if waiting {
+            saw_lock_wait = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    // Commit A before asserting so B is never left stranded on failure.
+    tx_a.commit().await.unwrap();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+        .await
+        .expect("connection B timed out")
+        .expect("connection B panicked");
+
+    assert!(
+        saw_lock_wait,
+        "expected upsert_rule_unexhausted to wait on the rules row lock"
+    );
+    assert!(
+        matches!(res, Err(StoreError::Conflict)),
+        "expected Conflict after reservation commit, got {res:?}"
+    );
+
+    let after = transaction(&mut db_a, async |tx| {
+        load_rule_by_id(tx, store, coupon_id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(after.rule.usage_limit, Some(10));
+    assert_eq!(after.revision, 1);
 }
