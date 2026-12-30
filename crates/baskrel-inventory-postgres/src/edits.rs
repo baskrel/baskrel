@@ -452,6 +452,9 @@ pub async fn increase(
         claim
             .lease
             .replace_hold(&current, &proposed, &positions.balances, positions.now)?;
+    positions
+        .queue_hold_increase(tx, &accepted, change.add)
+        .await?;
     let plan = AdjustmentPlan {
         remaining: Some(accepted),
         quarantine: None,

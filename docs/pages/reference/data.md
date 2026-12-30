@@ -183,6 +183,8 @@ Created by `baskrel-inventory-postgres`.
 | `obligation_events` | `event_key`, `location_id`, `variant_id`, `obligation_request_key`, `kind`, `quantity`, `recorded_ms` |
 | `counter_shortfalls` | `request_key`, `location_id`, `variant_id`, `reason`, `found_delta` |
 | `shortfall_counts` | `location_id`, `variant_id`, `request_key`, `expected`, `on_hand`, `reason`, `recorded_ms` |
+| `low_stock_thresholds` | `variant_id`, `threshold` |
+| `low_stock_alerts` | `id`, `location_id`, `variant_id`, `threshold`, `available` |
 
 Views: `claim_lines`, `stock_history`.
 
