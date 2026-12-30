@@ -126,7 +126,6 @@ impl fmt::Debug for ValidatedMedia {
             .field("digest", &self.digest)
             .field("media_type", &self.media_type)
             .field("byte_len", &self.bytes.len())
-            .field("filename", &self.filename)
             .finish()
     }
 }

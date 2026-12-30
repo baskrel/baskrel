@@ -65,6 +65,22 @@ fn s3_config_debug_redacts_credentials_and_unsafe_endpoint_parts() {
         !rendered.contains("private-prefix"),
         "path leaked in {rendered}"
     );
+    let codec = S3Codec::new(path_cfg).unwrap();
+    let codec_debug = format!("{codec:?}");
+    assert!(codec_debug.contains("test-bucket"));
+    assert!(codec_debug.contains("<redacted>"));
+    assert!(
+        !codec_debug.contains("private-prefix"),
+        "S3Codec endpoint path leaked in {codec_debug}"
+    );
+    assert!(
+        !codec_debug.contains("AKIAEXAMPLE0000001"),
+        "S3Codec access key leaked in {codec_debug}"
+    );
+    assert!(
+        !codec_debug.contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        "S3Codec secret key leaked in {codec_debug}"
+    );
 }
 
 #[test]

@@ -120,6 +120,27 @@ fn detects_supported_magic_bytes_ignoring_extension() {
 }
 
 #[test]
+fn validated_media_debug_redacts_filename() {
+    let policy = all_types_policy(1024);
+    let bytes = png_bytes();
+    let validated = validate_upload(
+        &policy,
+        "secret-client-invoice.png",
+        Some("image/png"),
+        bytes.clone(),
+    )
+    .expect("valid upload");
+    let rendered = format!("{validated:?}");
+    assert!(
+        !rendered.contains("secret-client-invoice.png"),
+        "filename leaked in {rendered}"
+    );
+    assert!(rendered.contains(&format!("{:?}", validated.digest())));
+    assert!(rendered.contains("Png"));
+    assert!(rendered.contains(&bytes.len().to_string()));
+}
+
+#[test]
 fn accepts_gif87a_magic_bytes_and_mime_parameters() {
     let policy = all_types_policy(1024);
     let bytes = b"GIF87a\x01\x00\x01\x00;".to_vec();

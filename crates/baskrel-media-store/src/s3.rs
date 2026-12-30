@@ -60,11 +60,20 @@ fn safe_endpoint_origin(raw: &str) -> String {
 }
 
 /// Sans-IO AWS Signature Version 4 codec for content-addressed S3 objects.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3Codec {
     config: S3Config,
     endpoint: Url,
     host_header: String,
+}
+
+impl fmt::Debug for S3Codec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Codec")
+            .field("config", &self.config)
+            .field("endpoint", &"<redacted>")
+            .finish()
+    }
 }
 
 impl S3Codec {
