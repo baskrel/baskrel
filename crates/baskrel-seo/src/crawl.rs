@@ -12,6 +12,8 @@ const MAX_RULES: usize = 64;
 const MAX_DIRECTIVES_PER_RULE: usize = 256;
 const MAX_SITEMAPS: usize = 32;
 const MAX_CRAWL_DELAY_SECS: u32 = 3600;
+const MAX_USER_AGENT_CHARS: usize = 256;
+const MAX_RULE_PATH_LEN: usize = 2048;
 
 /// Optional same-origin pagination relations emitted as `<link rel="prev">` / `<link rel="next">`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +83,11 @@ impl RobotsTxt {
             return Err(Error::Robots);
         }
         for rule in &self.rules {
-            if rule.user_agent.trim().is_empty() || rule.user_agent.chars().any(char::is_control) {
+            if rule.user_agent.trim().is_empty()
+                || rule.user_agent.chars().count() > MAX_USER_AGENT_CHARS
+                || rule.user_agent.contains('#')
+                || rule.user_agent.chars().any(char::is_control)
+            {
                 return Err(Error::Robots);
             }
             if rule.allow.len() + rule.disallow.len() > MAX_DIRECTIVES_PER_RULE {
@@ -135,7 +141,11 @@ fn validate_rule_path(path: &str) -> Result<(), Error> {
     if path.is_empty() {
         return Ok(());
     }
-    if !path.starts_with('/') || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if path.len() > MAX_RULE_PATH_LEN
+        || !path.starts_with('/')
+        || path.contains('#')
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(Error::Robots);
     }
     Ok(())

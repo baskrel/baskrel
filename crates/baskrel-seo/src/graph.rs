@@ -150,12 +150,13 @@ fn product_variant(variant: &ProductVariant) -> Value {
     }
     let mut additional = Vec::new();
     for (key, value) in &variant.attributes {
-        if STANDARD_VARIANT_PROPERTIES.contains(&key.as_str()) {
-            node[key] = json!(value);
+        let trimmed = key.trim();
+        if STANDARD_VARIANT_PROPERTIES.contains(&trimmed) {
+            node[trimmed] = json!(value);
         } else {
             additional.push(json!({
                 "@type": "PropertyValue",
-                "name": key,
+                "name": trimmed,
                 "value": value,
             }));
         }

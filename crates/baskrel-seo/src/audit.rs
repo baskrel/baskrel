@@ -98,8 +98,9 @@ pub struct RedirectAuditReport {
     pub conflicts: Vec<RedirectConflict>,
 }
 
-/// Trim, collapse ASCII whitespace to single spaces, and lowercase for grouping/matching.
-pub(crate) fn normalize_text(raw: &str) -> String {
+/// Trim, collapse ASCII whitespace to single spaces, and Unicode-lowercase
+/// text for keyword, title, and description grouping.
+pub fn normalize_text(raw: &str) -> String {
     raw.split_ascii_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -340,6 +341,9 @@ fn has_sitemap_contradiction(route: &AuditedRoute) -> bool {
         return false;
     }
     if !route.indexable {
+        return true;
+    }
+    if origin(&route.canonical).is_err() {
         return true;
     }
     let Ok(parsed) = Url::parse(&route.canonical) else {

@@ -135,114 +135,192 @@ fn meta_keywords_are_omitted_by_default_and_invalid_social_inputs_fail_closed() 
     assert!(!head.contains(r#"name="keywords""#));
 
     // Reject zero/oversized image dimensions, non-HTTPS image, invalid Twitter handle, control chars, or length violations.
-    for bad_opts in [
-        HeadOptions {
-            social: Some(SocialMeta {
-                og_image: Some(ImageMeta {
-                    url: "https://cdn.example/a.jpg".into(),
-                    alt: None,
-                    width: Some(0),
-                    height: Some(630),
+    for (label, bad_opts, expected) in [
+        (
+            "zero width",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    og_image: Some(ImageMeta {
+                        url: "https://cdn.example/a.jpg".into(),
+                        alt: None,
+                        width: Some(0),
+                        height: Some(630),
+                    }),
+                    ..SocialMeta::default()
                 }),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                og_image: Some(ImageMeta {
-                    url: "https://cdn.example/a.jpg".into(),
-                    alt: None,
-                    width: Some(1200),
-                    height: Some(16_385),
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "oversized height",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    og_image: Some(ImageMeta {
+                        url: "https://cdn.example/a.jpg".into(),
+                        alt: None,
+                        width: Some(1200),
+                        height: Some(16_385),
+                    }),
+                    ..SocialMeta::default()
                 }),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                og_image: Some(ImageMeta {
-                    url: "http://cdn.example/a.jpg".into(),
-                    alt: None,
-                    width: None,
-                    height: None,
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "non-https og_image",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    og_image: Some(ImageMeta {
+                        url: "http://cdn.example/a.jpg".into(),
+                        alt: None,
+                        width: None,
+                        height: None,
+                    }),
+                    ..SocialMeta::default()
                 }),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                twitter_site: Some("no_at_sign".into()),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                twitter_creator: Some(format!("@{}", "a".repeat(31))),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                twitter_site: Some("@bad-dash".into()),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                og_image: Some(ImageMeta {
-                    url: "https://cdn.example/a.jpg".into(),
-                    alt: Some("bad\nalt".into()),
-                    width: None,
-                    height: None,
+                ..HeadOptions::default()
+            },
+            Error::Url,
+        ),
+        (
+            "twitter handle missing @",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    twitter_site: Some("no_at_sign".into()),
+                    ..SocialMeta::default()
                 }),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                og_image: Some(ImageMeta {
-                    url: "https://cdn.example/a.jpg".into(),
-                    alt: Some("x".repeat(513)),
-                    width: None,
-                    height: None,
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "twitter handle too long",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    twitter_creator: Some(format!("@{}", "a".repeat(31))),
+                    ..SocialMeta::default()
                 }),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                og_title: Some("   ".into()),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            social: Some(SocialMeta {
-                twitter_description: Some("x".repeat(2049)),
-                ..SocialMeta::default()
-            }),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            meta_keywords: Some("ok\r\n<script>".into()),
-            ..HeadOptions::default()
-        },
-        HeadOptions {
-            meta_keywords: Some("k".repeat(501)),
-            ..HeadOptions::default()
-        },
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "twitter handle dash",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    twitter_site: Some("@bad-dash".into()),
+                    ..SocialMeta::default()
+                }),
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "og_image.alt control char",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    og_image: Some(ImageMeta {
+                        url: "https://cdn.example/a.jpg".into(),
+                        alt: Some("bad\nalt".into()),
+                        width: None,
+                        height: None,
+                    }),
+                    ..SocialMeta::default()
+                }),
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "og_image.alt too long",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    og_image: Some(ImageMeta {
+                        url: "https://cdn.example/a.jpg".into(),
+                        alt: Some("x".repeat(513)),
+                        width: None,
+                        height: None,
+                    }),
+                    ..SocialMeta::default()
+                }),
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "blank og_title",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    og_title: Some("   ".into()),
+                    ..SocialMeta::default()
+                }),
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "twitter_description too long",
+            HeadOptions {
+                social: Some(SocialMeta {
+                    twitter_description: Some("x".repeat(2049)),
+                    ..SocialMeta::default()
+                }),
+                ..HeadOptions::default()
+            },
+            Error::Social,
+        ),
+        (
+            "meta_keywords control char",
+            HeadOptions {
+                meta_keywords: Some("ok\r\n<script>".into()),
+                ..HeadOptions::default()
+            },
+            Error::Text,
+        ),
+        (
+            "meta_keywords too long",
+            HeadOptions {
+                meta_keywords: Some("k".repeat(501)),
+                ..HeadOptions::default()
+            },
+            Error::Text,
+        ),
     ] {
-        let err = base_page().head_with_options(&bad_opts).unwrap_err();
-        assert!(matches!(err, Error::Social | Error::Text | Error::Url));
+        assert_eq!(
+            base_page().head_with_options(&bad_opts).unwrap_err(),
+            expected,
+            "case: {label}"
+        );
     }
+
+    // HTML/attribute-injection payloads inside og:image:alt and meta_keywords must be escaped.
+    let payload = r#"<img src=x onerror="alert(1)">"#;
+    let escaped_opts = HeadOptions {
+        social: Some(SocialMeta {
+            og_image: Some(ImageMeta {
+                url: "https://cdn.example/a.jpg".into(),
+                alt: Some(payload.into()),
+                width: None,
+                height: None,
+            }),
+            ..SocialMeta::default()
+        }),
+        meta_keywords: Some(payload.into()),
+        ..HeadOptions::default()
+    };
+    let escaped_head = base_page().head_with_options(&escaped_opts).unwrap();
+    assert!(!escaped_head.contains(payload));
+    assert!(!escaped_head.contains("<img"));
+    assert!(escaped_head.contains(
+        r#"property="og:image:alt" content="&lt;img src=x onerror=&quot;alert(1)&quot;&gt;""#
+    ));
+    assert!(
+        escaped_head.contains(
+            r#"name="keywords" content="&lt;img src=x onerror=&quot;alert(1)&quot;&gt;""#
+        )
+    );
 
     assert_eq!(TwitterCard::parse("summary"), Ok(TwitterCard::Summary));
     assert_eq!(
@@ -959,6 +1037,127 @@ fn schema_validation_rejects_cross_origin_variants_bad_ratings_and_invalid_searc
                 ..HeadOptions::default()
             })
             .unwrap_err(),
+        Error::Schema
+    );
+}
+
+#[test]
+fn collection_cannot_be_combined_with_product_or_rich_product() {
+    let collection = Collection {
+        name: "Mugs".into(),
+        items: vec![CollectionItem {
+            name: "Mug".into(),
+            url: "https://shop.example/products/mug".into(),
+            image: None,
+        }],
+    };
+    let with_rich = HeadOptions {
+        collection: Some(collection.clone()),
+        rich_product: Some(RichProduct {
+            name: "Mug".into(),
+            sku: None,
+            gtin: None,
+            mpn: None,
+            brand: None,
+            description: None,
+            images: vec![],
+            product_group_id: None,
+            varies_by: vec![],
+            variants: vec![],
+            offers: vec![sample_offer(
+                "https://shop.example/products/mug",
+                1000,
+                "M1",
+            )],
+            rating: None,
+        }),
+        ..HeadOptions::default()
+    };
+    assert_eq!(
+        base_page().head_with_options(&with_rich).unwrap_err(),
+        Error::Schema
+    );
+
+    let mut page_with_product = base_page();
+    page_with_product.product = Some(Product {
+        name: "Mug".into(),
+        offers: vec![Offer {
+            url: "https://shop.example/products/mug".into(),
+            price_cents: 1000,
+            currency: "CAD".into(),
+            available: true,
+        }],
+    });
+    let with_legacy_product = HeadOptions {
+        collection: Some(collection),
+        ..HeadOptions::default()
+    };
+    assert_eq!(
+        page_with_product
+            .head_with_options(&with_legacy_product)
+            .unwrap_err(),
+        Error::Schema
+    );
+}
+
+#[test]
+fn variant_attribute_keys_are_trimmed_and_trimmed_collisions_are_rejected() {
+    let trimmed_opts = HeadOptions {
+        rich_product: Some(RichProduct {
+            name: "Mug".into(),
+            sku: None,
+            gtin: None,
+            mpn: None,
+            brand: None,
+            description: None,
+            images: vec![],
+            product_group_id: Some("mug-trim".into()),
+            varies_by: vec![" size ".into()],
+            variants: vec![ProductVariant {
+                name: "Mug L".into(),
+                sku: Some("MUG-L".into()),
+                gtin: None,
+                mpn: None,
+                url: "https://shop.example/products/mug?size=l".into(),
+                images: vec![],
+                attributes: BTreeMap::from([
+                    (" size ".into(), "L".into()),
+                    (" finish ".into(), "Matte".into()),
+                ]),
+                offer: sample_offer("https://shop.example/products/mug?size=l", 1200, "MUG-L"),
+            }],
+            offers: vec![],
+            rating: None,
+        }),
+        ..HeadOptions::default()
+    };
+    let nodes = graph_nodes(&base_page().head_with_options(&trimmed_opts).unwrap());
+    let group = nodes.iter().find(|n| n["@type"] == "ProductGroup").unwrap();
+    assert_eq!(
+        group["variesBy"],
+        serde_json::json!(["https://schema.org/size"])
+    );
+    let variant = &group["hasVariant"][0];
+    assert_eq!(variant["size"], "L");
+    assert!(variant.get(" size ").is_none());
+    assert_eq!(variant["additionalProperty"][0]["name"], "finish");
+    assert_eq!(variant["additionalProperty"][0]["value"], "Matte");
+
+    let colliding_opts = HeadOptions {
+        rich_product: Some(RichProduct {
+            variants: vec![ProductVariant {
+                attributes: BTreeMap::from([
+                    ("size".into(), "L".into()),
+                    (" size ".into(), "XL".into()),
+                ]),
+                ..trimmed_opts.rich_product.as_ref().unwrap().variants[0].clone()
+            }],
+            ..trimmed_opts.rich_product.unwrap()
+        }),
+        ..HeadOptions::default()
+    };
+    assert_eq!(
+        base_page().head_with_options(&colliding_opts).unwrap_err(),
         Error::Schema
     );
 }

@@ -2,7 +2,7 @@
 
 use crate::{Error, local, origin, sitemap::validate_lastmod, valid_label, validate_offer_amount};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use url::Origin;
 
 const MAX_COUNTRIES: usize = 250;
@@ -429,9 +429,11 @@ impl ProductVariant {
         validate_identifiers(&self.sku, &self.gtin, &self.mpn)?;
         local(&self.url, site)?;
         validate_images(&self.images)?;
+        let mut seen_keys = BTreeSet::new();
         for (key, value) in &self.attributes {
             if !valid_schema_label(key)
                 || key.chars().count() > MAX_ATTR_KEY_CHARS
+                || !seen_keys.insert(key.trim())
                 || !valid_label(value)
             {
                 return Err(Error::Schema);

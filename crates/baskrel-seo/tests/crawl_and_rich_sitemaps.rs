@@ -247,6 +247,60 @@ fn robots_txt_renders_staging_disallow_all_production_rules_and_blocks_crlf_smug
                 .map(|i| format!("https://shop.example/sitemap-{i}.xml"))
                 .collect(),
         },
+        RobotsTxt {
+            rules: vec![RobotsRule {
+                user_agent: "B".repeat(257),
+                allow: vec![],
+                disallow: vec![],
+                crawl_delay_secs: None,
+            }],
+            sitemaps: vec![],
+        },
+        RobotsTxt {
+            rules: vec![RobotsRule {
+                user_agent: "*".into(),
+                allow: vec![format!("/{}", "a".repeat(2048))],
+                disallow: vec![],
+                crawl_delay_secs: None,
+            }],
+            sitemaps: vec![],
+        },
+        RobotsTxt {
+            rules: vec![RobotsRule {
+                user_agent: "*".into(),
+                allow: vec![],
+                disallow: vec![format!("/{}", "d".repeat(2048))],
+                crawl_delay_secs: None,
+            }],
+            sitemaps: vec![],
+        },
+        RobotsTxt {
+            rules: vec![RobotsRule {
+                user_agent: "GoodBot # comment".into(),
+                allow: vec![],
+                disallow: vec![],
+                crawl_delay_secs: None,
+            }],
+            sitemaps: vec![],
+        },
+        RobotsTxt {
+            rules: vec![RobotsRule {
+                user_agent: "*".into(),
+                allow: vec!["/ok#comment".into()],
+                disallow: vec![],
+                crawl_delay_secs: None,
+            }],
+            sitemaps: vec![],
+        },
+        RobotsTxt {
+            rules: vec![RobotsRule {
+                user_agent: "*".into(),
+                allow: vec![],
+                disallow: vec!["/cart#comment".into()],
+                crawl_delay_secs: None,
+            }],
+            sitemaps: vec![],
+        },
     ] {
         assert_eq!(
             bad.validate(),
@@ -255,6 +309,18 @@ fn robots_txt_renders_staging_disallow_all_production_rules_and_blocks_crlf_smug
         );
         assert_eq!(bad.render(), Err(Error::Robots));
     }
+
+    // Exact boundary lengths remain valid.
+    let at_limits = RobotsTxt {
+        rules: vec![RobotsRule {
+            user_agent: "B".repeat(256),
+            allow: vec![format!("/{}", "a".repeat(2047))],
+            disallow: vec![],
+            crawl_delay_secs: None,
+        }],
+        sitemaps: vec![],
+    };
+    assert_eq!(at_limits.validate(), Ok(()));
 }
 
 #[test]

@@ -165,34 +165,40 @@ pub fn render_serp_preview(
     )
     .unwrap();
 
-    out.push_str("<section><h2>Keywords &amp; Editorial Notes</h2>");
-    if let Some(focus) = meta.focus_keyword {
-        writeln!(
-            out,
-            "<p>Focus keyword: <strong>{}</strong></p>",
-            escape(focus)
-        )
-        .unwrap();
-    }
-    if !meta.secondary_keywords.is_empty() {
-        out.push_str("<ul class=\"tags\">");
-        for kw in meta.secondary_keywords {
-            write!(out, "<li>{}</li>", escape(kw)).unwrap();
+    if meta.focus_keyword.is_some()
+        || !meta.secondary_keywords.is_empty()
+        || options.meta_keywords.is_some()
+        || meta.notes.is_some()
+    {
+        out.push_str("<section><h2>Keywords &amp; Editorial Notes</h2>");
+        if let Some(focus) = meta.focus_keyword {
+            writeln!(
+                out,
+                "<p>Focus keyword: <strong>{}</strong></p>",
+                escape(focus)
+            )
+            .unwrap();
         }
-        out.push_str("</ul>");
+        if !meta.secondary_keywords.is_empty() {
+            out.push_str("<ul class=\"tags\">");
+            for kw in meta.secondary_keywords {
+                write!(out, "<li>{}</li>", escape(kw)).unwrap();
+            }
+            out.push_str("</ul>");
+        }
+        if let Some(meta_kw) = options.meta_keywords.as_deref() {
+            writeln!(
+                out,
+                "<p class=\"meta\">Meta keywords: {}</p>",
+                escape(meta_kw)
+            )
+            .unwrap();
+        }
+        if let Some(notes) = meta.notes {
+            writeln!(out, "<div class=\"notes\">{}</div>", escape(notes)).unwrap();
+        }
+        out.push_str("</section>\n");
     }
-    if let Some(meta_kw) = options.meta_keywords.as_deref() {
-        writeln!(
-            out,
-            "<p class=\"meta\">Meta keywords: {}</p>",
-            escape(meta_kw)
-        )
-        .unwrap();
-    }
-    if let Some(notes) = meta.notes {
-        writeln!(out, "<div class=\"notes\">{}</div>", escape(notes)).unwrap();
-    }
-    out.push_str("</section>\n");
 
     out.push_str("<section><h2>Structured Data (@graph)</h2><ul class=\"tags\">");
     for schema_type in schema_types {

@@ -820,6 +820,47 @@ async fn migration_0002_preserves_0001_rows_and_persists_all_specialist_fields_a
     })
     .await;
     assert!(matches!(over_limit, Err(Error::Invalid)));
+    let neg_limit = transaction::<_, Error>(&mut db, async |tx| {
+        find_editorial_by_focus_keyword(tx, 1, "travel mug", -1).await
+    })
+    .await;
+    assert!(matches!(neg_limit, Err(Error::Invalid)));
+
+    // Truncates matching normalized keywords deterministically by canonical_path ASC.
+    transaction::<_, Error>(&mut db, async |tx| {
+        for (path, kw) in [
+            ("/kw/c", "  Glass   Carafe "),
+            ("/kw/a", "glass carafe"),
+            ("/kw/b", "GLASS CARAFE"),
+        ] {
+            let entry = EditorialOverride {
+                focus_keyword: Some(kw.into()),
+                ..EditorialOverride::for_path(path)
+            };
+            upsert_editorial(tx, 1, &entry, 0, 3_000).await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let (limited, all_kw) = transaction::<_, Error>(&mut db, async |tx| {
+        Ok((
+            find_editorial_by_focus_keyword(tx, 1, "glass  carafe", 2).await?,
+            find_editorial_by_focus_keyword(tx, 1, "glass  carafe", 10).await?,
+        ))
+    })
+    .await
+    .unwrap();
+    let limited_paths: Vec<&str> = limited
+        .iter()
+        .map(|s| s.entry.canonical_path.as_str())
+        .collect();
+    let all_paths: Vec<&str> = all_kw
+        .iter()
+        .map(|s| s.entry.canonical_path.as_str())
+        .collect();
+    assert_eq!(limited_paths, vec!["/kw/a", "/kw/b"]);
+    assert_eq!(all_paths, vec!["/kw/a", "/kw/b", "/kw/c"]);
 
     // SQL CHECK constraints reject partial robots_* states and invalid specialist column values.
     let bad_queries = [

@@ -10,6 +10,7 @@ pub mod mcp;
 
 use std::fmt;
 
+use baskrel_seo::audit::normalize_text;
 use baskrel_seo::editorial::{
     EditorialOverride, MaxImagePreview, RobotsDirective, SiteSeoSettings,
 };
@@ -523,35 +524,51 @@ pub async fn find_editorial_by_focus_keyword(
     if !(0..=MAX_LIST_LIMIT).contains(&limit) {
         return Err(Error::Invalid);
     }
-    let needle = normalize_keyword(keyword);
+    let needle = normalize_text(keyword);
     if needle.is_empty() {
         return Err(Error::Invalid);
     }
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query(concat!(
-        "SELECT ",
-        editorial_columns!(),
-        " FROM baskrel_seo.editorial_overrides
-          WHERE store = $1 AND focus_keyword IS NOT NULL
-          ORDER BY canonical_path ASC",
-    ))
+    let candidates = sqlx::query(
+        "SELECT canonical_path, focus_keyword
+         FROM baskrel_seo.editorial_overrides
+         WHERE store = $1 AND focus_keyword IS NOT NULL
+         ORDER BY canonical_path ASC",
+    )
     .bind(store_i)
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut matches = Vec::new();
-    for row in &rows {
+    let mut matching_paths = Vec::new();
+    for row in &candidates {
         let focus_keyword: String = row.try_get("focus_keyword")?;
-        if normalize_keyword(&focus_keyword) == needle {
-            matches.push(decode_editorial(row)?);
-            if matches.len() == limit as usize {
+        if normalize_text(&focus_keyword) == needle {
+            let path: String = row.try_get("canonical_path")?;
+            matching_paths.push(path);
+            if matching_paths.len() == limit as usize {
                 break;
             }
         }
     }
-    Ok(matches)
+    if matching_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        editorial_columns!(),
+        " FROM baskrel_seo.editorial_overrides
+          WHERE store = $1 AND canonical_path = ANY($2)
+          ORDER BY canonical_path ASC",
+    ))
+    .bind(store_i)
+    .bind(&matching_paths)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    rows.iter().map(decode_editorial).collect()
 }
 
 /// Load store-wide SEO defaults for `store`.
@@ -798,13 +815,6 @@ fn bind_editorial_fields<'q>(
         .bind(robots.max_video_preview)
         .bind(entry.sitemap_exclude)
         .bind(entry.notes.as_deref())
-}
-
-fn normalize_keyword(raw: &str) -> String {
-    raw.split_ascii_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 fn decode_editorial(row: &PgRow) -> Result<StoredEditorial, Error> {

@@ -452,6 +452,30 @@ fn route_audit_detects_duplicates_cannibalization_lengths_alt_and_sitemap_contra
 }
 
 #[test]
+fn route_audit_flags_non_https_credentialed_and_fragment_canonicals_in_sitemap() {
+    use baskrel_seo::audit::{AuditedRoute, audit_routes};
+
+    let route = |path: &str, canonical: &str| AuditedRoute {
+        path: path.into(),
+        canonical: canonical.into(),
+        title: "Valid Product Title Here".into(),
+        description: "Valid product description long enough to satisfy minimum length checks."
+            .into(),
+        indexable: true,
+        in_sitemap: true,
+        focus_keyword: None,
+        missing_alt_count: 0,
+    };
+    let report = audit_routes(&[
+        route("/http", "http://shop.example/http"),
+        route("/cred", "https://user@shop.example/cred"),
+        route("/p", "https://shop.example/p#frag"),
+        route("/ok", "https://shop.example/ok"),
+    ]);
+    assert_eq!(report.sitemap_contradictions, vec!["/cred", "/http", "/p"]);
+}
+
+#[test]
 fn redirect_audit_detects_live_route_shadowing_missing_targets_chains_and_cycles() {
     use baskrel_seo::audit::{RedirectConflictKind, audit_redirects};
 
@@ -932,5 +956,59 @@ fn serp_preview_renders_csp_safe_escaped_html_with_serp_social_keywords_and_sche
     assert_eq!(
         render_serp_preview(&bad_page, &options, &meta).unwrap_err(),
         Error::Url
+    );
+}
+
+#[test]
+fn serp_preview_omits_keywords_and_notes_section_when_empty() {
+    use baskrel_seo::preview::{PreviewMeta, render_serp_preview};
+
+    let page = base_page();
+    let empty_opts = HeadOptions::default();
+    let empty_meta = PreviewMeta::default();
+    let heading = "Keywords &amp; Editorial Notes";
+
+    let empty_html = render_serp_preview(&page, &empty_opts, &empty_meta).unwrap();
+    assert!(!empty_html.contains(heading));
+
+    let with_focus = PreviewMeta {
+        focus_keyword: Some("coffee mug"),
+        ..PreviewMeta::default()
+    };
+    assert!(
+        render_serp_preview(&page, &empty_opts, &with_focus)
+            .unwrap()
+            .contains(heading)
+    );
+
+    let secondary = vec!["stoneware".to_owned()];
+    let with_secondary = PreviewMeta {
+        secondary_keywords: &secondary,
+        ..PreviewMeta::default()
+    };
+    assert!(
+        render_serp_preview(&page, &empty_opts, &with_secondary)
+            .unwrap()
+            .contains(heading)
+    );
+
+    let with_meta_kw = HeadOptions {
+        meta_keywords: Some("mug".into()),
+        ..HeadOptions::default()
+    };
+    assert!(
+        render_serp_preview(&page, &with_meta_kw, &empty_meta)
+            .unwrap()
+            .contains(heading)
+    );
+
+    let with_notes = PreviewMeta {
+        notes: Some("Keep tone concise."),
+        ..PreviewMeta::default()
+    };
+    assert!(
+        render_serp_preview(&page, &empty_opts, &with_notes)
+            .unwrap()
+            .contains(heading)
     );
 }

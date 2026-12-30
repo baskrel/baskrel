@@ -92,12 +92,19 @@ pub struct HeadOptions {
 
 pub(crate) const MAX_META_KEYWORDS_CHARS: usize = 500;
 
-/// Validate an absolute HTTPS URL without credentials, fragments, whitespace, or control chars.
+/// Validate a canonical absolute HTTPS URL without credentials, fragments, whitespace, or control chars.
+///
+/// A bare origin must include a trailing slash (e.g. `"https://shop.example/"`),
+/// matching `redirects::CompiledRedirectSet::with_origin` and [`sitemap_index`].
 pub fn validate_https_origin(raw: &str) -> Result<(), Error> {
     origin(raw).map(|_| ())
 }
 
-/// Validate that `url` is a valid HTTPS URL sharing the exact origin of `site_origin`.
+/// Validate that `url` is a canonical absolute HTTPS URL sharing the exact origin of `site_origin`.
+///
+/// Both arguments must be canonical HTTPS URLs; a bare `site_origin` must include a trailing slash
+/// (e.g. `"https://shop.example/"`), matching `redirects::CompiledRedirectSet::with_origin` and
+/// [`sitemap_index`].
 pub fn validate_same_origin(url: &str, site_origin: &str) -> Result<(), Error> {
     let site = origin(site_origin)?;
     local(url, &site)
@@ -210,6 +217,11 @@ impl Page {
         }
         if let Some(entity) = &options.merchant {
             entity.validate_with_origin(&site)?;
+        }
+        if options.collection.is_some()
+            && (options.rich_product.is_some() || self.product.is_some())
+        {
+            return Err(Error::Schema);
         }
         if let Some(rich) = &options.rich_product {
             rich.validate(&site)?;
