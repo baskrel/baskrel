@@ -1,16 +1,19 @@
 //! Effective-dated multi-jurisdiction tax schedule resolver in PostgreSQL.
 //!
-//! Callers run `define_schedule` and `retire_schedule` inside a `READ COMMITTED`
+//! Callers run all writes inside a `READ COMMITTED`
 //! transaction so advisory locks serialize writes per normalized
 //! `(country, region, postal_prefix, tax_class)` scope and prevent overlapping
 //! half-open `[effective_from_ms, effective_to_ms)` windows.
 #![forbid(unsafe_code)]
 
+mod schedules;
+pub use schedules::{StoredSchedule, export_schedules_csv, import_schedules_csv, list_schedules};
+
 use std::collections::HashSet;
 use std::fmt;
 
 use baskrel_tax::{Rate, Treatment};
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
 
 const MAX_COUNTRY_BYTES: usize = 64;
 const MAX_REGION_BYTES: usize = 64;
@@ -391,6 +394,59 @@ pub async fn retire_schedule(
     if schedule_id <= 0 || effective_to_ms <= 0 {
         return Err(Error::Invalid);
     }
+    let (effective_from_ms, existing_to) = lock_window(tx, schedule_id).await?;
+    if existing_to.is_some() || effective_to_ms <= effective_from_ms {
+        return Err(Error::Invalid);
+    }
+
+    let updated = sqlx::query(
+        "UPDATE baskrel_tax.schedules
+         SET effective_to_ms = $2
+         WHERE schedule_id = $1 AND effective_to_ms IS NULL",
+    )
+    .bind(schedule_id)
+    .bind(effective_to_ms)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(Error::Invalid);
+    }
+
+    Ok(())
+}
+
+/// Remove a whole future schedule. Supply the store's trusted current time.
+pub async fn delete_schedule(
+    tx: &mut Transaction<'_, Postgres>,
+    schedule_id: i64,
+    now_ms: i64,
+) -> Result<(), Error> {
+    if schedule_id <= 0 || now_ms < 0 {
+        return Err(Error::Invalid);
+    }
+    let (start, _) = lock_window(tx, schedule_id).await?;
+    if start <= now_ms {
+        return Err(Error::Invalid);
+    }
+    let deleted: Option<i64> = sqlx::query_scalar(
+        "WITH removed AS (
+             DELETE FROM baskrel_tax.schedules WHERE schedule_id = $1 RETURNING schedule_id
+         ), rates AS (
+             DELETE FROM baskrel_tax.schedule_rates WHERE schedule_id IN (SELECT schedule_id FROM removed)
+         )
+         SELECT schedule_id FROM removed",
+    )
+    .bind(schedule_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    deleted.ok_or(Error::NotFound)?;
+    Ok(())
+}
+
+async fn lock_window(
+    tx: &mut Transaction<'_, Postgres>,
+    schedule_id: i64,
+) -> Result<(i64, Option<i64>), Error> {
     ensure_read_committed(tx).await?;
 
     let scope: Option<(String, String, String, String)> = sqlx::query_as(
@@ -416,27 +472,7 @@ pub async fn retire_schedule(
     .bind(schedule_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((effective_from_ms, existing_to)) = window else {
-        return Err(Error::NotFound);
-    };
-    if existing_to.is_some() || effective_to_ms <= effective_from_ms {
-        return Err(Error::Invalid);
-    }
-
-    let updated = sqlx::query(
-        "UPDATE baskrel_tax.schedules
-         SET effective_to_ms = $2
-         WHERE schedule_id = $1 AND effective_to_ms IS NULL",
-    )
-    .bind(schedule_id)
-    .bind(effective_to_ms)
-    .execute(&mut **tx)
-    .await?;
-    if updated.rows_affected() != 1 {
-        return Err(Error::Invalid);
-    }
-
-    Ok(())
+    window.ok_or(Error::NotFound)
 }
 
 /// Resolve the single highest-specificity active tax schedule for `destination`,
@@ -451,8 +487,11 @@ pub async fn resolve(
     let scope = normalize_jurisdiction(destination)?;
     let tax_class = normalize_tax_class(tax_class)?;
 
-    let selected: Option<(i64, String)> = sqlx::query_as(
-        "SELECT schedule_id, kind
+    // A future schedule can disappear between a preview's selection and rate lookup.
+    let rows = sqlx::query(
+        "SELECT s.schedule_id, s.kind, r.revision_id, r.ppm, r.compound
+         FROM (
+         SELECT schedule_id, kind
          FROM baskrel_tax.schedules
          WHERE country = $1
            AND tax_class = $2
@@ -470,39 +509,30 @@ pub async fn resolve(
                )
            )
          ORDER BY length(postal_prefix) DESC, (region <> '') DESC, schedule_id DESC
-         LIMIT 1",
+         LIMIT 1
+         ) s LEFT JOIN baskrel_tax.schedule_rates r USING (schedule_id)
+         ORDER BY r.compound, r.priority, r.revision_id",
     )
     .bind(&scope.country)
     .bind(&tax_class)
     .bind(&scope.region)
     .bind(&scope.postal_prefix)
     .bind(as_of_ms)
-    .fetch_optional(&mut *db)
+    .fetch_all(db)
     .await?;
 
-    let Some((schedule_id, raw_kind)) = selected else {
-        return Err(Error::NotFound);
-    };
-    let kind = RuleKind::from_db(&raw_kind)?;
-
-    let rows: Vec<(i64, i32, bool)> = sqlx::query_as(
-        "SELECT revision_id, ppm, compound
-         FROM baskrel_tax.schedule_rates
-         WHERE schedule_id = $1
-         ORDER BY compound ASC, priority ASC, revision_id ASC",
-    )
-    .bind(schedule_id)
-    .fetch_all(&mut *db)
-    .await?;
-
+    let first = rows.first().ok_or(Error::NotFound)?;
+    let schedule_id = first.try_get("schedule_id")?;
+    let kind = RuleKind::from_db(first.try_get("kind")?)?;
     let mut rates = Vec::with_capacity(rows.len());
-    for (revision_id, ppm, compound) in rows {
-        let ppm = u32::try_from(ppm).map_err(|_| Error::Invalid)?;
-        rates.push(Rate {
-            revision_id,
-            ppm,
-            compound,
-        });
+    for row in rows {
+        if let Some(revision_id) = row.try_get("revision_id")? {
+            rates.push(Rate {
+                revision_id,
+                ppm: u32::try_from(row.try_get::<i32, _>("ppm")?).map_err(|_| Error::Invalid)?,
+                compound: row.try_get("compound")?,
+            });
+        }
     }
     if (kind == RuleKind::Taxable && rates.is_empty())
         || (kind != RuleKind::Taxable && !rates.is_empty())

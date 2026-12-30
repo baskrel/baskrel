@@ -26,6 +26,31 @@ Consider a store with the following active schedules for the `standard` class.
 
 An order to R1 with postal code ABC123 selects 7%. The 5% country fallback is **not added**. If R1 should charge two components, both must be in its schedule. Use `RateInput` entries with codes, parts per million, compound flags and priorities. For example, 13% uses `130_000`.
 
+## List and transfer schedules
+
+**Which tax rates start next month?** In your Core integration, call `list_schedules(db, "standard").await?` for each class you want to check. The result includes past, current and future schedules in ID order. Convert the start of next month and the following month in the store’s time zone to UTC milliseconds. Keep rows whose `input.effective_from_ms` falls at or after the first boundary and before the second. Inspect `input.rates` for each place.
+
+1. Pass the selected rows to `export_schedules_csv(&rows)?`. Save the bytes as UTF-8. The file contains normalized definitions. Schedule and revision IDs stay in the source database. Treat text cells as data and disable spreadsheet formula evaluation.
+2. Check the file against the example below. Limit file size in your application before reading the whole batch. Authorize every affected class and jurisdiction.
+3. In a `READ COMMITTED` transaction, call `import_schedules_csv(&mut tx, &bytes).await?`. It inserts new schedules and returns one new ID per schedule in file order. Any invalid row or overlapping window rejects the whole file. Reimporting into the same windows will overlap.
+4. List the class again inside the transaction. Compare the export and resolve addresses on each side of the cutover before committing. Roll back on any error. After a lost reply, check the saved definitions before retrying.
+
+This example uses a new class. The two component rows form one schedule. At millisecond 200 the zero-rated schedule takes over.
+
+```csv
+country,region,postal_prefix,tax_class,kind,effective_from_ms,effective_to_ms,code,ppm,compound,priority
+CX,R1,A1,seasonal,taxable,100,200,"A,B",50000,false,-1
+CX,R1,A1,seasonal,taxable,100,200,SECOND,100000,true,2
+CX,R1,A1,seasonal,zero_rated,200,,,,,
+CX,,,seasonal,exempt,100,,,,,
+```
+
+Use this exact header. Keep components together with identical first seven fields and distinct codes. Supply integer parts per million from 1 through 1,000,000, `true` or `false` and a signed integer priority. Leave the last four fields empty for `zero_rated` and `exempt`. A blank end keeps the window open. Resolution applies ordinary rates first, then compound rates, using lower priorities first and file order for ties.
+
+## Remove a future schedule
+
+Use the listed `schedule_id` and your store’s trusted current time in milliseconds. In a `READ COMMITTED` transaction, call `delete_schedule(&mut tx, schedule_id, now_ms).await?` to remove the entire schedule and its rates before its start. To correct one component, insert the complete replacement in the same transaction. Check the resulting coverage before committing. A broader fallback may now apply, or the address may have no rate. Deletion never reopens an earlier window.
+
 ## Replace the regional schedule
 
 1. In staging, run the adapter migrations. Resolve a known address in R1 outside ABC, using `resolve(db, &destination, "standard", as_of_ms)`. Check the returned `schedule_id` before changing anything.
