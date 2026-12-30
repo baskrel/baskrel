@@ -32,6 +32,8 @@ members = [
     "crates/baskrel-payments",
     "crates/baskrel-payments-moneris",
     "crates/baskrel-pos",
+    "crates/baskrel-rate-limit",
+    "crates/baskrel-feeds",
     "crates/baskrel-postgres",
     "crates/baskrel-*-postgres",
     "tools/store-check",

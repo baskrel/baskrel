@@ -1,0 +1,12 @@
+[package]
+name = "baskrel-rate-limit"
+description = "SQLx-free IPv6-safe sliding-window rate limiter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sha2 = "0.11"
