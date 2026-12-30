@@ -41,3 +41,73 @@ fn zero_imported_balance_cannot_be_spent_and_negative_credit_is_rejected() {
     assert_eq!(card.capture(1), Ok(()));
     assert_eq!(card.balance(), cash(0));
 }
+
+#[test]
+fn interleaved_orders_conserve_gift_card_value_across_retries() {
+    for case in 1..=512_u32 {
+        let mut seed = case;
+        let mut draw = |limit: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % limit
+        };
+        let issued = 1 + draw(1000) as i64;
+        let mut card = GiftCard::new(42, cash(issued), None).unwrap();
+        let mut holds: Vec<(u64, i64)> = vec![];
+        let mut captures: Vec<(u64, i64)> = vec![];
+        let mut available = issued;
+        for step in 1..=48 {
+            let context = format!("case={case}, step={step}");
+            match draw(5) {
+                0 | 1 if !holds.is_empty() => {
+                    let (id, amount) = holds.swap_remove(draw(holds.len()));
+                    if draw(3) == 0 {
+                        assert_eq!(card.release(id), Ok(()), "{context}");
+                        assert_eq!(card.release(id), Ok(()), "{context}");
+                    } else {
+                        assert_eq!(card.capture(id), Ok(()), "{context}");
+                        assert_eq!(card.capture(id), Ok(()), "{context}");
+                        captures.push((id, amount));
+                    }
+                }
+                2 if !captures.is_empty() => {
+                    let index = draw(captures.len());
+                    let (id, refundable) = captures[index];
+                    assert_eq!(
+                        card.refund(id, step, cash(refundable + 1), 0),
+                        Err(Error::Insufficient),
+                        "{context}"
+                    );
+                    let amount = 1 + draw(refundable as usize) as i64;
+                    for replay in [false, true] {
+                        let result = card.refund(id, step, cash(amount), 0);
+                        assert_eq!(
+                            result.map(|credit| credit.replayed),
+                            Ok(replay),
+                            "{context}"
+                        );
+                    }
+                    captures[index].1 -= amount;
+                    if amount == refundable {
+                        captures.swap_remove(index);
+                    }
+                }
+                _ => {
+                    let amount = 1 + draw(issued as usize) as i64;
+                    let result = card.reserve(step, cash(amount), 0);
+                    if amount > available {
+                        assert_eq!(result, Err(Error::Insufficient), "{context}");
+                    } else {
+                        assert_eq!(result, Ok(State::Held), "{context}");
+                        assert_eq!(card.reserve(step, cash(amount), 0), result, "{context}");
+                        holds.push((step, amount));
+                    }
+                }
+            }
+            let spent: i64 = captures.iter().map(|(_, n)| n).sum();
+            let held: i64 = holds.iter().map(|(_, n)| n).sum();
+            assert_eq!(card.balance(), cash(issued - spent), "{context}");
+            available = issued - spent - held;
+            assert_eq!(card.available(), cash(available), "{context}");
+        }
+    }
+}
