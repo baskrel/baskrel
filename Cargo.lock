@@ -734,6 +734,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-search"
+version = "0.44.0"
+dependencies = [
+ "serde",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "baskrel-seo"
 version = "0.44.0"
 dependencies = [

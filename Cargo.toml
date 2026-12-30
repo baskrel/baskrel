@@ -9,6 +9,7 @@ members = [
     "crates/baskrel-passkeys",
     "crates/baskrel-access",
     "crates/baskrel-catalog",
+    "crates/baskrel-search",
     "crates/baskrel-invoices",
     "crates/baskrel-receipts",
     "crates/baskrel-emails",
