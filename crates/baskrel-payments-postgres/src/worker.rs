@@ -97,8 +97,16 @@ enum AttemptRefState {
     Corrupt,
 }
 
+const POLL_LOCK_SEED: i64 = 0x4250_4F4C_i64;
+
 enum ClaimOutcome {
     Claimed,
+    Resolved,
+    Escalated,
+}
+
+enum AuthClaimOutcome {
+    Claimed { token: Option<String> },
     Resolved,
     Escalated,
 }
@@ -113,22 +121,25 @@ fn effective_now_ms(start_now_ms: i64, elapsed: Duration) -> i64 {
     start_now_ms.saturating_add(delta_ms)
 }
 
-fn record_worker_error(report: &mut ReconcileReport, id: u64, err: &Error) -> DbErrorAction {
-    report.errors += 1;
+fn is_fatal_db_error(err: &sqlx::Error) -> bool {
     match err {
-        Error::Database(sqlx::Error::Database(db_err)) => {
+        sqlx::Error::Database(db_err) => {
             let is_fatal_pg = db_err
                 .try_downcast_ref::<PgDatabaseError>()
                 .is_some_and(|pg| matches!(pg.severity(), PgSeverity::Fatal | PgSeverity::Panic));
             let is_conn_or_shutdown_code = db_err
                 .code()
                 .is_some_and(|code| code.starts_with("08") || code.starts_with("57P"));
-            if is_fatal_pg || is_conn_or_shutdown_code {
-                DbErrorAction::Break
-            } else {
-                DbErrorAction::Continue
-            }
+            is_fatal_pg || is_conn_or_shutdown_code
         }
+        _ => true,
+    }
+}
+
+fn record_worker_error(report: &mut ReconcileReport, id: u64, err: &Error) -> DbErrorAction {
+    report.errors += 1;
+    match err {
+        Error::Database(db_err) if !is_fatal_db_error(db_err) => DbErrorAction::Continue,
         Error::Database(_) => DbErrorAction::Break,
         _ => {
             report.escalated.push(id);
@@ -367,13 +378,19 @@ async fn claim_attempt(
     .await
 }
 
-async fn claim_authorization_op(
+#[allow(clippy::too_many_arguments)]
+async fn claim_authorization_op<F>(
     db: &mut PgConnection,
     operation_id: u64,
+    kind: AuthorizationOpKind,
     start_now_ms: i64,
     batch_start: Instant,
     policy: PaymentInquiryPolicy,
-) -> Result<ClaimOutcome, Error> {
+    token_for_operation: &mut F,
+) -> Result<AuthClaimOutcome, Error>
+where
+    F: FnMut(u64) -> Option<String>,
+{
     let op_id_str = operation_id.to_string();
     transaction(db, async |tx| {
         let row: Option<(String, i64, i32)> = sqlx::query_as(
@@ -387,15 +404,25 @@ async fn claim_authorization_op(
         .await?;
 
         let Some((status, requested_ms, inquiry_attempts)) = row else {
-            return Ok::<_, Error>(ClaimOutcome::Resolved);
+            return Ok::<_, Error>(AuthClaimOutcome::Resolved);
         };
         if status != "pending" {
-            return Ok(ClaimOutcome::Resolved);
+            return Ok(AuthClaimOutcome::Resolved);
         }
         let item_now_ms = effective_now_ms(start_now_ms, batch_start.elapsed());
         if !inquiry_allowed(requested_ms, inquiry_attempts, item_now_ms, policy) {
-            return Ok(ClaimOutcome::Escalated);
+            return Ok(AuthClaimOutcome::Escalated);
         }
+
+        let token = match kind {
+            AuthorizationOpKind::Authorize => {
+                let Some(tok) = token_for_operation(operation_id) else {
+                    return Ok(AuthClaimOutcome::Escalated);
+                };
+                Some(tok)
+            }
+            AuthorizationOpKind::Void => None,
+        };
 
         sqlx::query(
             "UPDATE baskrel_payments.authorization_operations
@@ -408,25 +435,35 @@ async fn claim_authorization_op(
         .execute(&mut **tx)
         .await?;
 
-        Ok(ClaimOutcome::Claimed)
+        Ok(AuthClaimOutcome::Claimed { token })
     })
     .await
 }
 
 /// Poll unresolved capture and refund attempts for verified final outcomes.
 ///
-/// Rejects callers with an active transaction on `db`, reads unresolved
-/// candidates without holding locks, durably claims each eligible attempt in
-/// its own short transaction according to `policy` immediately before
-/// dispatching its network I/O (evaluating age against `now_ms` plus monotonic
-/// elapsed time after acquiring the row lock, skipping attempts resolved
-/// concurrently, and failing closed on repeat identical-amount refunds after a
-/// prior decline on the same capture because providers without a wire-level
-/// refund attempt-ID field cannot distinguish the retry from the declined
-/// attempt), executes every `gateway.inquire_status` call outside any database
-/// transaction, validates every approved outcome (rejecting echoed parent
-/// transaction numbers and duplicate provider references), and returns only
-/// verified final candidates.
+/// Rejects callers with an active transaction on `db` and acquires a
+/// non-blocking session advisory lock keyed by `(account, currency_code)` so
+/// concurrent pollers never split a batch or divide duplicate-reference checks
+/// (returning `(Vec::new(), ReconcileReport::default())` if another worker is
+/// actively polling that pair). The lock is released when this function returns
+/// without holding any database transaction or row lock across HTTP calls;
+/// callers applying `ReconcileCandidate` values after `poll_pending_attempts`
+/// returns must serialize polling-through-application per `(account,
+/// currency_code)` (while `UNIQUE(account, provider_reference)` continues
+/// preventing duplicate persisted allocations).
+///
+/// Reads unresolved candidates without holding locks, durably claims each
+/// eligible attempt in its own short transaction according to `policy`
+/// immediately before dispatching its network I/O (evaluating age against
+/// `now_ms` plus monotonic elapsed time after acquiring the row lock, skipping
+/// attempts resolved concurrently, and failing closed on repeat
+/// identical-amount refunds after a prior decline on the same capture because
+/// providers without a wire-level refund attempt-ID field cannot distinguish
+/// the retry from the declined attempt), executes every
+/// `gateway.inquire_status` call outside any database transaction, validates
+/// every approved outcome (rejecting echoed parent transaction numbers and
+/// duplicate provider references), and returns only verified final candidates.
 ///
 /// Subsequent database errors during per-item claim or duplicate-reference
 /// checks preserve already-accumulated candidates and report counts (continuing
@@ -450,214 +487,245 @@ where
     G: PaymentGateway<C> + Sync,
 {
     validate_call(db, account, currency_code, now_ms, policy)?;
-    let batch_start = Instant::now();
+    let lock_key = format!(
+        "baskrel_payments:poll:{}:{account}:{currency_code}",
+        account.len()
+    );
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, $2))")
+            .bind(&lock_key)
+            .bind(POLL_LOCK_SEED)
+            .fetch_one(&mut *db)
+            .await?;
+    if !acquired {
+        return Ok((Vec::new(), ReconcileReport::default()));
+    }
 
-    // Phase A: read unresolved candidates with zero writes and zero row locks.
-    let rows = sqlx::query_as::<_, PendingAttemptRow>(
-        "SELECT a.order_id,
-                a.payment_id::text,
-                a.requested_revision,
-                a.account,
-                a.amount_minor,
-                a.capture_id::text,
-                auth.provider_order_id AS auth_provider_order_id,
-                auth.provider_txn_number AS auth_provider_txn_number,
-                parent.provider_reference AS parent_provider_reference
-         FROM baskrel_payments.attempts a
-         LEFT JOIN baskrel_payments.authorization_captures ac
-             ON ac.payment_id = a.payment_id
-         LEFT JOIN baskrel_payments.authorizations auth
-             ON auth.authorization_id = ac.authorization_id
-         LEFT JOIN baskrel_payments.attempts parent
-             ON parent.payment_id = a.capture_id
-         WHERE a.account = $1
-           AND a.currency = $2
-           AND a.resolved_revision IS NULL
-         ORDER BY a.payment_id",
-    )
-    .bind(account)
-    .bind(currency_code)
-    .fetch_all(&mut *db)
-    .await?;
+    let res: Result<(Vec<ReconcileCandidate<C>>, ReconcileReport), Error> = async {
+        let batch_start = Instant::now();
 
-    let mut report = ReconcileReport::default();
-    let mut ready = Vec::new();
-    for row in rows {
-        let payment_id = parse_u64(&row.payment_id)?;
-        let kind = match row.capture_id {
-            None => Kind::Capture,
-            Some(capture_id) => Kind::Refund {
-                capture_id: parse_u64(&capture_id)?,
-            },
-        };
-        let ref_state = classify_attempt_ref(
-            kind,
-            row.auth_provider_order_id,
-            row.auth_provider_txn_number,
-            row.parent_provider_reference,
-        );
-        let (provider_order_id, parent_txn_number) = match ref_state {
-            AttemptRefState::Ready {
+        // Phase A: read unresolved candidates with zero writes and zero row locks.
+        let rows = sqlx::query_as::<_, PendingAttemptRow>(
+            "SELECT a.order_id,
+                    a.payment_id::text,
+                    a.requested_revision,
+                    a.account,
+                    a.amount_minor,
+                    a.capture_id::text,
+                    auth.provider_order_id AS auth_provider_order_id,
+                    auth.provider_txn_number AS auth_provider_txn_number,
+                    parent.provider_reference AS parent_provider_reference
+             FROM baskrel_payments.attempts a
+             LEFT JOIN baskrel_payments.authorization_captures ac
+                 ON ac.payment_id = a.payment_id
+             LEFT JOIN baskrel_payments.authorizations auth
+                 ON auth.authorization_id = ac.authorization_id
+             LEFT JOIN baskrel_payments.attempts parent
+                 ON parent.payment_id = a.capture_id
+             WHERE a.account = $1
+               AND a.currency = $2
+               AND a.resolved_revision IS NULL
+             ORDER BY a.payment_id",
+        )
+        .bind(account)
+        .bind(currency_code)
+        .fetch_all(&mut *db)
+        .await?;
+
+        let mut report = ReconcileReport::default();
+        let mut ready = Vec::new();
+        for row in rows {
+            let payment_id = parse_u64(&row.payment_id)?;
+            let kind = match row.capture_id {
+                None => Kind::Capture,
+                Some(capture_id) => Kind::Refund {
+                    capture_id: parse_u64(&capture_id)?,
+                },
+            };
+            let ref_state = classify_attempt_ref(
+                kind,
+                row.auth_provider_order_id,
+                row.auth_provider_txn_number,
+                row.parent_provider_reference,
+            );
+            let (provider_order_id, parent_txn_number) = match ref_state {
+                AttemptRefState::Ready {
+                    provider_order_id,
+                    parent_txn_number,
+                } => (provider_order_id, parent_txn_number),
+                AttemptRefState::Unlinked => {
+                    report.still_pending += 1;
+                    continue;
+                }
+                AttemptRefState::Corrupt => {
+                    report.errors += 1;
+                    report.escalated.push(payment_id);
+                    continue;
+                }
+            };
+
+            ready.push((
+                PendingAttempt {
+                    order_id: row.order_id,
+                    payment_id,
+                    requested_revision: row.requested_revision,
+                    account: row.account,
+                    amount: Money::from_minor(row.amount_minor, currency),
+                    kind,
+                    provider_order_id: Some(provider_order_id.clone()),
+                    parent_txn_number: parent_txn_number.clone(),
+                },
                 provider_order_id,
                 parent_txn_number,
-            } => (provider_order_id, parent_txn_number),
-            AttemptRefState::Unlinked => {
-                report.still_pending += 1;
-                continue;
-            }
-            AttemptRefState::Corrupt => {
-                report.errors += 1;
-                report.escalated.push(payment_id);
-                continue;
-            }
-        };
+            ));
+        }
 
-        ready.push((
-            PendingAttempt {
-                order_id: row.order_id,
-                payment_id,
-                requested_revision: row.requested_revision,
-                account: row.account,
-                amount: Money::from_minor(row.amount_minor, currency),
-                kind,
-                provider_order_id: Some(provider_order_id.clone()),
+        // Phase B: claim each eligible attempt in its own short committed tx right before HTTP.
+        let mut candidates = Vec::new();
+        let mut seen_approved_refs = HashSet::new();
+        for (pending, provider_order_id, parent_txn_number) in ready {
+            match claim_attempt(&mut *db, pending.payment_id, now_ms, batch_start, policy).await {
+                Ok(ClaimOutcome::Resolved) => continue,
+                Ok(ClaimOutcome::Escalated) => {
+                    report.errors += 1;
+                    report.escalated.push(pending.payment_id);
+                    continue;
+                }
+                Ok(ClaimOutcome::Claimed) => {}
+                Err(err) => match record_worker_error(&mut report, pending.payment_id, &err) {
+                    DbErrorAction::Continue => continue,
+                    DbErrorAction::Break => break,
+                },
+            }
+
+            let operation = match pending.kind {
+                Kind::Capture => GatewayOperation::Capture,
+                Kind::Refund { .. } => GatewayOperation::Refund,
+            };
+            let request = StatusInquiryRequest {
+                attempt_id: pending.payment_id,
+                account: pending.account.clone(),
+                operation,
+                provider_order_id: provider_order_id.clone(),
                 parent_txn_number: parent_txn_number.clone(),
-            },
-            provider_order_id,
-            parent_txn_number,
-        ));
-    }
-
-    // Phase B: claim each eligible attempt in its own short committed tx right before HTTP.
-    let mut candidates = Vec::new();
-    let mut seen_approved_refs = HashSet::new();
-    for (pending, provider_order_id, parent_txn_number) in ready {
-        match claim_attempt(&mut *db, pending.payment_id, now_ms, batch_start, policy).await {
-            Ok(ClaimOutcome::Resolved) => continue,
-            Ok(ClaimOutcome::Escalated) => {
-                report.errors += 1;
-                report.escalated.push(pending.payment_id);
-                continue;
-            }
-            Ok(ClaimOutcome::Claimed) => {}
-            Err(err) => match record_worker_error(&mut report, pending.payment_id, &err) {
-                DbErrorAction::Continue => continue,
-                DbErrorAction::Break => break,
-            },
-        }
-
-        let operation = match pending.kind {
-            Kind::Capture => GatewayOperation::Capture,
-            Kind::Refund { .. } => GatewayOperation::Refund,
-        };
-        let request = StatusInquiryRequest {
-            attempt_id: pending.payment_id,
-            account: pending.account.clone(),
-            operation,
-            provider_order_id: provider_order_id.clone(),
-            parent_txn_number: parent_txn_number.clone(),
-            amount: Some(pending.amount),
-            token: None,
-        };
-        match gateway.inquire_status(request).await {
-            Ok(StatusResult::Final(outcome @ GatewayOutcome::Approved { .. })) => {
-                let validated = match &outcome {
-                    GatewayOutcome::Approved {
-                        provider_ref,
-                        occurred_ms,
-                    } => validate_approved_outcome(
-                        &provider_order_id,
-                        provider_ref,
-                        *occurred_ms,
-                        parent_txn_number.as_deref(),
-                    )
-                    .ok(),
-                    _ => None,
-                };
-                let Some(pref) = validated else {
-                    report.errors += 1;
-                    report.escalated.push(pending.payment_id);
-                    continue;
-                };
-                let encoded = pref.encode();
-                let is_first_seen = seen_approved_refs.insert(encoded.clone());
-                if !is_first_seen {
-                    report.errors += 1;
-                    report.escalated.push(pending.payment_id);
-                    continue;
-                }
-                let duplicate_in_db: bool = match sqlx::query_scalar(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM baskrel_payments.attempts
-                         WHERE account = $1
-                           AND provider_reference = $2
-                           AND payment_id <> $3::text::numeric
-                     )",
-                )
-                .bind(&pending.account)
-                .bind(&encoded)
-                .bind(pending.payment_id.to_string())
-                .fetch_one(&mut *db)
-                .await
-                {
-                    Ok(exists) => exists,
-                    Err(err) => {
-                        match record_worker_error(&mut report, pending.payment_id, &err.into()) {
-                            DbErrorAction::Continue => continue,
-                            DbErrorAction::Break => break,
-                        }
+                amount: Some(pending.amount),
+                token: None,
+            };
+            match gateway.inquire_status(request).await {
+                Ok(StatusResult::Final(outcome @ GatewayOutcome::Approved { .. })) => {
+                    let validated = match &outcome {
+                        GatewayOutcome::Approved {
+                            provider_ref,
+                            occurred_ms,
+                        } => validate_approved_outcome(
+                            &provider_order_id,
+                            provider_ref,
+                            *occurred_ms,
+                            parent_txn_number.as_deref(),
+                        )
+                        .ok(),
+                        _ => None,
+                    };
+                    let Some(pref) = validated else {
+                        report.errors += 1;
+                        report.escalated.push(pending.payment_id);
+                        continue;
+                    };
+                    let encoded = pref.encode();
+                    let is_first_seen = seen_approved_refs.insert(encoded.clone());
+                    if !is_first_seen {
+                        report.errors += 1;
+                        report.escalated.push(pending.payment_id);
+                        continue;
                     }
-                };
-                if duplicate_in_db {
-                    report.errors += 1;
-                    report.escalated.push(pending.payment_id);
-                    continue;
+                    let duplicate_in_db: bool = match sqlx::query_scalar(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM baskrel_payments.attempts
+                             WHERE account = $1
+                               AND provider_reference = $2
+                               AND payment_id <> $3::text::numeric
+                         )",
+                    )
+                    .bind(&pending.account)
+                    .bind(&encoded)
+                    .bind(pending.payment_id.to_string())
+                    .fetch_one(&mut *db)
+                    .await
+                    {
+                        Ok(exists) => exists,
+                        Err(err) => {
+                            match record_worker_error(&mut report, pending.payment_id, &err.into())
+                            {
+                                DbErrorAction::Continue => continue,
+                                DbErrorAction::Break => break,
+                            }
+                        }
+                    };
+                    if duplicate_in_db {
+                        report.errors += 1;
+                        report.escalated.push(pending.payment_id);
+                        continue;
+                    }
+                    report.approved += 1;
+                    candidates.push(ReconcileCandidate { pending, outcome });
                 }
-                report.approved += 1;
-                candidates.push(ReconcileCandidate { pending, outcome });
-            }
-            Ok(StatusResult::Final(outcome @ GatewayOutcome::Declined { occurred_ms, .. })) => {
-                if occurred_ms < 0 {
-                    report.errors += 1;
-                    report.escalated.push(pending.payment_id);
-                    continue;
+                Ok(StatusResult::Final(outcome @ GatewayOutcome::Declined { occurred_ms, .. })) => {
+                    if occurred_ms < 0 {
+                        report.errors += 1;
+                        report.escalated.push(pending.payment_id);
+                        continue;
+                    }
+                    report.declined += 1;
+                    candidates.push(ReconcileCandidate { pending, outcome });
                 }
-                report.declined += 1;
-                candidates.push(ReconcileCandidate { pending, outcome });
-            }
-            Ok(StatusResult::Final(GatewayOutcome::Uncertain))
-            | Ok(StatusResult::PendingOrUnknown) => {
-                report.still_pending += 1;
-            }
-            Err(err) => {
-                record_gateway_error(&mut report, pending.payment_id, &err);
+                Ok(StatusResult::Final(GatewayOutcome::Uncertain))
+                | Ok(StatusResult::PendingOrUnknown) => {
+                    report.still_pending += 1;
+                }
+                Err(err) => {
+                    record_gateway_error(&mut report, pending.payment_id, &err);
+                }
             }
         }
-    }
 
-    report.escalated.sort_unstable();
-    Ok((candidates, report))
+        report.escalated.sort_unstable();
+        Ok((candidates, report))
+    }
+    .await;
+
+    let unlock =
+        sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtextextended($1, $2))")
+            .bind(&lock_key)
+            .bind(POLL_LOCK_SEED)
+            .fetch_one(&mut *db)
+            .await;
+    match (res, unlock) {
+        (Ok(val), Ok(true)) => Ok(val),
+        (Ok(val), Err(err)) if is_fatal_db_error(&err) => Ok(val),
+        (Ok(_), Ok(false)) => Err(Error::InvalidState),
+        (Ok(_), Err(err)) => Err(err.into()),
+        (Err(err), _) => Err(err),
+    }
 }
 
 /// Reconcile pending `authorize` and `void` operations via status inquiries.
 ///
 /// Rejects callers with an active transaction on `db`, reads pending
-/// operations without holding locks, looks up ephemeral single-use tokens for
-/// pending `Authorize` operations via caller-owned `token_for_operation`
-/// (rechecking pending status when a token is unavailable so concurrently
-/// resolved operations are skipped cleanly, and escalating still-pending
-/// operations without claiming or dispatching them), durably claims each
-/// eligible operation in its own short transaction according to `policy`
-/// immediately before dispatching its HTTP call (evaluating age against
-/// `now_ms` plus monotonic elapsed time after acquiring the row lock and
-/// skipping operations no longer pending), executes every
-/// `gateway.inquire_status` call outside any database transaction, and commits
-/// each verified final outcome immediately in its own
-/// [`baskrel_postgres::transaction`]. Subsequent database errors during status
-/// rechecks, per-item claims, or outcome application preserve accumulated
-/// report counts (continuing past recoverable SQLSTATE errors and stopping
-/// early on connection/IO/protocol errors or fatal/shutdown PostgreSQL
-/// responses).
+/// operations without holding locks, durably claims each eligible operation in
+/// its own short transaction according to `policy` immediately before
+/// dispatching its HTTP call (evaluating age against `now_ms` plus monotonic
+/// elapsed time after acquiring the row lock and skipping operations no longer
+/// pending), invokes caller-owned `token_for_operation` for `Authorize`
+/// operations strictly after the operation row is locked, confirmed `pending`,
+/// and within `PaymentInquiryPolicy` (escalating with zero inquiry budget
+/// burned if unavailable; callers should still keep lookup non-consuming until
+/// final resolution so a rare disconnect during the post-lookup `UPDATE` cannot
+/// drop the token), executes every `gateway.inquire_status` call outside any
+/// database transaction, and commits each verified final outcome immediately in
+/// its own [`baskrel_postgres::transaction`]. Subsequent database errors during
+/// per-item claims or outcome application preserve accumulated report counts
+/// (continuing past recoverable SQLSTATE errors and stopping early on
+/// connection/IO/protocol errors or fatal/shutdown PostgreSQL responses).
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_pending_authorization_ops<C, G, F>(
     db: &mut PgConnection,
@@ -734,53 +802,32 @@ where
         ));
     }
 
-    // Phase B: fetch token, claim in a short committed tx, inquire outside tx, apply immediately.
+    // Phase B: claim (looking up Authorize token after lock), inquire outside tx, apply immediately.
     let mut report = ReconcileReport::default();
     for (op, parent_txn_number) in pending {
-        let token = match op.kind {
-            AuthorizationOpKind::Authorize => {
-                let Some(tok) = token_for_operation(op.operation_id) else {
-                    let status: Option<String> = match sqlx::query_scalar(
-                        "SELECT status
-                         FROM baskrel_payments.authorization_operations
-                         WHERE operation_id = $1::text::numeric",
-                    )
-                    .bind(op.operation_id.to_string())
-                    .fetch_optional(&mut *db)
-                    .await
-                    {
-                        Ok(status) => status,
-                        Err(err) => {
-                            match record_worker_error(&mut report, op.operation_id, &err.into()) {
-                                DbErrorAction::Continue => continue,
-                                DbErrorAction::Break => break,
-                            }
-                        }
-                    };
-                    if status.as_deref() == Some("pending") {
-                        report.errors += 1;
-                        report.escalated.push(op.operation_id);
-                    }
-                    continue;
-                };
-                Some(tok)
-            }
-            AuthorizationOpKind::Void => None,
-        };
-
-        match claim_authorization_op(&mut *db, op.operation_id, now_ms, batch_start, policy).await {
-            Ok(ClaimOutcome::Resolved) => continue,
-            Ok(ClaimOutcome::Escalated) => {
+        let token = match claim_authorization_op(
+            &mut *db,
+            op.operation_id,
+            op.kind,
+            now_ms,
+            batch_start,
+            policy,
+            &mut token_for_operation,
+        )
+        .await
+        {
+            Ok(AuthClaimOutcome::Resolved) => continue,
+            Ok(AuthClaimOutcome::Escalated) => {
                 report.errors += 1;
                 report.escalated.push(op.operation_id);
                 continue;
             }
-            Ok(ClaimOutcome::Claimed) => {}
+            Ok(AuthClaimOutcome::Claimed { token }) => token,
             Err(err) => match record_worker_error(&mut report, op.operation_id, &err) {
                 DbErrorAction::Continue => continue,
                 DbErrorAction::Break => break,
             },
-        }
+        };
 
         let operation = match op.kind {
             AuthorizationOpKind::Authorize => GatewayOperation::Authorize,
