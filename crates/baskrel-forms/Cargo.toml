@@ -1,0 +1,16 @@
+[package]
+name = "baskrel-forms"
+description = "SQLx-free storefront inquiry forms, validation, triage transitions, and abuse guards"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+
+[dev-dependencies]
+tokio.workspace = true

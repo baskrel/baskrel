@@ -353,6 +353,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-forms"
+version = "0.44.0"
+dependencies = [
+ "serde",
+ "sha2 0.11.3",
+ "tokio",
+]
+
+[[package]]
+name = "baskrel-forms-postgres"
+version = "0.44.0"
+dependencies = [
+ "baskrel-forms",
+ "baskrel-mail",
+ "baskrel-mail-postgres",
+ "baskrel-postgres",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-gift-cards-postgres"
 version = "0.44.0"
 dependencies = [
