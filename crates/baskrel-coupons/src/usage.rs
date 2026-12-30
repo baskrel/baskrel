@@ -45,6 +45,13 @@ impl fmt::Display for UsageError {
 impl std::error::Error for UsageError {}
 
 /// Request to reserve one coupon usage slot for an accepted order.
+///
+/// Replay identity comprises ALL of: `store`, `order_id`, `coupon_id`,
+/// `customer_id`, `expected_rule_revision`, and `request_key`. Retrying with a
+/// matching `request_key` (or an existing reservation for `(store, order_id)`)
+/// where any of these fields differs — including a changed `customer_id` or
+/// `expected_rule_revision` — MUST return [`UsageError::Conflict`] and never
+/// silently reuse the existing reservation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CouponUsageRequest {
     pub store: u64,

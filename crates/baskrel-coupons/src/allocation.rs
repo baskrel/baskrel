@@ -187,6 +187,12 @@ impl fmt::Debug for GiftCardItemReceipt {
 }
 
 /// Receipt for a multi-card allocation operation.
+///
+/// Batch operations are all-or-nothing: every card in the request must transition
+/// or replay together atomically. On replay (`replayed == true`), callers must
+/// verify that `allocations.len()` equals the request item count and that every
+/// [`GiftCardItemReceipt`] matches the requested `digest` and `amount_minor`,
+/// carries the expected lifecycle `state`, and has `item.replayed == self.replayed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GiftCardAllocationReceipt {
     pub allocations: Vec<GiftCardItemReceipt>,
