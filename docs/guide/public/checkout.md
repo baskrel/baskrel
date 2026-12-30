@@ -39,3 +39,7 @@ Your store can schedule a check for unpaid orders. With a 30-minute limit, an or
 ## Correct an order
 
 A replacement, quantity change or cancellation leaves a history of what changed. Staff can compare the revised order with confirmed payments and see whether a balance remains to collect or refund.
+
+## Which parcels have left for order 820?
+
+Ask an authorized operator to list the recorded shipments for the order. Check the carrier, tracking number and quantity of each item in each parcel. If two of three mugs shipped, one can still leave in a second parcel. The store can queue one notice per parcel. A queued notice alone does not confirm delivery.

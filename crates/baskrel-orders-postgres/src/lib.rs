@@ -24,8 +24,10 @@ mod returns;
 #[cfg(feature = "inventory")]
 pub use returns::{BundleReturnReceipt, ReturnReceipt, return_bundle_line, return_line};
 mod revisions;
+mod shipments;
 #[cfg(feature = "inventory")]
 pub use cancellation::{CancellationReceipt, cancel};
+pub use shipments::{Shipment, list_shipments, record_shipment};
 #[cfg(all(feature = "inventory", feature = "payments"))]
 mod unpaid;
 #[cfg(all(feature = "inventory", feature = "payments"))]

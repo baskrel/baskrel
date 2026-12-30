@@ -770,3 +770,6 @@ T39,,,standard,taxable,20,,base,50000,false,1
             .all(|part| part.rate.code.is_none())
     );
 }
+
+#[path = "orders/shipments.rs"]
+mod shipments;
