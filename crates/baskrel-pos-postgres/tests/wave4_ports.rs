@@ -4273,11 +4273,22 @@ async fn pos_checkout_winning_tier_discounts_and_manual_tie_break() {
     assert_eq!(tier_only_receipt.state, SaleState::Completed);
     assert_eq!(tier_only_receipt.coupon_replayed, None);
 
+    type TierRow = (
+        i64,
+        i64,
+        String,
+        i32,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<Vec<u8>>,
+    );
+    type LosingCols = (Option<i64>, Option<i64>, Option<Vec<u8>>);
     let (sale_coupon_id, usage_count, tier_row, tier_only_losing): (
         Option<i64>,
         i64,
-        (i64, i64, String, i32, String, Option<i64>, Option<i64>, Option<Vec<u8>>),
-        (Option<i64>, Option<i64>, Option<Vec<u8>>),
+        TierRow,
+        LosingCols,
     ) = (
         sqlx::query_scalar(
             "SELECT coupon_id FROM baskrel_pos.sales WHERE store_id = $1 AND order_id = 46101",
