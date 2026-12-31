@@ -266,9 +266,11 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | `order_contact_revisions` | `order_id`, `revision`, `command_id`, `actor`, `recorded_ms`, `reason`, `email`, `name`, `phone`, `billing_json`, `shipping_json`, `scrubbed_at_ms` |
 | `shipments` | `order_id`, `shipment_id`, `order_revision`, `actor`, `shipped_ms`, `carrier`, `tracking_number`, `scrubbed_at_ms` |
 | `shipment_items` | `order_id`, `shipment_id`, `line_id`, `unit`, `thousandths` |
+| `offline_methods` | `order_id`, `method`, `actor`, `chosen_ms` |
+| `payment_references` | `payment_id`, `order_id`, `reference`, `scrubbed_at_ms` |
 | `payment_inquiries` | `store_id`, `command_id`, `actor`, `order_id`, `attempt_id`, `kind`, `account`, `currency`, `binding`, `target`, `done` |
 
-Migration 0018 allows one active [payment inquiry](../how-to/selling/payment-recovery.md) per attempt. Keep finished rows for deduplication.
+Migration 0018 allows one active [payment inquiry](../how-to/selling/payment-recovery.md) per attempt. Keep finished rows for deduplication. An `offline_methods` row shows how the buyer said they would pay. Only the order balance shows whether they did.
 
 ## baskrel_passkeys
 

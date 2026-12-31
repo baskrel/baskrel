@@ -145,7 +145,7 @@ pub async fn save(
 }
 ```
 
-Stored orders use `i64` unit codes, so map `"each"` to a number such as `1`. `"phone"` is the stock [channel](../../explanation/stock.md). A hold expires at `expires_ms`, so choose a time that gives the buyer long enough to pay. Pass every line you want named on receipts in that one `save_line_metadata` call, including any gift box and delivery line. You can’t add to the set later.
+Stored orders use `i64` unit codes, so map `"each"` to a number such as `1`. `"phone"` is the stock [channel](../../explanation/stock.md). A hold expires at `expires_ms`, so choose a time that gives the buyer long enough to pay. For a buyer who will pay by transfer or cheque, [save the method](payments.md#offer-the-method-and-save-the-choice) in the same transaction too. Pass every line you want named on receipts in that one `save_line_metadata` call, including any gift box and delivery line. You can’t add to the set later.
 
 The first call creates the order and the hold. Calling again with the same unpaid, unchanged order changes nothing, even if the saved order has moved on since.
 

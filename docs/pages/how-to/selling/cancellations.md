@@ -30,16 +30,16 @@ Load the order and resolve the reservation from the store’s own allocation rec
 
 ## Cancel unpaid orders after a timeout
 
-“Which unpaid orders will be cancelled today?” A store that allows 30 minutes to pay can check at 10:30 for orders accepted at or before 10:00. An open order with a positive total and no payments is a candidate. The check skips orders with any confirmed payment history, including partial payments and fully refunded captures. It also skips unresolved attempts, pending authorizations or voids, and open authorizations. Reconcile unknown results before acting.
+“Which unpaid orders will be cancelled today?” A store that allows 30 minutes to pay can check at 10:30 for orders accepted at or before 10:00. An open order with a positive total and no payments is a candidate. The check skips orders with any confirmed payment history, including partial payments and fully refunded captures. It also skips unresolved attempts, pending authorizations or voids, open authorizations, and orders with a saved [offline method](payments.md#take-a-bank-transfer-or-cheque) such as a bank transfer. Staff cancel those themselves. Reconcile unknown results before acting.
 
 The store schedules this sweep. Enable both `inventory` and `payments` on `baskrel-orders-postgres` and run the orders, inventory and payments migrations. Use the [transaction helper](../../reference/transactions.md) and route payment requests through the order adapter so they take the same order lock.
 
 1. Call `unpaid_candidates(tx, store_id, Cad, now_ms, 1_800_000, after_id, 100)` with a positive `store_id` and trusted Unix milliseconds. Start at ID zero. Advance to the last returned ID on every page, including when you skip orders. Stop on an empty page and start the next sweep at zero. The page limit is 1–1,000 and the timeout must be positive. Both `unpaid_candidates` and `cancel_if_unpaid` fail closed with `Error::Invalid` if any pre-0.45 legacy row (`summary_revision = -1`) has not yet been backfilled via `rebuild_order_summary`.
 2. For each ID, start a separate transaction. Lock the order with `load`. Check the store’s approval for automatic cancellation and confirm this is an eligible online order. Exclude orders with deferred terms, unrecorded payments or multiple reservations. Resolve the full reservation and stock revision from trusted allocation records.
 3. Build a `Command` using a stable ID, the locked order revision, a trusted worker stamp and `Action::Cancel(Reason::Correction)`. Call `cancel_if_unpaid(tx, store_id, id, Cad, key, stock_revision, 1_800_000, command)`. It checks store ownership, backfill readiness, the deadline against the command stamp and payment state again under lock; missing or cross-store order IDs return `Error::Invalid`.
-4. For `Ok(Some(receipt))`, record the timeout reason and paired receipt in the same transaction. Follow the replay and rollback rules below. For `Ok(None)`, leave the order and stock alone. A payment may have arrived since discovery. On error, roll back, investigate that order and continue the page.
+4. For `Ok(Some(receipt))`, record the timeout reason and paired receipt in the same transaction. Follow the replay and rollback rules below. For `Ok(None)`, leave the order and stock alone. A payment or an offline method may have arrived since discovery. On error, roll back, investigate that order and continue the page.
 
-The deadline runs from order acceptance. A pending payment does not extend the inventory lease. If stock expires first, a later cancellation preserves that expiry.
+The deadline runs from order acceptance. Clearing an offline method from an order older than the timeout makes it eligible at the next sweep. A pending payment does not extend the inventory lease. If stock expires first, a later cancellation preserves that expiry.
 
 ## Account for missing units first
 

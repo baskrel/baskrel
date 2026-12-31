@@ -98,7 +98,7 @@ fn get(id: &str) -> Value {
 
 fn list() -> Value {
     json!({"id":"", "number":"", "channel":"", "currency":"", "status":"", "customer_id":"",
-        "balance":"", "pending":"", "from_ms":"", "to_ms":"", "sort":"desc", "limit":1, "cursor":""})
+        "balance":"", "pending":"", "offline_method":"", "from_ms":"", "to_ms":"", "sort":"desc", "limit":1, "cursor":""})
 }
 
 async fn call(
@@ -338,6 +338,7 @@ async fn order_scope_precedes_paging_and_projection() {
         ("balance", "due"),
         ("customer_id", "23"),
         ("pending", "true"),
+        ("offline_method", "bank_transfer"),
     ] {
         let mut args = list();
         args[key] = json!(value);
@@ -792,4 +793,83 @@ async fn reduced_line_distinguishes_original_discount_from_remaining_net() {
     assert_eq!(line["net_minor"], data["net_minor"]["text"]);
     assert_eq!(line["original_discount_minor"], "400");
     assert!(line.get("discount_minor").is_none());
+}
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn staff_find_and_read_orders_waiting_for_a_transfer() {
+    use baskrel_orders::payments::{Kind as PaymentKind, Payment};
+    use baskrel_payments::offline::OfflineMethod;
+    let mut db = database().await;
+    let mut tx = db.begin().await.unwrap();
+    let ids = [861, 862];
+    let method = OfflineMethod::new("bank_transfer", "Transfer", "Pay us.", None).unwrap();
+    for id in ids {
+        seed(&mut tx, id, 519, &format!("offline-{id}")).await;
+    }
+    choose_offline_method(&mut tx, 519, 861, &method, None, stamp(11))
+        .await
+        .unwrap();
+    let mut args = list();
+    args["limit"] = json!(5);
+    args["offline_method"] = json!("bank_transfer");
+    args["balance"] = json!("due");
+    let grants = [ListOrders, ReadBalance];
+    let (_, found) = call(&mut tx, scope(&ids), &grants, "orders.list", args.clone())
+        .await
+        .unwrap();
+    let found = rows(&found, "orders");
+    assert_eq!(found.as_array().unwrap().len(), 1);
+    assert_eq!(found[0]["id"], "861");
+
+    let (_, detail) = call(
+        &mut tx,
+        scope(&ids),
+        &[ReadOrder, ReadBalance],
+        "orders.get",
+        get("861"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["offline_method"]["text"], "bank_transfer");
+    let (_, hidden) = call(&mut tx, scope(&ids), &[ReadOrder], "orders.get", get("861"))
+        .await
+        .unwrap();
+    assert!(hidden.get("offline_method").is_none());
+
+    apply::<Cad, i64>(
+        &mut tx,
+        861,
+        Cad,
+        Command {
+            id: 1,
+            expected: 0,
+            stamp: stamp(20),
+            action: Action::Payment(Payment {
+                id: 861_001,
+                kind: PaymentKind::Capture,
+                amount: Money::from_minor(4500, Cad),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    record_payment_reference(&mut tx, 861, 861_001, "TRF-861")
+        .await
+        .unwrap();
+    let (_, none) = call(&mut tx, scope(&ids), &grants, "orders.list", args)
+        .await
+        .unwrap();
+    assert!(rows(&none, "orders").as_array().unwrap().is_empty());
+    let (_, history) = call(
+        &mut tx,
+        scope(&ids),
+        &[ReadOrder, ReadPaymentHistory],
+        "payments.list",
+        get("861"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows(&history, "payments")[0]["reference"], "TRF-861");
 }

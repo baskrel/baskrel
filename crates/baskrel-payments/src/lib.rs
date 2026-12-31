@@ -5,6 +5,7 @@
 mod authorization;
 pub mod eligibility;
 pub mod gateway;
+pub mod offline;
 
 pub use authorization::{
     Authorization, AuthorizationStatus, Error, OverCapturePolicy, ProviderReference,

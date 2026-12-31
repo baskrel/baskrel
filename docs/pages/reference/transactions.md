@@ -19,9 +19,9 @@ The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel
 
 | Feature selection | Available operations |
 | --- | --- |
-| Neither | `accept`, `accept_selected`, `line_history`, `load`, `apply`, `apply_selected` and `rebuild_order_summary` for orders without payment history or coupled inventory changes, plus `list_orders`, `get_order_summary` and `get_order_summary_by_number` (which read backfilled summary rows even when those orders have payment history). |
+| Neither | `accept`, `accept_selected`, `line_history`, `load`, `apply`, `apply_selected` and `rebuild_order_summary` for orders without payment history or coupled inventory changes, plus `list_orders`, `load_offline_method`, `get_order_summary` and `get_order_summary_by_number` (which read backfilled summary rows even when those orders have payment history). |
 | `inventory` | Adds [`reserve_reviewed` and `load_promises`](../how-to/products/backorders.md#keep-the-reviewed-split-by-line), `increase`, `increase_selected`, `substitute`, `substitute_selected`, `cancel`, `return_line` and `return_bundle_line`. |
-| `payments` | Adds `request_authorize`, `request_capture_from_authorization`, `reconcile` and `reconcile_refund`. Required when `load`, `apply`, `apply_selected` or `rebuild_order_summary` replays payment revisions. |
+| `payments` | Adds `request_authorize`, `request_capture_from_authorization`, `reconcile` and `reconcile_refund`, plus [`choose_offline_method`, `clear_offline_method`, `record_payment_reference`, `payment_reference_used` and `list_payment_references`](../how-to/selling/payments.md#take-a-bank-transfer-or-cheque). Required when `load`, `apply`, `apply_selected` or `rebuild_order_summary` replays payment revisions. |
 | `inventory` and `payments` together | Also adds `unpaid_candidates` and `cancel_if_unpaid` for [timed cancellation](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). |
 
 ## Acceptance and revisions

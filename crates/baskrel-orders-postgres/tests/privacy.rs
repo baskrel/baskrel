@@ -1705,3 +1705,95 @@ async fn tracking_numbers_are_exported_erased_and_swept() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore]
+async fn payment_references_are_exported_erased_and_swept() {
+    let mut db = connect_fresh().await;
+    let store = 87_650;
+    let customer_id = 87_650_001u64;
+    // The payment reference is the only personal data on each order.
+    let (id_old, id_open, id_guest) = (87_650_001i64, 87_650_002i64, 87_650_003i64);
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let owned = OrderMeta {
+            customer_id: Some(customer_id),
+            ..OrderMeta::for_store(store)
+        };
+        for (id, meta) in [
+            (id_old, &owned),
+            (id_open, &owned),
+            (id_guest, &OrderMeta::for_store(store)),
+        ] {
+            accept(tx, id, meta, &sample_order(1_000)).await?;
+            sqlx::query(
+                "INSERT INTO baskrel_orders.payment_references(payment_id,order_id,reference)
+                 VALUES ($1::bigint::numeric,$1,'TRF-' || $1::text)",
+            )
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        for id in [id_old, id_guest] {
+            let stamp = Stamp {
+                actor: 17,
+                at_ms: 2_000,
+            };
+            let command = Command {
+                id: 10,
+                expected: 0,
+                stamp,
+                action: Action::Cancel(Reason::CustomerRequest),
+            };
+            apply::<Cash, i64>(tx, id, Cash::Cad, command).await?;
+        }
+
+        let exported = export_order_personal_data(tx, store, Some(customer_id), None).await?;
+        let saved = &exported[0].payment_references[0];
+        assert_eq!(saved.payment_id, id_old as u64);
+        assert_eq!(saved.reference, format!("TRF-{id_old}"));
+        assert_eq!(saved.scrubbed_at_ms, None);
+        assert!(!format!("{exported:?} {saved:?}").contains("TRF-"));
+
+        let report =
+            erase_order_personal_data(tx, store, Some(customer_id), None, 10_000, 20_000).await?;
+        assert_eq!(
+            (report.orders_scrubbed, report.payment_references_scrubbed),
+            (1, 1)
+        );
+        assert_eq!(report.retained_orders.len(), 1);
+        let exported = export_order_personal_data(tx, store, Some(customer_id), None).await?;
+        assert_eq!(exported[0].payment_references[0].reference, "[redacted]");
+        assert_eq!(
+            exported[0].payment_references[0].scrubbed_at_ms,
+            Some(20_000)
+        );
+        assert_eq!(
+            exported[1].payment_references[0].reference,
+            format!("TRF-{id_open}")
+        );
+
+        // The sweep finds a guest order through its reference alone, then has nothing left.
+        for expected in [1, 0] {
+            let sweep = scrub_orders_older_than(tx, store, 10_000, 21_000).await?;
+            assert_eq!(
+                (sweep.orders_scrubbed, sweep.payment_references_scrubbed),
+                (expected, expected)
+            );
+        }
+
+        // DB CHECK refuses a scrubbed row that keeps its reference.
+        assert!(
+            sqlx::query(
+                "UPDATE baskrel_orders.payment_references SET scrubbed_at_ms=1 WHERE order_id=$1"
+            )
+            .bind(id_open)
+            .execute(&mut **tx)
+            .await
+            .is_err()
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

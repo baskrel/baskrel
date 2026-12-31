@@ -77,7 +77,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Refunds | [Partial refunds](../how-to/selling/refunds.md) | Core |
 | Point of sale | [Split-payment sales](../how-to/selling/pos.md) and [register close](../how-to/selling/register-close.md) | Core |
 | Invoices and packing slips | [PDF invoices](../how-to/operations/invoices.md) and [packing slips](../how-to/operations/packing-slips.md) | Core |
-| Bank transfer, cheque and cash on delivery | [Record the money when it arrives](../how-to/selling/payments.md#record-money-received-another-way). There is no checkout choice. [Tracked](https://github.com/baskrel/baskrel/issues/50) | Not included |
+| Bank transfer, cheque and cash on delivery | [Define the method and its instructions, limit it by delivery choice, list the orders waiting and record the receipt](../how-to/selling/payments.md#take-a-bank-transfer-or-cheque). Your store shows the choice at checkout. | Core |
 | Order list and search | [Store-scoped order and counter-sale listing, filtering, number search and keyset pagination](selling/order-actions.md#loading-and-listing-orders) | Core |
 | Order contact and delivery details | [Per-order contact details, billing/shipping address snapshots and confirmed staff edit history](selling/order-actions.md#contact-details-and-addresses) | Core |
 | Payment link for an order | None. [Tracked](https://github.com/baskrel/baskrel/issues/52) | Not included |

@@ -525,7 +525,7 @@ Use the order number for lookup. Have the assistant use the returned ID and curr
 
 | Tool | Try asking |
 | --- | --- |
-| `orders.list` | Which assigned orders were accepted yesterday and are still open? |
+| `orders.list` | Which open orders are waiting for a bank transfer? |
 | `orders.get` | What does order number 820 owe? Show the lines and any totals I can see. |
 | `orders.list_notes` | Show only customer-visible notes for order 820. |
 | `orders.list_internal_notes` | Show the internal notes for order 820 separately. |
@@ -541,7 +541,7 @@ Use the order number for lookup. Have the assistant use the returned ID and curr
 | `orders.cancel_committed` | Preview cancelling order 820. Show the release and credit without sending money. |
 | `payments.get_balance` | How much is due or refundable on order 820? |
 | `payments.list` | Which attempts are still pending? Show the original capture for each refund. |
-| `payments.record_manual` | Preview recording the verified bank transfer against this order. |
+| `payments.record_manual` | Preview recording the verified bank transfer TRF-88 against this order. Has that reference been used before? |
 | `payments.authorize` | Preview a CAD 100.00 hold for this order. |
 | `payments.capture` | Preview capturing CAD 85.00 against the approved hold. |
 | `payments.void` | Preview releasing the whole unused authorization. |

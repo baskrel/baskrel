@@ -5,7 +5,7 @@ use super::{
     create::{Context, CurrencyCode},
     edits::{self, number, text},
 };
-use crate::{Command, Error, Tx, load_backfilled};
+use crate::{Command, Error, Tx, load_backfilled, offline::MAX_REFERENCE_BYTES};
 use P::*;
 use baskrel_access::{Actor, Operation};
 use baskrel_mcp::{Arguments, Error as ToolError, Field, Input, Output, Tool};
@@ -34,6 +34,15 @@ const AMOUNT: &[Input] = &[
     Input::Flag("preview"),
     Input::Text("request_key", 128),
 ];
+const RECEIPT: &[Input] = &[
+    Input::Text("id", 19),
+    Input::Text("revision", 19),
+    Input::Text("currency", 16),
+    Input::Text("amount_minor", 19),
+    Input::Text("reference", MAX_REFERENCE_BYTES),
+    Input::Flag("preview"),
+    Input::Text("request_key", 128),
+];
 const HOLD: &[Input] = &[
     Input::Text("id", 19),
     Input::Text("revision", 19),
@@ -49,9 +58,9 @@ pub fn tools() -> Vec<Tool<OrderCommand, OrderSnapshot>> {
         recovery::tool(),
         Tool {
             name: MANUAL,
-            description: "Record a confirmed manual payment received. Never contacts a provider. Requires a passkey.",
+            description: "Record a confirmed manual payment received. Supply its transfer or cheque reference, or empty text. Never include bank account details. Never contacts a provider. Requires a passkey.",
             permission: RecordManualPayment,
-            inputs: AMOUNT,
+            inputs: RECEIPT,
             prepare: |s, a| prepare(MANUAL, s, a),
         },
         Tool {
@@ -169,6 +178,8 @@ struct Request {
     review: Review,
     expected: usize,
     amount: Money<CurrencyCode>,
+    /// Only for a manual receipt.
+    reference: Option<String>,
 }
 
 pub struct PaymentSnapshot {
@@ -252,8 +263,15 @@ pub async fn load(
     if text(args, "currency")? != review.currency.0 || amount.minor <= 0 {
         return Err(Error::Invalid);
     }
+    let reference = match name {
+        MANUAL => Some(text(args, "reference")?)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
     let request = Request {
         args: args.canonical(name).map_err(|_| Error::Invalid)?,
+        reference,
         review,
         amount,
         expected: number(args, "revision")?,
@@ -362,6 +380,11 @@ impl Request {
             Route::Recover { .. } => return Err(Error::Invalid),
             Route::Manual => {
                 payment["effect"] = json!("record_receipt");
+                if let Some(reference) = &self.reference {
+                    payment["reference"] = json!(reference);
+                    payment["reference_used_before"] =
+                        json!(crate::payment_reference_used(tx, parent.store_id, reference).await?);
+                }
                 Value::Null
             }
             Route::Authorize {
@@ -661,6 +684,9 @@ pub async fn apply(
             };
             if receipt.replayed {
                 return Err(Error::Conflict);
+            }
+            if let Some(reference) = &req.reference {
+                crate::record_payment_reference(tx, r.order_id, r.payment_id, reference).await?;
             }
             return Ok((!manual).then_some(r.payment_id));
         }

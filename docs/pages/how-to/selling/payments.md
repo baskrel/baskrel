@@ -8,7 +8,7 @@ Ask for the current balance and the original payment history separately. All [st
 
 1. Preview `payments.authorize` for a hold. After approval wait for the verified result.
 2. Preview `payments.capture` with the exact authorization ID and final amount. Use an empty authorization ID only for an intentional direct charge.
-3. Use `payments.record_manual` only for independently verified money already received. It never calls a provider.
+3. Use `payments.record_manual` only for independently verified money already received. Supply the transfer or cheque `reference`, or empty text. The review shows `reference_used_before` when this store already saved the same reference. It never calls a provider.
 
 Only a fresh commit may start the provider request. Check history after a local receipt. If uncertain, [recover the original attempt](payment-recovery.md).
 
@@ -194,11 +194,60 @@ The function returns `Ok(())` for a recorded decline too, so reload the order. A
 
 `PaymentGateway` has no one-step sale: its `capture` always needs an authorization. If your provider integration sells in one step through its own call, record `RequestCapture` through `apply` instead. Arrange a separate status lookup for direct captures. The generic worker cannot infer a provider reference for them. Use sequential attempts for split tenders. Check [capture limits and states](../../reference/selling/payment-states.md) before requesting more than the original authorization.
 
-## Record money received another way
+## Take a bank transfer or cheque
 
-A bank transfer, a cheque or cash on delivery involves no gateway. Core has no built-in checkout choice for these, so your application shows the instructions and keeps the buyer's choice. When the money has actually arrived, record it with `Action::Payment`. The order stays open with a balance due until then.
+A bank transfer, a cheque or cash on delivery involves no gateway. The store defines each method, checkout saves the buyer’s choice, and staff record the money when it arrives. The order stays open with a balance due until then. A saved method is never proof of payment.
+
+Enable the `payments` feature of `baskrel-orders-postgres`. Run its migrations through `0021_offline_payments.sql` and all `baskrel-payments-postgres` migrations. Roles that list orders or run the unpaid-order check need SELECT on `baskrel_orders.offline_methods`. A role that saves the choice also needs INSERT and UPDATE, and DELETE to clear it. A role that records references needs SELECT and INSERT on `baskrel_orders.payment_references`, and SELECT on `baskrel_payments.events` and `baskrel_payments.attempts`.
+
+### Offer the method and save the choice
 
 ```rust
+use baskrel_orders::Stamp;
+use baskrel_orders_postgres::{Error, choose_offline_method};
+use baskrel_payments::offline::OfflineMethod;
+use sqlx::{Postgres, Transaction};
+
+/// Cheques only for pickup, shipping service 30.
+fn cheque() -> Result<OfflineMethod, baskrel_payments::Error> {
+    OfflineMethod::new(
+        "cheque",
+        "Cheque",
+        "Bring a cheque for the full amount when you collect your order.",
+        Some([30].into()),
+    )
+}
+
+/// Call in the transaction where `accept` returned true.
+async fn save_choice(
+    tx: &mut Transaction<'_, Postgres>,
+    method: &OfflineMethod,
+    service: Option<u64>,
+    stamp: Stamp,
+) -> Result<(), Error> {
+    choose_offline_method(tx, 1, 702, method, service, stamp).await
+}
+```
+
+1. Show only methods that pass both your [customer tier rules](company-methods.md) and `method.check(service)`, where `service` is the chosen [shipping service](shipping-rates.md) ID. Pass `None` for an order without delivery. A method defined with `None` services accepts any choice. Check the tier rule again before accepting the order.
+2. Save the choice only when `accept` returns `true`. A retry then cannot undo a later change by staff. A cheque chosen with courier service 10 returns `Error::Payment`, so roll back the order.
+3. On the confirmation page and in the email, show `label()` and `instructions()`. Later, read the code with `load_offline_method` and find its definition. The order keeps only the code, so new bank details appear on every order. Core does not record the wording a buyer saw. Keep the definition of a method you stop offering while any order uses it.
+
+Staff can call `choose_offline_method` for an order they created, or to change the method while the order is open. If the buyer will pay by card instead, call `clear_offline_method`. Check staff access first.
+
+The [unpaid-order timeout](cancellations.md#cancel-unpaid-orders-after-a-timeout) skips an order with an offline method, so staff must cancel it if the money never comes. The stock hold still ends at its own expiry. Choose one that covers the usual wait.
+
+### Find orders waiting for the money
+
+**Which orders are waiting for a bank transfer?** Call `list_orders` with `offline_method: Some("bank_transfer".into())`, `balance: Some(BalanceFilter::Due)` and `status: Some(OrderStatus::Open)`. Staff can ask `orders.list` with the same three filters.
+
+### Record the receipt
+
+When the money has actually arrived, record it with `Action::Payment`, then attach its reference in the same transaction.
+
+```rust
+use baskrel_orders_postgres::record_payment_reference;
+
 /// Record money that has already arrived, such as a bank transfer.
 /// `reviewed_revision` is the history length staff saw. Reuse it on a retry.
 async fn record_transfer(
@@ -219,13 +268,18 @@ async fn record_transfer(
             action: Action::Payment(payment),
         };
         apply(tx, 702, Cad, command).await?;
+        record_payment_reference(tx, 702, 9001, "TRF-88").await?;
         Ok(())
     })
     .await
 }
 ```
 
-The payment ID must be unused anywhere in the store. A payment has no field for a bank reference, so keep that in an [order note](notes.md). Never use `Action::Payment` to record a card charge that a gateway request is still waiting on. Core refuses it with `Error::Order(baskrel_orders::Error::State)`.
+The payment ID must be unused in the whole database, including by other stores that share it. The reference is 1–64 bytes without control characters or surrounding spaces. The literal `[redacted]` is reserved for erasure and returns `Invalid`. Never put bank account details in it. Skip the call if there is no reference. An exact retry returns `false`. A different reference for the same payment returns `Conflict`, and so does a retry after erasure. Read saved references with `list_payment_references`.
+
+Call `payment_reference_used` first and warn staff if it returns `true`. Core does not refuse a repeat, because one transfer can pay several orders and two buyers can have the same cheque number. The check compares exact text and cannot find a reference that erasure has redacted. Customer data [export, erasure and retention sweeps](../operations/profile-retention.md#export-erase-and-retain-personal-data-across-adapters) cover references.
+
+Never use `Action::Payment` to record a card charge that a gateway request is still waiting on. Core refuses it with `Error::Order(baskrel_orders::Error::State)`.
 
 ## Handle a refusal or timeout
 
@@ -233,7 +287,7 @@ A verified decline and a timeout require different next steps. For a decline, re
 
 See [how payments work](../../explanation/payments.md) to choose a flow, or [write a gateway adapter](gateway.md) for your provider.
 
-Run the [capture bounds](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-payments/tests/authorization.rs) and [durable authorization tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-payments-postgres/tests/authorizations.rs) from Core.
+The [offline payment tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/tests/offline.rs) follow a transfer from checkout to a settled order. Run the [capture bounds](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-payments/tests/authorization.rs) and [durable authorization tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-payments-postgres/tests/authorizations.rs) from Core.
 
 ```sh
 cargo +stable test --locked -p baskrel-payments --test authorization

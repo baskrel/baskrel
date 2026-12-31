@@ -126,6 +126,7 @@ pub async fn commitment(tx: &mut Tx<'_>, store: u64, order_id: i64) -> Result<Co
 
 /// A read-only page of possible cancellations for one store, in ascending order ID.
 /// The store selects its eligible online orders and supplies their trusted allocations.
+/// Skips orders with an offline payment method. Staff cancel those themselves.
 /// Fails closed with `Error::Invalid` if any legacy row (`summary_revision = -1`)
 /// has not yet been backfilled.
 pub async fn unpaid_candidates<C: Currency>(
@@ -178,6 +179,8 @@ async fn candidates<C: Currency>(
            AND o.accepted_ms <= $3
            AND o.order_id > $4
            AND o.order_id <= $5
+           AND NOT EXISTS (SELECT FROM baskrel_orders.offline_methods m
+                           WHERE m.order_id = o.order_id)
            AND ",
         financially_unpaid!(),
         " ORDER BY o.order_id LIMIT $6"
