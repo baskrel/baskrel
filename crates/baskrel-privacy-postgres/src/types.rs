@@ -212,6 +212,9 @@ pub struct ErasureReport {
     pub orders_scrubbed: u64,
     pub order_contact_revisions_scrubbed: u64,
     pub order_notes_scrubbed: u64,
+    /// Absent from audit summaries saved before parcels were counted.
+    #[serde(default)]
+    pub order_shipments_scrubbed: u64,
     pub forms_scrubbed: u64,
     pub marketing_consents_scrubbed: u64,
     pub marketing_events_scrubbed: u64,
@@ -230,6 +233,7 @@ pub struct RetentionSweepReport {
     pub orders_scrubbed: u64,
     pub order_contact_revisions_scrubbed: u64,
     pub order_notes_scrubbed: u64,
+    pub order_shipments_scrubbed: u64,
     pub forms_scrubbed: u64,
     pub marketing_consents_scrubbed: u64,
     pub marketing_events_scrubbed: u64,

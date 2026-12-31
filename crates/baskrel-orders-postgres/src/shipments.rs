@@ -1,4 +1,4 @@
-use crate::{Currency, Error, Tx, load};
+use crate::{Currency, Error, Tx, load, privacy::REDACTED};
 use baskrel_orders::Stamp;
 use baskrel_values::Quantity;
 use sqlx::Row;
@@ -56,13 +56,18 @@ pub async fn list_shipments(tx: &mut Tx<'_>, order_id: i64) -> Result<Vec<Shipme
 }
 
 /// Lock the order and append one parcel. On true, enqueue the store's notice
-/// in this transaction. An exact retry returns false. Propagate every error.
+/// in this transaction. An exact retry returns false, or `Conflict` once erasure has
+/// redacted the tracking number. `[redacted]` is reserved for erasure and returns
+/// `Invalid`. Propagate every error.
 pub async fn record_shipment(
     tx: &mut Tx<'_>,
     order_id: i64,
     currency: impl Currency,
     parcel: &Shipment,
 ) -> Result<bool, Error> {
+    if parcel.tracking_number == REDACTED {
+        return Err(Error::Invalid);
+    }
     let order = load::<_, i64>(tx, order_id, currency).await?;
     let previous = list_shipments(tx, order_id).await?;
     if let Some(saved) = previous.iter().find(|p| p.id == parcel.id) {

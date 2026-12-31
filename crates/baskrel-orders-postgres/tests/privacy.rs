@@ -3,10 +3,10 @@ use baskrel_cart::{Kind, Line, Promotion, quote};
 use baskrel_orders::{Action, NoteVisibility, Order, OrderNote, Reason, Stamp};
 use baskrel_orders_postgres::{
     Command, Currency, Error, OrderContact, OrderContactCommand, OrderContactPermission, OrderMeta,
-    OrderRetentionReason, OrderStatus, RetainedOrder, accept, append_note, apply,
-    erase_order_personal_data, export_order_personal_data, get_order_summary, list_notes, load,
-    load_order_contact, load_order_contact_history, migrate, save_order_contact,
-    scrub_orders_older_than, update_order_contact,
+    OrderRetentionReason, OrderStatus, RetainedOrder, Shipment, accept, append_note, apply,
+    erase_order_personal_data, export_order_personal_data, get_order_summary, list_notes,
+    list_shipments, load, load_order_contact, load_order_contact_history, migrate, record_shipment,
+    save_order_contact, scrub_orders_older_than, update_order_contact,
 };
 use baskrel_postgres::transaction;
 use baskrel_tax::{Rate, RoundAt, Treatment};
@@ -92,6 +92,17 @@ fn sample_contact(email: &str, line1: &str) -> OrderContact {
             phone: None,
         }),
         shipping: None,
+    }
+}
+
+fn parcel(at_ms: i64, tracking_number: &str) -> Shipment {
+    Shipment {
+        id: 1,
+        expected: 0,
+        stamp: Stamp { actor: 17, at_ms },
+        carrier: "Test Express".into(),
+        tracking_number: tracking_number.into(),
+        items: [(1, Quantity::from_thousandths(1_000, 1))].into(),
     }
 }
 
@@ -1051,6 +1062,7 @@ async fn superseded_historical_email_match_isolates_export_and_erasure() {
         // 1. Eligible old cancelled order: initially entered with Alice's email by typo,
         //    then corrected to Bob's contact + Bob's note.
         accept(tx, id_eligible, &bob_meta("TYPO-OLD"), &sample_order(1_000)).await?;
+        record_shipment(tx, id_eligible, Cash::Cad, &parcel(1_000, "BOB-PKG")).await?;
         save_order_contact(
             tx,
             id_eligible,
@@ -1169,6 +1181,7 @@ async fn superseded_historical_email_match_isolates_export_and_erasure() {
         for item in &exported {
             assert_eq!(item.contact, None);
             assert!(item.notes.is_empty());
+            assert!(item.shipments.is_empty());
             assert_eq!(item.contact_history.len(), 1);
             assert_eq!(item.contact_history[0].revision, 0);
             assert_eq!(
@@ -1200,7 +1213,12 @@ async fn superseded_historical_email_match_isolates_export_and_erasure() {
             }]
         );
 
-        // Verify Bob's current contact, rev 1, and notes on id_eligible are untouched!
+        // Verify Bob's current contact, rev 1, notes and parcel on id_eligible are untouched!
+        assert_eq!(report.shipments_scrubbed, 0);
+        assert_eq!(
+            list_shipments(tx, id_eligible).await?,
+            [parcel(1_000, "BOB-PKG")]
+        );
         let bob_current = load_order_contact(tx, store, id_eligible).await?.unwrap();
         assert_eq!(bob_current.scrubbed_at_ms, None);
         assert_eq!(
@@ -1564,6 +1582,123 @@ async fn guest_order_null_customer_id_exports_and_erases_when_customer_id_and_em
         assert_eq!(
             bob_current.contact.as_ref().unwrap().email,
             "bob.guest@example.com"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn tracking_numbers_are_exported_erased_and_swept() {
+    let mut db = connect_fresh().await;
+    let store = 87_640;
+    let customer_id = 87_640_001u64;
+    // No contact or note, so the tracking number is the only personal data on each order.
+    let (id_old, id_open, id_guest) = (87_640_001i64, 87_640_002i64, 87_640_003i64);
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let owned = OrderMeta {
+            customer_id: Some(customer_id),
+            ..OrderMeta::for_store(store)
+        };
+        for (id, meta) in [
+            (id_old, &owned),
+            (id_open, &owned),
+            (id_guest, &OrderMeta::for_store(store)),
+        ] {
+            accept(tx, id, meta, &sample_order(1_000)).await?;
+            record_shipment(tx, id, Cash::Cad, &parcel(1_100, &format!("PKG-{id}"))).await?;
+        }
+        for id in [id_old, id_guest] {
+            apply::<Cash, i64>(
+                tx,
+                id,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_000,
+                    },
+                    action: Action::Cancel(Reason::CustomerRequest),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let exported = export_order_personal_data(tx, store, Some(customer_id), None).await?;
+        assert_eq!(exported.len(), 2);
+        let shipment = &exported[0].shipments[0];
+        assert_eq!(shipment.shipment_id, 1);
+        assert_eq!(shipment.shipped_ms, 1_100);
+        assert_eq!(shipment.carrier, "Test Express");
+        assert_eq!(shipment.tracking_number, format!("PKG-{id_old}"));
+        assert_eq!(shipment.scrubbed_at_ms, None);
+        assert!(!format!("{exported:?} {shipment:?}").contains("PKG-"));
+
+        let report =
+            erase_order_personal_data(tx, store, Some(customer_id), None, 10_000, 20_000).await?;
+        assert_eq!((report.orders_scrubbed, report.shipments_scrubbed), (1, 1));
+        assert_eq!(report.retained_orders.len(), 1);
+
+        // Only the tracking number goes. Carrier, quantities and dispatch time remain.
+        assert_eq!(
+            list_shipments(tx, id_old).await?,
+            [parcel(1_100, "[redacted]")]
+        );
+        assert_eq!(
+            list_shipments(tx, id_open).await?,
+            [parcel(1_100, &format!("PKG-{id_open}"))]
+        );
+        let exported = export_order_personal_data(tx, store, Some(customer_id), None).await?;
+        assert_eq!(exported[0].shipments[0].scrubbed_at_ms, Some(20_000));
+
+        // A late retry must not restore the number or send another notice.
+        assert!(matches!(
+            record_shipment(
+                tx,
+                id_old,
+                Cash::Cad,
+                &parcel(1_100, &format!("PKG-{id_old}"))
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+
+        // The marker is reserved for erasure: neither a new parcel nor a retry may supply it.
+        for id in [id_open, id_old] {
+            assert!(matches!(
+                record_shipment(tx, id, Cash::Cad, &parcel(1_100, "[redacted]")).await,
+                Err(Error::Invalid)
+            ));
+        }
+
+        // The sweep finds a guest order through its parcel alone, then has nothing left to do.
+        for expected in [1, 0] {
+            let sweep = scrub_orders_older_than(tx, store, 10_000, 21_000).await?;
+            assert_eq!(sweep.orders_scrubbed, expected);
+            assert_eq!(sweep.shipments_scrubbed, expected);
+        }
+        assert_eq!(
+            list_shipments(tx, id_guest).await?[0].tracking_number,
+            "[redacted]"
+        );
+
+        // DB CHECK refuses a scrubbed row that keeps its tracking number.
+        assert!(
+            sqlx::query("UPDATE baskrel_orders.shipments SET scrubbed_at_ms=1 WHERE order_id=$1")
+                .bind(id_open)
+                .execute(&mut **tx)
+                .await
+                .is_err()
         );
         Ok(())
     })

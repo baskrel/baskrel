@@ -271,6 +271,7 @@ pub async fn erase_personal_data(
         report.orders_scrubbed = o.orders_scrubbed;
         report.order_contact_revisions_scrubbed = o.contact_revisions_scrubbed;
         report.order_notes_scrubbed = o.notes_scrubbed;
+        report.order_shipments_scrubbed = o.shipments_scrubbed;
         for retained in o.retained_orders {
             report.retained_records.push(RetainedRecord {
                 domain: "orders".to_owned(),
@@ -379,6 +380,7 @@ pub async fn enforce_retention(
         report.orders_scrubbed = o.orders_scrubbed;
         report.order_contact_revisions_scrubbed = o.contact_revisions_scrubbed;
         report.order_notes_scrubbed = o.notes_scrubbed;
+        report.order_shipments_scrubbed = o.shipments_scrubbed;
     }
 
     #[cfg(feature = "forms")]
