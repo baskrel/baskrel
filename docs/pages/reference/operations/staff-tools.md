@@ -29,14 +29,14 @@ Enable `mcp` on `baskrel-orders-postgres`. Payment history and payment changes n
 
 | Read | Inputs | Required grants |
 | --- | --- | --- |
-| `orders.list` | `id`, `number`, `cursor`, `limit`, `customer_id`, `channel`, `currency`, `status`, `balance`, `pending`, `from_ms`, `to_ms`, `sort` | `ListOrders` plus filter grants |
+| `orders.list` | `id`, `number`, `cursor`, `limit`, `customer_id`, `channel`, `currency`, `status`, `balance`, `pending`, `offline_method`, `from_ms`, `to_ms`, `sort` | `ListOrders` plus filter grants |
 | `orders.get` | `id`, `number`, `cursor`, `limit` | `ReadOrder` |
 | `orders.list_notes` | Same as `orders.get` | `ReadOrder`, `ReadCustomerNotes` |
 | `orders.list_internal_notes` | Same as `orders.get` | `ReadOrder`, `ReadInternalNotes` |
 | `payments.get_balance` | `id`, `number` | `ReadOrder`, `ReadBalance` |
 | `payments.list` | Same as `orders.get` | `ReadOrder`, `ReadPaymentHistory` |
 
-Use `asc` or `desc` for acceptance order. Status accepts `open`, `cancelled` or `completed`. Customer filtering requires `ReadCustomer`. Balance (`due`, `refund`, `settled`) and pending (`"true"`, `"false"`) require `ReadBalance`. Currency requires `ReadBalance` or `ReadTotals`. Leave unused filters empty. See [field visibility](../selling/order-actions.md#staff-order-reads).
+Use `asc` or `desc` for acceptance order. Status accepts `open`, `cancelled` or `completed`. Customer filtering requires `ReadCustomer`. Balance (`due`, `refund`, `settled`) pending (`"true"`, `"false"`) and offline method (its code, such as `bank_transfer`) require `ReadBalance`. `payments.list` shows the saved references of manual receipts. Currency requires `ReadBalance` or `ReadTotals`. Leave unused filters empty. See [field visibility](../selling/order-actions.md#staff-order-reads).
 
 Except for creation, each order write also requires `id`, `revision` and `ReadOrder`. A reference to totals and balance means **both** `ReadTotals` and `ReadBalance`.
 
@@ -59,7 +59,7 @@ Each payment write requires `id`, `revision`, `ReadOrder`, `ReadBalance`, `ReadP
 
 | Write | Additional inputs | Grant |
 | --- | --- | --- |
-| `payments.record_manual` | `currency`, `amount_minor` | `RecordManualPayment` |
+| `payments.record_manual` | `currency`, `amount_minor`, `reference` (empty for none) | `RecordManualPayment` |
 | `payments.authorize` | `currency`, `amount_minor` | `AuthorizePayment` |
 | `payments.capture` | `currency`, `amount_minor`, `authorization_id` (empty for direct) | `CapturePayment` |
 | `payments.void` | `currency`, `amount_minor`, `authorization_id` | `VoidPayment` |

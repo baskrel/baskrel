@@ -658,6 +658,13 @@ mod five_domain_e2e_tests {
                 &parcel(base_ts + 500, "ALICE-PKG"),
             )
             .await?;
+            sqlx::query(
+                "INSERT INTO baskrel_orders.payment_references(payment_id,order_id,reference)
+                 VALUES ($1::bigint::numeric,$1,'ALICE-TRF')",
+            )
+            .bind(order_alice_old_closed)
+            .execute(&mut **tx)
+            .await?;
             baskrel_orders_postgres::apply::<Cash, i64>(
                 tx,
                 order_alice_old_closed,
@@ -778,6 +785,13 @@ mod five_domain_e2e_tests {
                 Cash::Cad,
                 &parcel(base_ts + 500, "CAROL-PKG"),
             )
+            .await?;
+            sqlx::query(
+                "INSERT INTO baskrel_orders.payment_references(payment_id,order_id,reference)
+                 VALUES ($1::bigint::numeric,$1,'CAROL-TRF')",
+            )
+            .bind(order_carol_old_closed)
+            .execute(&mut **tx)
             .await?;
             baskrel_orders_postgres::apply::<Cash, i64>(
                 tx,
@@ -971,6 +985,7 @@ mod five_domain_e2e_tests {
             assert!(!dbg.contains("10 Rue Alice"));
             assert!(!dbg.contains("Alice old order note"));
             assert!(!dbg.contains("ALICE-PKG"));
+            assert!(!dbg.contains("ALICE-TRF"));
 
             // Erase Alice at base_ts + 400 days (365-day accounting window => cutoff = base_ts + 35d).
             let erasure = erase_personal_data(
@@ -989,6 +1004,7 @@ mod five_domain_e2e_tests {
             assert_eq!(erasure.order_contact_revisions_scrubbed, 1);
             assert_eq!(erasure.order_notes_scrubbed, 1);
             assert_eq!(erasure.order_shipments_scrubbed, 1);
+            assert_eq!(erasure.order_payment_references_scrubbed, 1);
             assert_eq!(erasure.forms_scrubbed, 1);
             assert_eq!(erasure.marketing_consents_scrubbed, 1);
             assert_eq!(erasure.marketing_events_scrubbed, 1);
@@ -1073,6 +1089,7 @@ mod five_domain_e2e_tests {
             sqlx::query(
                 "UPDATE baskrel_privacy.erasure_audit
                  SET summary_json = summary_json - 'order_shipments_scrubbed'
+                                                 - 'order_payment_references_scrubbed'
                  WHERE store = $1 AND request_key = 'e2e-erasure-alice-1'",
             )
             .bind(i64::try_from(store).unwrap())
@@ -1089,6 +1106,7 @@ mod five_domain_e2e_tests {
             .await?;
             assert!(earlier.replayed);
             assert_eq!(earlier.order_shipments_scrubbed, 0);
+            assert_eq!(earlier.order_payment_references_scrubbed, 0);
 
             // 3. Retention sweep at base_ts + 400 days sweeps Carol across ALL 5 domains!
             let sweep = enforce_retention(tx, store, 99, erasure_now_ms + 5_000).await?;
@@ -1098,6 +1116,7 @@ mod five_domain_e2e_tests {
             assert_eq!(sweep.order_contact_revisions_scrubbed, 1);
             assert_eq!(sweep.order_notes_scrubbed, 1);
             assert_eq!(sweep.order_shipments_scrubbed, 1);
+            assert_eq!(sweep.order_payment_references_scrubbed, 1);
             assert_eq!(sweep.forms_scrubbed, 1); // Carol's old form
             assert_eq!(sweep.marketing_consents_scrubbed, 1); // Carol's old unsubscribed consent
             assert_eq!(sweep.marketing_events_scrubbed, 2);

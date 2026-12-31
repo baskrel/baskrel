@@ -494,6 +494,7 @@ async fn manual_facts_and_provider_requests_cannot_be_interchanged() {
     let session = access.sign_in(ACTOR, 1, 500).unwrap();
     let name = "payments.record_manual";
     let mut args = input(id, 0, 1000);
+    args["reference"] = json!("");
     args["outcome"] = json!("captured");
     assert!(
         registry
@@ -897,3 +898,57 @@ async fn capture_capacity_cannot_create_order_credit() {
 
 #[path = "mcp_payments/recovery.rs"]
 mod recovery;
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn manual_receipt_binds_its_reference_and_warns_about_a_repeat() {
+    let (first, second) = (48290, 48291);
+    let mut db = setup(first).await;
+    setup(second).await.close().await.unwrap();
+    let mut access = Access::bootstrap(ACTOR.store, ACTOR.person, GRANTS, 79, Device);
+    let session = access.sign_in(ACTOR, 1, 500).unwrap();
+    let grants = GRANTS.into();
+    let name = "payments.record_manual";
+    let mut tx = db.begin().await.unwrap();
+    for (id, payment, repeated) in [(first, 48292, false), (second, 48293, true)] {
+        let mut args = input(id, 0, 1000);
+        for refused in [" TRF-7", "TRF\n7", "[redacted]"] {
+            args["reference"] = json!(refused);
+            assert!(
+                prepare(&mut tx, name, &args, review(id, payment, Route::Manual), 20)
+                    .await
+                    .is_err()
+            );
+        }
+        args["reference"] = json!("TRF-8");
+        let (_, other) = prepare(&mut tx, name, &args, review(id, payment, Route::Manual), 20)
+            .await
+            .unwrap();
+        args["reference"] = json!("TRF-7");
+        let (snap, cmd) = prepare(&mut tx, name, &args, review(id, payment, Route::Manual), 20)
+            .await
+            .unwrap();
+        assert_ne!(other, cmd);
+        let shown = Reply::ready(payments::preview(&snap, &cmd).unwrap(), &grants)
+            .result()
+            .clone();
+        let shown: Value = serde_json::from_str(
+            shown["structuredContent"]["payment"]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(shown["reference"], "TRF-7");
+        assert_eq!(shown["reference_used_before"], repeated);
+        let proof = propose(&mut access, session, &cmd);
+        let approved = approve(&mut access, session, proof, cmd);
+        payments::apply(&mut tx, &snap, context(&[id], &grants), approved, 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            list_payment_references(&mut tx, id).await.unwrap(),
+            [(payment, "TRF-7".to_owned())].into()
+        );
+    }
+    tx.commit().await.unwrap();
+}

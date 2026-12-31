@@ -95,6 +95,7 @@ const LIST: &[Input] = &[
     Input::Text("status", 9),
     Input::Text("balance", 7),
     Input::Text("pending", 5),
+    Input::Text("offline_method", 32),
     Input::Text("from_ms", 19),
     Input::Text("to_ms", 19),
     Input::Text("sort", 4),
@@ -206,6 +207,7 @@ impl Request {
                 .map(str::parse)
                 .transpose()
                 .map_err(|_| ToolError::InvalidArguments)?;
+            f.offline_method = optional("offline_method")?.map(str::to_owned);
             f.sort = match args.text("sort")? {
                 "asc" => OrderSort::AcceptedAsc,
                 "desc" => OrderSort::AcceptedDesc,
@@ -221,7 +223,10 @@ impl Request {
         if self.filter.customer_id.is_some() {
             required.insert(ReadCustomer);
         }
-        if self.filter.balance.is_some() || self.filter.has_pending_payment.is_some() {
+        if self.filter.balance.is_some()
+            || self.filter.has_pending_payment.is_some()
+            || self.filter.offline_method.is_some()
+        {
             required.insert(ReadBalance);
         }
         if self.filter.currency.is_some() && !grants.contains(&ReadBalance) {
@@ -563,6 +568,11 @@ async fn detail<C: Currency>(
         }
         ReadOrder => {
             *fields = header(s, context.grants);
+            if context.grants.contains(&ReadBalance)
+                && let Some(method) = crate::load_offline_method(tx, id).await?
+            {
+                fields.insert("offline_method", (Some(ReadBalance), json!(method)));
+            }
             if let Some(p) = context.progress {
                 if p.order_id != id || p.policy_version == 0 || p.stage.trim().is_empty() {
                     return Err(Error::Invalid);
@@ -727,10 +737,13 @@ async fn payments(
         requested_ms: String,
         occurred_ms: Option<String>,
         expires_ms: Option<String>,
+        reference: Option<String>,
     }
     let rows: Vec<Entry> = sqlx::query_as(
         "SELECT pid::text AS id,kind,state,amount_minor::text,currency,capture_id::text,
-                authorization_id::text,requested_ms::text,occurred_ms::text,expires_ms::text
+                authorization_id::text,requested_ms::text,occurred_ms::text,expires_ms::text,
+                (SELECT reference FROM baskrel_orders.payment_references
+                 WHERE payment_id=pid AND order_id=$1) AS reference
          FROM (
             SELECT a.payment_id AS pid,
                    CASE WHEN a.capture_id IS NULL THEN 'capture' ELSE 'refund' END AS kind,

@@ -16,7 +16,7 @@ The [balance](order-status.md) compares the order total with confirmed payments 
 | --- | --- | --- |
 | Hold now, collect later | The final total can change, for example after a shortage | [Authorize, then capture](../how-to/selling/payments.md), with [voids](../how-to/selling/voids.md) and [refunds](../how-to/selling/refunds.md) |
 | Charge in one step | Your provider sells in a single call | The order records the request and result. The gateway interface has no sale operation, so your code calls the provider and confirms it. |
-| Bank transfer, cheque, cash on delivery | The buyer pays outside the website | You [record it when it arrives](../how-to/selling/payments.md#record-money-received-another-way). There is no built-in checkout choice or instructions. |
+| Bank transfer, cheque, cash on delivery | The buyer pays outside the website | [Offer the method at checkout, list the orders waiting for it and record the money when it arrives](../how-to/selling/payments.md#take-a-bank-transfer-or-cheque) |
 | Counter sale | Cash, a separate card terminal or gift card in person | [Split-payment sales](../how-to/selling/pos.md) and [register close](../how-to/selling/register-close.md) |
 | Gift card | Stored value pays part or all of a bill | [Issue and redeem gift cards](../how-to/selling/gift-cards.md) |
 

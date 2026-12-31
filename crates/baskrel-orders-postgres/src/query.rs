@@ -5,7 +5,7 @@ use super::summary::{
     MAX_CHANNEL_BYTES, MAX_ORDER_NUMBER_BYTES, OrderHeaderRow, OrderStatus, OrderSummary,
     ensure_no_unbackfilled_orders, validate_positive_u64, validate_text,
 };
-use super::{Error, Tx};
+use super::{Error, Tx, offline::MAX_METHOD_BYTES};
 
 const MAX_PAGE_LIMIT: u32 = 200;
 const DEFAULT_PAGE_LIMIT: u32 = 50;
@@ -71,6 +71,8 @@ pub struct OrderFilter {
     pub currency: Option<String>,
     pub balance: Option<BalanceFilter>,
     pub has_pending_payment: Option<bool>,
+    /// Offline method code saved on the order, such as `bank_transfer`.
+    pub offline_method: Option<String>,
     pub accepted_from_ms: Option<i64>,
     pub accepted_to_ms: Option<i64>,
     pub order_id: Option<i64>,
@@ -91,6 +93,7 @@ impl OrderFilter {
             currency: None,
             balance: None,
             has_pending_payment: None,
+            offline_method: None,
             accepted_from_ms: None,
             accepted_to_ms: None,
             order_id: None,
@@ -145,6 +148,10 @@ const LIST_ORDERS_DESC_SQL: &str = "SELECT order_id, store_id, customer_id, orde
       AND ($11::text IS NULL OR order_number = $11)
       AND ($12::text IS NULL OR order_number LIKE $12 ESCAPE '\\')
       AND ($16::bigint[] IS NULL OR order_id = ANY($16))
+      AND ($17::text IS NULL OR EXISTS (
+          SELECT FROM baskrel_orders.offline_methods m
+          WHERE m.order_id = orders.order_id AND m.method = $17
+      ))
       AND ($13::bigint IS NULL OR (accepted_ms, order_id) < ($13, $14))
     ORDER BY accepted_ms DESC, order_id DESC
     LIMIT $15";
@@ -173,6 +180,10 @@ const LIST_ORDERS_ASC_SQL: &str = "SELECT order_id, store_id, customer_id, order
       AND ($11::text IS NULL OR order_number = $11)
       AND ($12::text IS NULL OR order_number LIKE $12 ESCAPE '\\')
       AND ($16::bigint[] IS NULL OR order_id = ANY($16))
+      AND ($17::text IS NULL OR EXISTS (
+          SELECT FROM baskrel_orders.offline_methods m
+          WHERE m.order_id = orders.order_id AND m.method = $17
+      ))
       AND ($13::bigint IS NULL OR (accepted_ms, order_id) > ($13, $14))
     ORDER BY accepted_ms ASC, order_id ASC
     LIMIT $15";
@@ -231,6 +242,11 @@ async fn list(
         .currency
         .as_deref()
         .map(|s| validate_text(s, MAX_CURRENCY_BYTES))
+        .transpose()?;
+    let offline_method = filter
+        .offline_method
+        .as_deref()
+        .map(|s| validate_text(s, MAX_METHOD_BYTES))
         .transpose()?;
     if let Some(from) = filter.accepted_from_ms
         && from < 0
@@ -294,6 +310,7 @@ async fn list(
         .bind(cursor_id)
         .bind(fetch_limit)
         .bind(allowed_ids)
+        .bind(offline_method)
         .fetch_all(&mut **tx)
         .await?;
 

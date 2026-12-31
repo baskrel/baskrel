@@ -84,6 +84,8 @@ Read back `load_stock_components(tx, 820, 0)` and `load_bundle_lines(tx, 820, 0)
 
 If your store [cancels unpaid orders after a timeout](cancellations.md#cancel-unpaid-orders-after-a-timeout), save the eligible online order ID and its full reservation key in your allocation records. For a 30-minute policy, schedule the sweep with a timeout of 1,800,000 milliseconds from order acceptance. The checkout session and inventory reservation each have their own expiry.
 
+If the buyer chose a bank transfer or cheque, [save that method](payments.md#offer-the-method-and-save-the-choice) in the same transaction. The timeout then skips the order.
+
 ### Close the review
 
 After all waits, replace the review with your receipt payload using `replace` on the same transaction’s connection. Alternatively, use `remove` if the store has another durable receipt lookup. These operations recheck the expected version and expiry. Propagate failures to roll back **every** participating write. Dispatch external [payment requests](payments.md) only after their own durable request commits.

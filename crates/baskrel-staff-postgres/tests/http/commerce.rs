@@ -172,7 +172,7 @@ async fn staff_session_handles_order_policy_and_recovery() {
     assert_eq!(hidden["error"]["code"], -32602);
     assert_eq!(loads.get(), 0);
     let list = json!({"id":"","number":"820","channel":"","currency":"","status":"","customer_id":"",
-        "balance":"","pending":"","from_ms":"","to_ms":"","sort":"desc","limit":1,"cursor":""});
+        "balance":"","pending":"","offline_method":"","from_ms":"","to_ms":"","sort":"desc","limit":1,"cursor":""});
     let rows = client.call(&mut a, "orders.list", &list, None).await;
     let rows: Value = serde_json::from_str(
         rows["result"]["structuredContent"]["orders"]["text"]

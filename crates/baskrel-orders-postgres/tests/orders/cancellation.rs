@@ -836,3 +836,55 @@ async fn cancellation_requires_payment_evidence_even_after_a_full_refund() {
     .await;
     assert!(matches!(missing_refund, Err(Error::Invalid)));
 }
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unpaid_timeout_leaves_orders_awaiting_an_offline_payment() {
+    use baskrel_orders_postgres::{
+        cancel_if_unpaid, choose_offline_method, clear_offline_method, unpaid_candidates,
+    };
+    use baskrel_payments::offline::OfflineMethod;
+
+    let (id, key) = (200_130, "awaiting-transfer");
+    let mut db = held(id, key).await;
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let (timeout, due) = (60_000, 60_010);
+    let sweep = || Command {
+        id: 90,
+        expected: 0,
+        stamp: stamp(due),
+        action: Action::<Cash, i64>::Cancel(Reason::Correction),
+    };
+    transaction(&mut db, async |tx| {
+        assert_eq!(
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id - 1, 1).await?,
+            [id]
+        );
+        // The choice lands after discovery, before the worker locks the order.
+        let method = OfflineMethod::new("bank_transfer", "Transfer", "Pay us.", None).unwrap();
+        choose_offline_method(tx, 1, id, &method, None, stamp(11)).await?;
+        assert_eq!(
+            cancel_if_unpaid(tx, 1, id, Cash::A, key, 0, timeout, sweep()).await?,
+            None
+        );
+        assert!(
+            !unpaid_candidates(tx, 1, Cash::A, due, timeout, id - 1, 1)
+                .await?
+                .contains(&id)
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(state(&mut db, key).await, "held");
+
+    let receipt = transaction(&mut db, async |tx| {
+        clear_offline_method(tx, 1, id).await?;
+        cancel_if_unpaid(tx, 1, id, Cash::A, key, 0, timeout, sweep()).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(receipt.state, State::Released);
+}

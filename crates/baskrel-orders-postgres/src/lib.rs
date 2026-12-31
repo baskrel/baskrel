@@ -28,11 +28,18 @@ pub use metadata::{
 };
 mod notes;
 pub use notes::{append_note, list_notes};
+mod offline;
+pub use offline::load_offline_method;
+#[cfg(feature = "payments")]
+pub use offline::{
+    choose_offline_method, clear_offline_method, list_payment_references, payment_reference_used,
+    record_payment_reference,
+};
 mod privacy;
 pub use privacy::{
-    ExportedOrderNote, ExportedShipment, OrderErasureReport, OrderPersonalData,
-    OrderRetentionReason, RetainedOrder, erase_order_personal_data, export_order_personal_data,
-    scrub_orders_older_than,
+    ExportedOrderNote, ExportedPaymentReference, ExportedShipment, OrderErasureReport,
+    OrderPersonalData, OrderRetentionReason, RetainedOrder, erase_order_personal_data,
+    export_order_personal_data, scrub_orders_older_than,
 };
 #[cfg(feature = "inventory")]
 mod promises;

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::Error;
 
 const MAX_TIER_LEN: usize = 64;
-const MAX_METHOD_LEN: usize = 32;
+pub(crate) const MAX_METHOD_LEN: usize = 32;
 
 fn validate_tier(tier: &str) -> Result<(), Error> {
     let bytes = tier.as_bytes();
@@ -25,7 +25,7 @@ fn validate_tier(tier: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_slug(value: &str, max_len: usize) -> Result<(), Error> {
+pub(crate) fn validate_slug(value: &str, max_len: usize) -> Result<(), Error> {
     if value.is_empty()
         || value.len() > max_len
         || !value

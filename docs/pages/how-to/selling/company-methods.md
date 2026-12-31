@@ -30,7 +30,7 @@ Build a `TierPolicy::active_only` rule per tier and pass the rules to `ShippingE
 1. Resolve the buyer’s current account and company choice. Map its standing to each crate’s `AccountStanding`. Only `Active` qualifies. Pending, disapproved, blocked or unknown standings fail.
 2. [Calculate offers](shipping-rates.md) for the destination and current basket. Call `filter_computed_offers` with the tier and standing. A wholesale buyer in a zone offering only 10 and 30 gets pickup alone. Eligibility cannot create freight service where none is offered.
 3. Pass enabled payment candidates to `filter_methods`. For `["invoice", "card", "cash"]` the wholesale result is invoice then card. The retail result is card only.
-4. Bind the selected options to the reviewed buyer and cart. Recheck account standing, membership, service availability, `check_service` and `check_method` before accepting. Separate store credit checks still apply when offering invoice terms.
+4. Bind the selected options to the reviewed buyer and cart. Recheck account standing, membership, service availability, `check_service` and `check_method` before accepting. Separate store credit checks still apply when offering invoice terms. For a bank transfer or cheque, also [check the delivery choice](payments.md#offer-the-method-and-save-the-choice).
 
 This program applies both policies. It needs `baskrel-shipping` and `baskrel-payments`. Each crate has its own `AccountStanding` type.
 

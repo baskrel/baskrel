@@ -58,13 +58,13 @@ A lost connection after payment can leave a shopper unsure whether to try again.
 
 ## Which unpaid orders will be cancelled today?
 
-Your store can schedule a store-scoped check for unpaid orders. With a 30-minute limit, an order accepted at 10:00 becomes eligible at 10:30. The store chooses which orders the policy covers. The check skips partial payments, unresolved payment attempts and open authorizations. Cancellation releases the remaining stock hold. An expired hold stays expired.
+Your store can schedule a store-scoped check for unpaid orders. With a 30-minute limit, an order accepted at 10:00 becomes eligible at 10:30. The store chooses which orders the policy covers. The check skips partial payments, unresolved payment attempts, open authorizations and orders waiting for a bank transfer or other offline method. Cancellation releases the remaining stock hold. An expired hold stays expired.
 
 ## Which assigned orders are still open from last week?
 
 Ask the staff assistant to list open orders assigned to you from last week. Check the date boundaries and follow each page cursor. Customer, currency or payment filters require access to those fields. For one order, use its exact number or internal ID. Never assume they match.
 
-A store using Core’s PostgreSQL order adapter can list and filter its orders and counter sales by store, status, date range, customer ID, channel, balance state, pending payment flag, order ID or order number prefix with keyset pagination. To find open orders from last week, query the store’s open status over last week’s UTC millisecond boundaries and step through each page cursor until none remains. Order headers (`orders`) keep no buyer name, email or address; Core can store contact details and billing/shipping address snapshots separately in scrubbable `order_contacts` (`save_order_contact`) and retrieve them by store and order ID with `load_order_contact` (or `load_order_contact_history` for confirmed staff edits).
+A store using Core’s PostgreSQL order adapter can list and filter its orders and counter sales by store, status, date range, customer ID, channel, balance state, pending payment flag, offline payment method, order ID or order number prefix with keyset pagination. To find open orders from last week, query the store’s open status over last week’s UTC millisecond boundaries and step through each page cursor until none remains. Order headers (`orders`) keep no buyer name, email or address; Core can store contact details and billing/shipping address snapshots separately in scrubbable `order_contacts` (`save_order_contact`) and retrieve them by store and order ID with `load_order_contact` (or `load_order_contact_history` for confirmed staff edits).
 
 ## Where should order 820 be delivered?
 
@@ -72,7 +72,7 @@ Ask an authorized operator to check the shipping address saved on order number 8
 
 ## What does order 820 owe and who can see the notes?
 
-Ask for order number 820 with its balance. For example, support may see a CAD 45.00 total and CAD 25.00 due, while a packer sees only what to prepare. An omitted balance is unknown. Ask separately for customer-visible notes, internal notes and payment history. Each needs its own permission as well as order access. The order’s address can be restricted or scrubbed. Never fill a gap from the customer’s current profile.
+Ask for order number 820 with its balance. For example, support may see a CAD 45.00 total and CAD 25.00 due, while a packer sees only what to prepare. An omitted balance is unknown. Ask separately for customer-visible notes, internal notes and payment history. Each needs its own permission as well as order access. Payment history includes any saved transfer or cheque reference. The order’s address can be restricted or scrubbed. Never fill a gap from the customer’s current profile.
 
 ## Can I create an order or add a note?
 
@@ -84,7 +84,11 @@ Ask to advance the current fulfilment stage. Closing the order requires a separa
 
 ## How do I authorize, capture or void a payment?
 
-Check the order balance, then ask separately for payment history. Preview the amount, currency and tender. A hold reserves funds. Capture the reviewed final amount against the right authorization, or void the entire unused hold. For a manual payment, record only money the store has verified it received. Sign each operation separately with a passkey on the store site. Keep card details out of chat.
+Check the order balance, then ask separately for payment history. Preview the amount, currency and tender. A hold reserves funds. Capture the reviewed final amount against the right authorization, or void the entire unused hold. For a manual payment, record only money the store has verified it received. Include the transfer or cheque reference, but no bank account details. A warning appears if the store has already used that reference. Sign each operation separately with a passkey on the store site. Keep card details out of chat.
+
+## Which orders are waiting for a bank transfer?
+
+Ask for open orders with the bank transfer method and a balance due. You need access to balances. The saved method shows how the buyer said they would pay, not that the money arrived. These orders are not cancelled automatically, so review old ones and cancel them if the money never comes. The method and its instructions come from the store.
 
 ## Does a credit refund the card?
 

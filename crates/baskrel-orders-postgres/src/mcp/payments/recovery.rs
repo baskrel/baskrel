@@ -200,6 +200,7 @@ pub(super) async fn load(
         payment,
         balance,
         request: Request {
+            reference: None,
             args: canonical,
             expected,
             amount,
