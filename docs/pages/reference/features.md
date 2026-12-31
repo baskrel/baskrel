@@ -29,6 +29,7 @@ The `inventory` and `payments` features are independent. Enabling a feature does
 | `mail-postgres` | `mcp` | [Order delivery and invoice trigger tools](operations/staff-tools.md#account-profiles-and-order-mail). |
 | `reports-postgres` | `mcp` | [Saved reports, exports and schedules](operations/staff-tools.md#reporting-and-exports). Add `mail` for guarded delivery. |
 | `staff-postgres` | `inventory`, `feeds`, `register` | Enable stock availability, catalogue feeds and register reconciliation independently. |
+| `jobs-postgres` | `mcp` | [Staff tool](operations/staff-tools.md#background-jobs) adapter for background job inspection, operations, and schedule management (off by default). |
 
 Compiling a tool leaves registration, permissions and execution to the application. A feature flag never grants access to a staff member.
 
