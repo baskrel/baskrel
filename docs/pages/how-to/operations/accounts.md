@@ -18,7 +18,17 @@ Show me account 11, its tier, approval status and whether it is blocked.
 Prepare approval of account 11 with reason trade_verified for me to confirm.
 ```
 
-The tools cover review, tier changes and blocking. They can't create an account, edit its profile or edit saved addresses. New to the model? Read [how customer accounts work](../../explanation/customers.md).
+The original six tools handle review, tier assignment and blocking. Their legacy Confirm actions carry over as Passkey on adoption. In a new policy, applying an existing rule is configurable. Defining a tier changes access rules and always needs Passkey. Saved addresses use separate operations. Read [how customer accounts work](../../explanation/customers.md).
+
+## Change one profile field
+
+Ask “Can I change the name on account 10 without changing the phone?” Enable the [profile tools](../../reference/operations/staff-tools.md#account-profiles-and-order-mail) alongside the original registry. Use `accounts.register` for a verified customer and active tier. Keep registration retries tied to the original key.
+
+1. Read the current revision. With `UpdateProfile` and access to the name field, preview `accounts.update_profile`. The example host also requires `Lookup` for disclosure.
+2. Send only changed keys. At revision 1, use `{"account_id":"10","expected_revision":"1","profile_json":"{\"name\":\"Kim\"}","preview":true,"request_key":""}`.
+3. Check the permitted values. For an actual change, set `preview` false, use a fresh key and follow the owner’s tier. With Ask, a matching yes advances the revision to 2. Hidden phone data survives the merge.
+
+Stop on a stale revision, inaccessible field, erased account or retained inactive value. [Review retention](profile-retention.md) before retiring data. Preview `accounts.define_field` or `accounts.define_tier` separately. Changing definitions does not rewrite existing profiles or assign a new tier.
 
 ## Create the tier and fields
 
@@ -32,7 +42,7 @@ Run the adapter’s `migrate` on a dedicated migration connection. Use [Core tra
 
 `active` controls which fields Core accepts. Loading an account returns its stored profile, even if a definition has since been disabled. Make a separate allowlist for each view and each write. For example, show a reviewer the display name and tier, hide the phone number, and let the signed-in owner change the phone number. Leave both fields out of a basket-only assistant’s response.
 
-For a partial edit, load the current profile server-side, authorize the changed keys and merge them with the active values to keep. If the record contains an inactive value whose removal has not been approved, stop and [review its retention](profile-retention.md#preserve-unrelated-changes) first. Pass the **complete** map and reviewed account revision to `update_profile`. Omitting `phone` removes its value. Sending a disabled key fails validation. Plan how to retain or remove old data before disabling a field. On a revision conflict, reload and let the editor reconcile the changes.
+When calling the underlying Rust API directly for a partial edit, load the current profile server-side, authorize the changed keys and merge them with the active values to keep. If the record contains an inactive value whose removal has not been approved, stop and [review its retention](profile-retention.md#preserve-unrelated-changes) first. Pass the **complete** map and reviewed account revision to `update_profile`. Omitting `phone` removes its value. Sending a disabled key fails validation. Plan how to retain or remove old data before disabling a field. On a revision conflict, reload and let the editor reconcile the changes.
 
 A successful phone edit advances the account revision. A session carrying the previous revision now fails `verify_session_revision` with `Conflict`. Have the buyer sign in again before accepting another protected action.
 

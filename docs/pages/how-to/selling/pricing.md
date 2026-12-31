@@ -4,7 +4,7 @@ A café buys tea in cases of 24 tins. Give it a lower unit price at five cases a
 
 ## Ask your assistant
 
-This needs [staff tools](../operations/staff-mcp.md) with the coupon tools registered by your host. They can save a company’s spend discount. No bundled tool edits quantity prices. A small change saves without a separate confirmation, so ask to see it first.
+This needs [staff tools](../operations/staff-mcp.md) with the coupon tools registered by your host. They can save a company’s spend discount. No bundled tool edits quantity prices. Ask to see the change first. The original routine tool can save immediately. On an [adopted gateway](../../reference/operations/staff-tools.md#adopting-earlier-tools), both schedule routes share the current action tier.
 
 ```text
 Draft spend discount schedule 5 for company 7 in CAD, with 12.5% off from 120.00. Ask me for its priority and whether sale items count, and show it to me before you save it.

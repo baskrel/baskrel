@@ -533,6 +533,65 @@ where
     C: Copy + Eq + Send,
     G: PaymentGateway<C> + Sync,
 {
+    poll_attempts(
+        db,
+        gateway,
+        account,
+        currency_code,
+        currency,
+        now_ms,
+        policy,
+        None,
+    )
+    .await
+}
+
+/// Inquire only about the reviewed `(order_id, payment_id)` in this account and currency.
+/// A missing or resolved target produces no candidate or claim. The connection,
+/// cancellation and reconciliation requirements of [`poll_pending_attempts`] apply.
+#[allow(clippy::too_many_arguments)]
+pub async fn poll_attempt<C, G>(
+    db: &mut PgConnection,
+    gateway: &G,
+    account: &str,
+    currency_code: &str,
+    currency: C,
+    now_ms: i64,
+    policy: PaymentInquiryPolicy,
+    target: (i64, u64),
+) -> Result<(Vec<ReconcileCandidate<C>>, ReconcileReport), Error>
+where
+    C: Copy + Eq + Send,
+    G: PaymentGateway<C> + Sync,
+{
+    poll_attempts(
+        db,
+        gateway,
+        account,
+        currency_code,
+        currency,
+        now_ms,
+        policy,
+        Some(target),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_attempts<C, G>(
+    db: &mut PgConnection,
+    gateway: &G,
+    account: &str,
+    currency_code: &str,
+    currency: C,
+    now_ms: i64,
+    policy: PaymentInquiryPolicy,
+    target: Option<(i64, u64)>,
+) -> Result<(Vec<ReconcileCandidate<C>>, ReconcileReport), Error>
+where
+    C: Copy + Eq + Send,
+    G: PaymentGateway<C> + Sync,
+{
     validate_call(db, account, currency_code, now_ms, policy)?;
     let batch_start = Instant::now();
     let lock_key = format!(
@@ -571,10 +630,13 @@ where
              WHERE a.account = $1
                AND a.currency = $2
                AND a.resolved_revision IS NULL
+               AND ($3::bigint IS NULL OR (a.order_id = $3 AND a.payment_id = $4::text::numeric))
              ORDER BY a.payment_id",
         )
         .bind(account)
         .bind(currency_code)
+        .bind(target.map(|(order, _)| order))
+        .bind(target.map(|(_, payment)| payment.to_string()))
         .fetch_all(guard.as_mut())
         .await?;
 
@@ -823,7 +885,72 @@ pub async fn reconcile_pending_authorization_ops<C, G, F>(
     currency: C,
     now_ms: i64,
     policy: PaymentInquiryPolicy,
+    token_for_operation: F,
+) -> Result<ReconcileReport, Error>
+where
+    C: Copy + Eq + Send,
+    G: PaymentGateway<C> + Sync,
+    F: FnMut(u64) -> Option<String>,
+{
+    reconcile_authorization_ops(
+        db,
+        gateway,
+        account,
+        currency_code,
+        currency,
+        now_ms,
+        policy,
+        token_for_operation,
+        None,
+    )
+    .await
+}
+
+/// Inquire only about the reviewed `(order_id, operation_id)` in this account and currency.
+/// A missing or resolved target produces no token lookup or claim. The connection,
+/// cancellation and token requirements of [`reconcile_pending_authorization_ops`] apply.
+#[allow(clippy::too_many_arguments)]
+pub async fn reconcile_authorization_op<C, G, F>(
+    db: &mut PgConnection,
+    gateway: &G,
+    account: &str,
+    currency_code: &str,
+    currency: C,
+    now_ms: i64,
+    policy: PaymentInquiryPolicy,
+    token_for_operation: F,
+    target: (i64, u64),
+) -> Result<ReconcileReport, Error>
+where
+    C: Copy + Eq + Send,
+    G: PaymentGateway<C> + Sync,
+    F: FnMut(u64) -> Option<String>,
+{
+    reconcile_authorization_ops(
+        db,
+        gateway,
+        account,
+        currency_code,
+        currency,
+        now_ms,
+        policy,
+        token_for_operation,
+        Some(target),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_authorization_ops<C, G, F>(
+    db: &mut PgConnection,
+    gateway: &G,
+    account: &str,
+    currency_code: &str,
+    currency: C,
+    now_ms: i64,
+    policy: PaymentInquiryPolicy,
     mut token_for_operation: F,
+    target: Option<(i64, u64)>,
 ) -> Result<ReconcileReport, Error>
 where
     C: Copy + Eq + Send,
@@ -853,10 +980,13 @@ where
          WHERE o.account = $1
            AND o.currency = $2
            AND o.status = 'pending'
+           AND ($3::bigint IS NULL OR (o.order_id = $3 AND o.operation_id = $4::text::numeric))
          ORDER BY o.operation_id",
     )
     .bind(account)
     .bind(currency_code)
+    .bind(target.map(|(order, _)| order))
+    .bind(target.map(|(_, operation)| operation.to_string()))
     .fetch_all(&mut *db)
     .await?;
 

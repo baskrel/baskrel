@@ -108,7 +108,7 @@ async fn lock_account_by_request_key(
     .await?)
 }
 
-async fn lock_active_tier_for_share(
+pub(crate) async fn lock_active_tier_for_share(
     tx: &mut Tx<'_>,
     store_i: i64,
     tier_key: &str,
@@ -131,7 +131,7 @@ async fn lock_active_tier_for_share(
     Ok(tier)
 }
 
-async fn lock_active_profile_field_defs_for_share(
+pub(crate) async fn lock_active_profile_field_defs_for_share(
     tx: &mut Tx<'_>,
     store_i: i64,
 ) -> Result<Vec<StoredProfileFieldDef>, Error> {

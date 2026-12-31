@@ -4,7 +4,7 @@ The gateway combines [staff OAuth](../../docs/decisions/0010-staff-oauth.md), pa
 
 ## Host contract
 
-Run `baskrel_access_postgres::migrate`, `baskrel_passkeys_postgres::migrate` and `baskrel_oauth_postgres::migrate`. Provision a verified first administrator and enroll passkeys independently. Build a `Gateway<C>` per store with the store's closed operation type, an [OAuth server](../baskrel-oauth), exact browser origin allowlist and trusted clock. The issuer is also the passkey website origin.
+Run `baskrel_access_postgres::migrate`, `baskrel_passkeys_postgres::migrate` and `baskrel_oauth_postgres::migrate`. Apply the migrations of every selected adapter and verify [runtime grants](../../docs/pages/how-to/operations/staff-mcp.md#upgrade-the-adapters) before deploying, including for the legacy gateway. Provision a verified first administrator and enroll passkeys independently. Build a `Gateway<C>` per store with the store's closed operation type, an [OAuth server](../baskrel-oauth), exact browser origin allowlist and trusted clock. The issuer is also the passkey website origin.
 
 Use TLS and a trusted routing table. Reject ambiguous hosts, proxy metadata and message framing before buffering. Bound request and response sizes, rates and concurrent database use. Preserve duplicate headers. Use an idle PostgreSQL connection for each entry point and propagate errors. Keep requests, query strings, authorization responses and raw database errors out of logs.
 
@@ -23,8 +23,17 @@ The gateway commits the matching reference claim before checking size or decodin
 
 ## HTTP client
 
-Pass token POSTs to `token`. Route the protected resource metadata and MCP endpoint through `mcp` using the [HTTP rules](../baskrel-mcp-http). Keep the snapshot loader read-only. Use only the validated name, typed arguments and authenticated actor to lock relevant records. Check scope in `Operation::in_scope` and project minimal fields through the authorized read handler. The protected path persists a pending proposal. Its callback stores the independent confirmation binding in the supplied transaction. It must never execute the proposed command or send a network request.
+Pass token POSTs to `token`. For legacy stores route resource metadata and MCP calls through `mcp` using the [HTTP rules](../baskrel-mcp-http). Its proposal callback persists the independent confirmation binding in the supplied transaction. Never execute a proposed command in that callback.
+
+## Use the policy gateway
+
+Follow [store activation](../../docs/pages/how-to/operations/staff-mcp.md) before routing calls through `Gateway::mcp_with_policy`. The [example](examples/staff.rs) uses the `inventory` feature and one store registry. Its `Store::approve` returns the refund dispatch identity only after a successful commit. Use the original pending attempt for recovery if delivery is uncertain. Adapt its [grant mapping](examples/staff/grants.rs) to your store, including custom effects. Implement [`StaffHost`](src/requests.rs) with trusted time, current assignments and a stable server key across workers.
+
+1. In `load`, lock scoped records in domain order and prepare the typed command. Bind all material terms, private payload versions and permitted fields. Restrict private data to expiring host storage. In `reload` and `rebuild`, derive the terms again and reject mismatches. Keep these reads free of business effects.
+2. Project previews through `preview`. Return a separate read command from `disclosure` and recover the original preview with `previewed`. Use `read_summary` for safe identifying context without protected values and `summary` for the permitted change. Keep stored text out of instructions. Use the same filtered projection for approved reads in `apply` and `read_result`.
+3. Persist the private website handoff from `review` in the transaction. The example’s in-memory handoff needs durable replacement across requests. Authenticate the original reviewer and resolve `Reviewer` server-side. Call `start_approval`, display the message as text and pass the original assertion to `approve` after consent. Apply the same browser, claim and size controls as for login. The separate MCP reference can only retrieve [status or a permitted result](../../docs/pages/reference/operations/mcp.md).
+4. Consume the exact permit in `apply`. Propagate errors. For owner operations, map `policy::registry()` and return the wrapped `PolicyCommand` from `policy_command`. Let the gateway apply policy changes. For completed retries, `receipt` rechecks scope and binds the original command under current policy without running the write again. Dispatch external work only after commit.
 
 Schedule [credential cleanup](../baskrel-oauth-postgres) under the same authority lock. Audit pre-authentication failures, consent, issuance, rotation, revocation and application outcomes separately using sanitized references. Before exposing any endpoint, verify the real client, browser flow, independent recovery and approval website.
 
-Run `scripts/check-postgres.sh -p baskrel-staff-postgres` with disposable storage.
+Run `RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-staff-postgres --all-features --test http` with disposable storage.

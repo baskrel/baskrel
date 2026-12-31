@@ -2,6 +2,14 @@
 
 After [resolving a shipping zone](shipping-zones.md), use `baskrel_shipping::zones` to compute a customer’s choices. Core evaluates supplied rates. The store handles carrier agreements, pickup capacity, service labels and address collection. The starter Storefront offers demo pickup only, so these rates need a custom Core integration.
 
+## Preview a staff replacement
+
+Ask “What disappears if I remove service 40 in zone 4 and change service 10 to CAD 8.25?” Use [`shipping.get_settings`](../../reference/operations/staff-tools.md#tax-and-shipping) with `ReadSettings`. Edit a copy of the complete returned `settings_json`. Use decimal text for IDs, minor units (`"825"`), basis points and expiry nanoseconds. Keep the currency, ordered zones and rules, other rates and exclusions intact.
+
+Preview `shipping.replace_settings` with both `ReadSettings` and `ReplaceSettings`, the observed `expected_revision`, complete settings, `preview` true and an empty request key. Check all disappearing rules and services. Empty revision creates only after verifying absence. Hidden settings cannot be overwritten.
+
+For a real replacement use `preview` false and a new key. If the [owner requires Ask](../operations/staff-mcp.md#choose-the-approval-for-an-action), check the exact change in a form-capable client. Declining leaves the revision unchanged. Reload after a concurrent change and review the full replacement again.
+
 ## Choose a formula
 
 | You want to charge | Use |

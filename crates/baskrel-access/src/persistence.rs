@@ -137,6 +137,7 @@ impl<C: Operation> Snapshot<C> {
             sessions,
             pending,
             verifier,
+            policy: None,
             audit: Vec::new(),
         })
     }

@@ -33,6 +33,8 @@ fn catalogue_registry() -> Result<Registry<CatalogCommand, CatalogSnapshot>, bas
 
 A host loads an authoritative `CatalogSnapshot` for the action, prepares the request and runs the permitted `CatalogAction` against the adapter. Write permission and review are distinct. Review [what an agent can authorize](../../explanation/permissions.md) before enabling mutations. Check the [argument and approval table](../../reference/products/catalogue.md#staff-mcp-tools) for each tool.
 
+The examples below use the original registry schemas. In an [adopted store](../../reference/operations/staff-tools.md#adopting-earlier-tools), check discovery for the current inputs. Legacy Confirm carries over as Passkey. The owner can set a configurable action to Routine, Ask or Passkey.
+
 ## Check variants and stock
 
 Ask “List our products with their variants and current stock at location 4.” Grant `CatalogPermission::Browse` for the catalogue steps. A profile with only `Read` can look up a single product and its choices.
@@ -42,7 +44,9 @@ Ask “List our products with their variants and current stock at location 4.”
 3. To see the shop's category tree, call `catalog.list_categories` with `{}`. Return only permitted category terms and parent links. Use `Field::Untrusted` for titles, SKUs and category labels.
 4. For a shop that stocks variant 4101 under the same inventory ID, call `inventory.get_stock` with `{"location_id":4,"variant_id":4101}`. If offers share a balance, use the shop's authorized physical stock key. Check the [channel and holds](availability.md) before interpreting the result. A missing balance means the quantity is unknown.
 
-Enable `mcp` on `baskrel-inventory-postgres` and register [stock_tools()](../../reference/operations/staff-tools.md#inventory) in its own typed registry. Grant `InventoryPermission::ReadStock` separately. Without it the stock tool stays hidden and a direct call returns `UnknownTool`. Never include stock in a catalogue reply.
+In the [combined example](../../reference/examples.md#staff-registry), send `{"product_id":41,"after_variant_id":"","limit":20}` for variants and `{"after_category_id":"","limit":20}` for categories. Page with the last ID in `catalog_json`. All three lists allow 1–50 rows. The host checks each location and channel. A blocked channel can show 1,650 thousandths on hand and zero available.
+
+Enable `mcp` on `baskrel-inventory-postgres` and register [stock_tools()](../../reference/operations/staff-tools.md#inventory) in its own typed registry. Combine it with the catalogue registry through `extend_mapped` for one connection. Grant `InventoryPermission::ReadStock` separately. Without it the stock tool stays hidden and a direct call returns `UnknownTool`. Never include stock in a catalogue reply.
 
 ## Review a choice change
 
@@ -113,6 +117,8 @@ Use `catalog.archive_product` with the product revision.
 ```
 
 This produces a pending confirmation. The store must present the specific operation for authorized review and execute it only after successful confirmation. A normal upsert with `status` set to `archived` is rejected. Archiving variants and deactivating bundles or option groups also require confirmation.
+
+On the adopted example gateway, grant both `ArchiveProduct` and `Read`. Preview with `{"product_id":41,"expected_revision":"1","preview":true,"request_key":""}` if the current revision is 1. Submit with a new request key and `preview` false. After independent approval, an identical retry returns the existing receipt only while scope permits it.
 
 ## Verify profile restrictions
 

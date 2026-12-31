@@ -44,6 +44,7 @@ struct ClaimedOutboxRow {
     body_sha256: Vec<u8>,
     payload_fingerprint: Vec<u8>,
     attempts: i32,
+    digest_guard: bool,
     lease_token: i64,
     lease_expires_at_ms: i64,
 }
@@ -78,6 +79,7 @@ struct ClaimedItem {
     payload_fingerprint: [u8; 32],
     attempt_i32: i32,
     attempt: u32,
+    digest_guard: bool,
     lease_token: i64,
     lease_expires_at_ms: i64,
     attachments: Vec<StoredAttachmentRow>,
@@ -141,6 +143,7 @@ impl OutcomeDecision {
 }
 
 /// Claim and deliver up to `batch_limit` due or expired-lease outbox messages.
+/// Guarded staff digests remain pending for [process_outbox_checked].
 ///
 /// Rejects callers with an active transaction on `db` (including raw SQL `BEGIN`),
 /// claims one row at a time in a short `READ COMMITTED` transaction using a fresh
@@ -162,11 +165,57 @@ impl OutcomeDecision {
 /// returning `Allowed` and the remote provider accepting the message.
 pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
     db: &mut PgConnection,
+    now_ms: impl FnMut() -> i64,
+    batch_limit: u32,
+    policy: &RetryPolicy,
+    transport: &T,
+    consent: &C,
+) -> Result<DeliveryReport, Error> {
+    type Check = fn(u64, i64) -> std::future::Ready<Result<bool, Error>>;
+    process(
+        db,
+        now_ms,
+        batch_limit,
+        policy,
+        transport,
+        consent,
+        None::<Check>,
+    )
+    .await
+}
+
+/// As [process_outbox], including staff digests. Rebuild current authority on
+/// a separate connection and commit the decision before returning. A denial
+/// suppresses that message. An error leaves the lease for recovery.
+pub async fn process_outbox_checked<T: MailTransport, C: ConsentChecker>(
+    db: &mut PgConnection,
+    now_ms: impl FnMut() -> i64,
+    batch_limit: u32,
+    policy: &RetryPolicy,
+    transport: &T,
+    consent: &C,
+    authorize: impl AsyncFnMut(u64, i64) -> Result<bool, Error>,
+) -> Result<DeliveryReport, Error> {
+    process(
+        db,
+        now_ms,
+        batch_limit,
+        policy,
+        transport,
+        consent,
+        Some(authorize),
+    )
+    .await
+}
+
+async fn process<T: MailTransport, C: ConsentChecker>(
+    db: &mut PgConnection,
     mut now_ms: impl FnMut() -> i64,
     batch_limit: u32,
     policy: &RetryPolicy,
     transport: &T,
     consent: &C,
+    mut authorize: Option<impl AsyncFnMut(u64, i64) -> Result<bool, Error>>,
 ) -> Result<DeliveryReport, Error> {
     ensure_no_active_transaction(db).await?;
     policy.validate()?;
@@ -180,7 +229,9 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
         let lease_expires_at_ms = claim_now_ms
             .checked_add(policy.lease_duration_ms)
             .ok_or(Error::Invalid)?;
-        let Some(claimed) = claim_next(db, claim_now_ms, lease_expires_at_ms).await? else {
+        let Some(claimed) =
+            claim_next(db, claim_now_ms, lease_expires_at_ms, authorize.is_some()).await?
+        else {
             break;
         };
         report.claimed += 1;
@@ -188,7 +239,7 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
         let decision = match prepare_dispatch(&claimed, policy)? {
             PreDispatch::Decided(outcome) => outcome,
             PreDispatch::Ready(dispatch) => {
-                if claimed.category == MailCategory::Marketing {
+                if claimed.digest_guard || claimed.category == MailCategory::Marketing {
                     let pre_renew_now = non_negative_timestamp(now_ms())?;
                     if pre_renew_now >= claimed.lease_expires_at_ms {
                         record_lease_lost(db, &claimed, pre_renew_now).await?;
@@ -210,11 +261,21 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
                         report.lease_lost += 1;
                         continue;
                     }
-                    let check = check_marketing_consent(&claimed, &dispatch.message, consent).await;
-                    let post_consent_now = non_negative_timestamp(now_ms())?;
-                    if let Some(outcome) =
-                        marketing_outcome(&claimed, policy, check, post_consent_now)
-                    {
+                    let (outcome, after_check) = if claimed.digest_guard {
+                        let check = authorize.as_mut().ok_or(Error::Invalid)?;
+                        let denied = (!check(claimed.store, claimed.id).await?).then(|| {
+                            OutcomeDecision::Suppressed {
+                                error_code: "digest_unauthorized".into(),
+                            }
+                        });
+                        (denied, non_negative_timestamp(now_ms())?)
+                    } else {
+                        let check =
+                            check_marketing_consent(&claimed, &dispatch.message, consent).await;
+                        let now = non_negative_timestamp(now_ms())?;
+                        (marketing_outcome(&claimed, policy, check, now), now)
+                    };
+                    if let Some(outcome) = outcome {
                         let commit_now_ms = non_negative_timestamp(now_ms())?;
                         if commit_outcome(db, &claimed, commit_now_ms, &outcome).await? {
                             outcome.apply_to_report(&mut report);
@@ -223,8 +284,8 @@ pub async fn process_outbox<T: MailTransport, C: ConsentChecker>(
                         }
                         continue;
                     }
-                    if post_consent_now >= new_expiry {
-                        record_lease_lost(db, &claimed, post_consent_now).await?;
+                    if after_check >= new_expiry {
+                        record_lease_lost(db, &claimed, after_check).await?;
                         report.lease_lost += 1;
                         continue;
                     }
@@ -360,14 +421,16 @@ async fn claim_next(
     db: &mut PgConnection,
     now_ms: i64,
     lease_expires_at_ms: i64,
+    checked: bool,
 ) -> Result<Option<ClaimedItem>, Error> {
     transaction(db, async |tx| {
         let row = sqlx::query_as::<_, ClaimedOutboxRow>(
             "WITH candidate AS (
                 SELECT id
                 FROM baskrel_mail.outbox
-                WHERE (status = 'pending' AND available_at_ms <= $1)
-                   OR (status = 'in_flight' AND lease_expires_at_ms <= $1)
+                WHERE ($3 OR NOT digest_guard)
+                  AND ((status = 'pending' AND available_at_ms <= $1)
+                    OR (status = 'in_flight' AND lease_expires_at_ms <= $1))
                 ORDER BY CASE WHEN status = 'pending' THEN available_at_ms ELSE lease_expires_at_ms END, id
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -385,10 +448,11 @@ async fn claim_next(
                       o.consent_subject, o.subject, o.text_body, o.html_body,
                       o.unsubscribe_url, o.subject_sha256, o.body_sha256,
                       o.payload_fingerprint, o.attempts, o.lease_token,
-                      o.lease_expires_at_ms",
+                      o.lease_expires_at_ms, o.digest_guard",
         )
         .bind(now_ms)
         .bind(lease_expires_at_ms)
+        .bind(checked)
         .fetch_optional(&mut **tx)
         .await?;
 
@@ -432,6 +496,7 @@ async fn claim_next(
             payload_fingerprint: decode_sha256(&row.payload_fingerprint)?,
             attempt_i32: row.attempts,
             attempt: u32::try_from(row.attempts).map_err(|_| Error::Invalid)?,
+            digest_guard: row.digest_guard,
             lease_token: row.lease_token,
             lease_expires_at_ms: row.lease_expires_at_ms,
             attachments,

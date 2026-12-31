@@ -7,6 +7,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, Postgres, Transaction};
 
 pub mod digests;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 

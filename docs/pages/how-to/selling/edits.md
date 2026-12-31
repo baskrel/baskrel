@@ -2,6 +2,12 @@
 
 Use these Core operations while the order is open and the stock reservation is still live. If goods have already left the store, verify receipt and follow the [return process](returns.md). You can’t add only a shipping charge or a fee to an accepted order, because a quote needs a product or custom line. The store application must map each original line and selling unit to its physical stock key.
 
+## Review a staff edit
+
+Ask “Preview removing one unavailable unit from the paid order. Show stock, tax and the new balance.” Use [`orders.edit`](../../reference/operations/staff-tools.md#orders-and-payments) with `EditOrder`, order, totals and balance access. Check the line, unit and stock revision. Use a fresh server quote for additions and substitutions. For a shortage require matching physical evidence. Removing the last item needs a [cancellation](cancellations.md).
+
+For example, reducing a paid CAD 45.00 order to CAD 30.00 creates CAD 15.00 refundable. A shipping or fee credit uses `orders.credit_charge` and `CreditCharge` with the original tax terms. Both actions follow the owner’s tier. When a protected balance requires a separate read decision, review the actual change afterwards. Only a [separate refund](refunds.md) returns money.
+
 ## Preview the exact change
 
 Load the current order, its reservation key and the allocation records. Check the order revision and **separate** inventory edit revision. Determine the quantity still available on the line with `order.remaining(line_id)`. Check the original [component records](checkout.md#preserve-the-original-sale) before using a single-key operation. Stop for a bundle or a line split across locations. A single mapping cannot describe how to change several physical claims.

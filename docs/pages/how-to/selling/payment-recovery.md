@@ -10,6 +10,14 @@ The [guide search](../guide.md) connection can explain recovery. It cannot look 
 Using the Baskrel guide, explain what a store should do when a connection drops during a payment.
 ```
 
+## Request one staff inquiry
+
+With the [authenticated staff tools](../../reference/operations/staff-tools.md#orders-and-payments), ask “Check the original capture after a timeout. Do not charge again.” Verify the pending attempt in payment history. For example, preview `payments.recover` with `{"id":"48210","revision":"1","attempt_id":"48212","kind":"capture","preview":true,"request_key":""}`. You need `RecoverPayment` and order, balance and payment history access. A direct capture without a verified provider link needs separate investigation.
+
+Use the original payment identity, account, currency and operation kind. Submit with a fresh request key and sign with a passkey. The local commit queues one inquiry. To recover the reply, keep the same key. The inquiry command and original attempt have different IDs.
+
+After commit, run `mcp::payments::recovery::run_next` on a dedicated idle connection, including after a restart. Keep the existing deadline and provider budget. A transient lock timeout before a claim leaves the inquiry queued if the target is unchanged. A provider timeout or crash after a claim consumes that slot while the payment stays pending. Check current evidence before requesting another independently approved inquiry. Ordinary background reconciliation remains separate. A late capture after cancellation can leave a credit without reopening the stock hold.
+
 ## Find the original request
 
 Get the order ID through the store's authorized support channel. Ask for a receipt reference if needed. Keep card details, tokens and provider payloads out of the support conversation.

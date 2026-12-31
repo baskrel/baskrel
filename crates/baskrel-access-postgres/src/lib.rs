@@ -9,6 +9,8 @@ use baskrel_postgres::transaction;
 use sqlx::{Acquire, PgConnection, Postgres, Transaction};
 
 mod audit;
+pub mod policy;
+pub mod requests;
 mod storage;
 mod wire;
 use wire::{encode, num};
@@ -24,6 +26,11 @@ pub trait StoredPermission: Permission {
 /// Canonical, lossless versioned terms. Use internal references and exact amounts.
 /// Never include credentials, proofs, raw customer text or tool payloads.
 pub trait StoredOperation: Operation + Sized {
+    /// The complete compiled catalogue for a policy-enabled authority.
+    fn catalogue() -> Option<&'static [baskrel_access::Effect]> {
+        None
+    }
+
     /// Stable business idempotency key unique within the store.
     fn command_id(&self) -> u64;
     fn encode(&self) -> Vec<u8>;
@@ -89,9 +96,13 @@ where
     C::Permission: StoredPermission,
 {
     transaction(db, async |tx| {
-        let state = storage::load::<C>(tx, store).await?;
+        let (state, policy) = storage::load::<C>(tx, store).await?;
         let before = storage::Previous::of(&state);
         let mut access = state.restore(verifier).ok_or(Error::Invalid)?;
+        let revision = policy.as_ref().map(|p| p.revision());
+        if let Some(policy) = policy {
+            access.install_policy(policy)?;
+        }
         let mut nested = tx.begin().await?;
         let result = work(&mut nested, &mut access).await;
         let (next, events) = snapshot(access);
@@ -99,6 +110,9 @@ where
         if success {
             nested.commit().await?;
             storage::save(tx, &before, &next).await?;
+            if let Some(revision) = revision {
+                requests::cleanup(tx, num(store)?, num(revision)?, next.last_ms).await?;
+            }
         } else {
             nested.rollback().await?;
         }
@@ -145,25 +159,22 @@ where
     let id = current.command_id().to_string();
     let terms = encode(&current)?;
     let sid = num(session.key().1)?;
-    let existing = sqlx::query_as::<_, (i64, i64, Vec<u8>)>(
-        "SELECT session, challenge, terms FROM baskrel_access.receipts WHERE store=$1 AND command=$2::text::numeric",
+    let existing = sqlx::query_as::<_, (i64, Option<i64>, Vec<u8>, bool)>(
+        "SELECT session, challenge, terms, independent FROM baskrel_access.receipts WHERE store=$1 AND command=$2::text::numeric",
     )
     .bind(store)
     .bind(&id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((original, key, data)) = existing {
-        let saved = C::decode(&data).ok_or(Error::Invalid)?;
-        if saved.encode() != data {
-            return Err(Error::Invalid);
-        }
-        access.check_receipt(
-            session,
-            now_ms,
-            challenge,
-            &current,
-            (original.try_into()?, key.try_into()?, &saved),
-        )?;
+    if let Some((original, key, data, independent)) = existing {
+        let saved;
+        let binding = if let Some(key) = key.filter(|_| independent) {
+            saved = wire::decode::<C>(&data)?;
+            Some((original.try_into()?, key.try_into()?, &saved))
+        } else {
+            None
+        };
+        access.check_independent_receipt(session, now_ms, challenge, &current, binding)?;
         return Ok(Delivery::Replay);
     }
     let Outcome::Permit(permit) =
@@ -171,8 +182,8 @@ where
     else {
         return Err(Error::Invalid);
     };
-    let insert = "INSERT INTO baskrel_access.receipts(store,command,challenge,session,at_ms,terms)
-             VALUES ($1,$2::text::numeric,$3,$4,$5,$6)";
+    let insert = "INSERT INTO baskrel_access.receipts(store,command,challenge,session,at_ms,terms,independent)
+             VALUES ($1,$2::text::numeric,$3,$4,$5,$6,true)";
     sqlx::query(insert)
         .bind(store)
         .bind(&id)

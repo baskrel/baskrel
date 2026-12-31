@@ -51,7 +51,9 @@ The registration fingerprint covers store, account ID, customer ID, request key,
 
 `load_account` and `load_account_by_customer` return an optional account within one store. `list_accounts` accepts optional approval and blocked filters. `Some(false)` selects only unblocked rows, `Some(true)` only blocked rows and `None` both. Results are ordered by ascending account ID, strictly after the supplied ID. The limit is 1–500.
 
-With the optional `mcp` feature, `Lookup` and `ListDirectory` require routine access. `SetApproval`, `AssignTier`, `BlockAccount` and `UnblockAccount` require confirmation tied to the expected revision. The host authorizes direct adapter calls and filters returned records. See [staff tools](../../how-to/operations/staff-mcp.md).
+In the original `mcp` registry, `Lookup` and `ListDirectory` require routine access. `SetApproval`, `AssignTier`, `BlockAccount` and `UnblockAccount` require confirmation tied to the expected revision. The host authorizes direct adapter calls and filters returned records. See [staff tools](../../how-to/operations/staff-mcp.md).
+
+At adoption, previous confirmations carry over as Passkey. The owner can set tiers for standing changes, including assigning an existing tier. Defining a tier changes access rules and always requires Passkey. The [profile tools](staff-tools.md#account-profiles-and-order-mail) also support registration and scoped partial edits. They use text IDs. The table below describes the original six tools.
 
 | MCP tool | Inputs |
 | --- | --- |
@@ -62,7 +64,7 @@ With the optional `mcp` feature, `Lookup` and `ListDirectory` require routine ac
 | `accounts.block` | Account ID, expected revision and `reason_code` |
 | `accounts.unblock` | Account ID and expected revision |
 
-Supply `account_id` as a number and `expected_revision` as a positive decimal string. For a tool that takes `reason_code`, use an empty string to omit the reason. The [tool definitions](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/src/mcp.rs) prepare commands. The host executes the approved operation against current records. A stale expected revision or repeated block or unblock fails tool preparation with `InvalidArguments`. Direct writes report `Conflict` for these cases.
+For these six tools, supply `account_id` as a number and `expected_revision` as a positive decimal string. For a tool that takes `reason_code`, use an empty string to omit the reason. The [tool definitions](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/src/mcp.rs) prepare commands. The host executes the approved operation against current records. A stale expected revision or repeated block or unblock fails tool preparation with `InvalidArguments`. Direct writes report `Conflict` for these cases.
 
 ## Errors
 

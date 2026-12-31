@@ -6,6 +6,12 @@ If you are looking for a particular WooCommerce report, start with [which report
 
 ## Ask your assistant
 
+Ask “Run yesterday’s sales report in the store’s time zone. Show the currency and total, then export the same rows if permitted.” Use the [authenticated staff tools](../../reference/operations/staff-tools.md#reporting-and-exports) with the reports adapter’s `mcp` feature.
+
+1. List reports with `reports.list`. Check the authorized key and latest revision. For example, call `reports.run` with `{"key":"daily","revision":"1","period":"yesterday","offset":"0","limit":50}`. Follow `next` for additional pages.
+2. Check the period and currency from store rules. For two permitted pickup sales, a result of `4500` in CAD minor units means CAD 45.00. With `ExportCsv`, request the same pages through `reports.export_csv`. Keep one header and verify the amounts.
+3. To change the definition, preview `reports.save` with the current revision. Use an empty revision for creation. A hidden discount used in a calculation needs source access even when no discount column is shown. If access is missing, stop before reading any facts. Limit every export to the approved scope and lifetime.
+
 In the starter Storefront, the [read-only stock connector](../storefront/stock-agent.md) can answer the stock part of a day-end check. It can't read sales or run reports.
 
 ```text
@@ -207,6 +213,12 @@ Apply the store’s rules for unresolved discrepancies before requesting approva
 At confirmation, lock and reread the source, rebuild the review and call `finalize` with the approved fingerprint at or after period end. If it fails, check the clock and compare `source_digest()` with the first review. A changed period or source changes this digest. A changed statement or printable document alone can change the fingerprint while leaving the digest intact. Obtain fresh approval after a change. Archive the [frozen facts and document](evidence.md) together.
 
 ## Schedule a digest and handle retries
+
+For **staff schedules**, use `reports.list_schedules` and preview `reports.save_schedule` with the current report revision, reviewed recipients and a daily, weekly or monthly cadence. Confirm the operator has run and source access plus export access for CSV. Check the owner’s tier for saving. A future run requiring Ask or Passkey cannot rely on this approval. Use [guarded runs and delivery](../../reference/operations/reporting.md#staff-digest-authority).
+
+Try removing one recipient’s access between enqueue and send. The worker must withhold outstanding messages and pause that schedule version. Restoring a grant alone cannot restart it. Review and save a new version.
+
+For **non-staff schedules** use the original workflow below. Adopting an existing schedule requires an explicit reviewed staff save.
 
 1. Save a [digest schedule](../../reference/operations/reporting.md#publication-and-delivery) with `digests::upsert_schedule`. For example, use key `daily-sales`, daily cadence, the store’s zone and two authorized recipients. Keep the returned schedule revision separate from the report revision.
 2. Have your scheduler load the enabled schedule, build the matching `DigestPeriod` and wait for `period.is_due(now_ms)`. Rerun the reports under permissions shared by all recipients. Call `render_digest` with the selected tables and the schedule’s `include_csv` setting. For a preview, stop here.

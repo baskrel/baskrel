@@ -99,22 +99,24 @@ impl<C: Operation, V: Verifier> Access<C, V> {
         command: C,
     ) -> Result<Dispatch<'_, C>, Denied> {
         let action = Action::Operation(command.permission(), command.target());
-        match command.permission().protection() {
-            Protection::Routine => {
-                let result = self
-                    .check(session, now_ms, &command)
-                    .and_then(|protection| match protection {
-                        Protection::Routine => Ok(Authorized {
-                            actor: session.actor,
-                            command,
-                        }),
-                        Protection::Confirm => Err(Denied::ConfirmationRequired),
-                    });
-                let permit =
-                    self.record(session.actor, now_ms, Stage::Direct, action, None, result)?;
+        match self.check(session, now_ms, &command) {
+            Err(reason) => self.record(
+                session.actor,
+                now_ms,
+                Stage::Direct,
+                action,
+                None,
+                Err(reason),
+            ),
+            Ok(Tier::Routine) => {
+                let permit = Authorized {
+                    actor: session.actor,
+                    command,
+                };
+                self.record(session.actor, now_ms, Stage::Direct, action, None, Ok(()))?;
                 Ok(Dispatch::Routine(permit, self.grants(session, now_ms)?))
             }
-            Protection::Confirm => {
+            Ok(Tier::Ask | Tier::Passkey) => {
                 let result = self.prepare(session, now_ms, expires_ms, Request::Perform(command));
                 let challenge = self.record(
                     session.actor,
@@ -165,6 +167,54 @@ impl<'a, C: Operation, V: Verifier> Invocation<'a, C, V> {
         }
     }
 
+    /// Check the proposed write without creating a request or releasing a permit.
+    /// Finish this admission with a separate read command before showing its terms.
+    pub fn preflight(mut self, now_ms: i64, command: &C) -> Result<(Tier, Self), Denied> {
+        let result = self
+            .access
+            .begin(now_ms)
+            .and_then(|()| self.access.check(self.session, now_ms, command));
+        let tier = self.access.record_admitted(
+            self.session.actor,
+            now_ms,
+            Stage::Direct,
+            Action::Operation(command.permission(), command.target()),
+            None,
+            result,
+        )?;
+        self.at_ms = now_ms;
+        Ok((tier, self))
+    }
+
+    /// Resolve a client response after reloading the locked terms. Return the
+    /// original challenge for the receipt and keep this admission for a separate proposal.
+    pub fn answer(
+        mut self,
+        now_ms: i64,
+        key: (u128, u64),
+        current: C,
+        yes: bool,
+    ) -> Result<(Option<Authorized<C>>, Challenge, Self), Denied> {
+        let (stage, action) = audit::answer(&current, yes);
+        let bound = self.access.resolve_challenge(self.session, key);
+        let result = self.access.begin(now_ms).and(bound).and_then(|challenge| {
+            let permit =
+                self.access
+                    .resolve_answer(self.session, now_ms, challenge, current, yes)?;
+            Ok((permit, challenge))
+        });
+        let (permit, challenge) = self.access.record_admitted(
+            self.session.actor,
+            now_ms,
+            stage,
+            action,
+            bound.ok(),
+            result,
+        )?;
+        self.at_ms = now_ms;
+        Ok((permit, challenge, self))
+    }
+
     pub fn finish<E: From<Denied>>(
         mut self,
         now_ms: i64,
@@ -173,12 +223,19 @@ impl<'a, C: Operation, V: Verifier> Invocation<'a, C, V> {
     ) -> Result<Dispatch<'a, C>, E> {
         if let Err(reason) = self
             .access
-            .observe_time(now_ms)
+            .begin(now_ms)
             .and_then(|_| self.access.grants(self.session, now_ms).map(|_| ()))
         {
             return self
                 .access
-                .deny_invocation(self.session, now_ms, reason)
+                .record_admitted(
+                    self.session.actor,
+                    now_ms,
+                    Stage::Direct,
+                    Action::Invocation,
+                    None,
+                    Err(reason),
+                )
                 .map_err(E::from);
         }
         self.at_ms = now_ms;

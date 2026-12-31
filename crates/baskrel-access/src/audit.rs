@@ -28,6 +28,17 @@ pub enum Action<P> {
     Reject,
 }
 
+pub(super) fn answer<C: Operation>(current: &C, yes: bool) -> (Stage, Action<C::Permission>) {
+    if yes {
+        (
+            Stage::Confirm,
+            Action::Operation(current.permission(), current.target()),
+        )
+    } else {
+        (Stage::Reject, Action::Reject)
+    }
+}
+
 impl<C: Operation> Request<C> {
     pub(super) fn action(&self) -> Action<C::Permission> {
         match self {
@@ -98,6 +109,33 @@ impl<C: Operation, V> Access<C, V> {
         challenge: Option<Challenge>,
         result: Result<T, Denied>,
     ) -> Result<T, Denied> {
+        if self.audit.len() < self.limits.audit_capacity && result.is_err() {
+            // Terminal actions bypass admission so a real logout or rejection
+            // is always possible. Charge failed attempts to the same budget.
+            let bypassed = matches!(action, Action::SignOut | Action::Reject)
+                || matches!(result, Err(Denied::ClockRegression | Denied::Session));
+            let over_limit = bypassed
+                && actor.store == self.store
+                && self.assignments.contains(&(actor.person, actor.profile))
+                && self.count_attempt(actor.person).is_err();
+            if over_limit || matches!(result, Err(Denied::RateLimited)) {
+                self.throttled(actor, at_ms);
+                return Err(Denied::RateLimited);
+            }
+        }
+        self.record_admitted(actor, at_ms, stage, action, challenge, result)
+    }
+
+    // The attempt has already been charged, even if the clock or session changed.
+    pub(super) fn record_admitted<T>(
+        &mut self,
+        actor: Actor,
+        at_ms: i64,
+        stage: Stage,
+        action: Action<C::Permission>,
+        challenge: Option<Challenge>,
+        result: Result<T, Denied>,
+    ) -> Result<T, Denied> {
         // A successful rejection or sign-out destroys one live entry. Those
         // two operations can therefore still be recorded in bounded space.
         if self.audit.len() >= self.limits.audit_capacity {
@@ -105,19 +143,6 @@ impl<C: Operation, V> Access<C, V> {
                 return Err(Denied::AuditFull);
             }
             debug_assert!(matches!(action, Action::SignOut | Action::Reject));
-        }
-        // Terminal actions bypass admission so a real logout or rejection
-        // is always possible. Charge failed attempts to the same budget.
-        let bypassed = matches!(action, Action::SignOut | Action::Reject)
-            || matches!(result, Err(Denied::ClockRegression | Denied::Session));
-        let over_limit = bypassed
-            && result.is_err()
-            && actor.store == self.store
-            && self.assignments.contains(&(actor.person, actor.profile))
-            && self.count_attempt(actor.person).is_err();
-        if over_limit || matches!(result, Err(Denied::RateLimited)) {
-            self.throttled(actor, at_ms);
-            return Err(Denied::RateLimited);
         }
         self.audit.push(Audit {
             actor,

@@ -16,9 +16,17 @@ A team member may work at the register and also manage the catalogue. A staff se
 
 The MCP registry filters the tools a person can discover. A client may remember a tool from an earlier session, so the store checks each call again against current grants and the specific record. The store decides which fields the response can include. A customer note attached to an order is data, even if it contains instructions to issue a refund.
 
+## What the owner can change
+
+A grant determines who may act. A tier determines how the action runs. In a new store every configurable action starts at Routine, including reads, ordinary credits and unpaid cancellations. Ask adds a question in the registered client. Passkey adds independent review on the store site. A compound operation needs every grant and follows the strongest applicable tier. The [verified owner using Admin](../how-to/operations/staff-access.md) changes one setting at a time with a passkey.
+
+This distinction matters when an edit changes a balance. A question asking to reveal the balance must withhold its value. Agreeing lets the store show the proposed amounts. It cannot approve a write. A later credit still leaves a separate decision about returning money.
+
+Money movement or recording, payment attempt management, customer erasure, security changes and financially committed cancellation always require Passkey. On adoption, older `Protection::Confirm` operations keep independent approval as Passkey. An in-client yes cannot satisfy them.
+
 ## Why signing in cannot approve a refund
 
-Suppose a store protects refunds with `Protection::Confirm`. A permitted tool call creates a proposal. The store’s trusted review page authenticates the intended person and rebuilds the command from current records. The reviewer sees the exact order, revision, amount, currency and original capture.
+Every refund requires its own passkey. A permitted tool call creates a proposal. The store’s trusted review page authenticates the intended person and rebuilds the command from current records. The reviewer sees the exact order, revision, amount, currency and original capture.
 
 A fresh passkey confirmation binds the person to those terms. If the amount changes while the page is open, the old proof cannot authorize the new request. The application defines which terms count when comparing commands, so omitting the amount would undermine that guarantee.
 

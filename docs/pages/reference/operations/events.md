@@ -15,6 +15,10 @@ Core returns typed decisions, receipts and audit records at different stages of 
 | `Denied` | Current authorization failed. Recheck session, active profile, record scope and deadline. |
 | `Denied::AuditFull` | Ordinary admissions have reached audit capacity. Successful sign-out and rejection can still be recorded. Drain `take_audit` to a trusted sink and investigate the backlog. |
 
+The [policy gateway](mcp.md) can return `input_required` for a client question, `declined` when the answer closes it, or `approval_required` for external review. A protected disclosure may yield `read_approved` before a separate write. Only `committed` with the original command ID confirms the local mutation. Check payment evidence or mail delivery separately.
+
+Policy changes record the store, revision, person, client, action, time and previous and new tiers in `baskrel_access.policy_audit`. Retain denial evidence across rollbacks. Exclude raw arguments, private terms, state, assertions and credentials from operational logs.
+
 An account’s [event history](account-states.md) is a separate record of changes that took effect. For example, confirmation of `accounts.block` alone cannot establish a completed suspension. The account revision, `Blocked` event and revocations in the [suspension transaction](../../how-to/operations/company-approval.md) establish the result.
 
 ## Form forwarding

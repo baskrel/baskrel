@@ -234,5 +234,6 @@ fn accepts(headers: &HeaderMap, mime: &str) -> bool {
         })
 }
 
+mod elicitation;
 mod rpc;
 pub use rpc::{Method, Rpc, VERSION};

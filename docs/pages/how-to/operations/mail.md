@@ -6,7 +6,7 @@ For an existing incident, go to [Investigate a missing invoice](#investigate-a-m
 
 ## Ask your assistant
 
-These need the [staff tools](staff-mcp.md) with the email [template tools](../../reference/operations/staff-tools.md#templates) registered by your store. They edit and preview layouts. They can't send mail or read its delivery state.
+These layout examples need the [staff tools](staff-mcp.md) with the email [template tools](../../reference/operations/staff-tools.md#templates) registered by your store. They edit and preview layouts. They can't send mail or read its delivery state.
 
 ```text
 Show me the current order-confirmation email layout and which placeholders it can use.
@@ -21,6 +21,16 @@ Prepare publishing that new order-confirmation subject for me to confirm.
 ```
 
 To see which messages a shop needs, read [how store email works](../../explanation/email.md). If something didn't arrive, [start from the symptom](mail-troubleshoot.md).
+
+## Check or resend a receipt
+
+Ask “Did the receipt for order 820 send?” Enable `mcp` on `baskrel-mail-postgres` and register the [order mail tools](../../reference/operations/staff-tools.md#account-profiles-and-order-mail). Check the assigned order and its trusted outbox link under lock. Use the order ID, which may differ from its displayed number.
+
+1. With `Status`, call `mail.status` with `{"order_id":"820","outbox_id":""}` for the linked receipt on order ID 820. For delivery outcomes and times, use `mail.delivery_audit` with its separate grant. Keep recipients, attachments, links, bodies and provider messages private.
+2. Wait for a live attempt. For an eligible dead letter, correct the cause and preview `mail.requeue`. For a sent document, preview `mail.resend` against the original verified document and destination. Both require status access and their own grant. Never infer a link from an address or subject.
+3. Submit once with a fresh key and follow the owner’s tier. Retry an uncertain reply with the same key. Reserve the `staff-resend:` outbox key prefix for staff copies. The worker dispatches after commit. A scrubbed record, changed destination or live copy blocks another send.
+
+Use `mail.get_invoice_trigger` before `mail.set_invoice_trigger`. Copy the current value into `expected_statuses_json`. Empty text means no settings. The JSON array `[]` means manual. Check the replacement and reread on conflict.
 
 ## Prepare the message
 

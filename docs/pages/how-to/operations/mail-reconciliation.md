@@ -2,6 +2,8 @@
 
 An invoice email timed out after the worker handed it to the provider. The customer may already have a copy. **Leave the original invoice and outbox entry in place** while you establish which attempts the provider accepted.
 
+If you use [staff mail tools](mail.md#check-or-resend-a-receipt), match the scoped outbox item and audit times before contacting the provider. A local receipt proves only that the operation committed. While delivery remains uncertain, do not request `mail.resend` or `mail.requeue`. After a dropped MCP reply recover the original receipt with the same request key. Never use the order tools to redeliver a guarded report digest.
+
 This procedure is for operators of a custom Core shop using `baskrel-mail-postgres`. The starter Storefront shows a pickup confirmation in the browser. You need permission to inspect the affected store’s outbox and access to its provider’s delivery history. Confirm who can pause polling, authorize a requeue and approve a replacement before taking those actions.
 
 ## Check whether another attempt can run

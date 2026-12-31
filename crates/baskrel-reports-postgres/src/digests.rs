@@ -165,6 +165,18 @@ pub async fn upsert_schedule(
     now_ms: i64,
     input: &DigestScheduleInput,
 ) -> Result<u64, Error> {
+    save_schedule(tx, store, digest_key, actor, now_ms, input, None).await
+}
+
+pub(crate) async fn save_schedule(
+    tx: &mut Tx<'_>,
+    store: u64,
+    digest_key: &str,
+    actor: u64,
+    now_ms: i64,
+    input: &DigestScheduleInput,
+    expected: Option<i64>,
+) -> Result<u64, Error> {
     let store_id = positive(store)?;
     let digest_key = key(digest_key)?;
     let actor_id = positive(actor)?;
@@ -176,8 +188,8 @@ pub async fn upsert_schedule(
     let revision: i64 = sqlx::query_scalar(
         "INSERT INTO baskrel_reports.digest_schedules (
             store, digest_key, cadence, zone, from_email, recipients,
-            include_csv, enabled, revision, updated_by, updated_at_ms
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10)
+            include_csv, enabled, revision, updated_by, updated_at_ms, staff
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11::bigint IS NOT NULL)
          ON CONFLICT (store, digest_key) DO UPDATE
          SET cadence = EXCLUDED.cadence,
              zone = EXCLUDED.zone,
@@ -187,7 +199,11 @@ pub async fn upsert_schedule(
              enabled = EXCLUDED.enabled,
              revision = baskrel_reports.digest_schedules.revision + 1,
              updated_by = EXCLUDED.updated_by,
-             updated_at_ms = EXCLUDED.updated_at_ms
+             updated_at_ms = EXCLUDED.updated_at_ms,
+             staff = EXCLUDED.staff,
+             authority = NULL
+         WHERE (NOT baskrel_reports.digest_schedules.staff AND $11 IS NULL)
+            OR baskrel_reports.digest_schedules.revision = $11
          RETURNING revision",
     )
     .bind(store_id)
@@ -200,9 +216,13 @@ pub async fn upsert_schedule(
     .bind(input.enabled)
     .bind(actor_id)
     .bind(now_ms)
-    .fetch_one(&mut **tx)
-    .await?;
-
+    .bind(expected)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Conflict)?;
+    if expected.is_some_and(|old| old.checked_add(1) != Some(revision)) {
+        return Err(Error::Conflict);
+    }
     u64::try_from(revision).map_err(|_| Error::Invalid)
 }
 
@@ -228,7 +248,8 @@ pub async fn load_schedule(
     row.map(DigestSchedule::try_from).transpose()
 }
 
-/// List digest schedules for `store` ordered by `digest_key`.
+/// List non-staff digest schedules for `store` ordered by `digest_key`.
+/// The legacy scheduler must not fetch facts for an authority-bound digest.
 pub async fn list_schedules(
     tx: &mut Tx<'_>,
     store: u64,
@@ -239,7 +260,7 @@ pub async fn list_schedules(
         "SELECT store, digest_key, cadence, zone, from_email, recipients,
                 include_csv, enabled, revision, updated_by, updated_at_ms
          FROM baskrel_reports.digest_schedules
-         WHERE store = $1 AND ($2 = false OR enabled = true)
+         WHERE store = $1 AND NOT staff AND ($2 = false OR enabled = true)
          ORDER BY digest_key ASC",
     )
     .bind(store_id)
@@ -311,14 +332,6 @@ pub async fn enqueue_digest_emails(
     now_ms: i64,
     rendered: &baskrel_reports::digest::RenderedDigest,
 ) -> Result<DigestEnqueueReceipt, Error> {
-    use baskrel_mail::{MailAttachment, MailCategory, OutboundMessage, Sensitivity};
-    use baskrel_mail_postgres::{EnqueueReceipt, enqueue};
-
-    if rendered.period != *period {
-        return Err(Error::Invalid);
-    }
-    rendered.verify_integrity().map_err(|_| Error::Invalid)?;
-
     let schedule = load_schedule_for_run(
         tx,
         store,
@@ -328,6 +341,34 @@ pub async fn enqueue_digest_emails(
         now_ms,
     )
     .await?;
+    enqueue_locked(tx, &schedule, period, now_ms, rendered, false).await
+}
+
+#[cfg(feature = "mail")]
+pub(crate) async fn enqueue_locked(
+    tx: &mut Tx<'_>,
+    schedule: &DigestSchedule,
+    period: &DigestPeriod,
+    now_ms: i64,
+    rendered: &baskrel_reports::digest::RenderedDigest,
+    guarded: bool,
+) -> Result<DigestEnqueueReceipt, Error> {
+    use baskrel_mail::{MailAttachment, MailCategory, OutboundMessage, Sensitivity};
+    use baskrel_mail_postgres::{EnqueueReceipt, enqueue, enqueue_guarded_digest};
+    let store = schedule.store;
+    let digest_key = schedule.digest_key.as_str();
+    let enqueue_message = async |tx: &mut Tx<'_>, message: &OutboundMessage| {
+        if guarded {
+            enqueue_guarded_digest(tx, store, now_ms, message).await
+        } else {
+            enqueue(tx, store, now_ms, message).await
+        }
+        .map_err(map_mail_error)
+    };
+    if rendered.period != *period {
+        return Err(Error::Invalid);
+    }
+    rendered.verify_integrity().map_err(|_| Error::Invalid)?;
     if schedule.include_csv == rendered.csv_attachments.is_empty() {
         return Err(Error::Invalid);
     }
@@ -368,7 +409,7 @@ pub async fn enqueue_digest_emails(
     }
 
     let recorded_at_ms =
-        match claim_or_load_run(tx, &schedule, period, now_ms, rendered.content_sha256).await? {
+        match claim_or_load_run(tx, schedule, period, now_ms, rendered.content_sha256).await? {
             ClaimOutcome::Claimed { recorded_at_ms } => recorded_at_ms,
             ClaimOutcome::Replayed { existing } => {
                 if existing.from_email != schedule.from_email
@@ -378,9 +419,7 @@ pub async fn enqueue_digest_emails(
                     return Err(Error::Conflict);
                 }
                 for (message, &expected_outbox_id) in messages.iter().zip(&existing.outbox_ids) {
-                    let receipt: EnqueueReceipt = enqueue(tx, store, now_ms, message)
-                        .await
-                        .map_err(map_mail_error)?;
+                    let receipt: EnqueueReceipt = enqueue_message(tx, message).await?;
                     if !receipt.replayed || receipt.outbox_id != expected_outbox_id {
                         return Err(Error::Conflict);
                     }
@@ -397,9 +436,7 @@ pub async fn enqueue_digest_emails(
 
     let mut outbox_ids = Vec::with_capacity(messages.len());
     for message in &messages {
-        let receipt: EnqueueReceipt = enqueue(tx, store, now_ms, message)
-            .await
-            .map_err(map_mail_error)?;
+        let receipt: EnqueueReceipt = enqueue_message(tx, message).await?;
         if receipt.replayed {
             return Err(Error::Conflict);
         }
@@ -454,7 +491,7 @@ async fn load_schedule_for_run(
         "SELECT store, digest_key, cadence, zone, from_email, recipients,
                 include_csv, enabled, revision, updated_by, updated_at_ms
          FROM baskrel_reports.digest_schedules
-         WHERE store = $1 AND digest_key = $2
+         WHERE store = $1 AND digest_key = $2 AND NOT staff
          FOR SHARE",
     )
     .bind(store_id)
@@ -519,12 +556,12 @@ async fn claim_or_load_run(
         "SELECT cadence, zone, start_ms, end_ms, from_email, content_sha256,
                 recipients, outbox_ids, recorded_at_ms
          FROM baskrel_reports.digest_runs
-         WHERE store = $1 AND digest_key = $2 AND period_key = $3";
+         WHERE store = $1 AND digest_key = $2 AND period_key = $3 FOR UPDATE";
     #[cfg(not(feature = "mail"))]
     const EXISTING_RUN_SQL: &str = "SELECT cadence, zone, start_ms, end_ms, content_sha256,
                 recipients, recorded_at_ms
          FROM baskrel_reports.digest_runs
-         WHERE store = $1 AND digest_key = $2 AND period_key = $3";
+         WHERE store = $1 AND digest_key = $2 AND period_key = $3 FOR UPDATE";
 
     let existing_row = sqlx::query_as::<_, RunRow>(EXISTING_RUN_SQL)
         .bind(store_id)
@@ -554,7 +591,7 @@ fn non_negative(now_ms: i64) -> Result<i64, Error> {
     Ok(now_ms)
 }
 
-fn parse_cadence(raw: &str) -> Result<DigestCadence, Error> {
+pub(crate) fn parse_cadence(raw: &str) -> Result<DigestCadence, Error> {
     match raw {
         "daily" => Ok(DigestCadence::Daily),
         "weekly" => Ok(DigestCadence::Weekly),
@@ -563,7 +600,7 @@ fn parse_cadence(raw: &str) -> Result<DigestCadence, Error> {
     }
 }
 
-fn validate_zone(zone: &str) -> Result<(), Error> {
+pub(crate) fn validate_zone(zone: &str) -> Result<(), Error> {
     if zone.trim().is_empty()
         || zone.trim() != zone
         || zone.len() > MAX_ZONE_LEN
@@ -574,7 +611,7 @@ fn validate_zone(zone: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn normalize_email(raw: &str) -> Result<String, Error> {
+pub(crate) fn normalize_email(raw: &str) -> Result<String, Error> {
     if raw.is_empty()
         || raw.len() > MAX_EMAIL_LEN
         || raw.contains(char::is_whitespace)
@@ -614,7 +651,7 @@ fn normalize_email(raw: &str) -> Result<String, Error> {
     Ok(normalized)
 }
 
-fn normalize_recipients(raw: &[String]) -> Result<Vec<String>, Error> {
+pub(crate) fn normalize_recipients(raw: &[String]) -> Result<Vec<String>, Error> {
     if raw.is_empty() || raw.len() > MAX_RECIPIENTS {
         return Err(Error::Invalid);
     }

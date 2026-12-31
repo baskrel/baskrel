@@ -11,7 +11,7 @@ use baskrel_reports::close::{
 };
 use serde::Serialize;
 use sqlx::{Postgres, Transaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Request to prepare one closed register session's Z-close review for approval.
 pub struct PrepareZCloseRequest<'a> {
@@ -652,6 +652,90 @@ pub async fn build_reconciliation<'t>(
     day: &str,
     daily: &DailyCompletionSummary,
 ) -> Result<ReconciliationDataset, Error> {
+    let store_id = validate_day(tx, store, report, day, daily).await?;
+    let rows: Vec<ZCloseLinkRow> = sqlx::query_as(
+        "SELECT register_id, session_id, currency, local_day, start_ms, end_ms,
+                fingerprint, summary_json::text AS summary_json
+         FROM baskrel_pos.z_close_links
+         WHERE store_id = $1 AND report = $2 AND local_day = $3
+         ORDER BY session_id",
+    )
+    .bind(store_id)
+    .bind(report)
+    .bind(day)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    reconcile_links(tx, store_id, report, daily, rows).await
+}
+
+/// The resulting day and its exact register, session and evidence fingerprint bindings.
+pub struct ScopedReconciliation {
+    pub dataset: ReconciliationDataset,
+    pub links: Vec<(i64, i64, Vec<u8>)>,
+}
+
+/// Check every register/session pair in one locked link snapshot before reading
+/// evidence. Only the authorized rows from that statement enter reconciliation.
+pub async fn build_reconciliation_scoped(
+    tx: &mut Transaction<'_, Postgres>,
+    store: u64,
+    report: &str,
+    day: &str,
+    daily: &DailyCompletionSummary,
+    allowed: &BTreeSet<(i64, i64)>,
+) -> Result<ScopedReconciliation, Error> {
+    let store_id = validate_day(tx, store, report, day, daily).await?;
+    let (registers, sessions): (Vec<_>, Vec<_>) = allowed.iter().copied().unzip();
+    let rows: Vec<ZCloseLinkRow> = sqlx::query_as(
+        "SELECT register_id, session_id, currency, local_day, start_ms, end_ms, fingerprint,
+                CASE WHEN (register_id, session_id) IN
+                    (SELECT * FROM unnest($4::bigint[], $5::bigint[]))
+                THEN summary_json::text END AS summary_json
+         FROM baskrel_pos.z_close_links
+         WHERE store_id = $1 AND report = $2 AND local_day = $3
+         ORDER BY session_id FOR SHARE",
+    )
+    .bind(store_id)
+    .bind(report)
+    .bind(day)
+    .bind(registers)
+    .bind(sessions)
+    .fetch_all(&mut **tx)
+    .await?;
+    if rows.iter().any(|row| row.summary_json.is_none()) {
+        return Err(Error::NotFound);
+    }
+    // Variance writers lock their session FOR UPDATE. Acquire all sessions
+    // before reading the first adjustment in a fresh statement.
+    let session_ids: Vec<_> = rows.iter().map(|row| row.session_id).collect();
+    let locked = sqlx::query(
+        "SELECT session_id FROM baskrel_pos.sessions
+         WHERE store_id = $1 AND session_id = ANY($2)
+         ORDER BY session_id FOR SHARE",
+    )
+    .bind(store_id)
+    .bind(session_ids)
+    .execute(&mut **tx)
+    .await?;
+    if locked.rows_affected() != rows.len() as u64 {
+        return Err(Error::Conflict);
+    }
+    let links = rows
+        .iter()
+        .map(|row| (row.register_id, row.session_id, row.fingerprint.clone()))
+        .collect();
+    let dataset = reconcile_links(tx, store_id, report, daily, rows).await?;
+    Ok(ScopedReconciliation { dataset, links })
+}
+
+async fn validate_day(
+    tx: &mut Transaction<'_, Postgres>,
+    store: u64,
+    report: &str,
+    day: &str,
+    daily: &DailyCompletionSummary,
+) -> Result<i64, Error> {
     require_read_committed(tx).await?;
     let store_id = positive_i64(store)?;
     if report.trim().is_empty() || day.trim().is_empty() {
@@ -663,26 +747,34 @@ pub async fn build_reconciliation<'t>(
     // Validate daily summary upfront even when zero Z-close links exist.
     reconcile_day(&[], daily)?;
 
-    type ZCloseLinkRow = (i64, i64, String, String, i64, i64, Vec<u8>, String);
-    let rows: Vec<ZCloseLinkRow> = sqlx::query_as(
-        "SELECT register_id, session_id, currency, local_day, start_ms, end_ms,
-                fingerprint, summary_json::text
-         FROM baskrel_pos.z_close_links
-         WHERE store_id = $1 AND report = $2 AND local_day = $3
-         ORDER BY session_id",
-    )
-    .bind(store_id)
-    .bind(report)
-    .bind(day)
-    .fetch_all(&mut **tx)
-    .await?;
+    Ok(store_id)
+}
 
+#[derive(sqlx::FromRow)]
+struct ZCloseLinkRow {
+    register_id: i64,
+    session_id: i64,
+    currency: String,
+    local_day: String,
+    start_ms: i64,
+    end_ms: i64,
+    fingerprint: Vec<u8>,
+    summary_json: Option<String>,
+}
+
+async fn reconcile_links(
+    tx: &mut Transaction<'_, Postgres>,
+    store_id: i64,
+    report: &str,
+    daily: &DailyCompletionSummary,
+    rows: Vec<ZCloseLinkRow>,
+) -> Result<ReconciliationDataset, Error> {
+    let store = daily.store;
     let mut summaries = Vec::with_capacity(rows.len());
-    for (register_id, session_id, currency, local_day, start_ms, end_ms, fp_bytes, raw_json) in rows
-    {
-        let register_u64 = u64::try_from(register_id).map_err(|_| Error::Invalid)?;
-        let session_u64 = u64::try_from(session_id).map_err(|_| Error::Invalid)?;
-        let expected_fp: [u8; 32] = fp_bytes.try_into().map_err(|_| Error::Invalid)?;
+    for row in rows {
+        let register_u64 = u64::try_from(row.register_id).map_err(|_| Error::Invalid)?;
+        let session_u64 = u64::try_from(row.session_id).map_err(|_| Error::Invalid)?;
+        let expected_fp: [u8; 32] = row.fingerprint.try_into().map_err(|_| Error::Invalid)?;
 
         let record = evidence::load(
             tx,
@@ -707,23 +799,24 @@ pub async fn build_reconciliation<'t>(
         if verified_summary.store != store
             || verified_summary.register_id != register_u64
             || verified_summary.session_id != session_u64
-            || verified_summary.currency != currency
-            || verified_summary.local_day != local_day
-            || verified_summary.start_ms != start_ms
-            || verified_summary.end_ms != end_ms
+            || verified_summary.currency != row.currency
+            || verified_summary.local_day != row.local_day
+            || verified_summary.start_ms != row.start_ms
+            || verified_summary.end_ms != row.end_ms
         {
             return Err(Error::Conflict);
         }
         verified_summary.z_close_fingerprint = expected_fp;
 
         let link_summary: RegisterCloseSummary =
-            serde_json::from_str(&raw_json).map_err(|_| Error::Conflict)?;
+            serde_json::from_str(&row.summary_json.ok_or(Error::Conflict)?)
+                .map_err(|_| Error::Conflict)?;
         if link_summary != verified_summary {
             return Err(Error::Conflict);
         }
 
         let (_variances, variance_sum, _post_close_reclasses, has_variance) =
-            load_post_close_variance_summary(tx, store_id, session_id).await?;
+            load_post_close_variance_summary(tx, store_id, row.session_id).await?;
         verified_summary.post_close_variance_minor = variance_sum;
         verified_summary.has_post_close_variance = has_variance;
         summaries.push(verified_summary);

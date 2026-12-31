@@ -74,6 +74,21 @@ The result uses **Z-close minus daily** for gross, refunds and each tender net. 
 
 Status, session count, gross, refunds, cash rounding and variances remain on the full dataset. The fact ID omits currency. The table represents one store day in one currency.
 
+## Staff report scope
+
+Use `baskrel_reports_postgres::mcp::registry()` for saved reports and register `mcp::schedules::registry()` separately for staff schedules. Preserve `ReadSource` and all required grants in the [combined registry](staff-tools.md#reporting-and-exports). Supply store-local periods, currency, allowed report keys, field access and row assignments on every call. Check the current and proposed definitions before a save. Validate every input before loading facts and apply the same scope to preview, results and CSV.
+
+A page has 1–50 rows. Start at offset `"0"` and pass `next` unchanged for subsequent pages. An exported page includes a header. The staff gateway expects empty `expected_revision` for creation. The underlying Rust publication function uses zero.
+
+## Staff digest authority
+
+Migrate mail through 0004 and reports through 0003 before using [staff schedules](../../how-to/operations/reports.md#schedule-a-digest-and-handle-retries). Stop old mail workers first. Check row-lock privileges on `digest_runs` for recorders replaying a run, including legacy recorders.
+
+1. Under the store authority lock, bind the saved version to its author and profile, report and revision, authorized recipients, sender, zone and source scope. Keep a stable positive `record_scope` revision for the assignment rules. Change it when those rules change. New orders under unchanged rules need no new revision. Store no session or bearer with a schedule.
+2. Before loading facts, rebuild `ScheduleScope` from current assignments, source grants, field access, records, permitted recipients and the strongest applicable tier. Pass `None` for missing authorization. Use `mcp::schedules::authorize_run` or, with `mail` enabled, `mcp::schedules::run` to check and queue guarded items. Commit a pause on loss of authority, including `Ok(None)` from `run`. Roll back errors.
+3. Use `baskrel_mail_postgres::worker::process_outbox_checked`. For each guarded dispatch, use a separate connection to lock authority and resolve the original author, profile, report, recipient set, period and record scope again. Call `mcp::schedules::authorize_delivery` on that store and outbox ID. Commit either boolean before returning. False suppresses delivery. An error leaves the lease recoverable.
+4. Keep provider calls outside locks. A later revocation cannot recall a message already handed off. The ordinary worker leaves guarded items queued. Order requeue and resend cannot bypass the guard. Review and save a fresh version before resuming a paused schedule.
+
 ## Publication and delivery
 
 `baskrel-reports-postgres` uses caller-owned transactions. `Scope` pairs a positive store ID with a stable key of 1–80 lowercase ASCII letters, digits, dots, dashes or underscores. Digest keys follow the same syntax.
@@ -91,7 +106,7 @@ Both listing functions accept limits of 1–100. A revision records the definiti
 
 ### Schedules and periods
 
-`digests::upsert_schedule` creates revision 1 or increments the revision on every update. `load_schedule` reads one schedule. `list_schedules` returns schedules in digest-key order with an optional enabled-only filter.
+For non-staff schedules, `digests::upsert_schedule` creates revision 1 or increments the revision on every update. `load_schedule` reads one schedule. `list_schedules` returns schedules in digest-key order with an optional enabled-only filter.
 
 `DigestScheduleInput` includes cadence, zone, sender, 1–100 recipients, `include_csv` and `enabled`. Addresses are lowercased and limited to 254 bytes. Recipients are sorted and duplicates after normalization cause `Invalid`. A zone is a nonblank string of at most 128 bytes with no control characters or surrounding whitespace.
 

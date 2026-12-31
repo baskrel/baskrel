@@ -8,7 +8,13 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+mcp = ["dep:baskrel-access", "dep:baskrel-mcp", "dep:baskrel-orders-postgres"]
+
 [dependencies]
+baskrel-access = { path = "../baskrel-access", optional = true }
+baskrel-mcp = { path = "../baskrel-mcp", optional = true }
+baskrel-orders-postgres = { path = "../baskrel-orders-postgres", features = ["mcp"], optional = true }
 baskrel-mail = { path = "../baskrel-mail" }
 baskrel-postgres = { path = "../baskrel-postgres" }
 baskrel-values = { path = "../baskrel-values" }

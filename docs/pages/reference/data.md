@@ -45,17 +45,21 @@ Schema names use underscores, for example `baskrel_gift_cards`. Types, constrain
 
 ## baskrel_access
 
-Created by `baskrel-access-postgres`.
+Created by `baskrel-access-postgres`. Migration 0002 adds [owner policy](../how-to/operations/staff-mcp.md), pending reviews and request receipts. A Routine receipt can have a null challenge. Only independently approved receipts mark `independent` true. Restrict this schema to trusted workers.
 
 | Table | Columns |
 | --- | --- |
-| `authorities` | `store`, `epoch`, `serial`, `last_ms`, `audit_capacity`, `attempts_per_minute`, `sessions_per_store`, `sessions_per_person`, `pending_per_store`, `pending_per_person` |
+| `authorities` | `store`, `epoch`, `serial`, `last_ms`, `audit_capacity`, `attempts_per_minute`, `sessions_per_store`, `sessions_per_person`, `pending_per_store`, `pending_per_person`, `policy_digest` |
 | `profiles` | `store`, `profile`, `grants` |
 | `assignments` | `store`, `person`, `profile` |
 | `sessions` | `store`, `serial`, `person`, `profile`, `client`, `expires_ms` |
 | `pending` | `store`, `serial`, `session`, `expires_ms`, `kind`, `profile`, `person`, `grants`, `terms` |
 | `attempts` | `store`, `person`, `attempts` |
-| `receipts` | `store`, `command`, `challenge`, `session`, `at_ms`, `terms` |
+| `receipts` | `store`, `command`, `challenge`, `session`, `at_ms`, `terms`, `independent` |
+| `policies` | `store`, `revision`, `owner`, `ask`, `passkey` |
+| `policy_audit` | `store`, `revision`, `person`, `client`, `at_ms`, `action`, `old_tier`, `new_tier` |
+| `requests` | `store`, `key_digest`, `session`, `person`, `profile`, `client`, `revision`, `fingerprint`, `command`, `expires_ms`, `terms_digest`, `rpc_digests`, `state` |
+| `reviews` | `store`, `challenge`, `session`, `revision`, `expires_ms`, `name`, `fingerprint`, `rpc_digest`, `reference`, `reviewer`, `is_write`, `terms_digest`, `mutation`, `staged`, `approved` |
 | `audit` | `event`, `store`, `person`, `profile`, `client`, `at_ms`, `stage`, `operation`, `target`, `target_profile`, `challenge`, `outcome` |
 
 ## baskrel_carts
@@ -195,11 +199,11 @@ Views: `claim_lines`, `stock_history`.
 
 ## baskrel_mail
 
-Created by `baskrel-mail-postgres`.
+Created by `baskrel-mail-postgres`. Migration 0004 marks [staff digest messages](operations/reporting.md#staff-digest-authority) for a live check before dispatch.
 
 | Table | Columns |
 | --- | --- |
-| `outbox` | `id`, `store`, `idempotency_key`, `event_key`, `category`, `sensitivity`, `from_email`, `to_email`, `reply_to`, `consent_subject`, `subject`, `text_body`, `html_body`, `unsubscribe_url`, `subject_sha256`, `body_sha256`, `payload_fingerprint`, `status`, `attempts`, `lease_token`, `lease_expires_at_ms`, `available_at_ms`, `provider_message_id`, `last_error_code`, `scrubbed_at_ms`, `created_at_ms`, `updated_at_ms`, `provider_accepted_at_ms` |
+| `outbox` | `id`, `store`, `idempotency_key`, `event_key`, `category`, `sensitivity`, `from_email`, `to_email`, `reply_to`, `consent_subject`, `subject`, `text_body`, `html_body`, `unsubscribe_url`, `subject_sha256`, `body_sha256`, `payload_fingerprint`, `status`, `attempts`, `lease_token`, `lease_expires_at_ms`, `available_at_ms`, `provider_message_id`, `last_error_code`, `scrubbed_at_ms`, `created_at_ms`, `updated_at_ms`, `provider_accepted_at_ms`, `digest_guard` |
 | `attachments` | `id`, `outbox_id`, `position`, `filename`, `content_type`, `size_bytes`, `sha256`, `content`, `scrubbed_at_ms` |
 | `delivery_audit` | `id`, `store`, `outbox_id`, `attempt`, `event_key`, `category`, `sensitivity`, `outcome`, `recipient`, `subject_sha256`, `body_sha256`, `subject_preview`, `attachment_count`, `attachment_sha256s`, `provider_message_id`, `error_code`, `occurred_at_ms`, `scrubbed_at_ms` |
 | `triggers` | `store`, `policy`, `updated_by`, `updated_at_ms` |
@@ -250,6 +254,9 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | `line_bundle_declarations` | `order_id`, `revision` |
 | `order_contacts` | `order_id`, `store_id`, `email`, `email_lower`, `name`, `phone`, `billing_json`, `shipping_json`, `revision`, `updated_by`, `updated_at_ms`, `scrubbed_at_ms` |
 | `order_contact_revisions` | `order_id`, `revision`, `command_id`, `actor`, `recorded_ms`, `reason`, `email`, `name`, `phone`, `billing_json`, `shipping_json`, `scrubbed_at_ms` |
+| `payment_inquiries` | `store_id`, `command_id`, `actor`, `order_id`, `attempt_id`, `kind`, `account`, `currency`, `binding`, `target`, `done` |
+
+Migration 0018 allows one active [payment inquiry](../how-to/selling/payment-recovery.md) per attempt. Keep finished rows for deduplication.
 
 ## baskrel_passkeys
 
@@ -320,13 +327,13 @@ Created by `baskrel-privacy-postgres`.
 
 ## baskrel_reports
 
-Created by `baskrel-reports-postgres`.
+Created by `baskrel-reports-postgres`. Migration 0003 records authority for each staff schedule and binds its runs to the source records and delivery. Existing schedules stay on their original path.
 
 | Table | Columns |
 | --- | --- |
 | `revisions` | `store`, `report_key`, `revision`, `actor`, `at_ms`, `definition` |
-| `digest_schedules` | `store`, `digest_key`, `cadence`, `zone`, `from_email`, `recipients`, `include_csv`, `enabled`, `revision`, `updated_by`, `updated_at_ms` |
-| `digest_runs` | `store`, `digest_key`, `period_key`, `cadence`, `zone`, `start_ms`, `end_ms`, `from_email`, `content_sha256`, `recipients`, `recipient_count`, `outbox_ids`, `recorded_at_ms` |
+| `digest_schedules` | `store`, `digest_key`, `cadence`, `zone`, `from_email`, `recipients`, `include_csv`, `enabled`, `revision`, `updated_by`, `updated_at_ms`, `staff`, `report_key`, `report_revision`, `author_profile`, `authority` |
+| `digest_runs` | `store`, `digest_key`, `period_key`, `cadence`, `zone`, `start_ms`, `end_ms`, `from_email`, `content_sha256`, `recipients`, `recipient_count`, `outbox_ids`, `recorded_at_ms`, `staff_revision`, `record_digests`, `delivery_binding` |
 
 ## baskrel_search
 

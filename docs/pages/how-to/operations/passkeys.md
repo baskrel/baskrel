@@ -50,6 +50,14 @@ Suppose a returns operator requests **$18.00 on order 42 at revision 7**. Resolv
 
 After they approve, claim the assertion once. Recheck the live order and pass `Account::proof` directly to `confirm` or `execute` under lock. Record approval consumption, the command receipt and the pending effect atomically. A change to $19.00 or revision 8 requires a new review. Dispatch a provider request only after commit.
 
+## Review a gateway request
+
+For an [adopted staff gateway](staff-mcp.md), handle `approval_required` on the trusted site. Resolve the original session and private review reference independently. Authenticate the requesting person, protect the browser flow and call `Gateway::start_approval`. Show the message as text. Release locks for review. After consent submit the original assertion to `Gateway::approve`. The public MCP result reference cannot start a ceremony.
+
+Claim once, then lock authority, passkey account and ceremony clock before the business record. Check the live policy and exact terms again. A changed amount, new hold or profile switch invalidates the decision. Decline or let the proposal expire if the terms are wrong.
+
+For a standalone protected read, collect the permitted result once with `requests.result`. A scrubbed contact or note must remain inaccessible even at the same order revision. A protected read needed to explain a change can return `read_approved`. Resume the original keyed request and review the write separately. A cancellation signature never authorizes a refund.
+
 ## Recover safely
 
 A matching claimed reference is spent even if the assertion is malformed. On timeout or an interrupted response, check for an existing command receipt before starting another ceremony. For a lost device, independently verify recovery, call `revoke_key` or `reset` and revoke related sessions, approvals and application credentials. A reset requires new enrolment.

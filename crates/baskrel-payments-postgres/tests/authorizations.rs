@@ -12,7 +12,8 @@ use baskrel_payments_moneris::{
     Credentials, Environment, HttpExchange, MonerisCodec, MonerisGateway,
 };
 use baskrel_payments_postgres::worker::{
-    PaymentInquiryPolicy, poll_pending_attempts, reconcile_pending_authorization_ops,
+    PaymentInquiryPolicy, poll_attempt, poll_pending_attempts, reconcile_authorization_op,
+    reconcile_pending_authorization_ops,
 };
 use baskrel_payments_postgres::{
     Error, authorization_for_payment, expiring_authorizations, load_authorization,
@@ -914,6 +915,237 @@ impl PaymentGateway<u8> for MockGateway {
             .remove(&(op_key(request.operation), request.provider_order_id))
             .unwrap_or(Ok(StatusResult::PendingOrUnknown))
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn staff_inquiry_leaves_the_other_attempt_untouched() {
+    let mut db = database().await;
+    let account = "staff-attempt/shop";
+    let first = (99001, 99002);
+    let second = (99003, u64::MAX - 1);
+    let attempt = |id| Attempt {
+        id,
+        account: account.into(),
+        amount: cad(500),
+    };
+    for (order, payment) in [first, second] {
+        let auth = create_open_auth(&mut db, order as u64, account, 500, 10_000).await;
+        transaction(&mut db, async |tx| {
+            start_capture_from_authorization(
+                tx,
+                order,
+                2,
+                "CAD",
+                auth.authorization_id,
+                &attempt(payment),
+                cad(500),
+                0,
+                cad(0),
+                OverCapturePolicy::none(),
+                200,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    }
+
+    let gateway = MockGateway {
+        db_url: std::env::var("BASKREL_TEST_DATABASE_URL").unwrap(),
+        lock_check_auth_op_ids: vec![],
+        lock_check_attempt_ids: vec![first.1, second.1],
+        responses: Mutex::new(HashMap::new()),
+        calls: Mutex::new(Vec::new()),
+    };
+    let policy = PaymentInquiryPolicy {
+        max_inquiries: 2,
+        max_age_ms: None,
+    };
+    let mismatch = (first.0, second.1);
+    let result = poll_attempt(&mut db, &gateway, account, "CAD", 1, 300, policy, mismatch)
+        .await
+        .unwrap();
+    assert_eq!(result, Default::default());
+
+    let (candidates, report) =
+        poll_attempt(&mut db, &gateway, account, "CAD", 1, 400, policy, second)
+            .await
+            .unwrap();
+    assert!(candidates.is_empty());
+    assert_eq!(report.still_pending, 1);
+    assert_eq!(
+        baskrel_payments_postgres::unresolved(&mut db, account)
+            .await
+            .unwrap(),
+        [first, second]
+    );
+
+    gateway.responses.lock().unwrap().insert(
+        ("capture", "ord-99003".into()),
+        Ok(StatusResult::Final(GatewayOutcome::Approved {
+            provider_ref: pref("ord-99003", "late-capture"),
+            occurred_ms: 450,
+        })),
+    );
+    let (candidates, report) =
+        poll_attempt(&mut db, &gateway, account, "CAD", 1, 500, policy, second)
+            .await
+            .unwrap();
+    assert_eq!(report.approved, 1);
+    assert_eq!(candidates.len(), 1);
+    let candidate = candidates.into_iter().next().unwrap();
+    assert_eq!(
+        (candidate.pending.order_id, candidate.pending.payment_id),
+        second
+    );
+    let GatewayOutcome::Approved {
+        provider_ref,
+        occurred_ms,
+    } = candidate.outcome
+    else {
+        panic!("expected an approval")
+    };
+    transaction(&mut db, async |tx| {
+        resolve_payment(
+            tx,
+            second.0,
+            3,
+            "CAD",
+            candidate.pending.kind,
+            &Resolution {
+                attempt: attempt(second.1),
+                occurred_ms,
+                outcome: Outcome::Captured {
+                    reference: provider_ref.encode(),
+                },
+            },
+        )
+        .await?;
+        assert_eq!(
+            load_authorization(tx, second.0 as u64, "CAD", 1)
+                .await?
+                .status,
+            AuthorizationStatus::Captured
+        );
+        start_payment(
+            tx,
+            second.0,
+            4,
+            "CAD",
+            Kind::Refund {
+                capture_id: second.1,
+            },
+            &attempt(99004),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    let settled = poll_attempt(&mut db, &gateway, account, "CAD", 1, 600, policy, second)
+        .await
+        .unwrap();
+    assert_eq!(settled, Default::default());
+    let first_claims: i32 = sqlx::query_scalar(
+        "SELECT inquiry_attempts FROM baskrel_payments.attempt_inquiries WHERE payment_id = $1::text::numeric",
+    )
+    .bind(first.1.to_string())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(first_claims, 0);
+    let ids: Vec<_> = gateway
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.1)
+        .collect();
+    assert_eq!(ids, [second.1, second.1]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn staff_inquiry_claims_only_the_reviewed_authorization_operation() {
+    let mut db = database().await;
+    let account = "staff-authorization/shop";
+    let first = (99005, 99006);
+    let second = (99007, u64::MAX - 2);
+    transaction(&mut db, async |tx| {
+        for (order, operation) in [first, second] {
+            start_authorize(
+                tx,
+                order,
+                operation,
+                account,
+                "CAD",
+                cad(500),
+                cad(500),
+                0,
+                &format!("ord-{order}"),
+                100,
+                10_000,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let gateway = MockGateway {
+        db_url: std::env::var("BASKREL_TEST_DATABASE_URL").unwrap(),
+        lock_check_auth_op_ids: vec![first.1, second.1],
+        lock_check_attempt_ids: vec![],
+        responses: Mutex::new(HashMap::from([(
+            ("authorize", "ord-99007".into()),
+            Err(GatewayError::Transport("timeout".into())),
+        )])),
+        calls: Mutex::new(Vec::new()),
+    };
+    let policy = PaymentInquiryPolicy::single_shot();
+    let mut lookups = Vec::new();
+    let mut token = |id| {
+        lookups.push(id);
+        Some(format!("ot-ephemeral-{id}"))
+    };
+    let mismatch = (first.0, second.1);
+    let empty = reconcile_authorization_op(
+        &mut db, &gateway, account, "CAD", 1, 300, policy, &mut token, mismatch,
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty, Default::default());
+    let timeout = reconcile_authorization_op(
+        &mut db, &gateway, account, "CAD", 1, 400, policy, &mut token, second,
+    )
+    .await
+    .unwrap();
+    assert_eq!(timeout.errors, 1);
+    assert!(timeout.escalated.is_empty());
+    let exhausted = reconcile_authorization_op(
+        &mut db, &gateway, account, "CAD", 1, 500, policy, &mut token, second,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exhausted.escalated, [second.1]);
+    assert_eq!(lookups, [second.1]);
+    let statuses: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT status, inquiry_attempts FROM baskrel_payments.authorization_operations
+         WHERE account = $1 ORDER BY operation_id",
+    )
+    .bind(account)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(statuses, [("pending".into(), 0), ("pending".into(), 1)]);
+    let calls = gateway.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        (calls[0].0, calls[0].1),
+        (GatewayOperation::Authorize, second.1)
+    );
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ The starter Storefront is a local preview with a demo checkout. It has no staff 
 | --- | --- | --- |
 | Guessed or stolen staff passwords | No staff passwords. Staff sign in with [passkeys](../how-to/operations/passkeys.md). | [Passkeys](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-passkeys/README.md) |
 | Too much staff access | One active [profile](../how-to/operations/staff-access.md) per session, checked again on each call. | [Permissions](permissions.md) |
-| An assistant acting on its own | Protected tools only record a proposal. A person confirms outside the assistant. | [Staff tools](../how-to/operations/staff-mcp.md) |
+| An assistant acting on its own | Ask relies on a registered client to present the decision. Passkey requires separate approval on the trusted site. | [Staff tools](../how-to/operations/staff-mcp.md) |
 | Long-lived API keys | Short [OAuth](../how-to/operations/staff-oauth.md) tokens with rotation and revocation. | [OAuth](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-oauth/README.md) |
 | Charging or shipping twice | Command IDs, revisions and locked transactions. | [Transactions](../reference/transactions.md) |
 | Card numbers on your server | The Moneris adapter takes a temporary token from the provider's hosted field, not a card number. | [Moneris](../how-to/selling/moneris.md) |
@@ -18,6 +18,12 @@ The starter Storefront is a local preview with a demo checkout. It has no staff 
 | Bursts of checkout or form requests | An in-memory [rate limiter](../how-to/operations/rate-limits.md) and [form checks](../how-to/operations/forms.md). | [Limiter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-rate-limit/src/lib.rs) |
 
 These protections apply only where your application uses them. A route that changes data without calling the access check is not protected by it.
+
+## Why a prompt can expire
+
+A prompt binds one person, client, session, action, policy and set of reviewed terms. The store releases database locks while someone decides. It checks again on return. A new payment hold can change the required cancellation permission. Erasing a note can invalidate a read. Neither requires a new commercial order revision.
+
+Keep the public result reference separate from private review state and passkey evidence. Expire abandoned staged content. Exclude credentials, prompts, customer data and raw tool arguments from logs. See [approval and retry rules](../reference/operations/mcp.md).
 
 ## What you must supply
 

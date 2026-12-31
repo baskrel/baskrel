@@ -2,6 +2,12 @@
 
 Use `baskrel_feeds::catalog_feed` in a custom integration to export CSV, XML or JSON:API. The starter Storefront’s `/products.json` returns stock data in its own schema. Your integration selects the audience, runs the schedule, transfers files and records destination acceptance.
 
+## Export through the staff gateway
+
+Ask “Export the permitted catalogue as CSV for the web channel.” With the `feeds` feature on `baskrel-staff-postgres`, call [`feeds.export_catalogue`](../../reference/operations/staff-tools.md#reporting-and-exports) with `{"format":"csv","offset":"0","limit":50}`. Use `next` for subsequent offsets. The other formats are `xml` and `json_api`.
+
+Check export, browse, product, price and stock permissions and the assigned records, location and channel. Stop if any required price is hidden. Keep the result private until approved for its destination. The tool does not publish it. For a stock check alone use `inventory.availability` with the location ID as text, offset and limit. It requires availability and stock access.
+
 ## Prepare one public snapshot
 
 1. Restrict export access to the store’s authorized job or operator. Select [published products](../products/publish.md) and visible selling units for this destination. Remove private terms. Resolve guest prices and online availability together.

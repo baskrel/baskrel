@@ -4,7 +4,7 @@ Start with what the quote or receipt shows. This guide is for a store built with
 
 ## Ask your assistant
 
-This needs [staff tools](../operations/staff-mcp.md) with the catalogue tools registered by your host. They can check a product’s tax class, not the rates.
+Use [staff catalogue tools](../operations/staff-mcp.md) to check the product class. For an isolated store with `Read`, [resolve the rate](tax.md#review-a-replacement-through-staff-tools) with `tax.resolve` for the original destination, class and timestamp. Compare the result with `tax.list` and the accepted tax codes. A future cutover or more specific postal rule may explain a difference. Do not rewrite the order or delete an active schedule. Shared unscoped schedules are unavailable through staff tools.
 
 ```text
 Show me product 41 and tell me which tax class it uses.
