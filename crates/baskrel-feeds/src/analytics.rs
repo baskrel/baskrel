@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, validate_currency_code, validate_identifier};
 
 const MAX_PATH_LEN: usize = 2048;
+const MAX_ITEM_NAME_LEN: usize = 512;
 const MAX_ANALYTICS_ITEMS: usize = 500;
 
 /// Supported storefront analytics event kinds.
@@ -25,6 +26,8 @@ pub enum AnalyticsEventKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnalyticsItem {
     pub item_id: String,
+    /// Public product name shown in vendor reports.
+    pub name: Option<String>,
     pub quantity: u32,
     pub unit_price_minor: i64,
 }
@@ -37,6 +40,8 @@ pub struct AnalyticsEvent {
     pub occurred_at_ms: i64,
     pub path: String,
     pub currency: Option<String>,
+    /// Decimal places in the currency's minor unit. Tracking tags require it with an amount.
+    pub currency_scale: Option<u8>,
     pub value_minor: Option<i64>,
     pub items: Vec<AnalyticsItem>,
 }
@@ -92,7 +97,7 @@ pub fn dispatch_analytics_event<S: AnalyticsSink + ?Sized>(
     Ok(true)
 }
 
-fn is_emission_permitted(consent: &AnalyticsConsent) -> bool {
+pub(crate) fn is_emission_permitted(consent: &AnalyticsConsent) -> bool {
     match consent {
         AnalyticsConsent::Denied => false,
         AnalyticsConsent::Granted {
@@ -114,7 +119,7 @@ fn is_emission_permitted(consent: &AnalyticsConsent) -> bool {
     }
 }
 
-fn validate_event(event: &AnalyticsEvent) -> Result<(), Error> {
+pub(crate) fn validate_event(event: &AnalyticsEvent) -> Result<(), Error> {
     validate_identifier(&event.event_id, Error::InvalidField)?;
     if event.occurred_at_ms < 0 {
         return Err(Error::InvalidField);
@@ -137,6 +142,13 @@ fn validate_event(event: &AnalyticsEvent) -> Result<(), Error> {
     }
     for item in &event.items {
         validate_identifier(&item.item_id, Error::InvalidField)?;
+        if item.name.as_ref().is_some_and(|name| {
+            name.trim().is_empty()
+                || name.len() > MAX_ITEM_NAME_LEN
+                || name.chars().any(char::is_control)
+        }) {
+            return Err(Error::InvalidField);
+        }
         if item.quantity == 0 || item.unit_price_minor < 0 {
             return Err(Error::InvalidField);
         }

@@ -1131,9 +1131,11 @@ mod tests {
             occurred_at_ms: effects.now_ms(),
             path: "/orders/bp-100".to_owned(),
             currency: Some("CAD".to_owned()),
+            currency_scale: Some(2),
             value_minor: Some(4299),
             items: vec![AnalyticsItem {
                 item_id: "maple-syrup-500ml".to_owned(),
+                name: None,
                 quantity: 1,
                 unit_price_minor: 4299,
             }],

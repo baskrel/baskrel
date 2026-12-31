@@ -125,7 +125,7 @@ The mail worker claims one message at a time with a lease, so another worker can
 
 ## Schedule and run jobs with `baskrel-jobs-postgres`
 
-Core stays runner-free and ships no background timer loop or daemon. Your application triggers each pass from cron, systemd, AWS Lambda EventBridge, or its own loop by calling `baskrel_jobs_postgres::runner::run_due_once`. The starter Storefront runs none of these jobs.
+Core supplies the runner for one pass and ships no background timer loop or daemon. Your application triggers each pass from cron, systemd, AWS Lambda EventBridge, or its own loop by calling `baskrel_jobs_postgres::runner::run_due_once`. The starter Storefront runs none of these jobs.
 
 1. Run `baskrel_jobs_postgres::migrate(&pool)` on a dedicated migration connection to install schema `baskrel_jobs`.
 2. Register compiled Rust handlers in a `JobRegistry` and seed store defaults with `sync_default_schedules` (insert-if-absent, so staff edits stay intact).
@@ -182,6 +182,8 @@ pub async fn run_tick(
     Ok(())
 }
 ```
+
+This example seeds on every tick, so a deleted default returns on the next one, and an interval job is due at once. To keep a seeded job off, pause it instead of deleting it.
 
 Keep these boundaries in mind when writing handlers:
 

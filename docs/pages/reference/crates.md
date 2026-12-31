@@ -16,7 +16,7 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | [media-store](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-media-store) · [API](../api/baskrel_media_store/) | Content validation, storage by digest and S3 request and response handling. |
 | [seo](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-seo) · [API](../api/baskrel_seo/) | Public metadata from the guest view selected by the store. |
 | [seo-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-seo-postgres) · [API](../api/baskrel_seo_postgres/) | Redirect rules and editorial metadata overrides. |
-| [feeds](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-feeds) · [API](../api/baskrel_feeds/) | Catalogue exports and analytics events subject to consent. |
+| [feeds](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-feeds) · [API](../api/baskrel_feeds/) | Catalogue exports, and analytics events and tracking tags subject to consent. |
 
 ## Prices and carts
 

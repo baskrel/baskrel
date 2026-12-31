@@ -442,6 +442,8 @@ Show the first 50 scheduled background jobs, excluding completed one-time runs, 
 Which background jobs failed today? Show dead-lettered schedules and every failed, lease-expired or attention-needed run from 00:00 today (inclusive) to 00:00 tomorrow (exclusive) UTC as epoch milliseconds.
 ```
 
+The window filters by run start time. To catch overnight runs that failed today, start the window earlier.
+
 ### `jobs.get_run_history`
 
 `Read`, routine.

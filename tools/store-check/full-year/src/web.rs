@@ -5242,8 +5242,10 @@ async fn run_storefront_ops(
         path: "/checkout/complete".to_owned(),
         value_minor: Some(guest_order.totals().gross.minor),
         currency: Some("CAD".to_owned()),
+        currency_scale: Some(2),
         items: vec![AnalyticsItem {
             item_id: item_sku,
+            name: None,
             quantity: item_qty,
             unit_price_minor: item_unit_price,
         }],
@@ -5255,6 +5257,7 @@ async fn run_storefront_ops(
         path: "/products/bp-maple-500".to_owned(),
         value_minor: None,
         currency: None,
+        currency_scale: None,
         items: Vec::new(),
     };
     dispatch_analytics_event(

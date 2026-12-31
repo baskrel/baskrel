@@ -1,6 +1,6 @@
 [package]
 name = "baskrel-feeds"
-description = "SQLx-free consent-gated analytics hooks and deterministic catalog feed exporter"
+description = "SQLx-free consent-gated analytics hooks, storefront tracking tags and deterministic catalog feed exporter"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
