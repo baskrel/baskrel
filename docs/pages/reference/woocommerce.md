@@ -98,6 +98,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Order emails | [Mail queue](../how-to/operations/mail.md). [You write each message](../explanation/email.md) and supply the mail provider. [Ready-made order emails](https://github.com/baskrel/baskrel/issues/70) are tracked. | Core |
 | Abandoned-cart reminders | [Scheduled reminders](../how-to/operations/marketing.md) | Core |
 | Product feeds | [CSV, XML and JSON:API exports](../how-to/operations/feeds.md) | Core |
+| Tracking tags | [Google Tag Manager and Meta Pixel](../how-to/operations/analytics.md#add-google-tag-manager-or-meta-pixel), after consent. You supply the banner. | Core |
 | Analytics reports | A report engine. [Your application supplies the rows](../explanation/reports.md). [Ready-made sales reports](https://github.com/baskrel/baskrel/issues/73) are tracked. | Core |
 | Order attribution | Core’s `OrderMeta` and `list_orders` store and filter an optional sales `channel`; marketing source, medium and campaign attribution are not included. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
 

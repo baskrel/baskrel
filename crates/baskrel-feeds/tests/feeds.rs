@@ -45,9 +45,11 @@ fn sample_event() -> AnalyticsEvent {
         occurred_at_ms: 1_700_000_001_000,
         path: "/checkout/confirmed".to_string(),
         currency: Some("CAD".to_string()),
+        currency_scale: Some(2),
         value_minor: Some(1999),
         items: vec![AnalyticsItem {
             item_id: "sku-beanie".to_string(),
+            name: None,
             quantity: 1,
             unit_price_minor: 1999,
         }],

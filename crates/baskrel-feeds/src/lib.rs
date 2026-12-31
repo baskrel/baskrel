@@ -1,4 +1,4 @@
-//! SQLx-free consent-gated analytics hooks and deterministic catalog feed exporter.
+//! SQLx-free consent-gated analytics hooks, storefront tracking tags and deterministic catalog feed exporter.
 #![forbid(unsafe_code)]
 
 use std::fmt::{self, Write as _};
@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 pub mod analytics;
 pub mod catalog_feed;
+pub mod tags;
 
 const MAX_IDENTIFIER_LEN: usize = 128;
 
