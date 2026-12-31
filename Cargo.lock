@@ -625,6 +625,7 @@ dependencies = [
  "baskrel-cart",
  "baskrel-inventory",
  "baskrel-inventory-postgres",
+ "baskrel-mail",
  "baskrel-mail-postgres",
  "baskrel-mcp",
  "baskrel-order-workflow",

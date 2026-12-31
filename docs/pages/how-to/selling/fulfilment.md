@@ -94,3 +94,32 @@ Run the [progress tests](https://github.com/baskrel/baskrel/blob/main/crates/bas
 ```sh
 cargo +stable test --locked -p baskrel-order-workflow --test progress
 ```
+
+## Record a parcel and queue one notice
+
+For a delivery, use `baskrel-orders-postgres` to record what left in each parcel. Run its migrations through `0019_shipments.sql` on a dedicated connection. Give the runtime role SELECT and INSERT on `baskrel_orders.shipments` and `baskrel_orders.shipment_items`. The order lock also needs UPDATE on the order row. For notifications, set up the [mail outbox](../operations/mail.md) in the same store database.
+
+Suppose order 820 has three mugs on line 10. Two leave today. After checking staff access, payment, physical allocation and the carrier handover, build a `Shipment` with a positive ID unique within this order. Use the reviewed order revision and a trusted actor and time. Here the store uses unit code 3 for individual mugs.
+
+```rust
+use baskrel_orders::Stamp;
+use baskrel_orders_postgres::Shipment;
+use baskrel_values::Quantity;
+
+let parcel = Shipment {
+    id: 1,
+    expected: 0,
+    stamp: Stamp { actor: 17, at_ms: 1_800_000_000_000 },
+    carrier: "Test Express".into(),
+    tracking_number: "PKG-1".into(),
+    items: [(10, Quantity::from_thousandths(2000, 3))].into(),
+};
+```
+
+1. Inside `baskrel_postgres::transaction`, call `record_shipment(tx, 820, currency, &parcel).await?` with the order currency. The adapter locks the order. Each line must have a positive quantity in its stored unit. Core subtracts earlier parcels from the current uncredited quantity. Another parcel of two mugs now fails. One mug fits.
+2. On `true`, queue a transactional `OutboundMessage` with `baskrel_mail_postgres::enqueue(tx, store, now_ms, &notice).await?`. Verify the recipient against the order. Put carrier and tracking details in the body, use a redacted audit and reserve a stable key such as `shipment-820-1` for this notice. A new parcel needs a new notice. If the enqueue receipt has `replayed == true`, return a conflict and investigate the key. Propagate every error to roll back the transaction. Run the mail worker after commit.
+3. If the response is lost, recheck permission and repeat the exact parcel, including its stamp. A matching retry returns `false`. Skip enqueue. A changed parcel under the same ID returns `Conflict`. For a new parcel with a stale revision, reload the order and check the allocation again.
+
+**Which parcels have left for order 820?** Check the caller’s access to this order before calling `list_shipments(tx, 820).await?`. Results are in parcel ID order. Show the buyer only their tracking details and packed items. Keep staff IDs private. Order [export, erasure and retention sweeps](../operations/profile-retention.md#export-erase-and-retain-personal-data-across-adapters) do not include carrier or tracking details. Handle them in your own privacy process. The [transaction tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/tests/orders/shipments.rs) demonstrate a split shipment, a failed notice and competing dispatches.
+
+Recording a parcel leaves the order revision, payment, stock and workflow stage unchanged. Coordinate later edits and cancellations under the same order lock. Commercial actions do not check parcel history. A return reduces the uncredited quantity and leaves the original dispatch on record. Reconcile returns before sending further goods.
