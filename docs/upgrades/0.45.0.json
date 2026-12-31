@@ -117,7 +117,8 @@
       "baskrel-search-postgres: Change::{Rebuild, Withdraw, Offer}, Work, enqueue, claim and finish",
       "baskrel-search-postgres adds begin_build, lock_for_stage, stage, complete_scan, activate, retire and freshness.",
       "baskrel-orders: Summary, Order::summary, payments::Ledger::captured, payments::Ledger::refunded",
-      "baskrel-orders-postgres: OrderMeta, OrderStatus, OrderSummary, BalanceFilter, OrderSort, OrderCursor, OrderNumberQuery, OrderFilter, OrderPage, list_orders, get_order_summary, get_order_summary_by_number, rebuild_order_summary"
+      "baskrel-orders-postgres: OrderMeta, OrderStatus, OrderSummary, BalanceFilter, OrderSort, OrderCursor, OrderNumberQuery, OrderFilter, OrderPage, list_orders, get_order_summary, get_order_summary_by_number, rebuild_order_summary",
+      "baskrel-values: AddressError, PostalAddress, ContactDetails"
     ],
     "changed": [
       {

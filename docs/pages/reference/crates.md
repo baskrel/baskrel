@@ -22,7 +22,7 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 
 | Package | Responsibility |
 | --- | --- |
-| [values](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-values) · [API](../api/baskrel_values/) | [Money, quantities and rounding](values.md). |
+| [values](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-values) · [API](../api/baskrel_values/) | [Money, quantities, rounding, addresses and contacts](values.md). |
 | [pricing](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-pricing) · [API](../api/baskrel_pricing/) | Unit prices by quantity and discounts by qualifying spend. |
 | [coupons](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-coupons) · [API](../api/baskrel_coupons/) | Coupon eligibility, discounts and gift card allocation rules. |
 | [coupons-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-coupons-postgres) · [API](../api/baskrel_coupons_postgres/) | Saved rules, tier schedules and atomic usage reservations. |
