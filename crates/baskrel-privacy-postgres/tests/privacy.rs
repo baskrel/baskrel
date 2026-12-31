@@ -350,7 +350,7 @@ mod five_domain_e2e_tests {
     };
     use baskrel_marketing::abandoned_cart::{AbandonedCartPolicy, CartActivity};
     use baskrel_orders::{Action, NoteVisibility, Order, OrderNote, Reason, Stamp};
-    use baskrel_orders_postgres::{Command, Currency, OrderContact, OrderMeta};
+    use baskrel_orders_postgres::{Command, Currency, OrderContact, OrderMeta, Shipment};
     use baskrel_privacy_postgres::RetentionReason;
     use baskrel_tax::{Rate, RoundAt, Treatment};
     use baskrel_values::{ContactDetails, Money, PostalAddress, Quantity};
@@ -358,6 +358,17 @@ mod five_domain_e2e_tests {
     use tokio::sync::Mutex as AsyncMutex;
 
     static MAIL_WORKER_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+    fn parcel(at_ms: i64, tracking_number: &str) -> Shipment {
+        Shipment {
+            id: 1,
+            expected: 0,
+            stamp: Stamp { actor: 99, at_ms },
+            carrier: "Test Express".into(),
+            tracking_number: tracking_number.into(),
+            items: [(1, Quantity::from_thousandths(1_000, 1))].into(),
+        }
+    }
 
     #[derive(Debug, Copy, Clone, PartialEq, Eq)]
     enum Cash {
@@ -640,6 +651,13 @@ mod five_domain_e2e_tests {
                 .unwrap(),
             )
             .await?;
+            baskrel_orders_postgres::record_shipment(
+                tx,
+                order_alice_old_closed,
+                Cash::Cad,
+                &parcel(base_ts + 500, "ALICE-PKG"),
+            )
+            .await?;
             baskrel_orders_postgres::apply::<Cash, i64>(
                 tx,
                 order_alice_old_closed,
@@ -752,6 +770,13 @@ mod five_domain_e2e_tests {
                     "Carol old order note".to_owned(),
                 )
                 .unwrap(),
+            )
+            .await?;
+            baskrel_orders_postgres::record_shipment(
+                tx,
+                order_carol_old_closed,
+                Cash::Cad,
+                &parcel(base_ts + 500, "CAROL-PKG"),
             )
             .await?;
             baskrel_orders_postgres::apply::<Cash, i64>(
@@ -945,6 +970,7 @@ mod five_domain_e2e_tests {
             assert!(!dbg.contains("alice@example.com"));
             assert!(!dbg.contains("10 Rue Alice"));
             assert!(!dbg.contains("Alice old order note"));
+            assert!(!dbg.contains("ALICE-PKG"));
 
             // Erase Alice at base_ts + 400 days (365-day accounting window => cutoff = base_ts + 35d).
             let erasure = erase_personal_data(
@@ -962,6 +988,7 @@ mod five_domain_e2e_tests {
             assert_eq!(erasure.orders_scrubbed, 1);
             assert_eq!(erasure.order_contact_revisions_scrubbed, 1);
             assert_eq!(erasure.order_notes_scrubbed, 1);
+            assert_eq!(erasure.order_shipments_scrubbed, 1);
             assert_eq!(erasure.forms_scrubbed, 1);
             assert_eq!(erasure.marketing_consents_scrubbed, 1);
             assert_eq!(erasure.marketing_events_scrubbed, 1);
@@ -1042,6 +1069,27 @@ mod five_domain_e2e_tests {
             assert_eq!(replay.orders_scrubbed, erasure.orders_scrubbed);
             assert_eq!(replay.retained_records, erasure.retained_records);
 
+            // A summary saved before parcels were counted still replays.
+            sqlx::query(
+                "UPDATE baskrel_privacy.erasure_audit
+                 SET summary_json = summary_json - 'order_shipments_scrubbed'
+                 WHERE store = $1 AND request_key = 'e2e-erasure-alice-1'",
+            )
+            .bind(i64::try_from(store).unwrap())
+            .execute(&mut **tx)
+            .await?;
+            let earlier = erase_personal_data(
+                tx,
+                store,
+                "e2e-erasure-alice-1",
+                &subject,
+                99,
+                erasure_now_ms + 1_000,
+            )
+            .await?;
+            assert!(earlier.replayed);
+            assert_eq!(earlier.order_shipments_scrubbed, 0);
+
             // 3. Retention sweep at base_ts + 400 days sweeps Carol across ALL 5 domains!
             let sweep = enforce_retention(tx, store, 99, erasure_now_ms + 5_000).await?;
             assert_eq!(sweep.accounts_erased, 1); // Carol's inactive account
@@ -1049,6 +1097,7 @@ mod five_domain_e2e_tests {
             assert_eq!(sweep.orders_scrubbed, 1); // Carol's old closed order
             assert_eq!(sweep.order_contact_revisions_scrubbed, 1);
             assert_eq!(sweep.order_notes_scrubbed, 1);
+            assert_eq!(sweep.order_shipments_scrubbed, 1);
             assert_eq!(sweep.forms_scrubbed, 1); // Carol's old form
             assert_eq!(sweep.marketing_consents_scrubbed, 1); // Carol's old unsubscribed consent
             assert_eq!(sweep.marketing_events_scrubbed, 2);

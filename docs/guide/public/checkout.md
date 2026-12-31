@@ -100,4 +100,4 @@ Ask to preview a quantity change or substitution before editing. Check the line,
 
 ## Which parcels have left for order 820?
 
-Ask an authorized operator to list the recorded shipments for the order. Check the carrier, tracking number and quantity of each item in each parcel. If two of three mugs shipped, one can still leave in a second parcel. The store can queue one notice per parcel. A queued notice alone does not confirm delivery.
+Ask an authorized operator to list the recorded shipments for the order. Check the carrier, tracking number and quantity of each item in each parcel. If two of three mugs shipped, one can still leave in a second parcel. The store can queue one notice per parcel. A queued notice alone does not confirm delivery. If the tracking number shows `[redacted]`, treat it as unavailable. Ask the operator to check the parcel’s erasure time to confirm it was erased. An erased number cannot be recovered.

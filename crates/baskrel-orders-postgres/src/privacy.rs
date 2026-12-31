@@ -1,5 +1,5 @@
 //! Personal data export, accounting-safe erasure, and retention sweeps for order contacts,
-//! contact edit history, and order notes. Immutable accounting rows (`orders`, `quotes`,
+//! contact edit history, order notes, and shipment tracking numbers. Immutable accounting rows (`orders`, `quotes`,
 //! `revisions`, `payments`) are never mutated.
 
 use std::fmt;
@@ -16,7 +16,7 @@ use crate::contacts::{
 use crate::summary::{OrderStatus, ensure_no_unbackfilled_orders, validate_positive_u64};
 use crate::{Error, Tx};
 
-const REDACTED: &str = "[redacted]";
+pub(crate) const REDACTED: &str = "[redacted]";
 
 mod note_visibility_serde {
     use super::*;
@@ -69,6 +69,28 @@ impl fmt::Debug for ExportedOrderNote {
     }
 }
 
+/// Exported parcel with PII-redacted `Debug` formatting.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+pub struct ExportedShipment {
+    pub shipment_id: i64,
+    pub shipped_ms: i64,
+    pub carrier: String,
+    pub tracking_number: String,
+    pub scrubbed_at_ms: Option<i64>,
+}
+
+impl fmt::Debug for ExportedShipment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportedShipment")
+            .field("shipment_id", &self.shipment_id)
+            .field("shipped_ms", &self.shipped_ms)
+            .field("carrier", &self.carrier)
+            .field("tracking_number", &"<redacted>")
+            .field("scrubbed_at_ms", &self.scrubbed_at_ms)
+            .finish()
+    }
+}
+
 /// Exported personal data associated with one order, with PII-redacted `Debug` formatting.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderPersonalData {
@@ -80,6 +102,7 @@ pub struct OrderPersonalData {
     pub contact: Option<StoredOrderContact>,
     pub contact_history: Vec<OrderContactRevision>,
     pub notes: Vec<ExportedOrderNote>,
+    pub shipments: Vec<ExportedShipment>,
 }
 
 impl fmt::Debug for OrderPersonalData {
@@ -93,6 +116,7 @@ impl fmt::Debug for OrderPersonalData {
             .field("contact", &self.contact)
             .field("contact_history_len", &self.contact_history.len())
             .field("notes_len", &self.notes.len())
+            .field("shipments_len", &self.shipments.len())
             .finish()
     }
 }
@@ -121,6 +145,7 @@ pub struct OrderErasureReport {
     pub orders_scrubbed: u64,
     pub contact_revisions_scrubbed: u64,
     pub notes_scrubbed: u64,
+    pub shipments_scrubbed: u64,
     pub retained_orders: Vec<RetainedOrder>,
 }
 
@@ -211,6 +236,21 @@ async fn load_exported_notes(
         });
     }
     Ok(out)
+}
+
+async fn load_exported_shipments(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+) -> Result<Vec<ExportedShipment>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT shipment_id, shipped_ms, carrier, tracking_number, scrubbed_at_ms
+         FROM baskrel_orders.shipments
+         WHERE order_id = $1
+         ORDER BY shipment_id ASC",
+    )
+    .bind(order_id)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 #[cfg(feature = "payments")]
@@ -321,10 +361,29 @@ async fn scrub_locked_order(
     .await?
     .rows_affected();
 
-    if contacts_scrubbed > 0 || revisions_scrubbed > 0 || notes_scrubbed > 0 {
+    let shipments_scrubbed = sqlx::query(
+        "UPDATE baskrel_orders.shipments
+         SET tracking_number = $3,
+             scrubbed_at_ms = $2
+         WHERE order_id = $1
+           AND scrubbed_at_ms IS NULL",
+    )
+    .bind(order_id)
+    .bind(now_ms)
+    .bind(REDACTED)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+
+    if contacts_scrubbed > 0
+        || revisions_scrubbed > 0
+        || notes_scrubbed > 0
+        || shipments_scrubbed > 0
+    {
         report.orders_scrubbed += 1;
         report.contact_revisions_scrubbed += revisions_scrubbed;
         report.notes_scrubbed += notes_scrubbed;
+        report.shipments_scrubbed += shipments_scrubbed;
     }
     Ok(())
 }
@@ -363,12 +422,12 @@ async fn scrub_superseded_revisions(
     Ok(())
 }
 
-/// Export order summaries, contact snapshots, contact edit history, and notes matching
+/// Export order summaries, contact snapshots, contact edit history, notes, and shipments matching
 /// `customer_id` and/or `email` in `store_id`, ordered by `order_id ASC`.
 ///
 /// When an order matches only through a superseded `order_contact_revisions` row (neither
 /// `orders.customer_id` nor current `order_contacts.email_lower` matches), `contact` is `None`,
-/// `notes` is empty, and `contact_history` contains only the matching superseded revisions.
+/// `notes` and `shipments` are empty, and `contact_history` contains only the matching superseded revisions.
 pub async fn export_order_personal_data(
     tx: &mut Tx<'_>,
     store_id: u64,
@@ -426,17 +485,18 @@ pub async fn export_order_personal_data(
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let status = OrderStatus::parse(&row.status)?;
-        let (contact, contact_history, notes) = if row.matched_directly {
+        let (contact, contact_history, notes, shipments) = if row.matched_directly {
             let contact = load_order_contact(tx, store_id, row.order_id).await?;
             let contact_history = load_order_contact_history(tx, store_id, row.order_id).await?;
             let notes = load_exported_notes(tx, row.order_id).await?;
-            (contact, contact_history, notes)
+            let shipments = load_exported_shipments(tx, row.order_id).await?;
+            (contact, contact_history, notes, shipments)
         } else {
             let matched_email = email_lower.as_deref().ok_or(Error::Invalid)?;
             let contact_history =
                 load_order_contact_history_for_email(tx, store_id, row.order_id, matched_email)
                     .await?;
-            (None, contact_history, Vec::new())
+            (None, contact_history, Vec::new(), Vec::new())
         };
         out.push(OrderPersonalData {
             order_id: row.order_id,
@@ -447,12 +507,14 @@ pub async fn export_order_personal_data(
             contact,
             contact_history,
             notes,
+            shipments,
         });
     }
     Ok(out)
 }
 
-/// Scrub personal data (`order_contacts`, `order_contact_revisions`, `notes`) for eligible
+/// Scrub personal data (`order_contacts`, `order_contact_revisions`, `notes`, and
+/// `shipments.tracking_number`) for eligible
 /// closed, settled orders outside the accounting retention window (`closed_ms < accounting_cutoff_ms`).
 ///
 /// Immutable accounting tables (`orders`, `quotes`, `revisions`, `payments`) are never mutated.
@@ -460,7 +522,7 @@ pub async fn export_order_personal_data(
 /// operations when `payments` is enabled), or in-window orders are explicitly reported in
 /// `OrderErasureReport.retained_orders`. When an order matches only through a superseded
 /// `order_contact_revisions` row, only those matching revisions are scrubbed, leaving current
-/// `order_contacts`, non-matching revisions, and `notes` untouched.
+/// `order_contacts`, non-matching revisions, `notes`, and `shipments` untouched.
 pub async fn erase_order_personal_data(
     tx: &mut Tx<'_>,
     store_id: u64,
@@ -549,7 +611,8 @@ pub async fn erase_order_personal_data(
     Ok(report)
 }
 
-/// Retention sweep: scrub unscrubbed contacts, contact revisions, and notes for all closed,
+/// Retention sweep: scrub unscrubbed contacts, contact revisions, notes, and tracking numbers
+/// for all closed,
 /// settled orders in `store_id` with `closed_ms < accounting_cutoff_ms`.
 ///
 /// Open orders, orders with unsettled balances, orders with pending payments (pending capture
@@ -600,6 +663,10 @@ pub async fn scrub_orders_older_than(
                    SELECT 1 FROM baskrel_orders.notes n
                    WHERE n.order_id = o.order_id AND n.scrubbed_at_ms IS NULL
                )
+               OR EXISTS (
+                   SELECT 1 FROM baskrel_orders.shipments s
+                   WHERE s.order_id = o.order_id AND s.scrubbed_at_ms IS NULL
+               )
            )
          ORDER BY o.order_id ASC
          FOR UPDATE";
@@ -627,6 +694,10 @@ pub async fn scrub_orders_older_than(
                OR EXISTS (
                    SELECT 1 FROM baskrel_orders.notes n
                    WHERE n.order_id = o.order_id AND n.scrubbed_at_ms IS NULL
+               )
+               OR EXISTS (
+                   SELECT 1 FROM baskrel_orders.shipments s
+                   WHERE s.order_id = o.order_id AND s.scrubbed_at_ms IS NULL
                )
            )
          ORDER BY o.order_id ASC

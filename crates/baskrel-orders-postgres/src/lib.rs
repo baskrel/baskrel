@@ -30,8 +30,9 @@ mod notes;
 pub use notes::{append_note, list_notes};
 mod privacy;
 pub use privacy::{
-    ExportedOrderNote, OrderErasureReport, OrderPersonalData, OrderRetentionReason, RetainedOrder,
-    erase_order_personal_data, export_order_personal_data, scrub_orders_older_than,
+    ExportedOrderNote, ExportedShipment, OrderErasureReport, OrderPersonalData,
+    OrderRetentionReason, RetainedOrder, erase_order_personal_data, export_order_personal_data,
+    scrub_orders_older_than,
 };
 #[cfg(feature = "inventory")]
 mod promises;
