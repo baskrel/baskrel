@@ -62,7 +62,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Free-shipping coupons | None. [Tracked](https://github.com/baskrel/baskrel/issues/45) | Not included |
 | Fees by item or shipping class | Your application computes the fee. [Tracked](https://github.com/baskrel/baskrel/issues/44) | Not included |
 | Zone for everywhere else | None. [Tracked](https://github.com/baskrel/baskrel/issues/43) | Not included |
-| Shipment tracking | None. [Tracked](https://github.com/baskrel/baskrel/issues/48) | Not included |
+| Shipment tracking | [Record partial shipments, carrier and tracking numbers and queue a notice](../how-to/selling/fulfilment.md#record-a-parcel-and-queue-one-notice) | Core |
 
 ## Checkout, orders and payments
 

@@ -264,6 +264,8 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | `line_bundle_declarations` | `order_id`, `revision` |
 | `order_contacts` | `order_id`, `store_id`, `email`, `email_lower`, `name`, `phone`, `billing_json`, `shipping_json`, `revision`, `updated_by`, `updated_at_ms`, `scrubbed_at_ms` |
 | `order_contact_revisions` | `order_id`, `revision`, `command_id`, `actor`, `recorded_ms`, `reason`, `email`, `name`, `phone`, `billing_json`, `shipping_json`, `scrubbed_at_ms` |
+| `shipments` | `order_id`, `shipment_id`, `order_revision`, `actor`, `shipped_ms`, `carrier`, `tracking_number` |
+| `shipment_items` | `order_id`, `shipment_id`, `line_id`, `unit`, `thousandths` |
 | `payment_inquiries` | `store_id`, `command_id`, `actor`, `order_id`, `attempt_id`, `kind`, `account`, `currency`, `binding`, `target`, `done` |
 
 Migration 0018 allows one active [payment inquiry](../how-to/selling/payment-recovery.md) per attempt. Keep finished rows for deduplication.

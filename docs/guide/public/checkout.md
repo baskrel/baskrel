@@ -97,3 +97,7 @@ Ask for a cancellation preview. Unpaid cancellation requires an eligible open or
 ## Correct an order
 
 Ask to preview a quantity change or substitution before editing. Check the line, new quote, stock, tax and revised balance. For a shipping or fee credit, select the original charge separately. Follow the owner’s approval policy. Use cancellation for the last item. An edit leaves a history of what changed.
+
+## Which parcels have left for order 820?
+
+Ask an authorized operator to list the recorded shipments for the order. Check the carrier, tracking number and quantity of each item in each parcel. If two of three mugs shipped, one can still leave in a second parcel. The store can queue one notice per parcel. A queued notice alone does not confirm delivery.
