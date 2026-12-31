@@ -115,7 +115,7 @@ fn mint_confirmed_permit(
     };
     let session = access.sign_in(actor, 100, 10_000).unwrap();
     let challenge = access
-        .propose(session, 101, 5_000, Request::Perform(command))
+        .propose(session, 101, 5_000, Request::Perform(command.clone()))
         .unwrap();
     match access
         .confirm(session, 102, challenge, &(), Request::Perform(command))
@@ -165,21 +165,19 @@ async fn export_and_erase_orders_enforce_retention_and_preserve_ledger() {
             1_000,
         )
         .await?;
+        let edited_contact = sample_contact("alice.edited@example.com", "200 New St");
         let permit = mint_confirmed_permit(
             store,
             17,
-            OrderContactCommand {
-                store_id: store,
-                order_id: id_eligible,
-                expected_revision: 0,
-            },
+            OrderContactCommand::new(store, id_eligible, 0, 2, &edited_contact, Some("typo_fix"))
+                .unwrap(),
         );
         update_order_contact(
             tx,
             id_eligible,
             0,
             2,
-            &sample_contact("alice.edited@example.com", "200 New St"),
+            &edited_contact,
             Some("typo_fix"),
             permit,
             1_100,
@@ -364,10 +362,9 @@ async fn export_and_erase_orders_enforce_retention_and_preserve_ledger() {
         assert_eq!(c1.scrubbed_at_ms, Some(20_000));
         let h1 = load_order_contact_history(tx, store, id_eligible).await?;
         assert_eq!(h1.len(), 2);
-        assert!(
-            h1.iter()
-                .all(|r| r.contact.is_none() && r.scrubbed_at_ms == Some(20_000))
-        );
+        assert!(h1.iter().all(|r| {
+            r.contact.is_none() && r.reason.is_none() && r.scrubbed_at_ms == Some(20_000)
+        }));
         let n1 = list_notes(tx, id_eligible).await?;
         assert_eq!(n1.len(), 2);
         assert!(n1.iter().all(|n| n.body == "[redacted]"));
@@ -706,6 +703,170 @@ mod payments_privacy_tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn erase_and_sweep_retain_open_authorization_and_pending_auth_operation() {
+        let mut db = connect_fresh().await;
+        let store = 87_621;
+        let customer_id = 87_621_001u64;
+        let gross_minor = sample_order(1_000).original().totals.gross.minor;
+
+        let id_open_auth = 87_621_001i64;
+        let id_pending_auth_op = 87_621_002i64;
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            let meta = |num: &str| OrderMeta {
+                store_id: store,
+                customer_id: Some(customer_id),
+                order_number: Some(num.to_owned()),
+                channel: Some("web".to_owned()),
+            };
+
+            // 1. Cancelled & settled order outside retention window with an OPEN authorization.
+            accept(tx, id_open_auth, &meta("AUTH-OPEN"), &sample_order(1_000)).await?;
+            save_order_contact(
+                tx,
+                id_open_auth,
+                1,
+                &sample_contact("auth@example.com", "1 Open Auth St"),
+                17,
+                1_000,
+            )
+            .await?;
+            baskrel_orders_postgres::request_authorize::<Cash, i64>(
+                tx,
+                id_open_auth,
+                Cash::Cad,
+                87_621_101,
+                "merchant-auth",
+                Money::from_minor(gross_minor, Cash::Cad),
+                "prov-open-1",
+                1_200,
+                50_000,
+            )
+            .await?;
+            let approved = baskrel_payments::gateway::GatewayOutcome::Approved {
+                provider_ref: baskrel_payments::ProviderReference::new("prov-open-1", "txn-open-1")
+                    .unwrap(),
+                occurred_ms: 1_300,
+            };
+            baskrel_payments_postgres::resolve_authorize(
+                tx,
+                87_621_101,
+                "CAD",
+                Cash::Cad,
+                &approved,
+            )
+            .await
+            .map_err(Error::Payment)?;
+            apply::<Cash, i64>(
+                tx,
+                id_open_auth,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_000,
+                    },
+                    action: Action::Cancel(Reason::CustomerRequest),
+                },
+            )
+            .await?;
+
+            // 2. Cancelled & settled order outside retention window with a PENDING authorization operation.
+            accept(
+                tx,
+                id_pending_auth_op,
+                &meta("AUTH-PENDING"),
+                &sample_order(1_000),
+            )
+            .await?;
+            save_order_contact(
+                tx,
+                id_pending_auth_op,
+                1,
+                &sample_contact("auth@example.com", "2 Pending Auth Op St"),
+                17,
+                1_000,
+            )
+            .await?;
+            baskrel_orders_postgres::request_authorize::<Cash, i64>(
+                tx,
+                id_pending_auth_op,
+                Cash::Cad,
+                87_621_102,
+                "merchant-auth",
+                Money::from_minor(gross_minor, Cash::Cad),
+                "prov-pend-1",
+                1_200,
+                50_000,
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_pending_auth_op,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_000,
+                    },
+                    action: Action::Cancel(Reason::CustomerRequest),
+                },
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            // erase_order_personal_data must retain BOTH as PendingPayment and scrub 0.
+            let report = erase_order_personal_data(
+                tx,
+                store,
+                Some(customer_id),
+                Some("auth@example.com"),
+                10_000,
+                20_000,
+            )
+            .await?;
+            assert_eq!(report.orders_scrubbed, 0);
+            assert_eq!(report.contact_revisions_scrubbed, 0);
+            assert_eq!(
+                report.retained_orders,
+                vec![
+                    RetainedOrder {
+                        order_id: id_open_auth,
+                        reason: OrderRetentionReason::PendingPayment,
+                    },
+                    RetainedOrder {
+                        order_id: id_pending_auth_op,
+                        reason: OrderRetentionReason::PendingPayment,
+                    },
+                ]
+            );
+
+            // scrub_orders_older_than must skip BOTH and scrub 0.
+            let sweep = scrub_orders_older_than(tx, store, 10_000, 20_000).await?;
+            assert_eq!(sweep.orders_scrubbed, 0);
+            assert_eq!(sweep.contact_revisions_scrubbed, 0);
+
+            for oid in [id_open_auth, id_pending_auth_op] {
+                let c = load_order_contact(tx, store, oid).await?.unwrap();
+                assert!(c.contact.is_some());
+                assert_eq!(c.scrubbed_at_ms, None);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -864,6 +1025,546 @@ async fn scrub_orders_older_than_and_notes_db_check() {
         .await;
         assert!(check_err.is_err());
 
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn superseded_historical_email_match_isolates_export_and_erasure() {
+    let mut db = connect_fresh().await;
+    let store = 87_630;
+    let bob_customer_id = 87_630_200u64;
+    let id_eligible = 87_630_001i64;
+    let id_in_window = 87_630_002i64;
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let bob_meta = |num: &str| OrderMeta {
+            store_id: store,
+            customer_id: Some(bob_customer_id),
+            order_number: Some(num.to_owned()),
+            channel: Some("web".to_owned()),
+        };
+
+        // 1. Eligible old cancelled order: initially entered with Alice's email by typo,
+        //    then corrected to Bob's contact + Bob's note.
+        accept(tx, id_eligible, &bob_meta("TYPO-OLD"), &sample_order(1_000)).await?;
+        save_order_contact(
+            tx,
+            id_eligible,
+            1,
+            &sample_contact("alice.typo@example.com", "10 Alice Typo Ave"),
+            17,
+            1_000,
+        )
+        .await?;
+        let bob_contact = sample_contact("bob.real@example.com", "20 Bob Real Blvd");
+        let permit = mint_confirmed_permit(
+            store,
+            29,
+            OrderContactCommand::new(
+                store,
+                id_eligible,
+                0,
+                2,
+                &bob_contact,
+                Some("corrected_buyer"),
+            )
+            .unwrap(),
+        );
+        update_order_contact(
+            tx,
+            id_eligible,
+            0,
+            2,
+            &bob_contact,
+            Some("corrected_buyer"),
+            permit,
+            1_100,
+        )
+        .await?;
+        append_note(
+            tx,
+            id_eligible,
+            &OrderNote::new(
+                1,
+                NoteVisibility::Internal,
+                Stamp {
+                    actor: 29,
+                    at_ms: 1_200,
+                },
+                "Bob private delivery code 9999".to_owned(),
+            )?,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            id_eligible,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 29,
+                    at_ms: 2_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+
+        // 2. Open order with Alice typo corrected to Bob -> retained when Alice requests erasure.
+        accept(
+            tx,
+            id_in_window,
+            &bob_meta("TYPO-OPEN"),
+            &sample_order(1_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            id_in_window,
+            1,
+            &sample_contact("alice.typo@example.com", "11 Alice Typo Ave"),
+            17,
+            1_000,
+        )
+        .await?;
+        let permit2 = mint_confirmed_permit(
+            store,
+            29,
+            OrderContactCommand::new(
+                store,
+                id_in_window,
+                0,
+                2,
+                &bob_contact,
+                Some("corrected_buyer"),
+            )
+            .unwrap(),
+        );
+        update_order_contact(
+            tx,
+            id_in_window,
+            0,
+            2,
+            &bob_contact,
+            Some("corrected_buyer"),
+            permit2,
+            1_100,
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        // Alice exports by email: MUST see ONLY her superseded rev 0, never Bob's current contact, rev 1, or notes.
+        let exported =
+            export_order_personal_data(tx, store, None, Some("alice.typo@example.com")).await?;
+        assert_eq!(exported.len(), 2);
+        for item in &exported {
+            assert_eq!(item.contact, None);
+            assert!(item.notes.is_empty());
+            assert_eq!(item.contact_history.len(), 1);
+            assert_eq!(item.contact_history[0].revision, 0);
+            assert_eq!(
+                item.contact_history[0].contact.as_ref().unwrap().email,
+                "alice.typo@example.com"
+            );
+        }
+
+        // Alice erases by email: MUST scrub ONLY her superseded rev 0 on id_eligible,
+        // leaving Bob's current order_contacts, Bob's rev 1, and Bob's notes completely untouched,
+        // while retaining id_in_window as OpenOrder.
+        let report = erase_order_personal_data(
+            tx,
+            store,
+            None,
+            Some("alice.typo@example.com"),
+            10_000,
+            20_000,
+        )
+        .await?;
+        assert_eq!(report.orders_scrubbed, 1);
+        assert_eq!(report.contact_revisions_scrubbed, 1);
+        assert_eq!(report.notes_scrubbed, 0);
+        assert_eq!(
+            report.retained_orders,
+            vec![RetainedOrder {
+                order_id: id_in_window,
+                reason: OrderRetentionReason::OpenOrder,
+            }]
+        );
+
+        // Verify Bob's current contact, rev 1, and notes on id_eligible are untouched!
+        let bob_current = load_order_contact(tx, store, id_eligible).await?.unwrap();
+        assert_eq!(bob_current.scrubbed_at_ms, None);
+        assert_eq!(
+            bob_current.contact.as_ref().unwrap().email,
+            "bob.real@example.com"
+        );
+        assert_eq!(
+            bob_current.billing.as_ref().unwrap().line1,
+            "20 Bob Real Blvd"
+        );
+
+        let history = load_order_contact_history(tx, store, id_eligible).await?;
+        assert_eq!(history.len(), 2);
+        // rev 0 (Alice's typo) is scrubbed:
+        assert_eq!(history[0].revision, 0);
+        assert_eq!(history[0].scrubbed_at_ms, Some(20_000));
+        assert_eq!(history[0].contact, None);
+        assert_eq!(history[0].billing, None);
+        assert_eq!(history[0].reason, None);
+        // rev 1 (Bob's real contact) is untouched:
+        assert_eq!(history[1].revision, 1);
+        assert_eq!(history[1].scrubbed_at_ms, None);
+        assert_eq!(
+            history[1].contact.as_ref().unwrap().email,
+            "bob.real@example.com"
+        );
+        assert_eq!(history[1].reason.as_deref(), Some("corrected_buyer"));
+
+        let notes = list_notes(tx, id_eligible).await?;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "Bob private delivery code 9999");
+
+        // Second export for Alice no longer returns id_eligible (only retained id_in_window).
+        let exported_after =
+            export_order_personal_data(tx, store, None, Some("alice.typo@example.com")).await?;
+        assert_eq!(exported_after.len(), 1);
+        assert_eq!(exported_after[0].order_id, id_in_window);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn concurrent_contact_correction_and_erasure_rechecks_matched_directly_post_lock() {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut setup_db = connect_fresh().await;
+    let store = 87_631;
+    let order_id = 87_631_001i64;
+
+    transaction::<_, Error>(&mut setup_db, async |tx| {
+        accept(
+            tx,
+            order_id,
+            &OrderMeta {
+                store_id: store,
+                customer_id: None,
+                order_number: Some("RACE-CONTACT-1".to_owned()),
+                channel: Some("web".to_owned()),
+            },
+            &sample_order(1_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            order_id,
+            1,
+            &sample_contact("alice.race@example.com", "10 Alice Race St"),
+            17,
+            1_000,
+        )
+        .await?;
+        append_note(
+            tx,
+            order_id,
+            &OrderNote::new(
+                1,
+                NoteVisibility::Internal,
+                Stamp {
+                    actor: 17,
+                    at_ms: 1_200,
+                },
+                "Bob private delivery note".to_owned(),
+            )?,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            order_id,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 17,
+                    at_ms: 2_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Tx2 holds orders FOR UPDATE via update_order_contact (Alice -> Bob) without modifying orders.
+    let mut conn_edit = PgConnection::connect(&url).await.unwrap();
+    let mut tx2 = conn_edit.begin().await.unwrap();
+    let bob_contact = sample_contact("bob.race@example.com", "20 Bob Race Blvd");
+    let permit = mint_confirmed_permit(
+        store,
+        29,
+        OrderContactCommand::new(store, order_id, 0, 2, &bob_contact, Some("fix_buyer")).unwrap(),
+    );
+    update_order_contact(
+        &mut tx2,
+        order_id,
+        0,
+        2,
+        &bob_contact,
+        Some("fix_buyer"),
+        permit,
+        2_500,
+    )
+    .await
+    .unwrap();
+
+    // Tx1 runs erase_order_personal_data for Alice on a second connection and blocks on orders FOR UPDATE.
+    let mut conn_erase = PgConnection::connect(&url).await.unwrap();
+    let erase_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut conn_erase)
+        .await
+        .unwrap();
+    let erase_task = tokio::spawn(async move {
+        transaction::<_, Error>(&mut conn_erase, async |tx1| {
+            erase_order_personal_data(
+                tx1,
+                store,
+                None,
+                Some("alice.race@example.com"),
+                10_000,
+                20_000,
+            )
+            .await
+        })
+        .await
+    });
+
+    // Wait deterministically until Tx1 has evaluated its pre-lock snapshot and is waiting on the lock.
+    let mut waiting = false;
+    for _ in 0..200 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)",
+        )
+        .bind(erase_pid)
+        .fetch_one(&mut setup_db)
+        .await
+        .unwrap();
+        if blocked {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        waiting,
+        "erase_order_personal_data did not block on orders lock"
+    );
+
+    // Commit Tx2 (Alice -> Bob), unblocking Tx1.
+    tx2.commit().await.unwrap();
+    let report = erase_task.await.unwrap().unwrap();
+    assert_eq!(report.orders_scrubbed, 1);
+    assert_eq!(report.contact_revisions_scrubbed, 1);
+    assert_eq!(report.notes_scrubbed, 0);
+
+    // Verify Bob's current contact, rev 1, and order note are untouched while Alice's rev 0 is scrubbed.
+    transaction::<_, Error>(&mut setup_db, async |tx| {
+        let current = load_order_contact(tx, store, order_id).await?.unwrap();
+        assert_eq!(current.scrubbed_at_ms, None);
+        assert_eq!(
+            current.contact.as_ref().unwrap().email,
+            "bob.race@example.com"
+        );
+        assert_eq!(current.billing.as_ref().unwrap().line1, "20 Bob Race Blvd");
+
+        let history = load_order_contact_history(tx, store, order_id).await?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].revision, 0);
+        assert_eq!(history[0].scrubbed_at_ms, Some(20_000));
+        assert_eq!(history[0].contact, None);
+        assert_eq!(history[0].reason, None);
+
+        assert_eq!(history[1].revision, 1);
+        assert_eq!(history[1].scrubbed_at_ms, None);
+        assert_eq!(
+            history[1].contact.as_ref().unwrap().email,
+            "bob.race@example.com"
+        );
+        assert_eq!(history[1].reason.as_deref(), Some("fix_buyer"));
+
+        let notes = list_notes(tx, order_id).await?;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "Bob private delivery note");
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn guest_order_null_customer_id_exports_and_erases_when_customer_id_and_email_both_supplied()
+{
+    let mut db = connect_fresh().await;
+    let store = 87_632;
+    let caller_customer_id = 87_632_999u64;
+    let guest_direct_id = 87_632_001i64;
+    let guest_superseded_id = 87_632_002i64;
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        // 1. Guest order (customer_id = None) directly matching alice.guest@example.com.
+        accept(
+            tx,
+            guest_direct_id,
+            &OrderMeta::for_store(store),
+            &sample_order(1_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            guest_direct_id,
+            1,
+            &sample_contact("alice.guest@example.com", "1 Guest St"),
+            17,
+            1_000,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            guest_direct_id,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 17,
+                    at_ms: 2_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+
+        // 2. Guest order (customer_id = None) matching alice.guest@example.com ONLY on superseded rev 0.
+        accept(
+            tx,
+            guest_superseded_id,
+            &OrderMeta::for_store(store),
+            &sample_order(1_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            guest_superseded_id,
+            1,
+            &sample_contact("alice.guest@example.com", "2 Guest Typo St"),
+            17,
+            1_000,
+        )
+        .await?;
+        let bob = sample_contact("bob.guest@example.com", "3 Bob Guest St");
+        let permit = mint_confirmed_permit(
+            store,
+            29,
+            OrderContactCommand::new(
+                store,
+                guest_superseded_id,
+                0,
+                2,
+                &bob,
+                Some("fix_guest_typo"),
+            )
+            .unwrap(),
+        );
+        update_order_contact(
+            tx,
+            guest_superseded_id,
+            0,
+            2,
+            &bob,
+            Some("fix_guest_typo"),
+            permit,
+            1_500,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            guest_superseded_id,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 17,
+                    at_ms: 2_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Supply BOTH customer_id = Some(...) AND email = Some("alice.guest@example.com").
+    // Guest orders have SQL NULL customer_id and MUST decode cleanly without NULL-bool error.
+    transaction::<_, Error>(&mut db, async |tx| {
+        let exported = export_order_personal_data(
+            tx,
+            store,
+            Some(caller_customer_id),
+            Some("alice.guest@example.com"),
+        )
+        .await?;
+        assert_eq!(exported.len(), 2);
+        assert_eq!(exported[0].order_id, guest_direct_id);
+        assert!(exported[0].contact.is_some());
+        assert_eq!(exported[1].order_id, guest_superseded_id);
+        assert_eq!(exported[1].contact, None);
+        assert_eq!(exported[1].contact_history.len(), 1);
+        assert_eq!(exported[1].contact_history[0].revision, 0);
+
+        let report = erase_order_personal_data(
+            tx,
+            store,
+            Some(caller_customer_id),
+            Some("alice.guest@example.com"),
+            10_000,
+            20_000,
+        )
+        .await?;
+        assert_eq!(report.orders_scrubbed, 2);
+        assert_eq!(report.contact_revisions_scrubbed, 2);
+
+        // Guest direct order fully scrubbed; guest superseded order keeps Bob's current contact & rev 1.
+        assert_eq!(
+            load_order_contact(tx, store, guest_direct_id)
+                .await?
+                .unwrap()
+                .scrubbed_at_ms,
+            Some(20_000)
+        );
+        let bob_current = load_order_contact(tx, store, guest_superseded_id)
+            .await?
+            .unwrap();
+        assert_eq!(bob_current.scrubbed_at_ms, None);
+        assert_eq!(
+            bob_current.contact.as_ref().unwrap().email,
+            "bob.guest@example.com"
+        );
         Ok(())
     })
     .await

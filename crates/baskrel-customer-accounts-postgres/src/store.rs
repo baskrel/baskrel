@@ -198,6 +198,9 @@ fn verify_standing(account: &CustomerAccount) -> Result<(), Error> {
 }
 
 fn check_replay(row: AccountRow, fingerprint: &[u8; 32]) -> Result<RegisterReceipt, Error> {
+    if row.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
     if row.request_fingerprint.as_slice() != fingerprint.as_slice() {
         return Err(Error::Conflict);
     }

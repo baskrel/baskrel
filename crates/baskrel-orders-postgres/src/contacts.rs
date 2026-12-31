@@ -85,7 +85,7 @@ impl fmt::Debug for OrderContactRevision {
             .field("command_id", &self.command_id)
             .field("actor", &self.actor)
             .field("recorded_ms", &self.recorded_ms)
-            .field("reason", &self.reason)
+            .field("reason_present", &self.reason.is_some())
             .field("contact", &self.contact.as_ref().map(|_| REDACTED))
             .field("billing", &self.billing.as_ref().map(|_| REDACTED))
             .field("shipping", &self.shipping.as_ref().map(|_| REDACTED))
@@ -115,12 +115,60 @@ impl Permission for OrderContactPermission {
     }
 }
 
-/// Confirmed staff command binding a contact edit to one store, order, and revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Confirmed staff command binding a contact edit to one store, order, revision,
+/// command ID, normalized contact payload, and optional reason.
+#[derive(Clone, PartialEq, Eq)]
 pub struct OrderContactCommand {
     pub store_id: u64,
     pub order_id: i64,
     pub expected_revision: i64,
+    pub command_id: i64,
+    pub contact: OrderContact,
+    pub reason: Option<String>,
+}
+
+impl fmt::Debug for OrderContactCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OrderContactCommand")
+            .field("store_id", &self.store_id)
+            .field("order_id", &self.order_id)
+            .field("expected_revision", &self.expected_revision)
+            .field("command_id", &self.command_id)
+            .field("contact", &self.contact)
+            .field("reason_present", &self.reason.is_some())
+            .finish()
+    }
+}
+
+impl OrderContactCommand {
+    /// Validate and normalize a contact-edit command for confirmation under `baskrel-access`.
+    pub fn new(
+        store_id: u64,
+        order_id: i64,
+        expected_revision: i64,
+        command_id: i64,
+        contact: &OrderContact,
+        reason: Option<&str>,
+    ) -> Result<Self, Error> {
+        let _ = validate_positive_u64(store_id)?;
+        if order_id <= 0 || expected_revision < 0 || command_id <= 0 {
+            return Err(Error::Invalid);
+        }
+        let norm = NormalizedContact::from_input(contact)?;
+        let reason = normalize_reason(reason)?.map(str::to_owned);
+        Ok(Self {
+            store_id,
+            order_id,
+            expected_revision,
+            command_id,
+            contact: OrderContact {
+                contact: norm.contact,
+                billing: norm.billing,
+                shipping: norm.shipping,
+            },
+            reason,
+        })
+    }
 }
 
 impl Operation for OrderContactCommand {
@@ -136,9 +184,13 @@ impl Operation for OrderContactCommand {
 
     fn in_scope(&self, actor: Actor, _grants: &BTreeSet<Self::Permission>) -> bool {
         self.store_id > 0
+            && i64::try_from(self.store_id).is_ok()
             && actor.store == self.store_id
             && self.order_id > 0
             && self.expected_revision >= 0
+            && self.command_id > 0
+            && NormalizedContact::from_input(&self.contact).is_ok()
+            && normalize_reason(self.reason.as_deref()).is_ok()
     }
 }
 
@@ -518,6 +570,7 @@ pub async fn update_order_contact(
     let (actor, command) = permit.into_parts();
     if command.order_id != order_id
         || command.expected_revision != expected_revision
+        || command.command_id != command_id
         || actor.store != command.store_id
     {
         return Err(Error::Unauthorized);
@@ -528,6 +581,17 @@ pub async fn update_order_contact(
     let actor_i64 = validate_positive_u64(actor.person)?;
     let reason = normalize_reason(reason)?;
     let norm = NormalizedContact::from_input(contact)?;
+    let permit_norm =
+        NormalizedContact::from_input(&command.contact).map_err(|_| Error::Unauthorized)?;
+    let permit_reason =
+        normalize_reason(command.reason.as_deref()).map_err(|_| Error::Unauthorized)?;
+    if permit_norm.contact != norm.contact
+        || permit_norm.billing != norm.billing
+        || permit_norm.shipping != norm.shipping
+        || permit_reason != reason
+    {
+        return Err(Error::Unauthorized);
+    }
 
     let (_, order_store_id) = lock_backfilled_order_store(tx, order_id).await?;
     if command.store_id != order_store_id || actor.store != order_store_id {
@@ -713,6 +777,54 @@ pub async fn load_order_contact_history(
     )
     .bind(store)
     .bind(order_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.summary_revision == -1 {
+            return Err(Error::Invalid);
+        }
+        out.push(row.rev.into_revision()?);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn load_order_contact_history_for_email(
+    tx: &mut Tx<'_>,
+    store_id: u64,
+    order_id: i64,
+    email_lower: &str,
+) -> Result<Vec<OrderContactRevision>, Error> {
+    let store = validate_positive_u64(store_id)?;
+    if order_id <= 0 {
+        return Err(Error::Invalid);
+    }
+    let rows: Vec<HistoryRow> = sqlx::query_as(
+        "SELECT o.summary_revision,
+                r.order_id,
+                r.revision,
+                r.command_id,
+                r.actor,
+                r.recorded_ms,
+                r.reason,
+                r.email,
+                r.name,
+                r.phone,
+                r.billing_json::text AS billing_json,
+                r.shipping_json::text AS shipping_json,
+                r.scrubbed_at_ms
+         FROM baskrel_orders.order_contact_revisions r
+         JOIN baskrel_orders.orders o ON o.order_id = r.order_id
+         WHERE o.store_id = $1
+           AND r.order_id = $2
+           AND r.scrubbed_at_ms IS NULL
+           AND lower(btrim(r.email)) = $3
+         ORDER BY r.revision ASC",
+    )
+    .bind(store)
+    .bind(order_id)
+    .bind(email_lower)
     .fetch_all(&mut **tx)
     .await?;
 

@@ -189,24 +189,27 @@ async fn lock_existing_address(
 
 async fn clear_other_defaults(
     tx: &mut Tx<'_>,
-    store_i: i64,
-    account_i: i64,
-    kind: AddressKind,
+    save: &NormalizedSave,
     exclude_address_i: Option<i64>,
 ) -> Result<(), Error> {
     sqlx::query(
         "UPDATE baskrel_customer_accounts.addresses
-         SET is_default = false
+         SET is_default = false,
+             revision = revision + 1,
+             updated_at_ms = GREATEST(updated_at_ms, $5),
+             updated_by = $6
          WHERE store = $1
            AND account_id = $2
            AND kind = $3
            AND is_default
            AND ($4::bigint IS NULL OR address_id <> $4)",
     )
-    .bind(store_i)
-    .bind(account_i)
-    .bind(kind.as_str())
+    .bind(save.store_i)
+    .bind(save.account_i)
+    .bind(save.kind.as_str())
     .bind(exclude_address_i)
+    .bind(save.now_ms)
+    .bind(save.actor_i)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -227,7 +230,7 @@ async fn create_address(tx: &mut Tx<'_>, save: &NormalizedSave) -> Result<Stored
     }
 
     if save.is_default {
-        clear_other_defaults(tx, save.store_i, save.account_i, save.kind, None).await?;
+        clear_other_defaults(tx, save, None).await?;
     }
 
     let row = sqlx::query_as::<_, AddressRow>(
@@ -284,14 +287,7 @@ async fn update_address(
     }
 
     if save.is_default {
-        clear_other_defaults(
-            tx,
-            save.store_i,
-            save.account_i,
-            save.kind,
-            Some(save.address_i),
-        )
-        .await?;
+        clear_other_defaults(tx, save, Some(save.address_i)).await?;
     }
 
     let row = sqlx::query_as::<_, AddressRow>(

@@ -4,7 +4,7 @@
 use std::fmt;
 
 use baskrel_mail::{AuditOutcome, MailCategory, Sensitivity};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 
 mod outbox;
 mod privacy;
@@ -30,6 +30,7 @@ pub enum Error {
     Mail(baskrel_mail::Error),
     Invalid,
     Conflict,
+    Isolation,
     ActiveTransaction,
 }
 
@@ -40,6 +41,9 @@ impl fmt::Display for Error {
             Self::Mail(err) => write!(f, "mail contract error: {err}"),
             Self::Invalid => f.write_str("invalid mail outbox request"),
             Self::Conflict => f.write_str("mail outbox conflict"),
+            Self::Isolation => {
+                f.write_str("mail privacy mutations require READ COMMITTED isolation")
+            }
             Self::ActiveTransaction => {
                 f.write_str("mail worker cannot run inside an active transaction")
             }
@@ -52,7 +56,7 @@ impl std::error::Error for Error {
         match self {
             Self::Database(err) => Some(err),
             Self::Mail(err) => Some(err),
-            Self::Invalid | Self::Conflict | Self::ActiveTransaction => None,
+            Self::Invalid | Self::Conflict | Self::Isolation | Self::ActiveTransaction => None,
         }
     }
 }
@@ -75,6 +79,19 @@ pub async fn migrate(db: &mut PgConnection) -> Result<(), sqlx::migrate::Migrate
         .dangerous_set_table_name("_baskrel_mail_migrations")
         .run(db)
         .await
+}
+
+pub(crate) async fn require_read_committed(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), Error> {
+    let read_committed: bool =
+        sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !read_committed {
+        return Err(Error::Isolation);
+    }
+    Ok(())
 }
 
 pub(crate) fn positive_i64(value: u64) -> Result<i64, Error> {

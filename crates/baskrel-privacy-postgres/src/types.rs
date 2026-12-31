@@ -11,7 +11,7 @@ use crate::{Error, positive_i64};
 pub(crate) const MIN_RETENTION_DAYS: u32 = 1;
 pub(crate) const MAX_RETENTION_DAYS: u32 = 36_500;
 const MAX_REQUEST_KEY_LEN: usize = 128;
-const SUBJECT_DIGEST_DOMAIN: &[u8] = b"baskrel-privacy-subject-v1";
+const SUBJECT_DIGEST_DOMAIN: &[u8] = b"baskrel-privacy-subject-v2";
 
 /// Input payload for creating or updating a store's retention policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -109,10 +109,14 @@ impl PrivacySubject {
         })
     }
 
-    /// Domain-separated SHA-256 digest of a normalized subject (contains no reversible PII).
-    pub(crate) fn digest(&self) -> [u8; 32] {
+    /// Domain-separated SHA-256 digest of a normalized subject scoped to `(store, request_key)`
+    /// (contains no reversible PII and prevents cross-store or cross-request correlation).
+    pub(crate) fn digest_for(&self, store: u64, request_key: &str) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(SUBJECT_DIGEST_DOMAIN);
+        hasher.update(store.to_be_bytes());
+        hasher.update((request_key.len() as u64).to_be_bytes());
+        hasher.update(request_key.as_bytes());
         match self.customer_id {
             Some(id) => {
                 hasher.update([1u8]);

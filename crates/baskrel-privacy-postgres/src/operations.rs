@@ -6,7 +6,7 @@ use crate::types::{
 };
 #[cfg(any(feature = "mail", feature = "orders"))]
 use crate::types::{RetainedRecord, RetentionReason};
-use crate::{Error, Tx, positive_i64, positive_timestamp};
+use crate::{Error, Tx, positive_i64, positive_timestamp, require_read_committed};
 
 #[cfg(any(
     feature = "accounts",
@@ -91,12 +91,19 @@ pub async fn export_personal_data(
         None
     };
 
+    #[cfg(feature = "accounts")]
+    let resolved_customer_id = normalized
+        .customer_id
+        .or_else(|| account.as_ref().map(|a| a.account.customer_id));
+    #[cfg(not(feature = "accounts"))]
+    let resolved_customer_id = normalized.customer_id;
+
     #[cfg(feature = "orders")]
-    let orders = if normalized.customer_id.is_some() || normalized.email.is_some() {
+    let orders = if resolved_customer_id.is_some() || normalized.email.is_some() {
         baskrel_orders_postgres::export_order_personal_data(
             tx,
             store,
-            normalized.customer_id,
+            resolved_customer_id,
             normalized.email.as_deref(),
         )
         .await?
@@ -128,7 +135,7 @@ pub async fn export_personal_data(
 
     Ok(PersonalDataExport {
         store,
-        customer_id: normalized.customer_id,
+        customer_id: resolved_customer_id,
         account_id: normalized.account_id,
         email: normalized.email,
         #[cfg(feature = "accounts")]
@@ -162,12 +169,13 @@ pub async fn erase_personal_data(
     actor: u64,
     now_ms: i64,
 ) -> Result<ErasureReport, Error> {
+    require_read_committed(tx).await?;
     let store_id = positive_i64(store)?;
     let actor_id = positive_i64(actor)?;
     let now_ms = positive_timestamp(now_ms)?;
     validate_request_key(request_key)?;
     let normalized = subject.normalized()?;
-    let subject_digest = normalized.digest();
+    let subject_digest = normalized.digest_for(store, request_key);
 
     #[cfg(feature = "orders")]
     let order_accounting_cutoff_ms = {
@@ -236,12 +244,25 @@ pub async fn erase_personal_data(
         report.addresses_deleted = a.addresses_deleted;
     }
 
+    #[cfg(all(feature = "accounts", feature = "orders"))]
+    let resolved_customer_id = if normalized.customer_id.is_some() {
+        normalized.customer_id
+    } else if let Some(account_id) = normalized.account_id {
+        baskrel_customer_accounts_postgres::load_account(tx, store, account_id)
+            .await?
+            .map(|a| a.customer_id)
+    } else {
+        None
+    };
+    #[cfg(all(not(feature = "accounts"), feature = "orders"))]
+    let resolved_customer_id = normalized.customer_id;
+
     #[cfg(feature = "orders")]
-    if normalized.customer_id.is_some() || normalized.email.is_some() {
+    if resolved_customer_id.is_some() || normalized.email.is_some() {
         let o = baskrel_orders_postgres::erase_order_personal_data(
             tx,
             store,
-            normalized.customer_id,
+            resolved_customer_id,
             normalized.email.as_deref(),
             order_accounting_cutoff_ms,
             now_ms,
@@ -318,6 +339,7 @@ pub async fn enforce_retention(
     actor: u64,
     now_ms: i64,
 ) -> Result<RetentionSweepReport, Error> {
+    require_read_committed(tx).await?;
     let _ = positive_i64(store)?;
     let _ = positive_i64(actor)?;
     let now_ms = positive_timestamp(now_ms)?;

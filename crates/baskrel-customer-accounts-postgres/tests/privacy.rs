@@ -211,7 +211,8 @@ async fn export_erase_idempotency_and_resurrection_guards() {
         assert_eq!(report2.accounts_erased, 0);
         assert_eq!(report2.addresses_deleted, 0);
 
-        // Account is blocked, profile cleared, erased_at_ms set, addresses deleted, event logged.
+        // Account is blocked, profile cleared, request_fingerprint zeroed, erased_at_ms set,
+        // addresses deleted, event logged.
         let erased = load_account(tx, store, 501).await?.unwrap();
         assert!(erased.blocked);
         assert_eq!(
@@ -222,6 +223,57 @@ async fn export_erase_idempotency_and_resurrection_guards() {
         assert_eq!(erased.erased_at_ms, Some(5_000));
         assert_eq!(erased.revision, 2);
         assert!(list_addresses(tx, store, 501, None).await?.is_empty());
+
+        let stored_fp: Vec<u8> = sqlx::query_scalar(
+            "SELECT request_fingerprint
+             FROM baskrel_customer_accounts.accounts
+             WHERE store = $1 AND account_id = 501",
+        )
+        .bind(i64::try_from(store).unwrap())
+        .fetch_one(&mut **tx)
+        .await?;
+        assert_eq!(stored_fp, vec![0u8; 32]);
+
+        // Replaying register_account on an erased account MUST return Error::Invalid
+        // both for the original profile and for a guessed/different profile (no replay oracle).
+        let mut orig_profile = BTreeMap::new();
+        orig_profile.insert("company_name".to_owned(), "Secret Sweet Co".to_owned());
+        assert!(matches!(
+            register_account(
+                tx,
+                store,
+                &RegistrationInput {
+                    account_id: 501,
+                    customer_id: 1501,
+                    request_key: "reg-501".to_owned(),
+                    tier_key: "retail".to_owned(),
+                    profile: orig_profile,
+                },
+                10,
+                6_000,
+            )
+            .await,
+            Err(Error::Invalid)
+        ));
+        let mut wrong_profile = BTreeMap::new();
+        wrong_profile.insert("company_name".to_owned(), "Other Guess Co".to_owned());
+        assert!(matches!(
+            register_account(
+                tx,
+                store,
+                &RegistrationInput {
+                    account_id: 501,
+                    customer_id: 1501,
+                    request_key: "reg-501".to_owned(),
+                    tier_key: "retail".to_owned(),
+                    profile: wrong_profile,
+                },
+                10,
+                6_000,
+            )
+            .await,
+            Err(Error::Invalid)
+        ));
 
         let events = list_account_events(tx, store, 501).await?;
         assert_eq!(
@@ -393,6 +445,186 @@ async fn erase_inactive_accounts_older_than_and_db_check() {
         .await;
         assert!(check_err.is_err());
 
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn erase_inactive_accounts_preserves_recent_saved_address_activity() {
+    let mut db = connect_fresh().await;
+    let store = 87_511;
+    setup_store(&mut db, store).await;
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let mut profile = BTreeMap::new();
+        profile.insert("company_name".to_owned(), "Active Address Co".to_owned());
+
+        // Account registered at t = 1_000 (< cutoff 3_000), but address updated at t = 4_000 (>= cutoff).
+        register_account(
+            tx,
+            store,
+            &RegistrationInput {
+                account_id: 701,
+                customer_id: 1701,
+                request_key: "reg-701".to_owned(),
+                tier_key: "retail".to_owned(),
+                profile,
+            },
+            10,
+            1_000,
+        )
+        .await?;
+        save_address(
+            tx,
+            store,
+            701,
+            &AddressInput {
+                address_id: 971,
+                kind: AddressKind::Shipping,
+                label: Some("Home".to_owned()),
+                is_default: true,
+                address: sample_address(),
+            },
+            None,
+            10,
+            4_000,
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        // Cutoff 3_000: account's updated_at_ms is 1_000, but address updated_at_ms is 4_000 -> kept!
+        let report1 = erase_inactive_accounts_older_than(tx, store, 3_000, 99, 10_000).await?;
+        assert_eq!(report1.accounts_erased, 0);
+        assert_eq!(report1.addresses_deleted, 0);
+
+        let still_active = load_account(tx, store, 701).await?.unwrap();
+        assert_eq!(still_active.erased_at_ms, None);
+        assert!(!still_active.blocked);
+        assert_eq!(list_addresses(tx, store, 701, None).await?.len(), 1);
+
+        // Once cutoff advances past address activity (cutoff = 5_000), the account is erased.
+        let report2 = erase_inactive_accounts_older_than(tx, store, 5_000, 99, 10_000).await?;
+        assert_eq!(report2.accounts_erased, 1);
+        assert_eq!(report2.addresses_deleted, 1);
+        assert_eq!(
+            load_account(tx, store, 701).await?.unwrap().erased_at_ms,
+            Some(10_000)
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn concurrent_save_address_and_inactive_sweep_rechecks_address_activity_post_lock() {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut setup_db = connect_fresh().await;
+    let store = 87_512;
+    setup_store(&mut setup_db, store).await;
+
+    transaction::<_, Error>(&mut setup_db, async |tx| {
+        let mut profile = BTreeMap::new();
+        profile.insert(
+            "company_name".to_owned(),
+            "Concurrent Address Co".to_owned(),
+        );
+        register_account(
+            tx,
+            store,
+            &RegistrationInput {
+                account_id: 702,
+                customer_id: 1702,
+                request_key: "reg-702".to_owned(),
+                tier_key: "retail".to_owned(),
+                profile,
+            },
+            10,
+            1_000,
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Tx2 holds accounts FOR UPDATE via save_address at t = 4_000 (>= cutoff 3_000) without updating accounts.
+    let mut conn_addr = PgConnection::connect(&url).await.unwrap();
+    let mut tx2 = conn_addr.begin().await.unwrap();
+    save_address(
+        &mut tx2,
+        store,
+        702,
+        &AddressInput {
+            address_id: 972,
+            kind: AddressKind::Shipping,
+            label: Some("Fresh".to_owned()),
+            is_default: true,
+            address: sample_address(),
+        },
+        None,
+        10,
+        4_000,
+    )
+    .await
+    .unwrap();
+
+    // Tx1 runs erase_inactive_accounts_older_than on a second connection and blocks on accounts FOR UPDATE.
+    let mut conn_sweep = PgConnection::connect(&url).await.unwrap();
+    let sweep_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut conn_sweep)
+        .await
+        .unwrap();
+    let sweep_task = tokio::spawn(async move {
+        transaction::<_, Error>(&mut conn_sweep, async |tx1| {
+            erase_inactive_accounts_older_than(tx1, store, 3_000, 99, 10_000).await
+        })
+        .await
+    });
+
+    // Wait deterministically until Tx1 has evaluated its pre-lock snapshot and is waiting on the lock.
+    let mut waiting = false;
+    for _ in 0..200 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)",
+        )
+        .bind(sweep_pid)
+        .fetch_one(&mut setup_db)
+        .await
+        .unwrap();
+        if blocked {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        waiting,
+        "erase_inactive_accounts_older_than did not block on accounts lock"
+    );
+
+    // Commit Tx2 (fresh saved address), unblocking Tx1.
+    tx2.commit().await.unwrap();
+    let report = sweep_task.await.unwrap().unwrap();
+    assert_eq!(report.accounts_erased, 0);
+    assert_eq!(report.addresses_deleted, 0);
+
+    // Verify account 702 is NOT erased and its freshly saved address is intact.
+    transaction::<_, Error>(&mut setup_db, async |tx| {
+        let acct = load_account(tx, store, 702).await?.unwrap();
+        assert_eq!(acct.erased_at_ms, None);
+        assert!(!acct.blocked);
+        let addresses = list_addresses(tx, store, 702, None).await?;
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].address_id, 972);
         Ok(())
     })
     .await

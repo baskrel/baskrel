@@ -46,7 +46,7 @@ impl std::error::Error for AddressError {}
 /// or trusting constructed or deserialized values. `country` validation checks
 /// for exactly two ASCII letters (`^[A-Z]{2}$` after uppercasing) and does not
 /// verify assignment against an ISO 3166-1 registry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PostalAddress {
     pub recipient_name: Option<String>,
@@ -58,6 +58,26 @@ pub struct PostalAddress {
     pub postal_code: Option<String>,
     pub country: String,
     pub phone: Option<String>,
+}
+
+impl fmt::Debug for PostalAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let country =
+            if self.country.len() == 2 && self.country.bytes().all(|b| b.is_ascii_alphabetic()) {
+                self.country.as_str()
+            } else {
+                "<redacted>"
+            };
+        f.debug_struct("PostalAddress")
+            .field("country", &country)
+            .field("has_recipient_name", &self.recipient_name.is_some())
+            .field("has_company", &self.company.is_some())
+            .field("has_line2", &self.line2.is_some())
+            .field("has_region", &self.region.is_some())
+            .field("has_postal_code", &self.postal_code.is_some())
+            .field("has_phone", &self.phone.is_some())
+            .finish()
+    }
 }
 
 impl PostalAddress {
@@ -90,12 +110,22 @@ impl PostalAddress {
 /// Fields are public and `serde` deserialization does not validate them.
 /// Callers must call [`Self::normalized`] or [`Self::validate`] before storing
 /// or trusting constructed or deserialized values.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ContactDetails {
     pub email: String,
     pub name: Option<String>,
     pub phone: Option<String>,
+}
+
+impl fmt::Debug for ContactDetails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactDetails")
+            .field("email_len", &self.email.len())
+            .field("has_name", &self.name.is_some())
+            .field("has_phone", &self.phone.is_some())
+            .finish()
+    }
 }
 
 impl ContactDetails {

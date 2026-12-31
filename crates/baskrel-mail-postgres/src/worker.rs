@@ -272,6 +272,23 @@ async fn insert_lease_lost_audit(
     now_ms: i64,
     subject_preview: Option<&str>,
 ) -> Result<(), Error> {
+    let outbox_scrubbed_at_ms: Option<i64> = sqlx::query_scalar(
+        "SELECT scrubbed_at_ms
+         FROM baskrel_mail.outbox
+         WHERE id = $1
+         FOR SHARE",
+    )
+    .bind(claimed.id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+
+    let (recipient, subject_preview, scrubbed_at_ms) = if outbox_scrubbed_at_ms.is_some() {
+        (REDACTED_SUBJECT, None, Some(now_ms))
+    } else {
+        (claimed.to_email.as_str(), subject_preview, None)
+    };
+
     insert_delivery_audit(
         tx,
         AuditInsert {
@@ -282,7 +299,7 @@ async fn insert_lease_lost_audit(
             category: claimed.category,
             sensitivity: claimed.sensitivity,
             outcome: AuditOutcome::LeaseLost,
-            recipient: &claimed.to_email,
+            recipient,
             subject_sha256: &claimed.subject_sha256,
             body_sha256: &claimed.body_sha256,
             subject_preview,
@@ -290,6 +307,7 @@ async fn insert_lease_lost_audit(
             provider_message_id: None,
             error_code: Some("lease_lost"),
             occurred_at_ms: now_ms,
+            scrubbed_at_ms,
         },
     )
     .await
@@ -792,6 +810,7 @@ async fn commit_outcome(
                 provider_message_id,
                 error_code,
                 occurred_at_ms: now_ms,
+                scrubbed_at_ms: None,
             },
         )
         .await?;

@@ -199,6 +199,9 @@ async fn save_load_list_default_update_and_delete_addresses() {
     .unwrap()
     .unwrap();
     assert!(!ship1_reloaded.is_default);
+    assert_eq!(ship1_reloaded.revision, 2);
+    assert_eq!(ship1_reloaded.updated_at_ms, T0 + 30);
+    assert_eq!(ship1_reloaded.updated_by, 6);
 
     let default_ship = transaction(&mut db, async |tx| {
         default_address(tx, store, account_id, AddressKind::Shipping).await
@@ -249,7 +252,33 @@ async fn save_load_list_default_update_and_delete_addresses() {
     let all_ids: Vec<u64> = all_list.iter().map(|a| a.address_id).collect();
     assert_eq!(all_ids, vec![100, 150, 50, 200]);
 
-    // Update address 200 with expected_revision = Some(1) to become the default shipping address.
+    // Stale update on displaced address 200 with expected_revision = Some(1) must conflict.
+    assert!(matches!(
+        transaction(&mut db, async |tx| {
+            save_address(
+                tx,
+                store,
+                account_id,
+                &addr_input(
+                    200,
+                    AddressKind::Shipping,
+                    Some("Stale Home"),
+                    true,
+                    "101 Main St",
+                    "CA",
+                ),
+                Some(1),
+                7,
+                T0 + 49,
+            )
+            .await
+        })
+        .await
+        .unwrap_err(),
+        Error::Conflict
+    ));
+
+    // Update address 200 with expected_revision = Some(2) to become the default shipping address.
     let ship1_updated = transaction(&mut db, async |tx| {
         save_address(
             tx,
@@ -263,7 +292,7 @@ async fn save_load_list_default_update_and_delete_addresses() {
                 "101 Main St",
                 "CA",
             ),
-            Some(1),
+            Some(2),
             7,
             T0 + 50,
         )
@@ -271,7 +300,7 @@ async fn save_load_list_default_update_and_delete_addresses() {
     })
     .await
     .unwrap();
-    assert_eq!(ship1_updated.revision, 2);
+    assert_eq!(ship1_updated.revision, 3);
     assert!(ship1_updated.is_default);
     assert_eq!(ship1_updated.label.as_deref(), Some("New Home"));
     assert_eq!(ship1_updated.address.line1, "101 Main St");
@@ -286,6 +315,9 @@ async fn save_load_list_default_update_and_delete_addresses() {
     .unwrap()
     .unwrap();
     assert!(!ship2_reloaded.is_default);
+    assert_eq!(ship2_reloaded.revision, 2);
+    assert_eq!(ship2_reloaded.updated_at_ms, T0 + 50);
+    assert_eq!(ship2_reloaded.updated_by, 7);
 
     // Clear default via update (is_default = false) leaves no default shipping address.
     let ship1_cleared = transaction(&mut db, async |tx| {
@@ -301,7 +333,7 @@ async fn save_load_list_default_update_and_delete_addresses() {
                 "101 Main St",
                 "CA",
             ),
-            Some(2),
+            Some(3),
             7,
             T0 + 60,
         )
@@ -309,7 +341,7 @@ async fn save_load_list_default_update_and_delete_addresses() {
     })
     .await
     .unwrap();
-    assert_eq!(ship1_cleared.revision, 3);
+    assert_eq!(ship1_cleared.revision, 4);
     assert!(!ship1_cleared.is_default);
     assert!(
         transaction(&mut db, async |tx| {
@@ -334,7 +366,7 @@ async fn save_load_list_default_update_and_delete_addresses() {
                 "101 Main St",
                 "CA",
             ),
-            Some(3),
+            Some(4),
             7,
             T0 + 70,
         )
@@ -344,7 +376,17 @@ async fn save_load_list_default_update_and_delete_addresses() {
     .unwrap();
     assert_eq!(moved_to_billing.kind, AddressKind::Billing);
     assert!(moved_to_billing.is_default);
-    assert_eq!(moved_to_billing.revision, 4);
+    assert_eq!(moved_to_billing.revision, 5);
+    let bill1_reloaded = transaction(&mut db, async |tx| {
+        load_address(tx, store, account_id, 100).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!bill1_reloaded.is_default);
+    assert_eq!(bill1_reloaded.revision, 2);
+    assert_eq!(bill1_reloaded.updated_at_ms, T0 + 70);
+    assert_eq!(bill1_reloaded.updated_by, 7);
     assert_eq!(
         transaction(&mut db, async |tx| {
             default_address(tx, store, account_id, AddressKind::Billing).await
@@ -358,7 +400,7 @@ async fn save_load_list_default_update_and_delete_addresses() {
 
     // Delete address 200 with matching revision.
     transaction(&mut db, async |tx| {
-        delete_address(tx, store, account_id, 200, 4, 8, T0 + 80).await
+        delete_address(tx, store, account_id, 200, 5, 8, T0 + 80).await
     })
     .await
     .unwrap();
@@ -998,5 +1040,152 @@ async fn minimal_address_self_default_update_and_partial_unique_index_guard() {
         .await
         .unwrap_err(),
         Error::Invalid
+    ));
+}
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn default_displacement_bumps_revision_and_duplicate_id_conflict_preserves_default() {
+    let mut db = connect().await;
+    let store = 920_007;
+    seed_account(&mut db, store, 41, 401).await;
+    seed_account(&mut db, store, 42, 402).await;
+
+    // Seed an address on account 42 to test cross-account duplicate address_id conflict.
+    transaction(&mut db, async |tx| {
+        save_address(
+            tx,
+            store,
+            42,
+            &addr_input(500, AddressKind::Shipping, None, true, "500 Other St", "CA"),
+            None,
+            1,
+            T0 + 5,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    // Create default Address A on account 41.
+    let addr_a = transaction(&mut db, async |tx| {
+        save_address(
+            tx,
+            store,
+            41,
+            &addr_input(
+                100,
+                AddressKind::Shipping,
+                Some("A"),
+                true,
+                "100 First St",
+                "CA",
+            ),
+            None,
+            5,
+            T0 + 10,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(addr_a.revision, 1);
+    assert!(addr_a.is_default);
+
+    // Duplicate create with existing address_id (both same-account and cross-account)
+    // must fail with Conflict and leave Address A's default and revision untouched.
+    for dup_id in [100u64, 500u64] {
+        assert!(matches!(
+            transaction(&mut db, async |tx| {
+                save_address(
+                    tx,
+                    store,
+                    41,
+                    &addr_input(
+                        dup_id,
+                        AddressKind::Shipping,
+                        Some("Dup"),
+                        true,
+                        "999 Dup St",
+                        "CA",
+                    ),
+                    None,
+                    6,
+                    T0 + 20,
+                )
+                .await
+            })
+            .await
+            .unwrap_err(),
+            Error::Conflict
+        ));
+        let still_a = transaction(&mut db, async |tx| load_address(tx, store, 41, 100).await)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(still_a.is_default);
+        assert_eq!(still_a.revision, 1);
+        assert_eq!(still_a.updated_at_ms, T0 + 10);
+        assert_eq!(still_a.updated_by, 5);
+    }
+
+    // Saving Address B as default displaces Address A, bumping A's revision, updated_at_ms, updated_by.
+    let addr_b = transaction(&mut db, async |tx| {
+        save_address(
+            tx,
+            store,
+            41,
+            &addr_input(
+                200,
+                AddressKind::Shipping,
+                Some("B"),
+                true,
+                "200 Second St",
+                "CA",
+            ),
+            None,
+            9,
+            T0 + 30,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(addr_b.revision, 1);
+    assert!(addr_b.is_default);
+
+    let displaced_a = transaction(&mut db, async |tx| load_address(tx, store, 41, 100).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!displaced_a.is_default);
+    assert_eq!(displaced_a.revision, 2);
+    assert_eq!(displaced_a.updated_at_ms, T0 + 30);
+    assert_eq!(displaced_a.updated_by, 9);
+
+    // Stale edit on Address A with expected_revision = Some(1) must return Conflict.
+    assert!(matches!(
+        transaction(&mut db, async |tx| {
+            save_address(
+                tx,
+                store,
+                41,
+                &addr_input(
+                    100,
+                    AddressKind::Shipping,
+                    Some("A stale"),
+                    true,
+                    "100 First St",
+                    "CA",
+                ),
+                Some(1),
+                5,
+                T0 + 40,
+            )
+            .await
+        })
+        .await
+        .unwrap_err(),
+        Error::Conflict
     ));
 }

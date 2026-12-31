@@ -19,7 +19,10 @@ async fn setup_pool_and_conn() -> (PgPool, PgConnection) {
         .await
         .unwrap();
     #[cfg(feature = "orders")]
-    baskrel_orders_postgres::migrate(&mut db).await.unwrap();
+    {
+        baskrel_orders_postgres::migrate(&mut db).await.unwrap();
+        baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    }
     #[cfg(feature = "forms")]
     baskrel_forms_postgres::migrate(&mut db).await.unwrap();
     #[cfg(feature = "marketing")]
@@ -236,6 +239,90 @@ async fn subject_validation_erasure_idempotency_and_conflict() {
         .fetch_one(&mut **tx)
         .await?;
         assert!(!summary_text.contains("alice@example.com"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn privacy_mutations_require_read_committed_and_salt_subject_digest() {
+    let (_pool, mut db) = setup_pool_and_conn().await;
+    let store_a = 87_303;
+    let store_b = 87_304;
+    let policy_input = RetentionPolicyInput {
+        inactive_account_days: Some(365),
+        order_pii_retention_days: 365,
+        forms_retention_days: Some(90),
+        mail_retention_days: Some(90),
+        marketing_retention_days: Some(30),
+    };
+    let subject = PrivacySubject {
+        customer_id: Some(77),
+        account_id: None,
+        email: Some("shared@example.com".to_owned()),
+    };
+
+    // REPEATABLE READ must fail cleanly with Error::Isolation before mutating any table.
+    let mut rr_tx = db.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *rr_tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        save_retention_policy(&mut rr_tx, store_a, &policy_input, None, 10, 1_000).await,
+        Err(Error::Isolation)
+    ));
+    assert!(matches!(
+        erase_personal_data(&mut rr_tx, store_a, "rr-req-1", &subject, 10, 5_000).await,
+        Err(Error::Isolation)
+    ));
+    assert!(matches!(
+        enforce_retention(&mut rr_tx, store_a, 10, 100 * DAY_MS).await,
+        Err(Error::Isolation)
+    ));
+    rr_tx.rollback().await.unwrap();
+
+    // Verify zero mutations occurred and test cross-store / cross-request digest distinctness.
+    transaction::<_, Error>(&mut db, async |tx| {
+        assert!(load_retention_policy(tx, store_a).await?.is_none());
+
+        save_retention_policy(tx, store_a, &policy_input, None, 10, 1_000).await?;
+        save_retention_policy(tx, store_b, &policy_input, None, 10, 1_000).await?;
+
+        erase_personal_data(tx, store_a, "req-shared", &subject, 10, 5_000).await?;
+        erase_personal_data(tx, store_a, "req-second", &subject, 10, 5_001).await?;
+        erase_personal_data(tx, store_b, "req-shared", &subject, 10, 5_002).await?;
+
+        let d_a1: Vec<u8> = sqlx::query_scalar(
+            "SELECT subject_digest FROM baskrel_privacy.erasure_audit
+             WHERE store = $1 AND request_key = 'req-shared'",
+        )
+        .bind(i64::try_from(store_a).unwrap())
+        .fetch_one(&mut **tx)
+        .await?;
+        let d_a2: Vec<u8> = sqlx::query_scalar(
+            "SELECT subject_digest FROM baskrel_privacy.erasure_audit
+             WHERE store = $1 AND request_key = 'req-second'",
+        )
+        .bind(i64::try_from(store_a).unwrap())
+        .fetch_one(&mut **tx)
+        .await?;
+        let d_b1: Vec<u8> = sqlx::query_scalar(
+            "SELECT subject_digest FROM baskrel_privacy.erasure_audit
+             WHERE store = $1 AND request_key = 'req-shared'",
+        )
+        .bind(i64::try_from(store_b).unwrap())
+        .fetch_one(&mut **tx)
+        .await?;
+
+        assert_eq!(d_a1.len(), 32);
+        assert_eq!(d_a2.len(), 32);
+        assert_eq!(d_b1.len(), 32);
+        assert_ne!(d_a1, d_b1, "cross-store digests must differ");
+        assert_ne!(d_a1, d_a2, "distinct request_key digests must differ");
+        assert_ne!(d_a2, d_b1);
         Ok(())
     })
     .await
@@ -976,6 +1063,150 @@ mod five_domain_e2e_tests {
                 sweep.retained_records[0].reason,
                 RetentionReason::InFlightMail
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn account_only_subject_resolves_customer_id_for_orders_export_and_erasure() {
+        let (_pool, mut db) = setup_pool_and_conn().await;
+        let store = 87_402u64;
+        let account_id = 87_402_001u64;
+        let customer_id = 87_402_101u64;
+        let order_id = 87_402_001i64;
+        let base_ts = 100 * DAY_MS;
+        let erasure_now_ms = base_ts + 400 * DAY_MS;
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            save_retention_policy(
+                tx,
+                store,
+                &RetentionPolicyInput {
+                    inactive_account_days: Some(30),
+                    order_pii_retention_days: 365,
+                    forms_retention_days: None,
+                    mail_retention_days: None,
+                    marketing_retention_days: None,
+                },
+                None,
+                99,
+                base_ts,
+            )
+            .await?;
+            baskrel_customer_accounts_postgres::upsert_tier_def(
+                tx,
+                store,
+                TierDefInput {
+                    tier_key: "retail".to_owned(),
+                    approval_required: false,
+                    active: true,
+                },
+                None,
+                99,
+                base_ts,
+            )
+            .await?;
+            baskrel_customer_accounts_postgres::register_account(
+                tx,
+                store,
+                &RegistrationInput {
+                    account_id,
+                    customer_id,
+                    request_key: "acct-only-reg".to_owned(),
+                    tier_key: "retail".to_owned(),
+                    profile: BTreeMap::new(),
+                },
+                99,
+                base_ts,
+            )
+            .await?;
+
+            baskrel_orders_postgres::accept(
+                tx,
+                order_id,
+                &OrderMeta {
+                    store_id: store,
+                    customer_id: Some(customer_id),
+                    order_number: Some("ACCT-ONLY-1".to_owned()),
+                    channel: Some("web".to_owned()),
+                },
+                &sample_order(base_ts),
+            )
+            .await?;
+            baskrel_orders_postgres::save_order_contact(
+                tx,
+                order_id,
+                1,
+                &sample_order_contact("linked@example.com", "50 Linked St"),
+                99,
+                base_ts,
+            )
+            .await?;
+            baskrel_orders_postgres::append_note(
+                tx,
+                order_id,
+                &OrderNote::new(
+                    1,
+                    NoteVisibility::Internal,
+                    Stamp {
+                        actor: 99,
+                        at_ms: base_ts + 500,
+                    },
+                    "Linked account note".to_owned(),
+                )
+                .unwrap(),
+            )
+            .await?;
+            baskrel_orders_postgres::apply::<Cash, i64>(
+                tx,
+                order_id,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 99,
+                        at_ms: base_ts + DAY_MS,
+                    },
+                    action: Action::Cancel(Reason::CustomerRequest),
+                },
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            // Supply ONLY account_id (no customer_id, no email).
+            let subject = PrivacySubject {
+                customer_id: None,
+                account_id: Some(account_id),
+                email: None,
+            };
+
+            let exported = export_personal_data(tx, store, &subject).await?;
+            assert_eq!(exported.customer_id, Some(customer_id));
+            assert!(exported.account.is_some());
+            assert_eq!(exported.orders.len(), 1);
+            assert_eq!(exported.orders[0].order_id, order_id);
+
+            let report =
+                erase_personal_data(tx, store, "acct-only-erasure", &subject, 99, erasure_now_ms)
+                    .await?;
+            assert_eq!(report.accounts_erased, 1);
+            assert_eq!(report.orders_scrubbed, 1);
+            assert_eq!(report.order_contact_revisions_scrubbed, 1);
+            assert_eq!(report.order_notes_scrubbed, 1);
+
+            let c = baskrel_orders_postgres::load_order_contact(tx, store, order_id)
+                .await?
+                .unwrap();
+            assert_eq!(c.contact, None);
+            assert_eq!(c.scrubbed_at_ms, Some(erasure_now_ms));
             Ok(())
         })
         .await

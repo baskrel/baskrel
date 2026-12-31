@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Postgres, Transaction};
 
 use crate::outbox::REDACTED_SUBJECT;
-use crate::{Error, non_negative_timestamp, positive_i64};
+use crate::{Error, non_negative_timestamp, positive_i64, require_read_committed};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -89,18 +89,29 @@ pub async fn export_mail_by_email(
     let normalized_email = normalize_email(email)?;
 
     let rows = sqlx::query_as::<_, ExportedMailRow>(
-        "SELECT id AS outbox_id,
-                event_key,
-                category,
-                status,
-                to_email,
-                subject,
-                created_at_ms,
-                scrubbed_at_ms
-         FROM baskrel_mail.outbox
-         WHERE store = $1
-           AND (lower(to_email) = $2 OR lower(reply_to) = $2)
-         ORDER BY id ASC",
+        "SELECT o.id AS outbox_id,
+                o.event_key,
+                o.category,
+                o.status,
+                o.to_email,
+                o.subject,
+                o.created_at_ms,
+                o.scrubbed_at_ms
+         FROM baskrel_mail.outbox o
+         WHERE o.store = $1
+           AND (
+               lower(o.to_email) = $2
+               OR lower(o.reply_to) = $2
+               OR EXISTS (
+                   SELECT 1
+                   FROM baskrel_mail.delivery_audit a
+                   WHERE a.store = o.store
+                     AND a.outbox_id = o.id
+                     AND a.scrubbed_at_ms IS NULL
+                     AND lower(a.recipient) = $2
+               )
+           )
+         ORDER BY o.id ASC",
     )
     .bind(store_id)
     .bind(&normalized_email)
@@ -224,6 +235,7 @@ pub async fn scrub_mail_by_email(
     email: &str,
     now_ms: i64,
 ) -> Result<MailScrubReport, Error> {
+    require_read_committed(tx).await?;
     let store_id = positive_i64(store)?;
     let normalized_email = normalize_email(email)?;
     let now_ms = non_negative_timestamp(now_ms)?;
@@ -280,6 +292,7 @@ pub async fn scrub_mail_older_than(
     cutoff_ms: i64,
     now_ms: i64,
 ) -> Result<MailScrubReport, Error> {
+    require_read_committed(tx).await?;
     let store_id = positive_i64(store)?;
     let cutoff_ms = non_negative_timestamp(cutoff_ms)?;
     let now_ms = non_negative_timestamp(now_ms)?;

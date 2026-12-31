@@ -124,7 +124,7 @@ fn mint_confirmed_permit(
     };
     let session = access.sign_in(actor, 100, 10_000).unwrap();
     let challenge = access
-        .propose(session, 101, 5_000, Request::Perform(command))
+        .propose(session, 101, 5_000, Request::Perform(command.clone()))
         .unwrap();
     match access
         .confirm(session, 102, challenge, &(), Request::Perform(command))
@@ -224,15 +224,21 @@ async fn guest_order_contact_save_update_and_history_with_confirmed_permit() {
 
     // Correct shipping address using confirmed baskrel-access permit
     let updated = sample_contact("sam.rivera@example.ca", "42 Rue Saint-Jean Apt 3");
-    let permit = mint_confirmed_permit(
+    let update_cmd = OrderContactCommand::new(
         store_id,
-        29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 0,
-        },
-    );
+        order_id,
+        0,
+        11,
+        &updated,
+        Some("  customer_typo  "),
+    )
+    .unwrap();
+    let cmd_debug = format!("{update_cmd:?}");
+    assert!(!cmd_debug.contains("sam.rivera"));
+    assert!(!cmd_debug.contains("42 Rue Saint-Jean"));
+    assert!(!cmd_debug.contains("customer_typo"));
+    assert!(cmd_debug.contains("reason_present: true"));
+    let permit = mint_confirmed_permit(store_id, 29, update_cmd);
     let receipt1 = transaction(&mut conn, async |tx| {
         update_order_contact(
             tx,
@@ -298,6 +304,8 @@ async fn guest_order_contact_save_update_and_history_with_confirmed_permit() {
     let rev_debug = format!("{:?}", history[1]);
     assert!(!rev_debug.contains("sam.rivera"));
     assert!(!rev_debug.contains("42 Rue Saint-Jean"));
+    assert!(!rev_debug.contains("customer_typo"));
+    assert!(rev_debug.contains("reason_present: true"));
 }
 
 #[tokio::test]
@@ -437,11 +445,7 @@ async fn validation_rejects_blank_email_missing_country_and_bad_inputs() {
     let permit = mint_confirmed_permit(
         store_id,
         29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(store_id, order_id, 0, 5, &good, None).unwrap(),
     );
     assert!(matches!(
         transaction(&mut conn, async |tx| {
@@ -469,11 +473,7 @@ async fn validation_rejects_blank_email_missing_country_and_bad_inputs() {
         let permit = mint_confirmed_permit(
             store_id,
             29,
-            OrderContactCommand {
-                store_id,
-                order_id,
-                expected_revision: 0,
-            },
+            OrderContactCommand::new(store_id, order_id, 0, 99, &good, Some("valid")).unwrap(),
         );
         assert!(matches!(
             transaction(&mut conn, async |tx| {
@@ -517,17 +517,13 @@ async fn authorization_enforces_permission_and_permit_binding() {
         client: 1,
     };
     let session = access.sign_in(admin, 100, 10_000).unwrap();
-    let cmd = OrderContactCommand {
-        store_id,
-        order_id,
-        expected_revision: 0,
-    };
+    let cmd = OrderContactCommand::new(store_id, order_id, 0, 2, &contact, None).unwrap();
     assert_eq!(
-        access.authorize(session, 101, cmd).unwrap_err(),
+        access.authorize(session, 101, cmd.clone()).unwrap_err(),
         Denied::Permission
     );
     assert_eq!(
-        access.propose(session, 102, 5_000, Request::Perform(cmd)),
+        access.propose(session, 102, 5_000, Request::Perform(cmd.clone())),
         Err(Denied::Permission)
     );
 
@@ -551,27 +547,71 @@ async fn authorization_enforces_permission_and_permit_binding() {
         Denied::ConfirmationRequired
     );
 
-    // Out-of-scope commands (wrong store, non-positive order_id, negative revision) are denied
+    // Out-of-scope commands (wrong store, non-positive order_id, negative revision, non-positive command_id) are denied
     for bad_cmd in [
         OrderContactCommand {
             store_id: other_store,
             order_id,
             expected_revision: 0,
+            command_id: 2,
+            contact: contact.clone(),
+            reason: None,
         },
         OrderContactCommand {
             store_id,
             order_id: 0,
             expected_revision: 0,
+            command_id: 2,
+            contact: contact.clone(),
+            reason: None,
         },
         OrderContactCommand {
             store_id,
             order_id: -5,
             expected_revision: 0,
+            command_id: 2,
+            contact: contact.clone(),
+            reason: None,
         },
         OrderContactCommand {
             store_id,
             order_id,
             expected_revision: -1,
+            command_id: 2,
+            contact: contact.clone(),
+            reason: None,
+        },
+        OrderContactCommand {
+            store_id,
+            order_id,
+            expected_revision: 0,
+            command_id: 0,
+            contact: contact.clone(),
+            reason: None,
+        },
+        OrderContactCommand {
+            store_id,
+            order_id,
+            expected_revision: 0,
+            command_id: -7,
+            contact: contact.clone(),
+            reason: None,
+        },
+        OrderContactCommand {
+            store_id,
+            order_id,
+            expected_revision: 0,
+            command_id: 2,
+            contact: sample_contact("   ", "10 Rue Laurier"),
+            reason: None,
+        },
+        OrderContactCommand {
+            store_id,
+            order_id,
+            expected_revision: 0,
+            command_id: 2,
+            contact: contact.clone(),
+            reason: Some("bad\nreason".into()),
         },
     ] {
         assert_eq!(
@@ -580,15 +620,71 @@ async fn authorization_enforces_permission_and_permit_binding() {
         );
     }
 
+    // store_id exceeding i64::MAX must also be rejected at authorization time via in_scope.
+    let huge_store = (i64::MAX as u64) + 1;
+    let mut huge_access = Access::bootstrap(
+        huge_store,
+        20,
+        [OrderContactPermission::Edit],
+        2003,
+        AcceptAllProof,
+    );
+    let huge_session = huge_access
+        .sign_in(
+            Actor {
+                store: huge_store,
+                person: 20,
+                profile: Profile::Admin,
+                client: 1,
+            },
+            100,
+            10_000,
+        )
+        .unwrap();
+    assert_eq!(
+        huge_access.propose(
+            huge_session,
+            102,
+            5_000,
+            Request::Perform(OrderContactCommand {
+                store_id: huge_store,
+                order_id,
+                expected_revision: 0,
+                command_id: 2,
+                contact: contact.clone(),
+                reason: None,
+            }),
+        ),
+        Err(Denied::Scope)
+    );
+
+    // OrderContactCommand::new rejects invalid IDs, contact, or reason.
+    assert!(matches!(
+        OrderContactCommand::new(0, order_id, 0, 2, &contact, None),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        OrderContactCommand::new(store_id, 0, 0, 2, &contact, None),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        OrderContactCommand::new(store_id, order_id, -1, 2, &contact, None),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        OrderContactCommand::new(store_id, order_id, 0, 0, &contact, None),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        OrderContactCommand::new(store_id, order_id, 0, 2, &contact, Some("  ")),
+        Err(Error::Invalid)
+    ));
+
     // Permit for wrong store -> Error::Unauthorized
     let wrong_store_permit = mint_confirmed_permit(
         other_store,
         30,
-        OrderContactCommand {
-            store_id: other_store,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(other_store, order_id, 0, 2, &contact, None).unwrap(),
     );
     assert!(matches!(
         transaction(&mut conn, async |tx| {
@@ -612,11 +708,7 @@ async fn authorization_enforces_permission_and_permit_binding() {
     let wrong_order_permit = mint_confirmed_permit(
         store_id,
         30,
-        OrderContactCommand {
-            store_id,
-            order_id: order_id + 1,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(store_id, order_id + 1, 0, 3, &contact, None).unwrap(),
     );
     assert!(matches!(
         transaction(&mut conn, async |tx| {
@@ -640,11 +732,7 @@ async fn authorization_enforces_permission_and_permit_binding() {
     let wrong_rev_permit = mint_confirmed_permit(
         store_id,
         30,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 1,
-        },
+        OrderContactCommand::new(store_id, order_id, 1, 4, &contact, None).unwrap(),
     );
     assert!(matches!(
         transaction(&mut conn, async |tx| {
@@ -653,6 +741,136 @@ async fn authorization_enforces_permission_and_permit_binding() {
         .await,
         Err(Error::Unauthorized)
     ));
+
+    // Confirmed permit bound to Address A / email A / reason A / command_id 50 MUST be rejected
+    // with Error::Unauthorized if passed with Address B, different email, different reason, or different command_id.
+    let address_a = sample_contact("alice.a@example.ca", "100 Address A");
+    let address_b = sample_contact("alice.a@example.ca", "200 Address B");
+    let diff_email = sample_contact("mallory@example.ca", "100 Address A");
+    let cmd_a =
+        OrderContactCommand::new(store_id, order_id, 0, 50, &address_a, Some("address_a_fix"))
+            .unwrap();
+
+    // Swapped shipping address -> Unauthorized
+    let permit_addr_b = mint_confirmed_permit(store_id, 30, cmd_a.clone());
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            update_order_contact(
+                tx,
+                order_id,
+                0,
+                50,
+                &address_b,
+                Some("address_a_fix"),
+                permit_addr_b,
+                1_100,
+            )
+            .await
+        })
+        .await,
+        Err(Error::Unauthorized)
+    ));
+
+    // Swapped email -> Unauthorized
+    let permit_diff_email = mint_confirmed_permit(store_id, 30, cmd_a.clone());
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            update_order_contact(
+                tx,
+                order_id,
+                0,
+                50,
+                &diff_email,
+                Some("address_a_fix"),
+                permit_diff_email,
+                1_100,
+            )
+            .await
+        })
+        .await,
+        Err(Error::Unauthorized)
+    ));
+
+    // Swapped reason -> Unauthorized
+    let permit_diff_reason = mint_confirmed_permit(store_id, 30, cmd_a.clone());
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            update_order_contact(
+                tx,
+                order_id,
+                0,
+                50,
+                &address_a,
+                Some("other_reason"),
+                permit_diff_reason,
+                1_100,
+            )
+            .await
+        })
+        .await,
+        Err(Error::Unauthorized)
+    ));
+
+    // Omitted reason -> Unauthorized
+    let permit_none_reason = mint_confirmed_permit(store_id, 30, cmd_a.clone());
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            update_order_contact(
+                tx,
+                order_id,
+                0,
+                50,
+                &address_a,
+                None,
+                permit_none_reason,
+                1_100,
+            )
+            .await
+        })
+        .await,
+        Err(Error::Unauthorized)
+    ));
+
+    // Swapped command_id -> Unauthorized
+    let permit_diff_cmd = mint_confirmed_permit(store_id, 30, cmd_a.clone());
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            update_order_contact(
+                tx,
+                order_id,
+                0,
+                51,
+                &address_a,
+                Some("address_a_fix"),
+                permit_diff_cmd,
+                1_100,
+            )
+            .await
+        })
+        .await,
+        Err(Error::Unauthorized)
+    ));
+
+    // Exact normalized match succeeds
+    let address_a_unnorm = sample_contact("  ALICE.A@Example.CA ", " 100 Address A ");
+    let permit_ok = mint_confirmed_permit(store_id, 30, cmd_a);
+    let applied = transaction(&mut conn, async |tx| {
+        update_order_contact(
+            tx,
+            order_id,
+            0,
+            50,
+            &address_a_unnorm,
+            Some("  address_a_fix "),
+            permit_ok,
+            1_100,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(applied.revision, 1);
+    assert!(!applied.replayed);
 }
 
 #[tokio::test]
@@ -706,11 +924,7 @@ async fn stale_revisions_and_idempotent_or_conflicting_replays() {
     let permit_reuse0 = mint_confirmed_permit(
         store_id,
         17,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(store_id, order_id, 0, 100, &initial, None).unwrap(),
     );
     assert!(matches!(
         transaction(&mut conn, async |tx| {
@@ -725,11 +939,7 @@ async fn stale_revisions_and_idempotent_or_conflicting_replays() {
     let permit1 = mint_confirmed_permit(
         store_id,
         29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(store_id, order_id, 0, 101, &rev1_contact, Some("typo")).unwrap(),
     );
     let r1 = transaction(&mut conn, async |tx| {
         update_order_contact(
@@ -773,11 +983,7 @@ async fn stale_revisions_and_idempotent_or_conflicting_replays() {
     let stale_permit = mint_confirmed_permit(
         store_id,
         29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(store_id, order_id, 0, 102, &rev2_contact, None).unwrap(),
     );
     assert!(matches!(
         transaction(&mut conn, async |tx| {
@@ -801,11 +1007,8 @@ async fn stale_revisions_and_idempotent_or_conflicting_replays() {
     let permit2 = mint_confirmed_permit(
         store_id,
         29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 1,
-        },
+        OrderContactCommand::new(store_id, order_id, 1, 102, &rev2_contact, Some("relocated"))
+            .unwrap(),
     );
     let r2 = transaction(&mut conn, async |tx| {
         update_order_contact(
@@ -834,11 +1037,7 @@ async fn stale_revisions_and_idempotent_or_conflicting_replays() {
     let replay1_permit = mint_confirmed_permit(
         store_id,
         29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(store_id, order_id, 0, 101, &rev1_contact, Some("typo")).unwrap(),
     );
     let r1_replay = transaction(&mut conn, async |tx| {
         update_order_contact(
@@ -874,11 +1073,7 @@ async fn stale_revisions_and_idempotent_or_conflicting_replays() {
         let p = mint_confirmed_permit(
             store_id,
             actor,
-            OrderContactCommand {
-                store_id,
-                order_id,
-                expected_revision: exp_rev,
-            },
+            OrderContactCommand::new(store_id, order_id, exp_rev, 101, payload, reason).unwrap(),
         );
         assert!(matches!(
             transaction(&mut conn, async |tx| {
@@ -910,11 +1105,7 @@ async fn scrubbed_contact_refuses_edits_and_loads_with_none_pii() {
     let permit = mint_confirmed_permit(
         store_id,
         29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(store_id, order_id, 0, 2, &updated, Some("correction")).unwrap(),
     );
     transaction(&mut conn, async |tx| {
         update_order_contact(
@@ -1001,11 +1192,7 @@ async fn scrubbed_contact_refuses_edits_and_loads_with_none_pii() {
     let edit_permit = mint_confirmed_permit(
         store_id,
         29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 1,
-        },
+        OrderContactCommand::new(store_id, order_id, 1, 3, &updated, None).unwrap(),
     );
     assert!(matches!(
         transaction(&mut conn, async |tx| {
@@ -1052,11 +1239,7 @@ async fn legacy_unbackfilled_order_fails_closed() {
     let permit = mint_confirmed_permit(
         1,
         29,
-        OrderContactCommand {
-            store_id: 1,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(1, order_id, 0, 2, &contact, None).unwrap(),
     );
     assert!(matches!(
         transaction(&mut conn, async |tx| {
@@ -1099,11 +1282,7 @@ async fn legacy_unbackfilled_order_fails_closed() {
     let permit2 = mint_confirmed_permit(
         store_id,
         29,
-        OrderContactCommand {
-            store_id,
-            order_id,
-            expected_revision: 0,
-        },
+        OrderContactCommand::new(store_id, order_id, 0, 2, &email_only, None).unwrap(),
     );
     let r1 = transaction(&mut conn, async |tx| {
         update_order_contact(tx, order_id, 0, 2, &email_only, None, permit2, 1_800).await

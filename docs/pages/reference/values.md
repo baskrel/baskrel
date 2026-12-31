@@ -50,7 +50,7 @@ At 5% exclusive tax with line rounding, a 9.9-cent base incurs zero cents in tax
 
 ## Postal addresses and contacts
 
-`baskrel-values` also provides `PostalAddress`, `ContactDetails` and `AddressError`. `PostalAddress` and `ContactDetails` support optional `serde` serialization and deserialization (`AddressError` does not). Their fields are public and deserialization does not validate them, so callers must explicitly call `normalized()` or `validate()` on constructed or deserialized values before storing or trusting them.
+`baskrel-values` also provides `PostalAddress`, `ContactDetails` and `AddressError`. `PostalAddress` and `ContactDetails` support optional `serde` serialization and deserialization (`AddressError` does not), and both redact personal data in `fmt::Debug` output (`PostalAddress` prints `country` only when it is two ASCII letters—and `"<redacted>"` otherwise—alongside `has_*` field presence flags without names, street lines, city, region, postal code or phone; `ContactDetails` prints `email_len`, `has_name` and `has_phone` without raw email, name or phone). Their fields are public and deserialization does not validate them, so callers must explicitly call `normalized()` or `validate()` on constructed or deserialized values before storing or trusting them.
 
 | Type | Required fields | Optional fields and limits |
 | --- | --- | --- |
