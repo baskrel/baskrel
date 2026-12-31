@@ -59,6 +59,7 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | [customer-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-customer-postgres) · [API](../api/baskrel_customer_postgres/) | Short-lived customer delegations and checks against the current account. |
 | [companies](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-companies) · [API](../api/baskrel_companies/) | Buyer choices and approvals for company purchases. |
 | [companies-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-companies-postgres) · [API](../api/baskrel_companies_postgres/) | Company records, membership and purchasing terms. |
+| [privacy-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-privacy-postgres) · [API](../api/baskrel_privacy_postgres/) | Coordinated personal data export, idempotent erasure audit and retention sweeps across opted-in adapters. |
 | [rate-limit](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-rate-limit) · [API](../api/baskrel_rate_limit/) | In-memory sliding windows keyed by IP prefix, session or both. |
 
 ## Staff and agents

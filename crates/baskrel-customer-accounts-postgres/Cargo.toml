@@ -18,7 +18,8 @@ baskrel-access = { path = "../baskrel-access", optional = true }
 baskrel-customer-postgres = { path = "../baskrel-customer-postgres", optional = true }
 baskrel-mcp = { path = "../baskrel-mcp", optional = true }
 baskrel-postgres = { path = "../baskrel-postgres" }
-baskrel-values = { path = "../baskrel-values" }
+baskrel-values = { path = "../baskrel-values", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 sqlx.workspace = true

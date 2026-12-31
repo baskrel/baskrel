@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -62,7 +63,8 @@ impl From<baskrel_customer_postgres::Error> for Error {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalStatus {
     Exempt,
     Pending,
@@ -106,6 +108,7 @@ pub enum AccountEventKind {
     ProfileUpdated,
     Blocked,
     Unblocked,
+    PersonalDataErased,
 }
 
 impl AccountEventKind {
@@ -117,6 +120,7 @@ impl AccountEventKind {
             Self::ProfileUpdated => "profile_updated",
             Self::Blocked => "blocked",
             Self::Unblocked => "unblocked",
+            Self::PersonalDataErased => "personal_data_erased",
         }
     }
 
@@ -128,6 +132,7 @@ impl AccountEventKind {
             "profile_updated" => Ok(Self::ProfileUpdated),
             "blocked" => Ok(Self::Blocked),
             "unblocked" => Ok(Self::Unblocked),
+            "personal_data_erased" => Ok(Self::PersonalDataErased),
             _ => Err(Error::Invalid),
         }
     }
@@ -192,7 +197,7 @@ impl fmt::Debug for RegistrationInput {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomerAccount {
     pub store: u64,
     pub account_id: u64,
@@ -206,11 +211,12 @@ pub struct CustomerAccount {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub updated_by: u64,
+    pub erased_at_ms: Option<i64>,
 }
 
 impl CustomerAccount {
     pub fn is_permitted_to_sign_in(&self) -> bool {
-        !self.blocked && self.approval_status.permits_access()
+        !self.blocked && self.erased_at_ms.is_none() && self.approval_status.permits_access()
     }
 
     pub fn is_permitted_for_checkout(&self) -> bool {
@@ -233,6 +239,7 @@ impl fmt::Debug for CustomerAccount {
             .field("created_at_ms", &self.created_at_ms)
             .field("updated_at_ms", &self.updated_at_ms)
             .field("updated_by", &self.updated_by)
+            .field("erased_at_ms", &self.erased_at_ms)
             .finish()
     }
 }
@@ -338,6 +345,7 @@ pub(crate) struct AccountRow {
     pub(crate) created_at_ms: i64,
     pub(crate) updated_at_ms: i64,
     pub(crate) updated_by: i64,
+    pub(crate) erased_at_ms: Option<i64>,
 }
 
 impl TryFrom<AccountRow> for CustomerAccount {
@@ -357,6 +365,7 @@ impl TryFrom<AccountRow> for CustomerAccount {
             created_at_ms: validate_timestamp(row.created_at_ms)?,
             updated_at_ms: validate_timestamp(row.updated_at_ms)?,
             updated_by: to_positive_u64(row.updated_by)?,
+            erased_at_ms: row.erased_at_ms.map(validate_timestamp).transpose()?,
         })
     }
 }

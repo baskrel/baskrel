@@ -64,7 +64,9 @@ Render the resulting strings as escaped text. Check the actual customer response
 | `Ok(false)` | The same order, note ID, visibility, actor, timestamp and exact body already exist. Report success without duplicating delivery. |
 | `Err(Error::Conflict)` | The ID exists with different content. Roll back and compare the stored note with the submitted one. Even a newly generated timestamp changes the request. |
 
-Notes are append-only. To correct pickup instructions, add a new customer-visible note with a fresh ID and the corrected details. The earlier message remains visible. If an internal message went to the buyer, contain any further distribution in the application and follow the store’s disclosure procedure. Appending an internal correction cannot retract a public message.
+Notes are append-only during normal operations. To correct pickup instructions, add a new customer-visible note with a fresh ID and the corrected details. The earlier message remains visible. If an internal message went to the buyer, contain any further distribution in the application and follow the store’s disclosure procedure. Appending an internal correction cannot retract a public message.
+
+During personal data erasure or retention sweeps (`baskrel_orders_postgres::erase_order_personal_data` or `scrub_orders_older_than`), eligible closed and settled orders outside the accounting retention window have each unscrubbed note’s `body` replaced with `"[redacted]"` and `scrubbed_at_ms` recorded in `baskrel_orders.notes` while leaving order accounting rows intact. See [privacy and retention](../operations/profile-retention.md#export-erase-and-retain-personal-data-across-adapters).
 
 ## Verify ordering and replay
 

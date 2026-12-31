@@ -335,6 +335,7 @@ dependencies = [
  "baskrel-postgres",
  "baskrel-values",
  "http",
+ "serde",
  "serde_json",
  "sha2",
  "sqlx",
@@ -404,6 +405,8 @@ dependencies = [
  "baskrel-mail",
  "baskrel-mail-postgres",
  "baskrel-postgres",
+ "baskrel-values",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",
@@ -470,6 +473,7 @@ dependencies = [
  "baskrel-invoices",
  "baskrel-mail",
  "baskrel-postgres",
+ "baskrel-values",
  "serde",
  "serde_json",
  "sha2",
@@ -498,6 +502,7 @@ dependencies = [
  "baskrel-marketing",
  "baskrel-postgres",
  "baskrel-values",
+ "serde",
  "sha2",
  "sqlx",
  "tokio",
@@ -741,6 +746,30 @@ name = "baskrel-pricing"
 version = "0.45.0"
 dependencies = [
  "baskrel-values",
+]
+
+[[package]]
+name = "baskrel-privacy-postgres"
+version = "0.45.0"
+dependencies = [
+ "baskrel-cart",
+ "baskrel-customer-accounts-postgres",
+ "baskrel-forms",
+ "baskrel-forms-postgres",
+ "baskrel-mail",
+ "baskrel-mail-postgres",
+ "baskrel-marketing",
+ "baskrel-marketing-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
+ "baskrel-postgres",
+ "baskrel-tax",
+ "baskrel-values",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

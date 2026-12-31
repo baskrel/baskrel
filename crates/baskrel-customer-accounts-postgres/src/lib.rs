@@ -9,6 +9,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 mod addresses;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+mod privacy;
 mod store;
 mod types;
 
@@ -17,6 +18,10 @@ pub type Tx<'a> = Transaction<'a, Postgres>;
 pub use addresses::{
     AddressInput, AddressKind, StoredAddress, default_address, delete_address, list_addresses,
     load_address, save_address,
+};
+pub use privacy::{
+    AccountErasureReport, AccountPersonalData, erase_account_personal_data,
+    erase_inactive_accounts_older_than, export_account_personal_data,
 };
 #[cfg(feature = "customer")]
 pub use store::block_account_and_revoke_delegations;

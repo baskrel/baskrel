@@ -286,7 +286,10 @@ pub async fn submit(
     })
 }
 
-/// Load a single inquiry submission scoped to `store`.
+/// Load a single unscrubbed inquiry submission scoped to `store`.
+///
+/// Returns `Ok(None)` when the submission does not exist in `store` or has been
+/// privacy-scrubbed (`scrubbed_at_ms IS NOT NULL`).
 pub async fn load(
     tx: &mut Tx<'_>,
     store: u64,
@@ -301,7 +304,7 @@ pub async fn load(
                 client_key_digest, payload_sha256, payload_json::text AS payload_json,
                 assigned_to, mail_outbox_id, created_at_ms, updated_at_ms
          FROM baskrel_forms.submissions
-         WHERE store = $1 AND id = $2",
+         WHERE store = $1 AND id = $2 AND scrubbed_at_ms IS NULL",
     )
     .bind(store_id)
     .bind(submission_id)
@@ -310,7 +313,10 @@ pub async fn load(
     row.map(StoredSubmission::try_from).transpose()
 }
 
-/// List inquiry submissions scoped to `store` in ascending ID order using cursor pagination.
+/// List unscrubbed inquiry submissions scoped to `store` in ascending ID order using cursor pagination.
+///
+/// Privacy-scrubbed submissions (`scrubbed_at_ms IS NOT NULL`) are omitted so staff
+/// queue pagination continues uninterrupted after erasure or retention sweeps.
 pub async fn list(
     tx: &mut Tx<'_>,
     store: u64,
@@ -337,6 +343,7 @@ pub async fn list(
          WHERE store = ",
     );
     qb.push_bind(store_id);
+    qb.push(" AND scrubbed_at_ms IS NULL");
     if let Some(status) = status {
         qb.push(" AND status = ").push_bind(status.as_str());
     }
@@ -381,10 +388,8 @@ pub async fn transition_status(
     let now_ms = non_negative_timestamp(now_ms)?;
     validate_optional_note_code(note_code)?;
 
-    let row = sqlx::query_as::<_, SubmissionRow>(
-        "SELECT id, store, idempotency_key, kind, status, revision,
-                client_key_digest, payload_sha256, payload_json::text AS payload_json,
-                assigned_to, mail_outbox_id, created_at_ms, updated_at_ms
+    let (scrubbed_at_ms,): (Option<i64>,) = sqlx::query_as(
+        "SELECT scrubbed_at_ms
          FROM baskrel_forms.submissions
          WHERE store = $1 AND id = $2
          FOR UPDATE",
@@ -394,6 +399,21 @@ pub async fn transition_status(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::Missing)?;
+    if scrubbed_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
+
+    let row = sqlx::query_as::<_, SubmissionRow>(
+        "SELECT id, store, idempotency_key, kind, status, revision,
+                client_key_digest, payload_sha256, payload_json::text AS payload_json,
+                assigned_to, mail_outbox_id, created_at_ms, updated_at_ms
+         FROM baskrel_forms.submissions
+         WHERE store = $1 AND id = $2",
+    )
+    .bind(store_id)
+    .bind(submission_id)
+    .fetch_one(&mut **tx)
+    .await?;
 
     let mut current = StoredSubmission::try_from(row)?;
     if current.revision != expected_revision {

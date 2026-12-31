@@ -29,7 +29,19 @@ Compiling a tool leaves registration, permissions and execution to the applicati
 
 ## Shipping settings
 
-The `serde` feature on `values` adds serialization for `Money`. On `shipping`, `serde` enables that feature and adds serialization for zones, postal patterns and service rates. Adding `shipping-postgres` to [save shipping settings](../how-to/selling/shipping-zones.md#save-shipping-settings-in-postgresql) enables both automatically.
+The `serde` feature on `values` adds serialization for `Money`, `PostalAddress` and `ContactDetails`. On `shipping`, `serde` enables that feature and adds serialization for zones, postal patterns and service rates. Adding `shipping-postgres` to [save shipping settings](../how-to/selling/shipping-zones.md#save-shipping-settings-in-postgresql) enables both automatically.
+
+## Privacy and retention
+
+| Package | Feature | Integration |
+| --- | --- | --- |
+| `privacy-postgres` | `accounts` | Export, erasure and inactive-account retention sweeps through `baskrel-customer-accounts-postgres`. |
+| `privacy-postgres` | `orders` | Export, accounting-safe erasure and retention sweeps through `baskrel-orders-postgres`. |
+| `privacy-postgres` | `forms` | Export, erasure and retention sweeps through `baskrel-forms-postgres`. |
+| `privacy-postgres` | `marketing` | Export, erasure and retention sweeps through `baskrel-marketing-postgres`. |
+| `privacy-postgres` | `mail` | Export, terminal-mail erasure and retention sweeps through `baskrel-mail-postgres`. |
+
+Each `privacy-postgres` feature is independent and off by default, so stores compile only the adapters they use.
 
 ## Delivery and promotions
 

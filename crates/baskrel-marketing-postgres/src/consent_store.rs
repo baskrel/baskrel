@@ -118,7 +118,8 @@ pub async fn record_opt_in(
              status = 'opted_in',
              revision = $4,
              source = $5,
-             updated_at_ms = $6
+             updated_at_ms = $6,
+             scrubbed_at_ms = NULL
          WHERE store = $1 AND consent_subject = $2
          RETURNING store, consent_subject, email, status, revision, source, updated_at_ms",
     )

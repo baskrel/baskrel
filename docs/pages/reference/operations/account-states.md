@@ -12,7 +12,7 @@
 | `Disapproved` | Denied | `ApprovalRequired(Disapproved)` |
 | `Unknown` | Denied | `ApprovalRequired(Unknown)` |
 
-`CustomerAccount::is_permitted_to_sign_in` and `is_permitted_for_checkout` evaluate the same snapshot. `enforce_login_standing` checks a shared-locked account. A block takes precedence over approval status. `verify_session_revision` checks the revision first, so a stale session can get `Conflict` even when the account is now blocked.
+`CustomerAccount::is_permitted_to_sign_in` and `is_permitted_for_checkout` evaluate the same snapshot; both return `false` when `blocked` is `true` or `erased_at_ms` is `Some`. `enforce_login_standing` checks a shared-locked account. A block takes precedence over approval status. `verify_session_revision` checks the revision first, so a stale session can get `Conflict` even when the account is now blocked.
 
 `register_for_checkout` commits registration before evaluating standing. `checkout_signup_and_guard` converts `PendingApproval` to `ApprovalRequired(Pending)`. Only `Permitted` proceeds to a second transaction and a fresh revision and standing check before order acceptance. The helper can call the order callback again on a matching [registration replay](../../how-to/operations/accounts.md#stop-the-order-at-signup).
 
@@ -26,6 +26,9 @@
 | `upsert_tier_def` | Changes the definition only. Existing accounts keep their status. Retroactive review requires explicit transitions. |
 | `block_account` / `unblock_account` | Set or clear the block independently of status. Unblocking clears the block reason. Neither restores an earlier revision. |
 | `update_profile` | Replaces the entire profile and advances the account revision, even for identical values. Approval status is unchanged. |
+| `erase_account_personal_data` / `erase_inactive_accounts_older_than` | Deletes saved addresses, clears `profile_json` to `{}`, sets `blocked = true`, `blocked_reason_code = "personal_data_erased"` and `erased_at_ms`, increments `revision` and appends `PersonalDataErased`. Idempotent if already erased. |
+
+Once an account has `erased_at_ms = Some(...)`, it cannot be resurrected: `update_profile`, `set_approval_status`, `assign_tier`, `block_account`, `unblock_account`, `save_address` and `delete_address` all return `Error::Invalid`, and MCP mutation tool preparation rejects erased accounts with `InvalidArguments`.
 
 For example, moving a disapproved trade buyer to retail leaves them disapproved. Unblocking that buyer still leaves sign-in denied. With the `customer` feature, `block_account_and_revoke_delegations` returns the blocked account and revoked grant count. [Revoke company memberships](../../how-to/operations/company-approval.md#remove-access) separately in the same transaction for full suspension.
 
@@ -65,7 +68,7 @@ Supply `account_id` as a number and `expected_revision` as a positive decimal st
 
 | Result | Cause and recovery |
 | --- | --- |
-| `Invalid` | Check keys, timestamps, active definitions, required fields and transition target. |
+| `Invalid` | Check keys, timestamps, active definitions, required fields, transition target, or whether the account has been permanently erased (`erased_at_ms.is_some()`). |
 | `Missing` | A required record is absent. Verify the store and identifier privately. |
 | `Conflict` | Check for a stale revision, duplicate registration, changed retry input or repeated block or unblock. Reload before deciding again. |
 | `Isolation` | Use `READ COMMITTED` for writes and standing checks. |
@@ -75,6 +78,6 @@ Supply `account_id` as a number and `expected_revision` as a positive decimal st
 
 ## History
 
-`list_account_events` returns events in ascending ID order. Event kinds are `Registered`, `ApprovalChanged`, `TierChanged`, `ProfileUpdated`, `Blocked` and `Unblocked`. Each event carries the account, revision, actor and timestamp. A tier event includes old and new approval statuses only if the assignment changed standing.
+`list_account_events` returns events in ascending ID order. Event kinds are `Registered`, `ApprovalChanged`, `TierChanged`, `ProfileUpdated`, `Blocked`, `Unblocked` and `PersonalDataErased`. Each event carries the account, revision, actor and timestamp. A tier event includes old and new approval statuses only if the assignment changed standing.
 
 [Type definitions](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/src/types.rs) · [Account operations](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/src/store.rs) · [Require approval](../../how-to/operations/accounts.md)

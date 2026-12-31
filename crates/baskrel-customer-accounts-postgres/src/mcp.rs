@@ -191,7 +191,8 @@ fn require_matching_account(
         Some(acct)
             if acct.store == snapshot.store
                 && acct.account_id == account_id
-                && acct.revision == expected_revision =>
+                && acct.revision == expected_revision
+                && acct.erased_at_ms.is_none() =>
         {
             Ok(acct)
         }

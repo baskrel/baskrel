@@ -1,0 +1,871 @@
+use baskrel_access::{Access, Actor, Challenge, Outcome, Profile, Request, Verifier};
+use baskrel_cart::{Kind, Line, Promotion, quote};
+use baskrel_orders::{Action, NoteVisibility, Order, OrderNote, Reason, Stamp};
+use baskrel_orders_postgres::{
+    Command, Currency, Error, OrderContact, OrderContactCommand, OrderContactPermission, OrderMeta,
+    OrderRetentionReason, OrderStatus, RetainedOrder, accept, append_note, apply,
+    erase_order_personal_data, export_order_personal_data, get_order_summary, list_notes, load,
+    load_order_contact, load_order_contact_history, migrate, save_order_contact,
+    scrub_orders_older_than, update_order_contact,
+};
+use baskrel_postgres::transaction;
+use baskrel_tax::{Rate, RoundAt, Treatment};
+use baskrel_values::{ContactDetails, Money, PostalAddress, Quantity};
+use sqlx::{Connection, PgConnection};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Cash {
+    Cad,
+}
+
+impl Currency for Cash {
+    fn code(self) -> &'static str {
+        "CAD"
+    }
+}
+
+struct AcceptAllProof;
+impl Verifier for AcceptAllProof {
+    type Proof = ();
+    fn verify(&self, _challenge: Challenge, _proof: &Self::Proof) -> bool {
+        true
+    }
+}
+
+async fn connect_fresh() -> PgConnection {
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    #[cfg(feature = "payments")]
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    db
+}
+
+fn sample_order(accepted_ms: i64) -> Order<Cash, i64> {
+    let rates = [Rate {
+        revision_id: 71,
+        code: Some("GST".into()),
+        ppm: 50_000,
+        compound: false,
+    }];
+    let accepted = quote(
+        &[Line {
+            id: 1,
+            kind: Kind::Product {
+                unit_price: Money::from_minor(1_000, Cash::Cad).per(1),
+                quantity: Quantity::from_thousandths(2_000, 1),
+                eligible: true,
+            },
+            treatment: Treatment::Taxable(&rates),
+        }],
+        Promotion::None,
+        RoundAt::Subtotal,
+    )
+    .unwrap();
+    Order::new(
+        accepted,
+        Stamp {
+            actor: 17,
+            at_ms: accepted_ms,
+        },
+    )
+    .unwrap()
+}
+
+fn sample_contact(email: &str, line1: &str) -> OrderContact {
+    OrderContact {
+        contact: ContactDetails {
+            email: email.into(),
+            name: Some("Alice Buyer".into()),
+            phone: Some("+1-514-555-0100".into()),
+        },
+        billing: Some(PostalAddress {
+            recipient_name: Some("Alice Buyer".into()),
+            company: None,
+            line1: line1.into(),
+            line2: None,
+            city: "Montreal".into(),
+            region: Some("QC".into()),
+            postal_code: Some("H2X 1Y4".into()),
+            country: "CA".into(),
+            phone: None,
+        }),
+        shipping: None,
+    }
+}
+
+fn mint_confirmed_permit(
+    store_id: u64,
+    person: u64,
+    command: OrderContactCommand,
+) -> baskrel_access::Authorized<OrderContactCommand> {
+    let mut access = Access::bootstrap(
+        store_id,
+        person,
+        [OrderContactPermission::Edit],
+        1001,
+        AcceptAllProof,
+    );
+    let actor = Actor {
+        store: store_id,
+        person,
+        profile: Profile::Admin,
+        client: 1,
+    };
+    let session = access.sign_in(actor, 100, 10_000).unwrap();
+    let challenge = access
+        .propose(session, 101, 5_000, Request::Perform(command))
+        .unwrap();
+    match access
+        .confirm(session, 102, challenge, &(), Request::Perform(command))
+        .unwrap()
+    {
+        Outcome::Permit(permit) => permit,
+        other => panic!("expected permit, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn export_and_erase_orders_enforce_retention_and_preserve_ledger() {
+    let mut db = connect_fresh().await;
+    let store = 87_601;
+    let other_store = 87_602;
+    let customer_id = 87_601_001u64;
+    let gross_minor = sample_order(1_000).original().totals.gross.minor;
+
+    let id_eligible = 87_601_001i64;
+    let id_open = 87_601_002i64;
+    let id_in_window = 87_601_003i64;
+    let id_other_store = 87_602_001i64;
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let meta = |s: u64, num: &str| OrderMeta {
+            store_id: s,
+            customer_id: Some(customer_id),
+            order_number: Some(num.to_owned()),
+            channel: Some("web".to_owned()),
+        };
+
+        // 1. Eligible closed & settled order (cancelled_ms = 2_000 < cutoff 10_000).
+        accept(
+            tx,
+            id_eligible,
+            &meta(store, "PRIV-1"),
+            &sample_order(1_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            id_eligible,
+            1,
+            &sample_contact("alice@example.com", "100 Old St"),
+            17,
+            1_000,
+        )
+        .await?;
+        let permit = mint_confirmed_permit(
+            store,
+            17,
+            OrderContactCommand {
+                store_id: store,
+                order_id: id_eligible,
+                expected_revision: 0,
+            },
+        );
+        update_order_contact(
+            tx,
+            id_eligible,
+            0,
+            2,
+            &sample_contact("alice.edited@example.com", "200 New St"),
+            Some("typo_fix"),
+            permit,
+            1_100,
+        )
+        .await?;
+        append_note(
+            tx,
+            id_eligible,
+            &OrderNote::new(
+                1,
+                NoteVisibility::Internal,
+                Stamp {
+                    actor: 17,
+                    at_ms: 1_200,
+                },
+                "VIP customer private note".to_owned(),
+            )?,
+        )
+        .await?;
+        append_note(
+            tx,
+            id_eligible,
+            &OrderNote::new(
+                2,
+                NoteVisibility::CustomerVisible,
+                Stamp {
+                    actor: 17,
+                    at_ms: 1_300,
+                },
+                "Leave at side door".to_owned(),
+            )?,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            id_eligible,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 17,
+                    at_ms: 2_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+
+        // 2. Open order -> retained (OpenOrder).
+        accept(tx, id_open, &meta(store, "PRIV-2"), &sample_order(1_000)).await?;
+        save_order_contact(
+            tx,
+            id_open,
+            1,
+            &sample_contact("alice@example.com", "100 Open St"),
+            17,
+            1_000,
+        )
+        .await?;
+
+        // 3. Closed & settled order inside accounting retention window (cancelled_ms = 12_000 >= cutoff 10_000).
+        accept(
+            tx,
+            id_in_window,
+            &meta(store, "PRIV-3"),
+            &sample_order(11_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            id_in_window,
+            1,
+            &sample_contact("alice@example.com", "100 Window St"),
+            17,
+            11_000,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            id_in_window,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 17,
+                    at_ms: 12_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+
+        // 4. Same customer in another store -> isolated!
+        accept(
+            tx,
+            id_other_store,
+            &meta(other_store, "PRIV-OTHER"),
+            &sample_order(1_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            id_other_store,
+            1,
+            &sample_contact("alice@example.com", "999 Other St"),
+            17,
+            1_000,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            id_other_store,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 17,
+                    at_ms: 2_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        // Export by email (matches even edited historical email via revisions!) + customer_id.
+        let exported =
+            export_order_personal_data(tx, store, Some(customer_id), Some("ALICE@example.com"))
+                .await?;
+        assert_eq!(exported.len(), 3);
+        assert_eq!(exported[0].order_id, id_eligible);
+        assert_eq!(exported[0].status, OrderStatus::Cancelled);
+        assert_eq!(exported[0].balance_minor, 0);
+        assert_eq!(exported[0].contact_history.len(), 2);
+        assert_eq!(exported[0].notes.len(), 2);
+
+        // Redacted Debug must not leak emails, street addresses, or note bodies.
+        let dbg = format!("{exported:?}");
+        assert!(!dbg.contains("alice@example.com"));
+        assert!(!dbg.contains("alice.edited@example.com"));
+        assert!(!dbg.contains("100 Old St"));
+        assert!(!dbg.contains("VIP customer private note"));
+
+        // Erase with accounting_cutoff_ms = 10_000.
+        let report = erase_order_personal_data(
+            tx,
+            store,
+            Some(customer_id),
+            Some("alice@example.com"),
+            10_000,
+            20_000,
+        )
+        .await?;
+        assert_eq!(report.orders_scrubbed, 1);
+        assert_eq!(report.contact_revisions_scrubbed, 2);
+        assert_eq!(report.notes_scrubbed, 2);
+        assert_eq!(
+            report.retained_orders,
+            vec![
+                RetainedOrder {
+                    order_id: id_open,
+                    reason: OrderRetentionReason::OpenOrder,
+                },
+                RetainedOrder {
+                    order_id: id_in_window,
+                    reason: OrderRetentionReason::AccountingRetentionWindow,
+                },
+            ]
+        );
+
+        // Order 1's contacts, contact revisions, and notes are scrubbed.
+        let c1 = load_order_contact(tx, store, id_eligible).await?.unwrap();
+        assert_eq!(c1.contact, None);
+        assert_eq!(c1.billing, None);
+        assert_eq!(c1.scrubbed_at_ms, Some(20_000));
+        let h1 = load_order_contact_history(tx, store, id_eligible).await?;
+        assert_eq!(h1.len(), 2);
+        assert!(
+            h1.iter()
+                .all(|r| r.contact.is_none() && r.scrubbed_at_ms == Some(20_000))
+        );
+        let n1 = list_notes(tx, id_eligible).await?;
+        assert_eq!(n1.len(), 2);
+        assert!(n1.iter().all(|n| n.body == "[redacted]"));
+
+        // Order 1's immutable accounting ledger and summary are completely untouched.
+        let summary = get_order_summary(tx, store, id_eligible).await?.unwrap();
+        assert_eq!(summary.status, OrderStatus::Cancelled);
+        assert_eq!(summary.balance_minor, 0);
+        let replayed = load::<Cash, i64>(tx, id_eligible, Cash::Cad).await?;
+        assert_eq!(replayed.original().totals.gross.minor, gross_minor);
+
+        // Retained orders keep their contacts untouched.
+        for retained in &report.retained_orders {
+            let c = load_order_contact(tx, store, retained.order_id)
+                .await?
+                .unwrap();
+            assert!(c.contact.is_some());
+            assert_eq!(c.scrubbed_at_ms, None);
+        }
+
+        // Other store order completely untouched.
+        let other = load_order_contact(tx, other_store, id_other_store)
+            .await?
+            .unwrap();
+        assert!(other.contact.is_some());
+
+        // Idempotent second erase scrubs 0 and reports same retained orders.
+        let report2 = erase_order_personal_data(
+            tx,
+            store,
+            Some(customer_id),
+            Some("alice@example.com"),
+            10_000,
+            21_000,
+        )
+        .await?;
+        assert_eq!(report2.orders_scrubbed, 0);
+        assert_eq!(report2.contact_revisions_scrubbed, 0);
+        assert_eq!(report2.notes_scrubbed, 0);
+        assert_eq!(report2.retained_orders, report.retained_orders);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "payments")]
+mod payments_privacy_tests {
+    use super::*;
+    use baskrel_orders::payments::{
+        Attempt, Kind as PaymentKind, Outcome as PaymentOutcome, Payment, Resolution,
+    };
+
+    #[tokio::test]
+    #[ignore]
+    async fn erase_retains_unsettled_balance_and_pending_payment_while_scrubbing_completed() {
+        let mut db = connect_fresh().await;
+        let store = 87_620;
+        let customer_id = 87_620_001u64;
+        let gross_minor = sample_order(1_000).original().totals.gross.minor;
+
+        let id_completed = 87_620_001i64;
+        let id_unsettled = 87_620_002i64;
+        let id_pending_refund = 87_620_003i64;
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            let meta = |num: &str| OrderMeta {
+                store_id: store,
+                customer_id: Some(customer_id),
+                order_number: Some(num.to_owned()),
+                channel: Some("web".to_owned()),
+            };
+
+            // 1. Completed & settled outside retention window -> scrubbed.
+            accept(tx, id_completed, &meta("PAY-1"), &sample_order(1_000)).await?;
+            save_order_contact(
+                tx,
+                id_completed,
+                1,
+                &sample_contact("pay@example.com", "1 Paid St"),
+                17,
+                1_000,
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_completed,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 1_500,
+                    },
+                    action: Action::Payment(Payment {
+                        id: 1,
+                        kind: PaymentKind::Capture,
+                        amount: Money::from_minor(gross_minor, Cash::Cad),
+                    }),
+                },
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_completed,
+                Cash::Cad,
+                Command {
+                    id: 11,
+                    expected: 1,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_000,
+                    },
+                    action: Action::Complete,
+                },
+            )
+            .await?;
+
+            // 2. Completed + partial return leaving refund balance owed -> UnsettledBalance.
+            accept(tx, id_unsettled, &meta("PAY-2"), &sample_order(1_000)).await?;
+            save_order_contact(
+                tx,
+                id_unsettled,
+                1,
+                &sample_contact("pay@example.com", "2 Return St"),
+                17,
+                1_000,
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_unsettled,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 1_500,
+                    },
+                    action: Action::Payment(Payment {
+                        id: 2,
+                        kind: PaymentKind::Capture,
+                        amount: Money::from_minor(gross_minor, Cash::Cad),
+                    }),
+                },
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_unsettled,
+                Cash::Cad,
+                Command {
+                    id: 11,
+                    expected: 1,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_000,
+                    },
+                    action: Action::Complete,
+                },
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_unsettled,
+                Cash::Cad,
+                Command {
+                    id: 12,
+                    expected: 2,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_100,
+                    },
+                    action: Action::Return {
+                        line_id: 1,
+                        quantity: Quantity::from_thousandths(1_000, 1),
+                    },
+                },
+            )
+            .await?;
+
+            // 3. Completed & settled with pending refund attempt -> PendingPayment.
+            accept(tx, id_pending_refund, &meta("PAY-3"), &sample_order(1_000)).await?;
+            save_order_contact(
+                tx,
+                id_pending_refund,
+                1,
+                &sample_contact("pay@example.com", "3 Pending St"),
+                17,
+                1_000,
+            )
+            .await?;
+            let cap_attempt = Attempt {
+                id: 30,
+                account: "merchant-1".to_owned(),
+                amount: Money::from_minor(gross_minor, Cash::Cad),
+            };
+            apply::<Cash, i64>(
+                tx,
+                id_pending_refund,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 1_400,
+                    },
+                    action: Action::RequestCapture(cap_attempt.clone()),
+                },
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_pending_refund,
+                Cash::Cad,
+                Command {
+                    id: 11,
+                    expected: 1,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 1_500,
+                    },
+                    action: Action::ResolveCapture(Resolution {
+                        attempt: cap_attempt,
+                        occurred_ms: 1_500,
+                        outcome: PaymentOutcome::Captured {
+                            reference: "cap-ref-30".to_owned(),
+                        },
+                    }),
+                },
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_pending_refund,
+                Cash::Cad,
+                Command {
+                    id: 12,
+                    expected: 2,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_000,
+                    },
+                    action: Action::Complete,
+                },
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_pending_refund,
+                Cash::Cad,
+                Command {
+                    id: 13,
+                    expected: 3,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_050,
+                    },
+                    action: Action::Return {
+                        line_id: 1,
+                        quantity: Quantity::from_thousandths(1_000, 1),
+                    },
+                },
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_pending_refund,
+                Cash::Cad,
+                Command {
+                    id: 14,
+                    expected: 4,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_100,
+                    },
+                    action: Action::RequestRefund {
+                        capture_id: 30,
+                        attempt: Attempt {
+                            id: 50,
+                            account: "merchant-1".to_owned(),
+                            amount: Money::from_minor(500, Cash::Cad),
+                        },
+                    },
+                },
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            let report = erase_order_personal_data(
+                tx,
+                store,
+                Some(customer_id),
+                Some("pay@example.com"),
+                10_000,
+                20_000,
+            )
+            .await?;
+            assert_eq!(report.orders_scrubbed, 1);
+            assert_eq!(report.contact_revisions_scrubbed, 1);
+            assert_eq!(
+                report.retained_orders,
+                vec![
+                    RetainedOrder {
+                        order_id: id_unsettled,
+                        reason: OrderRetentionReason::UnsettledBalance,
+                    },
+                    RetainedOrder {
+                        order_id: id_pending_refund,
+                        reason: OrderRetentionReason::PendingPayment,
+                    },
+                ]
+            );
+
+            // Completed order accounting summary preserved intact.
+            let summary = get_order_summary(tx, store, id_completed).await?.unwrap();
+            assert_eq!(summary.gross_minor, gross_minor);
+            assert_eq!(summary.captured_minor, gross_minor);
+            assert_eq!(summary.balance_minor, 0);
+            assert_eq!(
+                load_order_contact(tx, store, id_completed)
+                    .await?
+                    .unwrap()
+                    .scrubbed_at_ms,
+                Some(20_000)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn scrub_orders_older_than_and_notes_db_check() {
+    let mut db = connect_fresh().await;
+    let store = 87_610;
+    let id_old_cancelled = 87_610_001i64;
+    let id_new_cancelled = 87_610_002i64;
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        accept(
+            tx,
+            id_old_cancelled,
+            &OrderMeta::for_store(store),
+            &sample_order(1_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            id_old_cancelled,
+            1,
+            &sample_contact("old@example.com", "1 Old Ln"),
+            17,
+            1_000,
+        )
+        .await?;
+        append_note(
+            tx,
+            id_old_cancelled,
+            &OrderNote::new(
+                1,
+                NoteVisibility::Internal,
+                Stamp {
+                    actor: 17,
+                    at_ms: 1_100,
+                },
+                "Cancelled because customer moved".to_owned(),
+            )?,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            id_old_cancelled,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 17,
+                    at_ms: 2_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+
+        accept(
+            tx,
+            id_new_cancelled,
+            &OrderMeta::for_store(store),
+            &sample_order(8_000),
+        )
+        .await?;
+        save_order_contact(
+            tx,
+            id_new_cancelled,
+            1,
+            &sample_contact("new@example.com", "2 New Ln"),
+            17,
+            8_000,
+        )
+        .await?;
+        append_note(
+            tx,
+            id_new_cancelled,
+            &OrderNote::new(
+                1,
+                NoteVisibility::Internal,
+                Stamp {
+                    actor: 17,
+                    at_ms: 8_100,
+                },
+                "Recent cancel note".to_owned(),
+            )?,
+        )
+        .await?;
+        apply::<Cash, i64>(
+            tx,
+            id_new_cancelled,
+            Cash::Cad,
+            Command {
+                id: 10,
+                expected: 0,
+                stamp: Stamp {
+                    actor: 17,
+                    at_ms: 9_000,
+                },
+                action: Action::Cancel(Reason::CustomerRequest),
+            },
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        // Validation checks.
+        assert!(matches!(
+            export_order_personal_data(tx, store, None, None).await,
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            export_order_personal_data(tx, 0, Some(1), None).await,
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            scrub_orders_older_than(tx, store, -1, 15_000).await,
+            Err(Error::Invalid)
+        ));
+
+        let report = scrub_orders_older_than(tx, store, 5_000, 15_000).await?;
+        assert_eq!(report.orders_scrubbed, 1);
+        assert_eq!(report.contact_revisions_scrubbed, 1);
+        assert_eq!(report.notes_scrubbed, 1);
+        assert!(report.retained_orders.is_empty());
+
+        assert_eq!(
+            load_order_contact(tx, store, id_old_cancelled)
+                .await?
+                .unwrap()
+                .scrubbed_at_ms,
+            Some(15_000)
+        );
+        assert_eq!(
+            list_notes(tx, id_old_cancelled).await?[0].body,
+            "[redacted]"
+        );
+        assert_eq!(
+            load_order_contact(tx, store, id_new_cancelled)
+                .await?
+                .unwrap()
+                .scrubbed_at_ms,
+            None
+        );
+
+        // DB CHECK prevents setting notes.scrubbed_at_ms while keeping unredacted body.
+        let check_err = sqlx::query(
+            "UPDATE baskrel_orders.notes
+             SET scrubbed_at_ms = 16000
+             WHERE order_id = $1",
+        )
+        .bind(id_new_cancelled)
+        .execute(&mut **tx)
+        .await;
+        assert!(check_err.is_err());
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
