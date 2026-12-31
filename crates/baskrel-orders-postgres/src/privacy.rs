@@ -11,6 +11,7 @@ use sqlx::{FromRow, Row};
 
 use crate::contacts::{
     OrderContactRevision, StoredOrderContact, load_order_contact, load_order_contact_history,
+    load_order_contact_history_for_email,
 };
 use crate::summary::{OrderStatus, ensure_no_unbackfilled_orders, validate_positive_u64};
 use crate::{Error, Tx};
@@ -130,6 +131,7 @@ struct ExportOrderRow {
     status: String,
     accepted_ms: i64,
     balance_minor: i64,
+    matched_directly: bool,
 }
 
 #[derive(FromRow)]
@@ -142,6 +144,7 @@ struct LockedOrderRow {
     balance_minor: i64,
     has_pending_capture: bool,
     has_pending_refund: bool,
+    customer_id_matched: bool,
 }
 
 fn normalize_email(raw: &str) -> Result<String, Error> {
@@ -210,15 +213,40 @@ async fn load_exported_notes(
     Ok(out)
 }
 
-fn retention_reason(
+#[cfg(feature = "payments")]
+async fn has_open_or_pending_authorization(tx: &mut Tx<'_>, order_id: i64) -> Result<bool, Error> {
+    let has_pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM baskrel_payments.authorizations
+             WHERE order_id = $1 AND status = 'open'
+         ) OR EXISTS (
+             SELECT 1 FROM baskrel_payments.authorization_operations
+             WHERE order_id = $1 AND status = 'pending'
+         )",
+    )
+    .bind(order_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(has_pending)
+}
+
+async fn retention_reason(
+    tx: &mut Tx<'_>,
     row: &LockedOrderRow,
     accounting_cutoff_ms: i64,
 ) -> Result<Option<OrderRetentionReason>, Error> {
+    #[cfg(not(feature = "payments"))]
+    let _ = tx;
+
     let status = OrderStatus::parse(&row.status)?;
     if status == OrderStatus::Open {
         return Ok(Some(OrderRetentionReason::OpenOrder));
     }
     if row.has_pending_capture || row.has_pending_refund {
+        return Ok(Some(OrderRetentionReason::PendingPayment));
+    }
+    #[cfg(feature = "payments")]
+    if has_open_or_pending_authorization(tx, row.order_id).await? {
         return Ok(Some(OrderRetentionReason::PendingPayment));
     }
     if row.balance_minor != 0 {
@@ -268,6 +296,7 @@ async fn scrub_locked_order(
              phone = NULL,
              billing_json = NULL,
              shipping_json = NULL,
+             reason = NULL,
              scrubbed_at_ms = $2
          WHERE order_id = $1
            AND scrubbed_at_ms IS NULL",
@@ -300,8 +329,46 @@ async fn scrub_locked_order(
     Ok(())
 }
 
+async fn scrub_superseded_revisions(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    email_lower: &str,
+    now_ms: i64,
+    report: &mut OrderErasureReport,
+) -> Result<(), Error> {
+    let revisions_scrubbed = sqlx::query(
+        "UPDATE baskrel_orders.order_contact_revisions
+         SET email = NULL,
+             name = NULL,
+             phone = NULL,
+             billing_json = NULL,
+             shipping_json = NULL,
+             reason = NULL,
+             scrubbed_at_ms = $3
+         WHERE order_id = $1
+           AND scrubbed_at_ms IS NULL
+           AND lower(btrim(email)) = $2",
+    )
+    .bind(order_id)
+    .bind(email_lower)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+
+    if revisions_scrubbed > 0 {
+        report.orders_scrubbed += 1;
+        report.contact_revisions_scrubbed += revisions_scrubbed;
+    }
+    Ok(())
+}
+
 /// Export order summaries, contact snapshots, contact edit history, and notes matching
 /// `customer_id` and/or `email` in `store_id`, ordered by `order_id ASC`.
+///
+/// When an order matches only through a superseded `order_contact_revisions` row (neither
+/// `orders.customer_id` nor current `order_contacts.email_lower` matches), `contact` is `None`,
+/// `notes` is empty, and `contact_history` contains only the matching superseded revisions.
 pub async fn export_order_personal_data(
     tx: &mut Tx<'_>,
     store_id: u64,
@@ -312,7 +379,20 @@ pub async fn export_order_personal_data(
     let (store_i, customer_i, email_lower) = validate_lookup(store_id, customer_id, email)?;
 
     let rows = sqlx::query_as::<_, ExportOrderRow>(
-        "SELECT o.order_id, o.order_number, o.status, o.accepted_ms, o.balance_minor
+        "SELECT o.order_id, o.order_number, o.status, o.accepted_ms, o.balance_minor,
+                (
+                    COALESCE($2::bigint IS NOT NULL AND o.customer_id = $2, false)
+                    OR COALESCE(
+                        $3::text IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM baskrel_orders.order_contacts c
+                            WHERE c.order_id = o.order_id
+                              AND c.store_id = $1
+                              AND c.email_lower = $3
+                        ),
+                        false
+                    )
+                ) AS matched_directly
          FROM baskrel_orders.orders o
          WHERE o.store_id = $1
            AND (
@@ -330,7 +410,7 @@ pub async fn export_order_personal_data(
                            SELECT 1 FROM baskrel_orders.order_contact_revisions r
                            WHERE r.order_id = o.order_id
                              AND r.scrubbed_at_ms IS NULL
-                             AND lower(r.email) = $3
+                             AND lower(btrim(r.email)) = $3
                        )
                    )
                )
@@ -346,9 +426,18 @@ pub async fn export_order_personal_data(
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let status = OrderStatus::parse(&row.status)?;
-        let contact = load_order_contact(tx, store_id, row.order_id).await?;
-        let contact_history = load_order_contact_history(tx, store_id, row.order_id).await?;
-        let notes = load_exported_notes(tx, row.order_id).await?;
+        let (contact, contact_history, notes) = if row.matched_directly {
+            let contact = load_order_contact(tx, store_id, row.order_id).await?;
+            let contact_history = load_order_contact_history(tx, store_id, row.order_id).await?;
+            let notes = load_exported_notes(tx, row.order_id).await?;
+            (contact, contact_history, notes)
+        } else {
+            let matched_email = email_lower.as_deref().ok_or(Error::Invalid)?;
+            let contact_history =
+                load_order_contact_history_for_email(tx, store_id, row.order_id, matched_email)
+                    .await?;
+            (None, contact_history, Vec::new())
+        };
         out.push(OrderPersonalData {
             order_id: row.order_id,
             order_number: row.order_number,
@@ -367,8 +456,11 @@ pub async fn export_order_personal_data(
 /// closed, settled orders outside the accounting retention window (`closed_ms < accounting_cutoff_ms`).
 ///
 /// Immutable accounting tables (`orders`, `quotes`, `revisions`, `payments`) are never mutated.
-/// Open, unsettled, pending-payment, or in-window orders are explicitly reported in
-/// `OrderErasureReport.retained_orders`.
+/// Open, unsettled, pending-payment (including open authorizations and pending authorization
+/// operations when `payments` is enabled), or in-window orders are explicitly reported in
+/// `OrderErasureReport.retained_orders`. When an order matches only through a superseded
+/// `order_contact_revisions` row, only those matching revisions are scrubbed, leaving current
+/// `order_contacts`, non-matching revisions, and `notes` untouched.
 pub async fn erase_order_personal_data(
     tx: &mut Tx<'_>,
     store_id: u64,
@@ -385,7 +477,8 @@ pub async fn erase_order_personal_data(
 
     let locked = sqlx::query_as::<_, LockedOrderRow>(
         "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
-                o.balance_minor, o.has_pending_capture, o.has_pending_refund
+                o.balance_minor, o.has_pending_capture, o.has_pending_refund,
+                COALESCE($2::bigint IS NOT NULL AND o.customer_id = $2, false) AS customer_id_matched
          FROM baskrel_orders.orders o
          WHERE o.store_id = $1
            AND (
@@ -403,7 +496,7 @@ pub async fn erase_order_personal_data(
                            SELECT 1 FROM baskrel_orders.order_contact_revisions r
                            WHERE r.order_id = o.order_id
                              AND r.scrubbed_at_ms IS NULL
-                             AND lower(r.email) = $3
+                             AND lower(btrim(r.email)) = $3
                        )
                    )
                )
@@ -419,13 +512,38 @@ pub async fn erase_order_personal_data(
 
     let mut report = OrderErasureReport::default();
     for row in locked {
-        if let Some(reason) = retention_reason(&row, accounting_cutoff_ms)? {
+        if let Some(reason) = retention_reason(tx, &row, accounting_cutoff_ms).await? {
             report.retained_orders.push(RetainedOrder {
                 order_id: row.order_id,
                 reason,
             });
+            continue;
+        }
+        // Re-check current order_contacts.email_lower AFTER holding orders FOR UPDATE so
+        // concurrent update_order_contact edits cannot leave a stale READ COMMITTED match.
+        let matched_directly = if row.customer_id_matched {
+            true
+        } else if let Some(email) = email_lower.as_deref() {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                     SELECT 1 FROM baskrel_orders.order_contacts
+                     WHERE order_id = $1 AND store_id = $2 AND email_lower = $3
+                 )",
+            )
+            .bind(row.order_id)
+            .bind(store_i)
+            .bind(email)
+            .fetch_one(&mut **tx)
+            .await?
         } else {
+            false
+        };
+        if matched_directly {
             scrub_locked_order(tx, store_i, row.order_id, now_ms, &mut report).await?;
+        } else {
+            let matched_email = email_lower.as_deref().ok_or(Error::Invalid)?;
+            scrub_superseded_revisions(tx, row.order_id, matched_email, now_ms, &mut report)
+                .await?;
         }
     }
     Ok(report)
@@ -433,6 +551,11 @@ pub async fn erase_order_personal_data(
 
 /// Retention sweep: scrub unscrubbed contacts, contact revisions, and notes for all closed,
 /// settled orders in `store_id` with `closed_ms < accounting_cutoff_ms`.
+///
+/// Open orders, orders with unsettled balances, orders with pending payments (pending capture
+/// or refund attempts, plus open authorizations and pending authorization operations when the
+/// `payments` feature is enabled), and orders inside the accounting retention window are
+/// silently skipped rather than reported in `OrderErasureReport.retained_orders`.
 pub async fn scrub_orders_older_than(
     tx: &mut Tx<'_>,
     store_id: u64,
@@ -445,9 +568,46 @@ pub async fn scrub_orders_older_than(
         return Err(Error::Invalid);
     }
 
-    let locked = sqlx::query_as::<_, LockedOrderRow>(
-        "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
-                o.balance_minor, o.has_pending_capture, o.has_pending_refund
+    #[cfg(feature = "payments")]
+    let sql = "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
+                o.balance_minor, o.has_pending_capture, o.has_pending_refund,
+                true AS customer_id_matched
+         FROM baskrel_orders.orders o
+         WHERE o.store_id = $1
+           AND o.status IN ('completed', 'cancelled')
+           AND o.balance_minor = 0
+           AND NOT o.has_pending_capture
+           AND NOT o.has_pending_refund
+           AND NOT EXISTS (
+               SELECT 1 FROM baskrel_payments.authorizations a
+               WHERE a.order_id = o.order_id AND a.status = 'open'
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM baskrel_payments.authorization_operations ao
+               WHERE ao.order_id = o.order_id AND ao.status = 'pending'
+           )
+           AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < $2
+           AND (
+               EXISTS (
+                   SELECT 1 FROM baskrel_orders.order_contacts c
+                   WHERE c.order_id = o.order_id AND c.scrubbed_at_ms IS NULL
+               )
+               OR EXISTS (
+                   SELECT 1 FROM baskrel_orders.order_contact_revisions r
+                   WHERE r.order_id = o.order_id AND r.scrubbed_at_ms IS NULL
+               )
+               OR EXISTS (
+                   SELECT 1 FROM baskrel_orders.notes n
+                   WHERE n.order_id = o.order_id AND n.scrubbed_at_ms IS NULL
+               )
+           )
+         ORDER BY o.order_id ASC
+         FOR UPDATE";
+
+    #[cfg(not(feature = "payments"))]
+    let sql = "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
+                o.balance_minor, o.has_pending_capture, o.has_pending_refund,
+                true AS customer_id_matched
          FROM baskrel_orders.orders o
          WHERE o.store_id = $1
            AND o.status IN ('completed', 'cancelled')
@@ -470,16 +630,20 @@ pub async fn scrub_orders_older_than(
                )
            )
          ORDER BY o.order_id ASC
-         FOR UPDATE",
-    )
-    .bind(store_i)
-    .bind(accounting_cutoff_ms)
-    .fetch_all(&mut **tx)
-    .await?;
+         FOR UPDATE";
+
+    let locked = sqlx::query_as::<_, LockedOrderRow>(sql)
+        .bind(store_i)
+        .bind(accounting_cutoff_ms)
+        .fetch_all(&mut **tx)
+        .await?;
 
     let mut report = OrderErasureReport::default();
     for row in locked {
-        if retention_reason(&row, accounting_cutoff_ms)?.is_none() {
+        if retention_reason(tx, &row, accounting_cutoff_ms)
+            .await?
+            .is_none()
+        {
             scrub_locked_order(tx, store_i, row.order_id, now_ms, &mut report).await?;
         }
     }

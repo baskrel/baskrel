@@ -327,3 +327,65 @@ async fn scrub_marketing_older_than_respects_active_consents_and_db_checks() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore]
+async fn scrub_marketing_older_than_handles_ordered_subject_a_recent_and_b_old() {
+    let mut db = connect_fresh().await;
+    let store = 87_111;
+    let policy = abandoned_policy();
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        // Subject "a": recent unsubscribe (>= cutoff) with an old trigger (< cutoff).
+        record_opt_in(tx, store, "a", "a@example.com", "web", 1_000).await?;
+        let _ = run_abandoned_cart(
+            tx,
+            store,
+            &policy,
+            &cart_activity(87_111_001, "a", "a@example.com", 2_000),
+            2_000 + 2 * HOUR_MS,
+        )
+        .await?;
+        record_unsubscribe(tx, store, "a", "link", 2_000 + 20 * HOUR_MS).await?;
+
+        // Subject "b": old unsubscribe (< cutoff) with an old trigger (< cutoff).
+        record_opt_in(tx, store, "b", "b@example.com", "web", 1_000).await?;
+        let _ = run_abandoned_cart(
+            tx,
+            store,
+            &policy,
+            &cart_activity(87_111_002, "b", "b@example.com", 2_000),
+            2_000 + 2 * HOUR_MS,
+        )
+        .await?;
+        record_unsubscribe(tx, store, "b", "link", 3_000 + 2 * HOUR_MS).await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let cutoff_ms = 10_000 + 10 * HOUR_MS;
+        let now_ms = 10_000 + 48 * HOUR_MS;
+        let report = scrub_marketing_older_than(tx, store, cutoff_ms, now_ms).await?;
+        assert_eq!(report.consents_scrubbed, 1);
+        assert_eq!(report.consent_events_scrubbed, 2);
+        assert_eq!(report.triggers_scrubbed, 2);
+
+        // Subject "a" keeps its consent and events; its old trigger is scrubbed.
+        let a = export_marketing_by_email(tx, store, "a@example.com").await?;
+        assert_eq!(a.consents.len(), 1);
+        assert_eq!(a.consents[0].scrubbed_at_ms, None);
+        assert_eq!(a.consent_event_count, 2);
+        assert!(a.triggers.is_empty());
+
+        // Subject "b" has consent, events, and trigger all scrubbed.
+        let b = export_marketing_by_email(tx, store, "b@example.com").await?;
+        assert!(b.consents.is_empty());
+        assert_eq!(b.consent_event_count, 0);
+        assert!(b.triggers.is_empty());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

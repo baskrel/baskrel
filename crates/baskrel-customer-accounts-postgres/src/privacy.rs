@@ -13,6 +13,7 @@ use crate::types::{
 };
 
 const PERSONAL_DATA_ERASED_REASON: &str = "personal_data_erased";
+const ERASED_REQUEST_FINGERPRINT: [u8; 32] = [0u8; 32];
 
 /// Exported customer account record and saved billing/shipping addresses with redacted `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +134,7 @@ async fn erase_locked_account(
     sqlx::query(
         "UPDATE baskrel_customer_accounts.accounts
          SET profile_json = '{}'::jsonb,
+             request_fingerprint = $8,
              blocked = true,
              blocked_reason_code = $3,
              erased_at_ms = $4,
@@ -148,6 +150,7 @@ async fn erase_locked_account(
     .bind(next_rev)
     .bind(effective_updated_ms)
     .bind(actor_i)
+    .bind(ERASED_REQUEST_FINGERPRINT.as_slice())
     .execute(&mut **tx)
     .await?;
 
@@ -228,8 +231,8 @@ pub async fn erase_account_personal_data(
     })
 }
 
-/// Erase all unerased accounts in `store` whose `updated_at_ms < cutoff_ms`, ordered by
-/// `account_id ASC`.
+/// Erase all unerased accounts in `store` whose `updated_at_ms < cutoff_ms` and that have no
+/// saved address updated at or after `cutoff_ms`, ordered by `account_id ASC`.
 pub async fn erase_inactive_accounts_older_than(
     tx: &mut Tx<'_>,
     store: u64,
@@ -254,6 +257,13 @@ pub async fn erase_inactive_accounts_older_than(
          WHERE store = $1
            AND erased_at_ms IS NULL
            AND updated_at_ms < $2
+           AND NOT EXISTS (
+               SELECT 1
+               FROM baskrel_customer_accounts.addresses a
+               WHERE a.store = accounts.store
+                 AND a.account_id = accounts.account_id
+                 AND a.updated_at_ms >= $2
+           )
          ORDER BY account_id ASC
          FOR UPDATE",
     )
@@ -265,6 +275,26 @@ pub async fn erase_inactive_accounts_older_than(
     let mut report = AccountErasureReport::default();
     for row in rows {
         let account = CustomerAccount::try_from(row)?;
+        let account_i = to_positive_i64(account.account_id)?;
+        // Re-check saved-address activity AFTER holding accounts FOR UPDATE so concurrent
+        // save_address commits cannot be missed by the pre-lock READ COMMITTED snapshot.
+        let has_recent_address: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM baskrel_customer_accounts.addresses
+                 WHERE store = $1
+                   AND account_id = $2
+                   AND updated_at_ms >= $3
+             )",
+        )
+        .bind(store_i)
+        .bind(account_i)
+        .bind(cutoff_ms)
+        .fetch_one(&mut **tx)
+        .await?;
+        if has_recent_address {
+            continue;
+        }
         let deleted = erase_locked_account(tx, store_i, &account, actor_i, now_ms).await?;
         report.accounts_erased += 1;
         report.addresses_deleted += deleted;

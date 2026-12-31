@@ -438,3 +438,195 @@ async fn scrub_mail_older_than_and_validation_and_db_checks() {
     .await
     .unwrap();
 }
+
+struct ReclaimAndScrubTransport {
+    store: u64,
+    email: String,
+    reclaim_now_ms: i64,
+    scrub_now_ms: i64,
+}
+
+impl MailTransport for ReclaimAndScrubTransport {
+    async fn send(&self, msg: &DispatchMessage) -> Result<DeliveryReceipt, TransportError> {
+        let url =
+            std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+        let mut peer = PgConnection::connect(&url).await.unwrap();
+
+        let reclaimed = process_outbox(
+            &mut peer,
+            || self.reclaim_now_ms,
+            5,
+            &RetryPolicy::default(),
+            &StubTransport {
+                fail_event_key: None,
+            },
+            &DenyMarketingConsent,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reclaimed.claimed, 1);
+        assert_eq!(reclaimed.sent, 1);
+
+        let scrub = transaction::<_, Error>(&mut peer, async |tx| {
+            scrub_mail_by_email(tx, self.store, &self.email, self.scrub_now_ms).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(scrub.messages_scrubbed, 1);
+
+        Ok(DeliveryReceipt {
+            provider_message_id: format!("stale-msg-{}", msg.outbox_id),
+            accepted_ms: self.scrub_now_ms + 5_000,
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn stale_worker_lease_lost_after_scrub_does_not_resurrect_pii() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 87_220;
+
+    let outbox_id = transaction::<_, Error>(&mut db, async |tx| {
+        let msg = tx_message(
+            "stale-lease-msg",
+            "stale@example.com",
+            "Confidential Lease Subject",
+            Sensitivity::Standard,
+        );
+        Ok(enqueue(tx, store, 1_000, &msg).await?.outbox_id)
+    })
+    .await
+    .unwrap();
+
+    let policy = RetryPolicy {
+        lease_duration_ms: 5_000,
+        ..RetryPolicy::default()
+    };
+    let mut tick = 0usize;
+    let times = [2_000i64, 120_000i64];
+    let report = process_outbox(
+        &mut db,
+        || {
+            let t = times[tick.min(times.len() - 1)];
+            tick += 1;
+            t
+        },
+        1,
+        &policy,
+        &ReclaimAndScrubTransport {
+            store,
+            email: "stale@example.com".to_owned(),
+            reclaim_now_ms: 100_000,
+            scrub_now_ms: 110_000,
+        },
+        &DenyMarketingConsent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.claimed, 1);
+    assert_eq!(report.lease_lost, 1);
+    assert_eq!(report.sent, 0);
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        let (recipient, subject_preview, scrubbed_at_ms): (String, Option<String>, Option<i64>) =
+            sqlx::query_as(
+                "SELECT recipient, subject_preview, scrubbed_at_ms
+                 FROM baskrel_mail.delivery_audit
+                 WHERE store = $1 AND outbox_id = $2 AND outcome = 'lease_lost'",
+            )
+            .bind(i64::try_from(store).unwrap())
+            .bind(outbox_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        assert_eq!(recipient, "[redacted]");
+        assert_eq!(subject_preview, None);
+        assert_eq!(scrubbed_at_ms, Some(120_000));
+
+        let exported = export_mail_by_email(tx, store, "stale@example.com").await?;
+        assert!(exported.messages.is_empty());
+        assert_eq!(exported.delivery_audit_count, 0);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn mail_scrub_requires_read_committed_and_export_matches_audit_recipient() {
+    let (_guard, mut db) = isolated_connection().await;
+    let store = 87_221;
+
+    let outbox_id = transaction::<_, Error>(&mut db, async |tx| {
+        let msg = tx_message(
+            "iso-and-audit-match",
+            "audit-only@example.com",
+            "Audit Match Subject",
+            Sensitivity::Standard,
+        );
+        Ok(enqueue(tx, store, 1_000, &msg).await?.outbox_id)
+    })
+    .await
+    .unwrap();
+
+    let delivered = process_outbox(
+        &mut db,
+        || 2_000,
+        5,
+        &RetryPolicy::default(),
+        &StubTransport {
+            fail_event_key: None,
+        },
+        &DenyMarketingConsent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(delivered.sent, 1);
+
+    // REPEATABLE READ transactions must fail with Error::Isolation before mutating any row.
+    let mut rr_tx = db.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *rr_tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        scrub_mail_by_email(&mut rr_tx, store, "audit-only@example.com", 10_000).await,
+        Err(Error::Isolation)
+    ));
+    assert!(matches!(
+        scrub_mail_older_than(&mut rr_tx, store, 5_000, 10_000).await,
+        Err(Error::Isolation)
+    ));
+    rr_tx.rollback().await.unwrap();
+
+    // Verify no row was mutated by the rejected REPEATABLE READ calls.
+    transaction::<_, Error>(&mut db, async |tx| {
+        let item = load_outbox_item(tx, store, outbox_id).await?.unwrap();
+        assert_eq!(item.to_email, "audit-only@example.com");
+        assert_eq!(item.scrubbed_at_ms, None);
+
+        // Simulate outbox.to_email already redacted while delivery_audit still carries recipient:
+        // export_mail_by_email must remain symmetric with scrub_mail_by_email and match via delivery_audit.
+        sqlx::query(
+            "UPDATE baskrel_mail.outbox
+             SET to_email = '[redacted]', reply_to = NULL
+             WHERE store = $1 AND id = $2",
+        )
+        .bind(i64::try_from(store).unwrap())
+        .bind(outbox_id)
+        .execute(&mut **tx)
+        .await?;
+
+        let exported = export_mail_by_email(tx, store, "audit-only@example.com").await?;
+        assert_eq!(exported.messages.len(), 1);
+        assert_eq!(exported.messages[0].outbox_id, outbox_id);
+        assert_eq!(exported.delivery_audit_count, 2);
+
+        let scrub = scrub_mail_by_email(tx, store, "audit-only@example.com", 20_000).await?;
+        assert_eq!(scrub.delivery_audits_scrubbed, 2);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

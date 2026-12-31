@@ -374,14 +374,24 @@ pub async fn scrub_marketing_older_than(
     let cutoff_ms = non_negative_timestamp(cutoff_ms)?;
     let now_ms = non_negative_timestamp(now_ms)?;
 
-    // Canonical lock order: lock all candidate unsubscribed consents in ascending order first.
-    let old_consent_subjects: Vec<String> = sqlx::query_scalar(
-        "SELECT consent_subject
+    // Canonical lock order: lock all candidate unsubscribed consents in a single strictly
+    // ascending FOR UPDATE pass so concurrent scrub_marketing_by_email cannot deadlock.
+    let candidates: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT consent_subject, (scrubbed_at_ms IS NULL AND updated_at_ms < $2) AS consent_expired
          FROM baskrel_marketing.consents
          WHERE store = $1
            AND status = 'unsubscribed'
-           AND scrubbed_at_ms IS NULL
-           AND updated_at_ms < $2
+           AND (
+               (scrubbed_at_ms IS NULL AND updated_at_ms < $2)
+               OR EXISTS (
+                   SELECT 1
+                   FROM baskrel_marketing.triggers t
+                   WHERE t.store = baskrel_marketing.consents.store
+                     AND t.consent_subject = baskrel_marketing.consents.consent_subject
+                     AND t.scrubbed_at_ms IS NULL
+                     AND t.sent_at_ms < $2
+               )
+           )
          ORDER BY consent_subject ASC
          FOR UPDATE",
     )
@@ -390,27 +400,17 @@ pub async fn scrub_marketing_older_than(
     .fetch_all(&mut **tx)
     .await?;
 
-    let unsubscribed_old_trigger_subjects: Vec<String> = sqlx::query_scalar(
-        "SELECT c.consent_subject
-         FROM baskrel_marketing.consents c
-         WHERE c.store = $1
-           AND c.status = 'unsubscribed'
-           AND EXISTS (
-               SELECT 1 FROM baskrel_marketing.triggers t
-               WHERE t.store = c.store
-                 AND t.consent_subject = c.consent_subject
-                 AND t.scrubbed_at_ms IS NULL
-                 AND t.sent_at_ms < $2
-           )
-         ORDER BY c.consent_subject ASC
-         FOR SHARE",
-    )
-    .bind(store_id)
-    .bind(cutoff_ms)
-    .fetch_all(&mut **tx)
-    .await?;
+    let mut expired_consent_subjects = Vec::new();
+    let mut trigger_only_subjects = Vec::new();
+    for (subject, consent_expired) in candidates {
+        if consent_expired {
+            expired_consent_subjects.push(subject);
+        } else {
+            trigger_only_subjects.push(subject);
+        }
+    }
 
-    let consents_scrubbed = if old_consent_subjects.is_empty() {
+    let consents_scrubbed = if expired_consent_subjects.is_empty() {
         0
     } else {
         sqlx::query(
@@ -424,14 +424,14 @@ pub async fn scrub_marketing_older_than(
                AND scrubbed_at_ms IS NULL",
         )
         .bind(store_id)
-        .bind(&old_consent_subjects)
+        .bind(&expired_consent_subjects)
         .bind(now_ms)
         .execute(&mut **tx)
         .await?
         .rows_affected()
     };
 
-    let consent_events_scrubbed = if old_consent_subjects.is_empty() {
+    let consent_events_scrubbed = if expired_consent_subjects.is_empty() {
         0
     } else {
         sqlx::query(
@@ -443,7 +443,7 @@ pub async fn scrub_marketing_older_than(
                AND scrubbed_at_ms IS NULL",
         )
         .bind(store_id)
-        .bind(&old_consent_subjects)
+        .bind(&expired_consent_subjects)
         .bind(now_ms)
         .execute(&mut **tx)
         .await?
@@ -451,7 +451,7 @@ pub async fn scrub_marketing_older_than(
     };
 
     let triggers_scrubbed =
-        if old_consent_subjects.is_empty() && unsubscribed_old_trigger_subjects.is_empty() {
+        if expired_consent_subjects.is_empty() && trigger_only_subjects.is_empty() {
             0
         } else {
             sqlx::query(
@@ -467,10 +467,10 @@ pub async fn scrub_marketing_older_than(
                    )",
             )
             .bind(store_id)
-            .bind(&old_consent_subjects)
+            .bind(&expired_consent_subjects)
             .bind(now_ms)
             .bind(cutoff_ms)
-            .bind(&unsubscribed_old_trigger_subjects)
+            .bind(&trigger_only_subjects)
             .execute(&mut **tx)
             .await?
             .rows_affected()

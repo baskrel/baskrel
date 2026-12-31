@@ -34,6 +34,7 @@ baskrel-forms = { path = "../baskrel-forms" }
 baskrel-mail = { path = "../baskrel-mail" }
 baskrel-marketing = { path = "../baskrel-marketing" }
 baskrel-orders = { path = "../baskrel-orders" }
+baskrel-payments-postgres = { path = "../baskrel-payments-postgres" }
 baskrel-postgres = { path = "../baskrel-postgres" }
 baskrel-tax = { path = "../baskrel-tax" }
 tokio.workspace = true

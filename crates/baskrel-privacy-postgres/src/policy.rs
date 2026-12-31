@@ -3,7 +3,7 @@
 use sqlx::FromRow;
 
 use crate::types::{RetentionPolicyInput, StoredRetentionPolicy, validate_days};
-use crate::{Error, Tx, positive_i64, positive_timestamp, positive_u64};
+use crate::{Error, Tx, positive_i64, positive_timestamp, positive_u64, require_read_committed};
 
 #[derive(FromRow)]
 struct RetentionPolicyRow {
@@ -52,6 +52,7 @@ pub async fn save_retention_policy(
     actor: u64,
     now_ms: i64,
 ) -> Result<StoredRetentionPolicy, Error> {
+    require_read_committed(tx).await?;
     let store_id = positive_i64(store)?;
     let actor_id = positive_i64(actor)?;
     let now_ms = positive_timestamp(now_ms)?;

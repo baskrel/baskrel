@@ -182,21 +182,26 @@ pub(crate) struct AuditInsert<'a> {
     pub provider_message_id: Option<&'a str>,
     pub error_code: Option<&'a str>,
     pub occurred_at_ms: i64,
+    pub scrubbed_at_ms: Option<i64>,
 }
 
 pub(crate) async fn insert_delivery_audit(
     tx: &mut Tx<'_>,
     entry: AuditInsert<'_>,
 ) -> Result<(), Error> {
-    let subject_preview = match (entry.sensitivity, entry.outcome) {
-        (Sensitivity::Standard, outcome) if outcome != AuditOutcome::IntegrityFailed => {
-            entry.subject_preview.map(|text| {
-                text.chars()
-                    .take(MAX_SUBJECT_PREVIEW_CHARS)
-                    .collect::<String>()
-            })
+    let subject_preview = if entry.scrubbed_at_ms.is_some() {
+        None
+    } else {
+        match (entry.sensitivity, entry.outcome) {
+            (Sensitivity::Standard, outcome) if outcome != AuditOutcome::IntegrityFailed => {
+                entry.subject_preview.map(|text| {
+                    text.chars()
+                        .take(MAX_SUBJECT_PREVIEW_CHARS)
+                        .collect::<String>()
+                })
+            }
+            _ => None,
         }
-        _ => None,
     };
     let attachment_count =
         i32::try_from(entry.attachment_sha256s.len()).map_err(|_| Error::Invalid)?;
@@ -207,12 +212,12 @@ pub(crate) async fn insert_delivery_audit(
             store, outbox_id, attempt, event_key, category, sensitivity, outcome,
             recipient, subject_sha256, body_sha256, subject_preview,
             attachment_count, attachment_sha256s, provider_message_id, error_code,
-            occurred_at_ms
+            occurred_at_ms, scrubbed_at_ms
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7,
             $8, $9, $10, $11,
             $12, $13::text::jsonb, $14, $15,
-            $16
+            $16, $17
         )",
     )
     .bind(entry.store)
@@ -231,6 +236,7 @@ pub(crate) async fn insert_delivery_audit(
     .bind(entry.provider_message_id)
     .bind(entry.error_code)
     .bind(entry.occurred_at_ms)
+    .bind(entry.scrubbed_at_ms)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -470,6 +476,7 @@ pub async fn enqueue(
             provider_message_id: None,
             error_code: None,
             occurred_at_ms: now_ms,
+            scrubbed_at_ms: None,
         },
     )
     .await?;
@@ -648,6 +655,7 @@ pub async fn requeue_dead_letter(
             provider_message_id: None,
             error_code: Some("manual_requeue"),
             occurred_at_ms: now_ms,
+            scrubbed_at_ms: None,
         },
     )
     .await?;

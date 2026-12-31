@@ -25,6 +25,7 @@ pub enum Error {
     Invalid,
     Missing,
     Conflict,
+    Isolation,
     Storage(sqlx::Error),
     #[cfg(feature = "accounts")]
     Accounts(baskrel_customer_accounts_postgres::Error),
@@ -44,6 +45,7 @@ impl fmt::Display for Error {
             Self::Invalid => f.write_str("invalid privacy request"),
             Self::Missing => f.write_str("privacy record or policy not found"),
             Self::Conflict => f.write_str("privacy revision or idempotency conflict"),
+            Self::Isolation => f.write_str("privacy mutations require READ COMMITTED isolation"),
             Self::Storage(err) => write!(f, "privacy database error: {err}"),
             #[cfg(feature = "accounts")]
             Self::Accounts(err) => write!(f, "privacy accounts error: {err}"),
@@ -73,7 +75,7 @@ impl std::error::Error for Error {
             Self::Marketing(err) => Some(err),
             #[cfg(feature = "mail")]
             Self::Mail(err) => Some(err),
-            Self::Invalid | Self::Missing | Self::Conflict => None,
+            Self::Invalid | Self::Missing | Self::Conflict | Self::Isolation => None,
         }
     }
 }
@@ -125,6 +127,17 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
         .dangerous_set_table_name("_baskrel_privacy_migrations")
         .run(pool)
         .await
+}
+
+pub(crate) async fn require_read_committed(tx: &mut Tx<'_>) -> Result<(), Error> {
+    let read_committed: bool =
+        sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !read_committed {
+        return Err(Error::Isolation);
+    }
+    Ok(())
 }
 
 pub(crate) fn positive_i64(value: u64) -> Result<i64, Error> {

@@ -139,3 +139,74 @@ fn contact_details_normalizes_email_and_rejects_invalid_inputs() {
         Err(AddressError::InvalidEmail)
     );
 }
+
+#[test]
+fn postal_address_and_contact_details_redact_pii_in_debug() {
+    let addr = sample_address().normalized().unwrap();
+    let addr_dbg = format!("{addr:?}");
+    for forbidden in [
+        "Robin Lee",
+        "River Workshop",
+        "123 Maple St",
+        "Suite 4B",
+        "Montreal",
+        "QC",
+        "H2X 1Y4",
+        "+1-514-555-0199",
+    ] {
+        assert!(
+            !addr_dbg.contains(forbidden),
+            "PostalAddress Debug leaked {forbidden:?}: {addr_dbg}"
+        );
+    }
+    assert!(addr_dbg.contains("country: \"CA\""), "addr_dbg={addr_dbg}");
+    assert!(
+        addr_dbg.contains("has_recipient_name: true"),
+        "addr_dbg={addr_dbg}"
+    );
+    assert!(
+        addr_dbg.contains("has_postal_code: true"),
+        "addr_dbg={addr_dbg}"
+    );
+    assert!(addr_dbg.contains("has_phone: true"), "addr_dbg={addr_dbg}");
+
+    let contact = ContactDetails {
+        email: "robin.lee@example.ca".into(),
+        name: Some("Robin Lee".into()),
+        phone: Some("+1-514-555-0100".into()),
+    }
+    .normalized()
+    .unwrap();
+    let contact_dbg = format!("{contact:?}");
+    for forbidden in ["robin.lee@example.ca", "Robin Lee", "+1-514-555-0100"] {
+        assert!(
+            !contact_dbg.contains(forbidden),
+            "ContactDetails Debug leaked {forbidden:?}: {contact_dbg}"
+        );
+    }
+    assert!(
+        contact_dbg.contains("email_len: 20"),
+        "contact_dbg={contact_dbg}"
+    );
+    assert!(
+        contact_dbg.contains("has_name: true"),
+        "contact_dbg={contact_dbg}"
+    );
+    assert!(
+        contact_dbg.contains("has_phone: true"),
+        "contact_dbg={contact_dbg}"
+    );
+
+    // Unvalidated multi-char or non-alphabetic country strings must be redacted in Debug.
+    let mut unvalidated = sample_address();
+    unvalidated.country = "Secret Street 42".into();
+    let unvalidated_dbg = format!("{unvalidated:?}");
+    assert!(
+        !unvalidated_dbg.contains("Secret Street 42"),
+        "unvalidated country leaked in Debug: {unvalidated_dbg}"
+    );
+    assert!(
+        unvalidated_dbg.contains("country: \"<redacted>\""),
+        "expected redacted country marker: {unvalidated_dbg}"
+    );
+}

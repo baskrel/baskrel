@@ -26,9 +26,9 @@
 | `upsert_tier_def` | Changes the definition only. Existing accounts keep their status. Retroactive review requires explicit transitions. |
 | `block_account` / `unblock_account` | Set or clear the block independently of status. Unblocking clears the block reason. Neither restores an earlier revision. |
 | `update_profile` | Replaces the entire profile and advances the account revision, even for identical values. Approval status is unchanged. |
-| `erase_account_personal_data` / `erase_inactive_accounts_older_than` | Deletes saved addresses, clears `profile_json` to `{}`, sets `blocked = true`, `blocked_reason_code = "personal_data_erased"` and `erased_at_ms`, increments `revision` and appends `PersonalDataErased`. Idempotent if already erased. |
+| `erase_account_personal_data` / `erase_inactive_accounts_older_than` | Deletes saved addresses, clears `profile_json` to `{}`, overwrites `request_fingerprint` with `[0u8; 32]`, sets `blocked = true`, `blocked_reason_code = "personal_data_erased"` and `erased_at_ms`, increments `revision` and appends `PersonalDataErased`. `erase_inactive_accounts_older_than` skips accounts with any saved address updated at or after `cutoff_ms`. Idempotent if already erased. |
 
-Once an account has `erased_at_ms = Some(...)`, it cannot be resurrected: `update_profile`, `set_approval_status`, `assign_tier`, `block_account`, `unblock_account`, `save_address` and `delete_address` all return `Error::Invalid`, and MCP mutation tool preparation rejects erased accounts with `InvalidArguments`.
+Once an account has `erased_at_ms = Some(...)`, it cannot be resurrected: `register_account` replays, `update_profile`, `set_approval_status`, `assign_tier`, `block_account`, `unblock_account`, `save_address` and `delete_address` all return `Error::Invalid`, and MCP mutation tool preparation rejects erased accounts with `InvalidArguments`.
 
 For example, moving a disapproved trade buyer to retail leaves them disapproved. Unblocking that buyer still leaves sign-in denied. With the `customer` feature, `block_account_and_revoke_delegations` returns the blocked account and revoked grant count. [Revoke company memberships](../../how-to/operations/company-approval.md#remove-access) separately in the same transaction for full suspension.
 
@@ -45,7 +45,7 @@ For example, moving a disapproved trade buyer to retail leaves them disapproved.
 
 `ProfileFieldDefInput` has `field_key`, `active`, `required` and `max_len`. There is no per-tier or per-view visibility setting. Account and registration debug output omits profile values. Load and list results contain the full profile.
 
-The registration fingerprint covers store, account ID, customer ID, request key, tier key and all submitted profile pairs. A matching retry returns the **current account** with `replayed = true` before checking current tier and field definitions. A changed fingerprint under that key gives `Conflict`.
+The registration fingerprint covers store, account ID, customer ID, request key, tier key and all submitted profile pairs. A matching retry on an active account returns the **current account** with `replayed = true` before checking current tier and field definitions, and a changed fingerprint under that key gives `Conflict`. Once an account has been erased (`erased_at_ms.is_some()`), `request_fingerprint` is cleared to `[0u8; 32]` and any `register_account` replay under its request key returns `Error::Invalid`.
 
 ## Directory and staff access
 
