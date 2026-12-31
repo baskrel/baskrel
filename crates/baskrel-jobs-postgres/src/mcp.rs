@@ -621,7 +621,7 @@ pub fn tools() -> Vec<Tool<JobsCommand, JobsSnapshot>> {
         },
         Tool {
             name: "jobs.schedule_once",
-            description: "Request confirmation to create or reschedule an unexecuted dated Once job for an allow-listed handler. Pass run_at_ms as decimal text, empty policy_json for defaults, and empty expected_revision to create.",
+            description: "Request confirmation to create or reschedule an uncompleted dated Once job for an allow-listed handler. Pass run_at_ms as decimal text, empty policy_json for defaults, and empty expected_revision to create.",
             permission: JobsPermission::ManageSchedules,
             inputs: SCHEDULE_ONCE_INPUTS,
             prepare: prepare_schedule_once,

@@ -90,8 +90,9 @@ pub(crate) async fn compute_initial_next_run_ms(
 ///
 /// - `Interval`: `finished_at_ms + every_ms` (no catch-up storms).
 /// - `Daily` / `Weekly`: earliest matching local slot strictly `> max(scheduled_at_ms, finished_at_ms)`,
-///   advancing past the local date of `scheduled_at_ms` when `anchor_ms` shares that local date so
-///   fall-back repeated hours never double-fire on the same calendar day.
+///   advancing past the local date of `scheduled_at_ms` when `anchor_ms` shares that local date and
+///   `scheduled_at_ms` is at or after the configured local wall-clock time, so fall-back repeated
+///   hours never double-fire on the same calendar day while early runs keep that day's slot.
 pub(crate) async fn compute_next_run_after_ms(
     tx: &mut Tx<'_>,
     spec: &ScheduleSpec,
@@ -195,11 +196,16 @@ async fn resolve_next_wall_clock_ms(
     let next_ms: Option<i64> = sqlx::query_scalar(
         "WITH dates AS (
              SELECT
-                 ((timestamptz 'epoch' + (($1::bigint / 1000)::text || ' seconds ' || ($1::bigint % 1000)::text || ' milliseconds')::interval) AT TIME ZONE $5)::date AS sched_d,
+                 (timestamptz 'epoch' + (($1::bigint / 1000)::text || ' seconds ' || ($1::bigint % 1000)::text || ' milliseconds')::interval) AT TIME ZONE $5 AS sched_ts,
                  ((timestamptz 'epoch' + (($2::bigint / 1000)::text || ' seconds ' || ($2::bigint % 1000)::text || ' milliseconds')::interval) AT TIME ZONE $5)::date AS anchor_d
          ),
          base AS (
-             SELECT CASE WHEN sched_d = anchor_d THEN sched_d + 1 ELSE anchor_d END AS d
+             SELECT CASE
+                 WHEN sched_ts::date = anchor_d
+                  AND sched_ts::time >= make_time($3::integer, $4::integer, 0)
+                 THEN sched_ts::date + 1
+                 ELSE anchor_d
+             END AS d
              FROM dates
          ),
          candidate AS (
@@ -342,6 +348,118 @@ mod tests {
                 compute_next_run_after_ms(tx, &eod, 10_000, i64::MAX - 10).await,
                 Err(Error::Invalid(baskrel_jobs::Error::TimestampOverflow))
             ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn next_run_after_preserves_same_day_slot_for_early_runs() {
+        let url =
+            std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+        let mut db = PgConnection::connect(&url).await.unwrap();
+
+        transaction::<_, Error>(&mut db, async |tx| {
+            let eod = ScheduleSpec::Daily {
+                hour: 18,
+                minute: 0,
+                zone: "America/Toronto".to_owned(),
+            };
+            let today_18 = epoch_ms(tx, "2026-06-15T22:00:00Z").await;
+            let tomorrow_18 = epoch_ms(tx, "2026-06-16T22:00:00Z").await;
+
+            // Early trigger_now / retry_dead_letter at 10:00 EDT keeps today's 18:00 EDT slot.
+            let trig_10 = epoch_ms(tx, "2026-06-15T14:00:00Z").await;
+            let fin_10 = epoch_ms(tx, "2026-06-15T14:01:00Z").await;
+            assert_eq!(
+                compute_next_run_after_ms(tx, &eod, trig_10, fin_10).await?,
+                today_18
+            );
+
+            // Overnight backoff recovery firing at 00:30 EDT keeps today's 18:00 EDT slot.
+            let retry_0030 = epoch_ms(tx, "2026-06-15T04:30:00Z").await;
+            let fin_0031 = epoch_ms(tx, "2026-06-15T04:31:00Z").await;
+            assert_eq!(
+                compute_next_run_after_ms(tx, &eod, retry_0030, fin_0031).await?,
+                today_18
+            );
+
+            // Scheduled right on the 18:00 EDT slot advances to tomorrow 18:00 EDT.
+            let fin_1801 = epoch_ms(tx, "2026-06-15T22:01:00Z").await;
+            assert_eq!(
+                compute_next_run_after_ms(tx, &eod, today_18, fin_1801).await?,
+                tomorrow_18
+            );
+
+            // Fall-back day 2026-11-01 Daily 01:30 America/Toronto:
+            // triggering at 01:45 EDT (>= 01:30) still jumps to Nov 2 01:30 EST, never Nov 1 01:30 EST.
+            let fall_daily = ScheduleSpec::Daily {
+                hour: 1,
+                minute: 30,
+                zone: "America/Toronto".to_owned(),
+            };
+            let trig_0145_edt = epoch_ms(tx, "2026-11-01T05:45:00Z").await;
+            let fin_0146_edt = epoch_ms(tx, "2026-11-01T05:46:00Z").await;
+            assert_eq!(
+                compute_next_run_after_ms(tx, &fall_daily, trig_0145_edt, fin_0146_edt).await?,
+                epoch_ms(tx, "2026-11-02T06:30:00Z").await
+            );
+
+            // Early trigger before 01:30 EDT on fall-back day keeps the Nov 1 slot.
+            let trig_0030_edt = epoch_ms(tx, "2026-11-01T04:30:00Z").await;
+            let fin_0031_edt = epoch_ms(tx, "2026-11-01T04:31:00Z").await;
+            let fall_edt = epoch_ms(tx, "2026-11-01T05:30:00Z").await;
+            let fall_est = epoch_ms(tx, "2026-11-01T06:30:00Z").await;
+            let nov1_slot =
+                compute_next_run_after_ms(tx, &fall_daily, trig_0030_edt, fin_0031_edt).await?;
+            assert!(
+                nov1_slot == fall_edt || nov1_slot == fall_est,
+                "expected Nov 1 01:30 slot, got {nov1_slot}"
+            );
+
+            // Weekly Mon 09:00 EDT:
+            let weekly_mon = ScheduleSpec::Weekly {
+                weekday: Weekday::Mon,
+                hour: 9,
+                minute: 0,
+                zone: "America/Toronto".to_owned(),
+            };
+            let mon_09 = epoch_ms(tx, "2026-06-15T13:00:00Z").await;
+            let next_mon_09 = epoch_ms(tx, "2026-06-22T13:00:00Z").await;
+
+            // Early Monday run at 07:00 EDT keeps today's 09:00 EDT slot.
+            let mon_07 = epoch_ms(tx, "2026-06-15T11:00:00Z").await;
+            let mon_0701 = epoch_ms(tx, "2026-06-15T11:01:00Z").await;
+            assert_eq!(
+                compute_next_run_after_ms(tx, &weekly_mon, mon_07, mon_0701).await?,
+                mon_09
+            );
+
+            // Triggered just before 09:00 EDT but finishing after 09:00 EDT advances to next Monday.
+            let mon_0859 = epoch_ms(tx, "2026-06-15T12:59:59Z").await;
+            let mon_090005 = epoch_ms(tx, "2026-06-15T13:00:05Z").await;
+            assert_eq!(
+                compute_next_run_after_ms(tx, &weekly_mon, mon_0859, mon_090005).await?,
+                next_mon_09
+            );
+
+            // Triggered at 10:00 EDT (>= 09:00 EDT) advances to next Monday.
+            let mon_10 = epoch_ms(tx, "2026-06-15T14:00:00Z").await;
+            let mon_1001 = epoch_ms(tx, "2026-06-15T14:01:00Z").await;
+            assert_eq!(
+                compute_next_run_after_ms(tx, &weekly_mon, mon_10, mon_1001).await?,
+                next_mon_09
+            );
+
+            // Non-target weekday Tue 07:00 EDT advances to next Monday 09:00 EDT.
+            let tue_07 = epoch_ms(tx, "2026-06-16T11:00:00Z").await;
+            let tue_0701 = epoch_ms(tx, "2026-06-16T11:01:00Z").await;
+            assert_eq!(
+                compute_next_run_after_ms(tx, &weekly_mon, tue_07, tue_0701).await?,
+                next_mon_09
+            );
             Ok(())
         })
         .await

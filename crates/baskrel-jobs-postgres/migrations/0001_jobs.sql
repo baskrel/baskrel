@@ -89,6 +89,10 @@ CREATE INDEX schedules_leased_idx
     ON baskrel_jobs.schedules (store, lease_expires_at_ms, job_key)
     WHERE lease_expires_at_ms IS NOT NULL;
 
+CREATE INDEX schedules_completed_once_purge_idx
+    ON baskrel_jobs.schedules (store, updated_at_ms ASC, job_key ASC)
+    WHERE schedule_kind = 'once' AND status = 'completed';
+
 CREATE TABLE baskrel_jobs.runs (
     id bigserial PRIMARY KEY,
     store bigint NOT NULL CHECK (store > 0),
@@ -139,3 +143,7 @@ CREATE INDEX runs_store_job_started_idx
 CREATE INDEX runs_store_failures_idx
     ON baskrel_jobs.runs (store, started_at_ms DESC, id DESC)
     WHERE status IN ('failed', 'lease_expired', 'attention_needed');
+
+CREATE INDEX runs_store_purge_idx
+    ON baskrel_jobs.runs (store, finished_at_ms ASC, id ASC)
+    WHERE status <> 'running' AND finished_at_ms IS NOT NULL;
