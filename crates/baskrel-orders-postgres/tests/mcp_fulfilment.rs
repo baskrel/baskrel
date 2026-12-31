@@ -1,5 +1,7 @@
 #![cfg(all(feature = "mcp", feature = "inventory", feature = "payments"))]
 
+mod common;
+
 use baskrel_access::{Access, Actor, Challenge, Dispatch, Operation, Profile, Rejected, Verifier};
 use baskrel_cart::{Kind, Line, Promotion, quote};
 use baskrel_inventory::{Action as StockAction, ReturnDisposition};
@@ -262,7 +264,7 @@ fn context(grants: &BTreeSet<P>) -> Context<'_> {
     Context {
         scope: SCOPE,
         grants,
-        key: &[31; 32],
+        key: &common::CONTEXT_KEY,
         at_ms: 10,
     }
 }

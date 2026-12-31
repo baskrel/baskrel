@@ -37,5 +37,6 @@ baskrel-pricing = { path = "../baskrel-pricing" }
 baskrel-access-postgres = { path = "../baskrel-access-postgres" }
 baskrel-mail-postgres = { path = "../baskrel-mail-postgres" }
 baskrel-tax-postgres = { path = "../baskrel-tax-postgres" }
+getrandom = "0.4"
 tokio.workspace = true
 baskrel-postgres = { path = "../baskrel-postgres" }

@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use super::*;
 use baskrel_access::{
     Access, Actor, Challenge, Dispatch, Operation, Outcome, Policy, Profile, Rejected, Request,
@@ -55,7 +58,7 @@ fn context<'a>(ids: &'a [i64], grants: &'a BTreeSet<P>) -> Context<'a> {
             allowed_ids: ids,
         },
         grants,
-        key: &[67; 32],
+        key: &common::CONTEXT_KEY,
         at_ms: 25,
     }
 }

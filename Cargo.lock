@@ -609,6 +609,7 @@ dependencies = [
  "baskrel-tax",
  "baskrel-tax-postgres",
  "baskrel-values",
+ "getrandom",
  "hex",
  "hmac",
  "serde",

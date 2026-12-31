@@ -1,5 +1,7 @@
 #![cfg(all(feature = "mcp", feature = "payments"))]
 
+mod common;
+
 use baskrel_access::{
     Access, Actor, Challenge, Dispatch, Operation, Outcome, Profile, Request, Session, Verifier,
 };
@@ -63,7 +65,7 @@ fn context<'a>(ids: &'a [i64], grants: &'a BTreeSet<P>) -> Context<'a> {
             allowed_ids: ids,
         },
         grants,
-        key: &[79; 32],
+        key: &common::CONTEXT_KEY,
         at_ms: 20,
     }
 }

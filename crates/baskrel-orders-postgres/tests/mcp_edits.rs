@@ -1,5 +1,7 @@
 #![cfg(all(feature = "mcp", feature = "inventory", feature = "payments"))]
 
+mod common;
+
 use baskrel_access::{Access, Actor, Challenge, Dispatch, Operation, Profile, Verifier};
 use baskrel_cart::{Kind, Line, Promotion, quote, selections::Selection};
 use baskrel_inventory::Disposition;
@@ -249,7 +251,7 @@ async fn prepare(
         Context {
             scope: SCOPE,
             grants: &grants,
-            key: &[39; 32],
+            key: &common::CONTEXT_KEY,
             at_ms: 10,
         },
         review,

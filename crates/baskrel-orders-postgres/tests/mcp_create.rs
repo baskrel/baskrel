@@ -1,5 +1,7 @@
 #![cfg(all(feature = "mcp", feature = "inventory"))]
 
+mod common;
+
 use baskrel_access::{
     Access, Actor, Challenge, Dispatch, Effect, Operation, Permission, Policy, Profile, Protection,
     Session, Verifier,
@@ -235,7 +237,7 @@ fn context(grants: &BTreeSet<OrderPermission>) -> Context<'_> {
             allowed_ids: &[ID],
         },
         grants,
-        key: &[7; 32],
+        key: &common::CONTEXT_KEY,
         at_ms: 10,
     }
 }

@@ -1,5 +1,7 @@
 #![cfg(feature = "mcp")]
 
+mod common;
+
 use baskrel_access::{Access, Actor, Challenge, Operation, Profile, Verifier};
 use baskrel_cart::{Kind, Line, Promotion, quote};
 use baskrel_mcp::{Error as ToolError, Staff};
@@ -143,7 +145,7 @@ async fn call_bound(
         scope,
         grants: &grants,
         currency: Cad,
-        key: &[19; 32],
+        key: &common::CONTEXT_KEY,
         progress: None,
     };
     let snapshot = match reviewed {
