@@ -6,6 +6,8 @@ use std::fmt;
 use baskrel_jobs::ScheduleStatus;
 use sqlx::{PgPool, Postgres, Transaction};
 
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod queries;
 pub mod runner;
 mod schedules;

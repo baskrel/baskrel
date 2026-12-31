@@ -133,6 +133,25 @@ For example, `{"coupon_id":42,"expected_revision":"7"}` requests deactivation of
 
 Cleanup binds the server cutoff and the exact sorted set of coupon, instance and revision IDs. The host verifies the original candidates with `lock_and_verify_cleanup_candidates` before `cleanup_expired_candidates`. Approval, execution evidence and deletion share one transaction.
 
+## Background jobs
+
+The `mcp` feature on `baskrel-jobs-postgres` exposes `mcp::tools()`, `mcp::execute_authorized`, and `mcp::render_output`. `JobsPermission::Read` is `Protection::Routine`; `JobsPermission::Operate` and `JobsPermission::ManageSchedules` require `Protection::Confirm`. Supply `store`, `now_ms`, `overdue_grace_ms`, `allowed_handlers` (from the compiled `JobRegistry`), and `schedules` (`schedule_id`, `revision`, `status`, `is_once`, `handler_key`, `target_key`) in `JobsSnapshot`. Every existing-schedule mutation binds both immutable `schedule_id` and `expected_revision` so delete-and-recreate at revision 1 still fails with `Error::RevisionConflict`.
+
+| Tool | Inputs | Permission |
+| --- | --- | --- |
+| `jobs.list_status` | `include_completed` (flag), `after_job_key` (text, empty for first page), `limit` (1–200) | `Read`, routine |
+| `jobs.list_failures` | `since_ms` (text), `until_ms` (text), `after_cursor` (text, empty for first page), `limit` (1–200) | `Read`, routine |
+| `jobs.get_run_history` | `job_key` (text, empty for whole store), `after_cursor` (text, empty for first page), `limit` (1–200) | `Read`, routine |
+| `jobs.trigger_now` | `job_key`, `expected_revision` | `Operate`, confirm |
+| `jobs.retry_dead_letter` | `job_key`, `expected_revision` | `Operate`, confirm |
+| `jobs.pause` | `job_key`, `expected_revision` | `Operate`, confirm |
+| `jobs.resume` | `job_key`, `expected_revision` | `Operate`, confirm |
+| `jobs.upsert_schedule` | `job_key`, `handler_key`, `target_key`, `spec_json`, `policy_json`, `expected_revision` | `ManageSchedules`, confirm |
+| `jobs.schedule_once` | `job_key`, `handler_key`, `target_key`, `run_at_ms`, `policy_json`, `expected_revision` | `ManageSchedules`, confirm |
+| `jobs.delete_schedule` | `job_key`, `expected_revision` | `ManageSchedules`, confirm |
+
+`since_ms`, `until_ms`, and `run_at_ms` are canonical non-negative decimal epoch millisecond strings (with `since_ms < until_ms`). `spec_json` (max 512 characters) accepts tagged `interval`, `daily`, or `weekly` `ScheduleSpec` JSON with unknown fields rejected; `jobs.upsert_schedule` rejects `once` specs. `policy_json` (max 512 characters) accepts `RetryPolicy` JSON with unknown fields rejected, or `""` for `RetryPolicy::default()`. Pass `expected_revision = ""` to create a schedule or the current positive decimal revision to update. Pass `target_key = ""` when absent. Both `jobs.upsert_schedule` and `jobs.schedule_once` enforce `allowed_handlers` during `prepare` and again inside `execute_authorized`. `jobs.trigger_now` rejects `Once` schedules. `jobs.schedule_once` rejects `completed` schedules and live unexpired leases (lazily clearing expired leases). `jobs.delete_schedule` rejects live unexpired leases (lazily clearing expired leases) and preserves historical `runs` rows. Outputs omit `lease_token`, `worker_id`, `updated_by`, and `schedule_id`, mark JSON payloads as `Field::Untrusted` with source `baskrel_jobs`, and never include raw SQL errors.
+
 ## Forms and triage
 
 `baskrel-forms-postgres` exports Rust operations for `submit`, `load`, `list` and `transition_status`. It ships no `forms.*` tool registry. A store exposing these operations to staff owns the permission model, field projection and tool names. The [enquiry workflow](../../how-to/operations/forms.md) covers status transitions and the mail integration.
