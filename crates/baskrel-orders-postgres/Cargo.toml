@@ -19,10 +19,11 @@ baskrel-payments-postgres = { path = "../baskrel-payments-postgres", optional = 
 sqlx.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+baskrel-access = { path = "../baskrel-access" }
 baskrel-orders = { path = "../baskrel-orders" }
 baskrel-cart = { path = "../baskrel-cart" }
 baskrel-tax = { path = "../baskrel-tax" }
-baskrel-values = { path = "../baskrel-values" }
+baskrel-values = { path = "../baskrel-values", features = ["serde"] }
 baskrel-pricing = { path = "../baskrel-pricing" }
 
 [dev-dependencies]

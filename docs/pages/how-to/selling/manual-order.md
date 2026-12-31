@@ -143,14 +143,55 @@ Stored orders use `i64` unit codes, so map `"each"` to a number such as `1`. `"p
 
 The first call creates the order and the hold. Calling again with the same unpaid, unchanged order changes nothing, even if the saved order has moved on since.
 
+## Save contact details and delivery address
+
+In the same transaction as `accept` (or immediately after, once the order is accepted and backfilled), call `save_order_contact` to persist the buyer’s email, optional name and phone, and optional billing and shipping address snapshots in scrubbable `baskrel_orders.order_contacts` and `baskrel_orders.order_contact_revisions`. Guest orders keep `customer_id: None` in `OrderMeta`; account orders set `customer_id: Some(id)`.
+
+```rust
+use baskrel_orders_postgres::{Error, OrderContact, save_order_contact};
+use baskrel_values::{ContactDetails, PostalAddress};
+use sqlx::{Postgres, Transaction};
+
+pub async fn attach_contact(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: i64,
+    command_id: i64,
+    actor: u64,
+    now_ms: i64,
+) -> Result<(), Error> {
+    let contact = OrderContact {
+        contact: ContactDetails {
+            email: "sam.rivera@example.ca".into(),
+            name: Some("Sam Rivera".into()),
+            phone: Some("+1-514-555-0100".into()),
+        },
+        billing: None,
+        shipping: Some(PostalAddress {
+            recipient_name: Some("Sam Rivera".into()),
+            company: None,
+            line1: "12 Rue Saint-Jean".into(),
+            line2: None,
+            city: "Quebec".into(),
+            region: Some("QC".into()),
+            postal_code: Some("G1R 4P5".into()),
+            country: "CA".into(),
+            phone: Some("+1-418-555-0199".into()),
+        }),
+    };
+    save_order_contact(tx, order_id, command_id, &contact, actor, now_ms).await?;
+    Ok(())
+}
+```
+
+“Where should order 820 be delivered?” Call `load_order_contact(tx, store_id, order_id)` inside a transaction—for example, `load_order_contact(tx, store_id, 830)` for the accepted order above, or `820` for order 820—and inspect the returned `Option<StoredOrderContact>`. When `Some(stored)` is returned, inspect `stored.shipping.as_ref()` (an `Option<&PostalAddress>`) for the recipient name, delivery address and optional delivery phone (`shipping.phone`), and `stored.contact.as_ref()` (an `Option<&ContactDetails>`) for the buyer’s email, name and contact phone. Check `stored.customer_id` for any linked customer account and `stored.scrubbed_at_ms` if personal data was later scrubbed (which leaves `contact`, `billing` and `shipping` as `None`). To see earlier addresses after a correction, call `load_order_contact_history(tx, store_id, 830)` (using the order ID you are inspecting).
+
+To correct a buyer’s email or delivery address after acceptance, obtain a confirmed `baskrel_access::Authorized<OrderContactCommand>` (`OrderContactPermission::Edit`, `Protection::Confirm`) bound to `(store_id, order_id, expected_revision)` and call `update_order_contact`. Each update increments the contact revision and appends a revision row with the actor, timestamp and optional non-PII `reason` without altering the accounting tables.
+
 ## Finish the paperwork
 
-`OrderMeta` stores opaque `store_id`, optional `customer_id`, unique-per-store `order_number` and optional `channel` immutably at acceptance so the order can be listed and searched. Keep personal details and stock links in your application, keyed by the order ID:
+`OrderMeta` stores opaque `store_id`, optional `customer_id`, unique-per-store `order_number` and optional `channel` immutably at acceptance so the order can be listed and searched. Buyer contact details and billing/shipping snapshots live separately in scrubbable `baskrel_orders.order_contacts` and `baskrel_orders.order_contact_revisions`, leaving the immutable accounting tables (`orders`, `quotes`, `revisions`) free of personal data. Keep operational links such as the reservation key in your application, keyed by the order ID.
 
-- the buyer’s name, contact details and delivery address
-- the reservation key
-
-Core’s order stores no personal data. Then, as needed, [assign an invoice or document number](../operations/numbering.md), [issue an invoice](../operations/invoices.md) and [send it by email](../operations/mail.md). Core has no payment link for an existing order. Collect payment through your own provider page, or record money only after it has arrived.
+Then, as needed, [assign an invoice or document number](../operations/numbering.md), [issue an invoice](../operations/invoices.md) and [send it by email](../operations/mail.md). Core has no payment link for an existing order. Collect payment through your own provider page, or record money only after it has arrived.
 
 ## If something fails
 

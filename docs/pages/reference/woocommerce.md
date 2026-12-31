@@ -79,6 +79,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Invoices and packing slips | [PDF invoices](../how-to/operations/invoices.md) and [packing slips](../how-to/operations/packing-slips.md) | Core |
 | Bank transfer, cheque and cash on delivery | [Record the money when it arrives](../how-to/selling/payments.md#record-money-received-another-way). There is no checkout choice. [Tracked](https://github.com/baskrel/baskrel/issues/50) | Not included |
 | Order list and search | [Store-scoped order and counter-sale listing, filtering, number search and keyset pagination](selling/order-actions.md#loading-and-listing-orders) | Core |
+| Order contact and delivery details | [Per-order contact details, billing/shipping address snapshots and confirmed staff edit history](selling/order-actions.md#contact-details-and-addresses) | Core |
 | Payment link for an order | None. [Tracked](https://github.com/baskrel/baskrel/issues/52) | Not included |
 | Refund of any amount | Refunds follow a return, reduction or charge credit by design. | Not included |
 | Automatic cancellation of unpaid orders | [Cancel unpaid orders after a timeout](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). Your store schedules the checks. | Core |
@@ -90,7 +91,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | --- | --- | --- |
 | Customer accounts | [Account approval and profiles](../how-to/operations/accounts.md). You supply customer sign-in. | Core |
 | Customer order history | Core’s `baskrel_orders_postgres::list_orders` filters a store’s orders by optional opaque `customer_id` (`OrderMeta`); buyer pages, guest email tracking and starter Storefront account history remain separate. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Core (query) / Store |
-| Billing and shipping addresses | [Saved customer billing and shipping addresses](../how-to/operations/accounts.md#save-billing-and-shipping-addresses) in `baskrel-customer-accounts-postgres` with at most one default per account and kind. Your application renders address book screens and persists snapshots separately by order ID at checkout; order-level contact and address snapshots are separate ([tracked](https://github.com/baskrel/baskrel/issues/55)). | Core |
+| Billing and shipping addresses | [Saved customer billing and shipping addresses](../how-to/operations/accounts.md#save-billing-and-shipping-addresses) in `baskrel-customer-accounts-postgres` (at most one default per account and kind) and [per-order contact details and billing/shipping snapshots](selling/order-actions.md#contact-details-and-addresses) in `baskrel-orders-postgres`. Your application renders address book screens and copies chosen addresses onto orders at checkout. | Core |
 | B2B accounts | [Company baskets and membership](../how-to/operations/companies.md) | Core |
 | Staff roles | [Staff permissions](../how-to/operations/staff-access.md) | Core |
 | Staff passwords | [Passkeys](../how-to/operations/passkeys.md) | Core |

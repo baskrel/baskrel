@@ -111,7 +111,7 @@ let saved = save_address(tx, store, 11, &shipping, None, actor, now_ms).await?;
 let default_delivery = default_address(tx, store, 11, AddressKind::Shipping).await?;
 ```
 
-Core orders have no address field, so at checkout your application must copy the selected `StoredAddress.address` (`PostalAddress`) and persist that snapshot separately keyed by order ID. Later edits or deletions of saved customer addresses only change `baskrel_customer_accounts.addresses` and never mutate snapshots stored by your application. Both `AddressInput` and `StoredAddress` redact `label` and `address` in `Debug` output.
+At checkout, copy the selected `StoredAddress.address` (`PostalAddress`) into an `OrderContact` and persist it with [`baskrel_orders_postgres::save_order_contact`](../selling/manual-order.md) (or your own snapshot table if you do not use `order_contacts`). Later edits or deletions of saved customer addresses only change `baskrel_customer_accounts.addresses` and never mutate snapshots stored on accepted orders. Both `AddressInput` and `StoredAddress` redact `label` and `address` in `Debug` output.
 
 ## Verify the blocked path
 

@@ -247,6 +247,8 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | `return_components` | `order_id`, `revision`, `request_key`, `location_id`, `variant_id`, `stock_revision`, `command_id`, `quantity_thousandths`, `disposition` |
 | `line_bundles` | `order_id`, `revision`, `line_id` |
 | `line_bundle_declarations` | `order_id`, `revision` |
+| `order_contacts` | `order_id`, `store_id`, `email`, `email_lower`, `name`, `phone`, `billing_json`, `shipping_json`, `revision`, `updated_by`, `updated_at_ms`, `scrubbed_at_ms` |
+| `order_contact_revisions` | `order_id`, `revision`, `command_id`, `actor`, `recorded_ms`, `reason`, `email`, `name`, `phone`, `billing_json`, `shipping_json`, `scrubbed_at_ms` |
 
 ## baskrel_passkeys
 
