@@ -20,7 +20,6 @@ pub struct SyncReport {
 }
 
 /// Outcome of reclaiming one locked expired lease.
-#[allow(dead_code)] // dead_lettered field is consumed by worker.rs in Task 3.
 pub(crate) struct ReclaimOutcome {
     pub(crate) dead_lettered: bool,
     pub(crate) updated: ScheduleRecord,
@@ -211,11 +210,11 @@ fn verify_expected_identity(
     Ok(())
 }
 
-async fn load_schedule_for_update(
+pub(crate) async fn load_schedule_for_update_optional(
     tx: &mut Tx<'_>,
     store_i: i64,
     job_key: &str,
-) -> Result<ScheduleRecord, Error> {
+) -> Result<Option<ScheduleRecord>, Error> {
     let row = sqlx::query_as::<_, ScheduleRow>(
         "SELECT schedule_id, store, job_key, handler_key, target_key,
                 schedule_kind, every_ms, weekday, hour, minute, zone, once_at_ms,
@@ -232,9 +231,18 @@ async fn load_schedule_for_update(
     .bind(store_i)
     .bind(job_key)
     .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(Error::NotFound)?;
-    ScheduleRecord::try_from(row)
+    .await?;
+    row.map(ScheduleRecord::try_from).transpose()
+}
+
+async fn load_schedule_for_update(
+    tx: &mut Tx<'_>,
+    store_i: i64,
+    job_key: &str,
+) -> Result<ScheduleRecord, Error> {
+    load_schedule_for_update_optional(tx, store_i, job_key)
+        .await?
+        .ok_or(Error::NotFound)
 }
 
 async fn insert_schedule(
@@ -306,6 +314,9 @@ pub(crate) async fn reclaim_single_expired_lease_locked(
         .ok_or(Error::Invalid(baskrel_jobs::Error::InvalidSchedule))?;
     validate_timestamp(lease_expires_at_ms)?;
     validate_timestamp(now_ms)?;
+    if lease_expires_at_ms > now_ms {
+        return Err(Error::ActiveLease);
+    }
 
     sqlx::query(
         "UPDATE baskrel_jobs.runs
@@ -953,4 +964,44 @@ pub async fn purge_completed_once(
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use baskrel_postgres::transaction;
+    use sqlx::{Connection, PgConnection};
+
+    #[tokio::test]
+    #[ignore]
+    async fn reclaim_single_expired_lease_locked_rejects_unexpired_lease() {
+        let url =
+            std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        crate::migrate(&pool).await.unwrap();
+        let mut db = PgConnection::connect(&url).await.unwrap();
+        transaction::<_, Error>(&mut db, async |tx| {
+            let mut record = upsert_recurring_schedule(
+                tx,
+                86_199,
+                10,
+                1_000,
+                &ScheduleInput {
+                    job_key: "guard.unexpired".to_owned(),
+                    handler_key: "handler.guard".to_owned(),
+                    target_key: None,
+                    spec: ScheduleSpec::Interval { every_ms: 60_000 },
+                    policy: RetryPolicy::default(),
+                },
+                None,
+            )
+            .await?;
+            record.lease_expires_at_ms = Some(10_000);
+            let err = reclaim_single_expired_lease_locked(tx, &record, 9_999).await;
+            assert!(matches!(err, Err(Error::ActiveLease)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }

@@ -92,7 +92,6 @@ pub(crate) async fn compute_initial_next_run_ms(
 /// - `Daily` / `Weekly`: earliest matching local slot strictly `> max(scheduled_at_ms, finished_at_ms)`,
 ///   advancing past the local date of `scheduled_at_ms` when `anchor_ms` shares that local date so
 ///   fall-back repeated hours never double-fire on the same calendar day.
-#[allow(dead_code)] // Used by worker.rs in Task 3.
 pub(crate) async fn compute_next_run_after_ms(
     tx: &mut Tx<'_>,
     spec: &ScheduleSpec,
