@@ -124,17 +124,20 @@ async fn cancelled_search_never_holds_checkout_capacity() {
     let query = SearchQuery::storefront_default(1);
     let ext = ExtensionConfig::default();
 
-    // The warm pool skips its ping. Poll once to send BEGIN, then withhold the reply.
+    // The warm pool skips its ping, so one poll sends BEGIN. A fast reply lets that poll send
+    // the next statement too, so check for the open transaction and not its last query.
     let mut starting = Box::pin(pool.documents(&query, &ext));
     std::future::poll_fn(|cx| {
         assert!(starting.as_mut().poll(cx).is_pending());
         std::task::Poll::Ready(())
     })
     .await;
-    wait_for_session(&mut observer,
+    wait_for_session(
+        &mut observer,
         "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
-         AND application_name = 'managed' AND state = 'idle in transaction' AND query LIKE 'BEGIN%')"
-    ).await;
+         AND application_name = 'managed' AND state = 'idle in transaction')",
+    )
+    .await;
     drop(starting);
     wait_for_session(&mut observer, DISCONNECTED).await;
     assert_eq!(pool.active(), 0);

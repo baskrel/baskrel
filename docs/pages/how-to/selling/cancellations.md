@@ -2,6 +2,21 @@
 
 Use `baskrel_orders_postgres::cancel` for one open order backed by one complete reservation. This operation requires the `inventory` feature. A store that splits an order over independent reservations must coordinate those holds separately. Cancelling just one would strand the others.
 
+## Choose the staff cancellation
+
+Ask “Preview cancelling order number 820. Show the stock release, credit and any unresolved payment.” Both [cancellation tools](../../reference/operations/staff-tools.md#orders-and-payments) require order, totals and balance access. Enable `mcp`, `payments` and `inventory` in the order adapter. Check the locked evidence before choosing a grant.
+
+- Use `orders.cancel_unpaid` with `CancelUnpaid` for an eligible open order without a previous payment, live payment authorization or pending operation. It starts at Routine in a new policy.
+- Use `orders.cancel_committed` with `CancelCommitted` for any previous payment, even if refunded, an open authorization or an unresolved payment. It always requires Passkey.
+
+In the example, order number 820 has ID 230820, CAD 45.00 total and CAD 20.00 collected. Preview the committed cancellation.
+
+```json
+{"id":"230820","revision":"2","stock_revision":"0","reason":"customer_request","preview":true,"request_key":""}
+```
+
+Check the CAD 20.00 refundable amount and the whole reservation. Submit with a new key and `preview` false. The reservation stays held until independent approval commits. If a new authorization appears even at the same order revision, stop. Recheck the terms and required grant. Never switch tools automatically. Missing allocation evidence or physical capture also blocks cancellation. Use a separate coordinated workflow for multiple holds, bundles or deferred obligations. Arrange any [void](voids.md), [refund](refunds.md) or notification separately.
+
 ## Identify what has moved
 
 Load the order and resolve the reservation from the store’s own allocation records. Compare its remaining items, order revision, inventory edit revision and current payment status. A customer-supplied reservation key cannot establish ownership.

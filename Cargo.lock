@@ -202,6 +202,7 @@ dependencies = [
  "baskrel-mcp",
  "baskrel-passkeys",
  "baskrel-postgres",
+ "sha2",
  "sqlx",
  "tokio",
  "webauthn-authenticator-rs",
@@ -497,8 +498,11 @@ dependencies = [
 name = "baskrel-mail-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
  "baskrel-invoices",
  "baskrel-mail",
+ "baskrel-mcp",
+ "baskrel-orders-postgres",
  "baskrel-postgres",
  "baskrel-values",
  "serde",
@@ -617,9 +621,13 @@ name = "baskrel-orders-postgres"
 version = "0.45.0"
 dependencies = [
  "baskrel-access",
+ "baskrel-access-postgres",
  "baskrel-cart",
  "baskrel-inventory",
  "baskrel-inventory-postgres",
+ "baskrel-mail-postgres",
+ "baskrel-mcp",
+ "baskrel-order-workflow",
  "baskrel-orders",
  "baskrel-payments",
  "baskrel-payments-postgres",
@@ -628,8 +636,12 @@ dependencies = [
  "baskrel-tax",
  "baskrel-tax-postgres",
  "baskrel-values",
+ "getrandom",
+ "hex",
+ "hmac",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
 ]
@@ -828,12 +840,16 @@ dependencies = [
 name = "baskrel-reports-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
  "baskrel-mail",
  "baskrel-mail-postgres",
+ "baskrel-mcp",
  "baskrel-postgres",
  "baskrel-reports",
+ "hmac",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
 ]
@@ -905,6 +921,8 @@ dependencies = [
 name = "baskrel-shipping-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
+ "baskrel-mcp",
  "baskrel-shipping",
  "baskrel-values",
  "serde",
@@ -920,13 +938,33 @@ dependencies = [
  "base64 0.23.1",
  "baskrel-access",
  "baskrel-access-postgres",
+ "baskrel-cart",
+ "baskrel-catalog-postgres",
+ "baskrel-coupons-postgres",
+ "baskrel-customer-accounts-postgres",
+ "baskrel-evidence-postgres",
+ "baskrel-feeds",
+ "baskrel-inventory-postgres",
  "baskrel-mcp",
  "baskrel-mcp-http",
  "baskrel-oauth",
  "baskrel-oauth-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
  "baskrel-passkeys",
  "baskrel-passkeys-postgres",
+ "baskrel-payments-postgres",
+ "baskrel-pos-postgres",
+ "baskrel-reports",
+ "baskrel-seo-postgres",
+ "baskrel-shipping-postgres",
+ "baskrel-tax",
+ "baskrel-template-mcp",
+ "baskrel-values",
+ "getrandom",
+ "hmac",
  "http",
+ "serde",
  "serde_json",
  "sha2",
  "sqlx",
@@ -1035,9 +1073,13 @@ dependencies = [
 name = "baskrel-tax-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
+ "baskrel-mcp",
  "baskrel-tax",
  "baskrel-values",
  "csv",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]

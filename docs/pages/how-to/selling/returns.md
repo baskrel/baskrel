@@ -2,6 +2,12 @@
 
 Use this Core workflow once an order is completed and the store has deducted the physical inventory. Enable `inventory` on `baskrel-orders-postgres` and `payments` when loading payment history. For an open order still on hold, [edit the held items](edits.md) or [cancel](cancellations.md). For a register sale use the [POS return workflow](pos-returns.md) so tender and drawer records agree.
 
+## Record a staff return
+
+Ask to preview a return on the completed order. Use [`orders.return`](../../reference/operations/staff-tools.md#orders-and-payments) with `ReturnOrder` plus order, totals and balance access. Verify the original line and allocation, received quantity in thousandths, unit, stock revision and disposition. The store must match an unused physical receipt and check every component of a whole bundle. Choose restock, quarantine or discard only from that evidence.
+
+Submit once under the owner’s tier. A credit leaves any [refund](refunds.md) for independent approval. For a register-linked sale, stop and use the [register return](pos-returns.md).
+
 ## Identify the original sale
 
 1. Check the employee’s return authority, locate the receipt and match the goods to the exact order and line ID. Two lines for the same SKU can have different discounts or belong to different sets.

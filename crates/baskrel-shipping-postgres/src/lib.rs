@@ -2,6 +2,9 @@
 //! and supplies the store ID and individual service revisions.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "mcp")]
+pub mod mcp;
+
 use baskrel_shipping::zones::{FreeShippingPolicy, ServiceRate, Zone, ZoneTable};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -70,6 +73,7 @@ impl Settings {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "mcp", derive(Serialize, Deserialize))]
 pub struct StoredSettings {
     pub revision: i64,
     pub settings: Settings,

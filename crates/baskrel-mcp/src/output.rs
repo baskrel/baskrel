@@ -45,12 +45,17 @@ impl Reply {
         self.challenge
     }
 
-    pub(super) fn ready<P: Ord>(fields: Output<P>, grants: &BTreeSet<P>) -> Self {
+    pub fn ready<P: Ord>(fields: Output<P>, grants: &BTreeSet<P>) -> Self {
         let data = fields
             .into_iter()
             .filter_map(|(key, field)| Some((key.to_owned(), field.project(grants)?)))
             .collect();
         Self::new(Value::Object(data), None)
+    }
+
+    /// Format a server-generated status without projecting any business records.
+    pub fn status(data: Value) -> Value {
+        Self::new(data, None).result
     }
 
     pub(super) fn pending(challenge: Challenge) -> Self {

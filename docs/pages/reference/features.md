@@ -10,9 +10,9 @@ The [Rust API directory](crates.md) is built with every feature enabled. In an a
 | `orders-postgres` | `payments` | Authorization, capture and reconciliation through the payment ledger. Keep this enabled for orders that carry payment history. |
 | `customer-accounts-postgres` | `customer` | Customer delegation integration for account changes. |
 
-`accept_selected`, `apply_selected` and `line_history` need neither orders feature. The host supplies trusted catalogue selections. [Catalogue search](products/search.md#browse-the-public-catalogue) uses the search crates without a Cargo feature switch.
+`accept_selected`, `apply_selected` and `line_history` need none of the optional orders features. The host supplies trusted catalogue selections. [Catalogue search](products/search.md#browse-the-public-catalogue) uses the search crates without a Cargo feature switch.
 
-Both orders features are optional and independent. Enabling a feature does not install database tables. Run the relevant adapters’ migrations on a dedicated connection before enabling the workflow.
+The `inventory` and `payments` features are independent. Enabling a feature does not install database tables. Run the relevant adapters’ migrations on a dedicated connection before enabling the workflow.
 
 ## Staff, passkeys and tools
 
@@ -23,7 +23,12 @@ Both orders features are optional and independent. Enabling a feature does not i
 | `passkeys` | `local-development` | Local development origin support. Keep production on the canonical HTTPS origin. |
 | `mcp` | `uploads` | Optional upload handling and random identifier generation. |
 | `catalog-postgres`, `coupons-postgres`, `customer-accounts-postgres`, `inventory-postgres` | `mcp` | [Staff tool](operations/staff-tools.md) adapters for that package. Each package needs its own opt-in. |
-| `seo-postgres` | `mcp` | SEO tools including inspection, preview, audits and confirmed changes. |
+| `seo-postgres` | `mcp` | SEO inspection, preview, audits and edits under the [active policy](discovery/tools.md). |
+| `orders-postgres` | `mcp` | [Order and payment tools](operations/staff-tools.md#orders-and-payments). Add `inventory` for stock, `payments` for payment history and actions, and both for cancellation and completion. |
+| `tax-postgres`, `shipping-postgres` | `mcp` | [Isolated tax schedules and per-store shipping settings](operations/staff-tools.md#tax-and-shipping). |
+| `mail-postgres` | `mcp` | [Order delivery and invoice trigger tools](operations/staff-tools.md#account-profiles-and-order-mail). |
+| `reports-postgres` | `mcp` | [Saved reports, exports and schedules](operations/staff-tools.md#reporting-and-exports). Add `mail` for guarded delivery. |
+| `staff-postgres` | `inventory`, `feeds`, `register` | Enable stock availability, catalogue feeds and register reconciliation independently. |
 | `jobs-postgres` | `mcp` | [Staff tool](operations/staff-tools.md#background-jobs) adapter for background job inspection, operations, and schedule management (off by default). |
 
 Compiling a tool leaves registration, permissions and execution to the application. A feature flag never grants access to a staff member.

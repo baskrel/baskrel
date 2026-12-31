@@ -1,8 +1,14 @@
 # baskrel-mcp
 
-Replace a WordPress-style `/wp-admin` dashboard and raw REST API keys with a closed, permission-checked MCP tool surface. Staff query stock, inspect orders, and prepare proposals in conversation while protected actions block until an authorized human confirms on a store-hosted browser page outside the model.
+Replace a WordPress-style `/wp-admin` dashboard and raw REST API keys with a closed, permission-checked MCP tool surface. Staff query stock, inspect orders, and prepare proposals in conversation under a single assigned profile. Passkey operations wait for the original person’s review on the trusted store site.
 
 Use `baskrel-mcp` to expose [staff tools](../../docs/decisions/0008-staff-integration.md) through the [2026-07-28 MCP tools specification](https://modelcontextprotocol.io/specification/2026-07-28/server/tools). The [executable examples](tests/tools.rs) show how to authorize an order lookup and request independent approval for a refund. The application supplies the connection, credentials, storage and signing keys.
+
+## Compose an authenticated registry
+
+Use [the staff example](../baskrel-staff-postgres/examples/staff.rs) to combine domain registries in one session. `Registry::extend_mapped` maps permissions, snapshots and commands while preserving schema and `Registry::require` prerequisites. Keep the inner `in_scope` checks with the corresponding live grants. Reject collisions, collapsed prerequisites and protection downgrades. Wrap the prepared command before authorization. Consume only the exact resulting permit.
+
+On an adopted store, register mutations with a `preview` flag and a `request_key` text input. Dispatch through [`Gateway::mcp_with_policy`](../baskrel-staff-postgres/README.md). Use all effective grants and field checks for previews, questions, execution and results. Ask uses a client form. Passkey uses the store website. The following two-level contract remains available to legacy callers. Its `Protection::Confirm` retains independent approval.
 
 ## Store contract
 

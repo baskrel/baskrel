@@ -20,7 +20,17 @@ Check the postal code as well as the province. For example, a store may offer a 
 
 Stores can save zones, rates, pickup location IDs and free delivery exclusions together in PostgreSQL. If two operators edit the same revision, the second must reload and review the first change before saving again.
 
+## How do I review a tax rate change?
+
+Ask staff to list the effective schedules and resolve the current tax for the destination, class and date. Preview the replacement against the selected schedule. Compare rate codes, priorities and the time the old rate ends and the new one starts. For example, 50,000 parts per million is 5% and 80,000 is 8%. Follow the owner’s approval tier for the change. If the original changed, reload it and review again. Previously accepted orders keep their tax snapshots.
+
+## Can I change one shipping rate?
+
+Ask for the full shipping settings. Edit a copy of that revision, review the replacement and check for removed zones, services, matching rules and exclusions. Omission can remove a service. Stop if anything is hidden or the revision changed.
+
 ## Review coupons
+
+Ask which coupon changes your profile can propose and check the current approval tier. A store adopting the policy preserves existing independent confirmations as Passkey, including alternate routes to the same change.
 
 Which coupons expire this month? If the store registers the coupons.list staff tool and grants your profile List, ask your assistant to check every page of the store’s coupons. Compare expiry times in the store’s time zone and flag inactive codes. Usage includes reserved and committed uses. Released holds do not count. Looking up a known code requires a separate permission.
 
@@ -50,14 +60,40 @@ A lost connection after payment can leave a shopper unsure whether to try again.
 
 Your store can schedule a store-scoped check for unpaid orders. With a 30-minute limit, an order accepted at 10:00 becomes eligible at 10:30. The store chooses which orders the policy covers. The check skips partial payments, unresolved payment attempts and open authorizations. Cancellation releases the remaining stock hold. An expired hold stays expired.
 
-## Which orders are still open from last week?
+## Which assigned orders are still open from last week?
+
+Ask the staff assistant to list open orders assigned to you from last week. Check the date boundaries and follow each page cursor. Customer, currency or payment filters require access to those fields. For one order, use its exact number or internal ID. Never assume they match.
 
 A store using Core’s PostgreSQL order adapter can list and filter its orders and counter sales by store, status, date range, customer ID, channel, balance state, pending payment flag, order ID or order number prefix with keyset pagination. To find open orders from last week, query the store’s open status over last week’s UTC millisecond boundaries and step through each page cursor until none remains. Order headers (`orders`) keep no buyer name, email or address; Core can store contact details and billing/shipping address snapshots separately in scrubbable `order_contacts` (`save_order_contact`) and retrieve them by store and order ID with `load_order_contact` (or `load_order_contact_history` for confirmed staff edits).
 
 ## Where should order 820 be delivered?
 
-Ask an authorized operator to read the order’s saved contact snapshot with `load_order_contact(tx, store_id, 820)` and inspect the optional `StoredOrderContact` record. When present, check its optional `shipping` address for the delivery address, recipient name and delivery phone, its optional `contact` details for the buyer’s email, name and phone, its `customer_id` for any linked account, and `scrubbed_at_ms` if personal data was later scrubbed. If staff corrected the address after acceptance under a confirmed `OrderContactCommand` permit (`update_order_contact`), `load_order_contact_history(tx, store_id, 820)` returns every revision in order while leaving the accepted accounting tables unchanged.
+Ask an authorized operator to check the shipping address saved on order number 820. Verify the order ID before using it in a lookup. The shipping address, billing address and buyer’s contact details each need separate access. A missing or scrubbed value stays unknown. The store keeps accounting records separately from these details. With permission, an operator can use `load_order_contact` for the current snapshot and `load_order_contact_history` for revisions. Corrections require an exact confirmed order contact permit. The staff order lookup does not include address history.
+
+## What does order 820 owe and who can see the notes?
+
+Ask for order number 820 with its balance. For example, support may see a CAD 45.00 total and CAD 25.00 due, while a packer sees only what to prepare. An omitted balance is unknown. Ask separately for customer-visible notes, internal notes and payment history. Each needs its own permission as well as order access. The order’s address can be restricted or scrubbed. Never fill a gap from the customer’s current profile.
+
+## Can I create an order or add a note?
+
+Ask for a manual order preview from a current quote. Check the choices, quantities, channel, stock and permitted totals. Accepting an order can hold stock. Payment is separate. To add a note, choose the customer-visible or internal audience before submitting. Neither action sends mail.
+
+## How do I complete an order or record a return?
+
+Ask to advance the current fulfilment stage. Closing the order requires a separate completion check after payment is settled. For a completed order, verify physical receipt, line, quantity and condition before recording a return. Use the register workflow for counter sales.
+
+## How do I authorize, capture or void a payment?
+
+Check the order balance, then ask separately for payment history. Preview the amount, currency and tender. A hold reserves funds. Capture the reviewed final amount against the right authorization, or void the entire unused hold. For a manual payment, record only money the store has verified it received. Sign each operation separately with a passkey on the store site. Keep card details out of chat.
+
+## Does a credit refund the card?
+
+No. Preview reducing a paid CAD 45.00 order to CAD 30.00. That creates CAD 15.00 refundable if applied. Check the original capture and remaining credit, then approve a separate refund with your passkey. A payment timeout can still mean money moved. Ask for recovery of the original attempt, sign that inquiry separately and wait for verified evidence. If the store cannot verify a link to the original charge, have an operator investigate with the provider. Never repeat a charge to check its status.
+
+## Which cancellation can I use?
+
+Ask for a cancellation preview. Unpaid cancellation requires an eligible open order with no prior payment, no open authorization and no unresolved attempt. Any previous payment, even fully refunded, or a live hold on funds or pending attempt requires the separate committed cancellation permission and a passkey. If a new hold appears, stop and review again. On order 820, cancelling with CAD 20.00 collected leaves CAD 20.00 refundable. Cancellation neither voids a payment authorization nor sends a refund.
 
 ## Correct an order
 
-A replacement, quantity change or cancellation leaves a history of what changed. Staff can compare the revised order with confirmed payments and see whether a balance remains to collect or refund.
+Ask to preview a quantity change or substitution before editing. Check the line, new quote, stock, tax and revised balance. For a shipping or fee credit, select the original charge separately. Follow the owner’s approval policy. Use cancellation for the last item. An edit leaves a history of what changed.

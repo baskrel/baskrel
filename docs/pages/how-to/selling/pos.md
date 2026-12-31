@@ -2,6 +2,12 @@
 
 A customer wants to pay part by terminal and the rest in cash. Use `baskrel-pos` for the tender plan and `baskrel-pos-postgres` for the durable sale. Your register application supplies the screens, [devices and terminal integration](../../reference/selling/register-hardware.md). The pickup demo has no cash drawer.
 
+## Check a register close with staff tools
+
+Ask “Compare yesterday’s register closes with completed sales and show any differences.” Use [`reports.reconcile_register`](../../reference/operations/staff-tools.md#reporting-and-exports) with `ReconcileRegister`, `ReadSource` and complete register, day and field access. For example, compare `{"report":"z-close","day":"2026-03-08","offset":"0","limit":1}` and page through tenders. A hidden close or counted-cash field blocks the comparison.
+
+Investigate discrepancies. Reconciliation leaves evidence unchanged and grants no authority to archive or move money. A register-linked sale can appear in order reads. Keep edits, partial sales, tenders and [returns](pos-returns.md) on the register path.
+
 ## How a counter sale works
 
 A **register** is a device tied to one store, stock location and currency. A **session** runs from opening the drawer to closing it. A **basket** holds what the customer is buying. Committing a fully paid basket creates an order, takes the stock and records each payment. If part of the total is still due, Core holds the stock and any gift card. The stock hold has a deadline, so collect the rest before it passes. Your application draws the screen. Core has no point-of-sale app and no staff tool for the counter.

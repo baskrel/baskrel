@@ -167,7 +167,9 @@ The error enum is non-exhaustive. Unrecognized failures must stop the write. Aft
 
 ## Staff MCP tools
 
-The adapter’s optional `mcp` feature defines [staff tools](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs). All tools require a matching permission in the authenticated store. **Confirm** actions require a separate approval. **Routine** permits direct execution by an authorized profile.
+The adapter’s optional `mcp` feature defines [staff tools](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-catalog-postgres/src/mcp.rs). All tools require a matching permission in the authenticated store. The table gives the original schemas and legacy tiers. **Confirm** carries over as Passkey at adoption. Configurable actions in a new policy start at Routine. Check [the active schema](../operations/staff-tools.md#adopting-earlier-tools) before sending an edit.
+
+In the policy example the three lists all take 1–50 rows. Send `after_product_id`, `after_variant_id` or `after_category_id` as empty text initially and then the last ID in `catalog_json`. Variant listing also needs `product_id`. Product archive adds `preview` and `request_key` and requires `Read` as well as `ArchiveProduct`.
 
 Each write takes an additional `expected_revision` text argument. The empty string requests creation on upserts. Existing records require the current positive decimal revision as text. The [outer argument parser](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-mcp/src/input.rs) accepts integer IDs from 1 through 9,007,199,254,740,991. Each declared argument is required exactly once. Fields ending in `_json` carry JSON encoded as a string.
 

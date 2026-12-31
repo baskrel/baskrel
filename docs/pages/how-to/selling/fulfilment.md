@@ -2,6 +2,12 @@
 
 Use `baskrel-order-workflow` to track a store’s packing queue separately from its [commercial order status](../../reference/selling/order-actions.md). The store defines the stages, grants and persistence. This guide uses a custom pickup workflow. The starter Storefront does not expose a staff queue.
 
+## Advance a staff ticket
+
+Ask to move a ticket from stage 1 to stage 2. Preview [`orders.advance`](../../reference/operations/staff-tools.md#orders-and-payments) with the order revision, workflow version, progress revision and destination stage. Check `ReadOrder`, `AdvanceFulfilment` and the exact transition grant. After a move from progress revision 0 to 1 the commercial revision can still be 0. Reload if another picker moved it first.
+
+Request `orders.complete` separately with `CompleteOrder`, `ReadOrder` and `ReadBalance`. Verify the balance is settled and there are no pending operations or open authorizations. Completion does not collect payment or deduct stock.
+
 ## Describe the permitted route
 
 Give each stage and permission a stable identity. Construct `Workflow::new` with a positive policy version, initial stage `Requested` and one tuple per allowed movement.

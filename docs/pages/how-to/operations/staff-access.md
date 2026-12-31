@@ -2,9 +2,15 @@
 
 Set up a support profile that can read orders but cannot issue refunds. This is a Core integration using `baskrel-access`. Profile names, numeric IDs, business permissions and your staff selector belong to the store.
 
+## Verify the owner and choose grants
+
+For [owner policy](staff-mcp.md#choose-the-approval-for-an-action), verify the owner independently when provisioning the store. Check that this person sees `policy.list` while using Admin and loses it after switching to a staff profile. Test a second Admin too. Only the verified owner in Admin can change policy, even if listing is Routine. A sole owner needs no extra directory grant.
+
+For the order adapter, give support `ReadOrder` and add `ReadTotals` or `ReadBalance` as needed. Give returns staff `ReadOrder`, `ReadBalance`, `ReadPaymentHistory` and `Refund` only if they may request refunds. Each refund needs Passkey. Limit assignments and fields separately.
+
 ## Define the roles
 
-Model each action as an application `Operation` with a fixed permission and record scope. Make the operation’s equality include the record revision and every term that affects the result. Use a permission enum with `Permission::protection`. For example, a store could choose this policy.
+Model each action as an application `Operation` with a fixed permission and record scope. Make the operation’s equality include the record revision and every term that affects the result. Use a permission enum with `Permission::protection`. This smaller example uses the legacy two-level API.
 
 | Profile | Grants | Expected behaviour |
 | --- | --- | --- |
@@ -153,7 +159,7 @@ No MCP tool creates or assigns profiles. Your application calls `Access` from it
 
 ```sh
 cargo +stable test --locked -p baskrel-access --test access
-RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-staff-postgres --test http
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-staff-postgres --all-features --test http
 ```
 
 In staging, make the same order lookup from both profiles. A direct refund call from support must fail even if the client remembers the tool. From returns it must stop at a proposal. If discovery still shows old grants after a switch, discard cached tools and check that the client replaced its credentials.

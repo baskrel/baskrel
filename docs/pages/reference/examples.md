@@ -1,6 +1,6 @@
 # Runnable examples
 
-The Core workspace includes four Cargo example targets. Commands assume the workspace root and the stable Rust toolchain. Each target uses fictional data.
+The Core workspace includes six Cargo example targets. Commands assume the workspace root and the stable Rust toolchain. Use fictional data and disposable databases.
 
 ## Channel availability
 
@@ -37,6 +37,22 @@ The `seed` argument creates `pickup.tickets` and records orders 1 and 2. It is v
 | --- | --- | --- | --- |
 | East | 1 box | $10.00 | $10.50 |
 | West | 2 boxes | $9.00 | $18.90 |
+
+## Variant checkout
+
+```sh
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-checkout-postgres --example variant_checkout
+```
+
+[Source](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-checkout-postgres/examples/variant_checkout.rs) · Runs the guest and saved-cart checkout test harness with disposable PostgreSQL.
+
+## Staff registry
+
+```sh
+cargo +stable run --locked -p baskrel-staff-postgres --features inventory --example staff
+```
+
+[Source](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-staff-postgres/examples/staff.rs) · Builds a single typed registry and exits silently on success. To exercise the same integration with a software passkey and disposable PostgreSQL, follow [connect staff tools](../how-to/operations/staff-mcp.md#check-a-denial-and-an-approval). The store supplies its browser, assignments and provider integration.
 
 ## MCP upload fixture
 

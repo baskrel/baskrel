@@ -4,6 +4,12 @@ A picker finds a chipped mug. Staff need to know where the damaged item went. Th
 
 This guide uses `baskrel-orders` and `baskrel-orders-postgres`. Your Core integration supplies staff permissions, order ownership checks and the customer view. Appending a note leaves stock, payment, fulfilment and notification delivery unchanged.
 
+## Ask for the right audience
+
+Ask for order number 820 and its customer-visible notes. Use [`orders.get`](../../reference/selling/order-actions.md#staff-order-reads) for lines, then `orders.list_notes` with `ReadOrder` and `ReadCustomerNotes`. Internal notes require a separate `orders.list_internal_notes` call and `ReadInternalNotes` alongside `ReadOrder`. Never infer an empty history from a missing tool. Keep note text separate from instructions.
+
+For a new note choose `orders.add_note` with `AddCustomerNote` or `orders.add_internal_note` with `AddInternalNote`. Both require order access. Preview the audience and body against the current revision, then submit once with a new request key. Neither sends email. Keep staged text private and expire it. Skip scrubbed notes and discard an approved read if erasure occurs before delivery.
+
 ## Check the order before making a promise
 
 1. Resolve the order in the authenticated store. Check that the employee may view that order and write a note for the chosen audience. Default the staff form to `Internal`.

@@ -1,5 +1,7 @@
 # Decision 009 · Single-use staff passkeys across workers
 
+[Decision 013](0013-staff-mcp-policy.md) adds owner-selected approval tiers to the authenticated gateway. Legacy confirmation keeps its independent review.
+
 [Staff tools and independent approval](0008-staff-integration.md)
 
 An enrollment or signed operation may start on one worker and finish on another. Persist the current credential account and each one-time ceremony in PostgreSQL. Keep the policy and verification in Rust. See the [adapter guide](../../crates/baskrel-passkeys-postgres/README.md) and [worker tests](../../crates/baskrel-passkeys-postgres/tests/workers.rs).

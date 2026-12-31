@@ -18,6 +18,8 @@ pub use contacts::{
     OrderContactRevision, StoredOrderContact, load_order_contact, load_order_contact_history,
     save_order_contact, update_order_contact,
 };
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod metadata;
 pub use metadata::{
     LineMetadata, StockComponent, backfill_standalone_declaration, is_bundle_line,
@@ -48,11 +50,13 @@ pub use cancellation::{CancellationReceipt, cancel};
 #[cfg(all(feature = "inventory", feature = "payments"))]
 mod unpaid;
 #[cfg(all(feature = "inventory", feature = "payments"))]
-pub use unpaid::{cancel_if_unpaid, unpaid_candidates};
+pub use unpaid::{Commitment, cancel_if_unpaid, commitment, unpaid_candidates};
 #[cfg(feature = "inventory")]
 mod stock_links;
 #[cfg(feature = "inventory")]
 mod substitution;
+#[cfg(feature = "mcp")]
+pub use query::list_scoped;
 pub use query::{
     BalanceFilter, OrderCursor, OrderFilter, OrderNumberQuery, OrderPage, OrderSort,
     get_order_summary, get_order_summary_by_number, list_orders,
