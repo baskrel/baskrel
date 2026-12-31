@@ -17,6 +17,22 @@ use baskrel_search::{
 };
 use sqlx::{AssertSqlSafe, Executor, PgConnection, Postgres, QueryBuilder, Row, Transaction};
 
+#[cfg(test)]
+mod benchmark;
+mod catalogue;
+mod limits;
+mod pool;
+mod projection;
+mod refresh;
+
+pub use limits::{SearchLimits, search_limits, set_search_limits};
+pub use pool::SearchPool;
+pub use projection::publish;
+pub use refresh::{
+    Change, Work, activate, begin_build, claim, complete_scan, enqueue, finish, freshness,
+    lock_for_stage, retire, stage,
+};
+
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
 const MAX_UPSERT_ATTEMPTS: usize = 16;
@@ -28,6 +44,9 @@ pub enum Error {
     Database(sqlx::Error),
     Invalid(baskrel_search::Error),
     InvalidState,
+    Conflict,
+    Busy,
+    Timeout,
     MissingExtension,
     ExtensionSchemaMismatch,
 }
@@ -37,6 +56,9 @@ impl fmt::Display for Error {
         match self {
             Self::Database(err) => write!(f, "search database error: {err}"),
             Self::Invalid(err) => write!(f, "invalid search input: {err}"),
+            Self::Busy => f.write_str("search capacity is occupied"),
+            Self::Timeout => f.write_str("search timed out"),
+            Self::Conflict => f.write_str("search revision or build conflict"),
             Self::InvalidState => f.write_str("invalid persisted search state"),
             Self::MissingExtension => f.write_str("required search extension is not installed"),
             Self::ExtensionSchemaMismatch => {
@@ -51,7 +73,12 @@ impl std::error::Error for Error {
         match self {
             Self::Database(err) => Some(err),
             Self::Invalid(err) => Some(err),
-            Self::InvalidState | Self::MissingExtension | Self::ExtensionSchemaMismatch => None,
+            Self::Busy
+            | Self::Timeout
+            | Self::Conflict
+            | Self::InvalidState
+            | Self::MissingExtension
+            | Self::ExtensionSchemaMismatch => None,
         }
     }
 }
@@ -264,7 +291,7 @@ pub async fn upsert(
                      dictionary = EXCLUDED.dictionary,
                      search_vector = EXCLUDED.search_vector,
                      updated_at_ms = EXCLUDED.updated_at_ms",
-                upsert_vector_sql(&regconfig, ext_schema, 16)
+                upsert_vector_sql(&regconfig, ext_schema, "$16")
             );
             // SAFETY: `regconfig` and `ext_schema` are validated identifiers only; all data is bound.
             sqlx::query(AssertSqlSafe(upsert_doc_sql))
@@ -327,7 +354,7 @@ pub async fn upsert(
                      $9, $10, $11, $12, $13, $14,
                      $15, {}, $17
                  )",
-                upsert_vector_sql(&regconfig, ext_schema, 16)
+                upsert_vector_sql(&regconfig, ext_schema, "$16")
             );
             // SAFETY: `regconfig` and `ext_schema` are validated identifiers only; all data is bound.
             sqlx::query(AssertSqlSafe(insert_sql))
@@ -442,16 +469,56 @@ pub async fn delete(
 
 /// Execute a store-scoped search returning hits, total count, and exact facet buckets
 /// from a single statement snapshot.
+///
+/// Use a short READ COMMITTED transaction. Repeated searches share a slot
+/// until transaction end. Roll back on any error, including busy or timeout.
 pub async fn search(
     tx: &mut Tx<'_>,
     query: &SearchQuery,
     extensions: &ExtensionConfig,
 ) -> Result<SearchResult, Error> {
-    query.validate()?;
-    let store = positive_i64(query.store)?;
-    let regconfig = regconfig_sql(&query.dictionary)?;
-    let ext_schema = validated_and_probed_schema(tx, extensions).await?;
+    DocumentQuery::new(query, extensions)?
+        .execute(tx, None)
+        .await
+}
 
+struct DocumentQuery<'a> {
+    query: &'a SearchQuery,
+    store: i64,
+    regconfig: String,
+    ext_schema: Option<&'a str>,
+}
+
+impl<'a> DocumentQuery<'a> {
+    fn new(query: &'a SearchQuery, extensions: &'a ExtensionConfig) -> Result<Self, Error> {
+        query.validate()?;
+        Ok(Self {
+            query,
+            store: positive_i64(query.store)?,
+            regconfig: regconfig_sql(&query.dictionary)?,
+            ext_schema: extensions.validated_schema()?,
+        })
+    }
+
+    async fn execute(
+        self,
+        tx: &mut Tx<'_>,
+        managed: Option<(tokio::time::Instant, &SearchPool)>,
+    ) -> Result<SearchResult, Error> {
+        limits::with_admission(tx, managed, self.ext_schema, async |tx| {
+            search_documents(tx, self.query, self.store, &self.regconfig, self.ext_schema).await
+        })
+        .await
+    }
+}
+
+async fn search_documents(
+    tx: &mut Tx<'_>,
+    query: &SearchQuery,
+    store: i64,
+    regconfig: &str,
+    ext_schema: Option<&str>,
+) -> Result<SearchResult, Error> {
     let has_non_empty_text = query
         .text
         .as_deref()
@@ -494,7 +561,7 @@ pub async fn search(
             store,
             &visibilities,
             query,
-            &regconfig,
+            regconfig,
             ext_schema,
             &tsquery_expr,
             &norm_q,
@@ -598,7 +665,12 @@ pub async fn search(
     );
 
     let rows = qb.build().fetch_all(&mut **tx).await?;
-    decode_search_result(rows)
+    let (hits, total, facets) = decode_search_result(rows, |_, hit| Ok(hit))?;
+    Ok(SearchResult {
+        hits,
+        total,
+        facets,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,9 +836,12 @@ fn push_facet_predicates(qb: &mut QueryBuilder<Postgres>, query: &SearchQuery) {
     }
 }
 
-fn decode_search_result(rows: Vec<sqlx::postgres::PgRow>) -> Result<SearchResult, Error> {
+fn decode_search_result<T>(
+    rows: Vec<sqlx::postgres::PgRow>,
+    map_hit: impl Fn(&sqlx::postgres::PgRow, SearchHit) -> Result<T, Error>,
+) -> Result<(Vec<T>, u64, FacetBuckets), Error> {
     let mut total = 0u64;
-    let mut hits_with_pos: Vec<(i64, SearchHit)> = Vec::new();
+    let mut hits_with_pos: Vec<(i64, T)> = Vec::new();
     let mut categories = Vec::new();
     let mut tags = Vec::new();
     let mut availability = Vec::new();
@@ -795,18 +870,22 @@ fn decode_search_result(rows: Vec<sqlx::postgres::PgRow>) -> Result<SearchResult
                 }
                 hits_with_pos.push((
                     sort_pos,
-                    SearchHit {
-                        doc_id: parse_positive_u64(doc_id_raw)?,
-                        sku: row.try_get("sku")?,
-                        title: row.try_get("title")?,
-                        visibility: Visibility::parse(&vis_raw).map_err(|_| Error::InvalidState)?,
-                        availability: Availability::parse(&avail_raw)
-                            .map_err(|_| Error::InvalidState)?,
-                        price_cents,
-                        currency,
-                        score: row.try_get("score")?,
-                        updated_at_ms: row.try_get("updated_at_ms")?,
-                    },
+                    map_hit(
+                        &row,
+                        SearchHit {
+                            doc_id: parse_positive_u64(doc_id_raw)?,
+                            sku: row.try_get("sku")?,
+                            title: row.try_get("title")?,
+                            visibility: Visibility::parse(&vis_raw)
+                                .map_err(|_| Error::InvalidState)?,
+                            availability: Availability::parse(&avail_raw)
+                                .map_err(|_| Error::InvalidState)?,
+                            price_cents,
+                            currency,
+                            score: row.try_get("score")?,
+                            updated_at_ms: row.try_get("updated_at_ms")?,
+                        },
+                    )?,
                 ));
             }
             "category" => categories.push(decode_facet_count(&row)?),
@@ -832,16 +911,16 @@ fn decode_search_result(rows: Vec<sqlx::postgres::PgRow>) -> Result<SearchResult
         sort_facet_counts(bucket);
     }
 
-    Ok(SearchResult {
+    Ok((
         hits,
         total,
-        facets: FacetBuckets {
+        FacetBuckets {
             categories,
             tags,
             availability,
             attributes,
         },
-    })
+    ))
 }
 
 fn decode_facet_count(row: &sqlx::postgres::PgRow) -> Result<FacetCount, Error> {
@@ -955,12 +1034,12 @@ fn flatten_attributes(
     (keys, values)
 }
 
-fn upsert_vector_sql(regconfig: &str, ext_schema: Option<&str>, param_idx: usize) -> String {
+fn upsert_vector_sql(regconfig: &str, ext_schema: Option<&str>, input: &'static str) -> String {
     match ext_schema {
         Some(schema) => format!(
-            "pg_catalog.to_tsvector({regconfig}, \"{schema}\".unaccent('\"{schema}\".unaccent'::pg_catalog.regdictionary, ${param_idx}))"
+            "pg_catalog.to_tsvector({regconfig}, \"{schema}\".unaccent('\"{schema}\".unaccent'::pg_catalog.regdictionary, {input}))"
         ),
-        None => format!("pg_catalog.to_tsvector({regconfig}, ${param_idx})"),
+        None => format!("pg_catalog.to_tsvector({regconfig}, {input})"),
     }
 }
 

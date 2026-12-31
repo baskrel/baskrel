@@ -2,6 +2,12 @@
 
 Use these Core operations while the order is open and the stock reservation is still live. If goods have already left the store, verify receipt and follow the [return process](returns.md). You can’t add only a shipping charge or a fee to an accepted order, because a quote needs a product or custom line. The store application must map each original line and selling unit to its physical stock key.
 
+## Review a staff edit
+
+Ask “Preview removing one unavailable unit from the paid order. Show stock, tax and the new balance.” Use [`orders.edit`](../../reference/operations/staff-tools.md#orders-and-payments) with `EditOrder`, order, totals and balance access. Check the line, unit and stock revision. Use a fresh server quote for additions and substitutions. For a shortage require matching physical evidence. Removing the last item needs a [cancellation](cancellations.md).
+
+For example, reducing a paid CAD 45.00 order to CAD 30.00 creates CAD 15.00 refundable. A shipping or fee credit uses `orders.credit_charge` and `CreditCharge` with the original tax terms. Both actions follow the owner’s tier. When a protected balance requires a separate read decision, review the actual change afterwards. Only a [separate refund](refunds.md) returns money.
+
 ## Preview the exact change
 
 Load the current order, its reservation key and the allocation records. Check the order revision and **separate** inventory edit revision. Determine the quantity still available on the line with `order.remaining(line_id)`. Check the original [component records](checkout.md#preserve-the-original-sale) before using a single-key operation. Stop for a bundle or a line split across locations. A single mapping cannot describe how to change several physical claims.
@@ -116,7 +122,9 @@ pub async fn remove_one_mug(
 
 Enable `inventory` on the orders adapter. Recheck permissions and the trusted reservation. For an increase or substitution pass the approved `Command`, expected stock revision and mapping to the adapter in one transaction. The adapter locks the order first and pairs both histories using the command ID.
 
-Suppose the green mug substitution starts at order revision 4 and inventory revision 1. The receipt gives `order_revision = 5` and `stock_revision = 2`. The replacement is line 13, variant 72 at location 3. On first acceptance, save this allocation **before committing**.
+If the buyer chose options, use `increase_selected` or `substitute_selected`. Pass the same arguments and a final `&LineChoices` [classifying the new quote alone](../../reference/transactions.md#acceptance-and-revisions). The store must map each line to its physical stock key, which can differ from the catalogue variant. A selected substitution checks any saved source components for a single declared standalone allocation matching the original quantity and key. These operations save the new standalone allocation automatically. Retry with the same choices and labels. Omitting them through `increase` or `substitute` conflicts.
+
+For plain `increase` and `substitute`, save the new allocation yourself. Suppose the green mug substitution starts at order revision 4 and inventory revision 1. The receipt gives `order_revision = 5` and `stock_revision = 2`. The replacement is line 13, variant 72 at location 3. On first acceptance, save this allocation **before committing**.
 
 ```rust
 use baskrel_orders_postgres::{StockComponent, save_stock_components_classified};

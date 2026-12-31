@@ -74,6 +74,12 @@ This only checks the request. It does not sign anyone in or issue a token.
 4. Use `approve_login` to complete the gateway flow. On refusal, discard it and use `deny`. Pass the original assertion bytes after enforcing a 64 KiB limit. Never log the assertion, callback query or authorization response.
 5. Send `POST /token` to the gateway’s `token` handler. Require client authentication and URL-encoded form data. Redeem the code with the same redirect and resource. Release credentials only after the database commit.
 
+## Check a protected call
+
+Use the same `staff` scope and one active profile for every registered module. Send the bearer on discovery, calls, form replies and result lookups. On an adopted store route them through `Gateway::mcp_with_policy`. Advertise [form support](../../reference/operations/mcp.md#answer-an-ask-prompt) on each Ask request. A token or OAuth consent cannot approve a business operation.
+
+Switch profiles and verify an earlier prompt and result reference fail. Refresh the tool list. Keep request keys, prompt state and passkey handoffs out of OAuth URLs and logs.
+
 ## Refresh and disconnect
 
 A staff code expires within one minute. Access lasts at most five minutes. Both are bounded by the original session. Serialize refreshes per client session and replace both credentials together. If the response is uncertain, restart authorization. A repeated spent credential can revoke the family.

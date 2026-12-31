@@ -22,6 +22,7 @@ The starter Storefront keeps its own order journal and uses none of these tables
 | [`baskrel-forms-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-forms-postgres/migrations) | `baskrel_forms` | `_baskrel_forms_migrations` | `&mut PgConnection` |
 | [`baskrel-gift-cards-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-gift-cards-postgres/migrations) | `baskrel_gift_cards` | `_baskrel_gift_cards_migrations` | `&mut PgConnection` |
 | [`baskrel-inventory-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-inventory-postgres/migrations) | `baskrel_inventory` | `_baskrel_inventory_migrations` | `&mut PgConnection` |
+| [`baskrel-jobs-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs-postgres/migrations) | `baskrel_jobs` | `_baskrel_jobs_migrations` | `&PgPool` |
 | [`baskrel-mail-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-mail-postgres/migrations) | `baskrel_mail` | `_baskrel_mail_migrations` | `&mut PgConnection` |
 | [`baskrel-marketing-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-marketing-postgres/migrations) | `baskrel_marketing` | `_baskrel_marketing_migrations` | `&mut PgConnection` |
 | [`baskrel-oauth-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-oauth-postgres/migrations) | `baskrel_oauth` | `_baskrel_oauth_migrations` | `&mut PgConnection` |
@@ -30,6 +31,7 @@ The starter Storefront keeps its own order journal and uses none of these tables
 | [`baskrel-payments-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-payments-postgres/migrations) | `baskrel_payments` | `_baskrel_payments_migrations` | `&mut PgConnection` |
 | [`baskrel-pos-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-pos-postgres/migrations) | `baskrel_pos` | `_baskrel_pos_migrations` | `&mut PgConnection` |
 | [`baskrel-previews-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-previews-postgres/migrations) | `baskrel_previews` | `_baskrel_previews_migrations` | `&mut PgConnection` |
+| [`baskrel-privacy-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-privacy-postgres/migrations) | `baskrel_privacy` | `_baskrel_privacy_migrations` | `&PgPool` |
 | [`baskrel-reports-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-reports-postgres/migrations) | `baskrel_reports` | `_baskrel_reports_migrations` | `&mut PgConnection` |
 | [`baskrel-search-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-search-postgres/migrations) | `baskrel_search` | `_baskrel_search_migrations` | `&mut PgConnection` |
 | [`baskrel-seo-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-seo-postgres/migrations) | `baskrel_seo` | `_baskrel_seo_migrations` | `&mut PgConnection` |
@@ -44,17 +46,21 @@ Schema names use underscores, for example `baskrel_gift_cards`. Types, constrain
 
 ## baskrel_access
 
-Created by `baskrel-access-postgres`.
+Created by `baskrel-access-postgres`. Migration 0002 adds [owner policy](../how-to/operations/staff-mcp.md), pending reviews and request receipts. A Routine receipt can have a null challenge. Only independently approved receipts mark `independent` true. Restrict this schema to trusted workers.
 
 | Table | Columns |
 | --- | --- |
-| `authorities` | `store`, `epoch`, `serial`, `last_ms`, `audit_capacity`, `attempts_per_minute`, `sessions_per_store`, `sessions_per_person`, `pending_per_store`, `pending_per_person` |
+| `authorities` | `store`, `epoch`, `serial`, `last_ms`, `audit_capacity`, `attempts_per_minute`, `sessions_per_store`, `sessions_per_person`, `pending_per_store`, `pending_per_person`, `policy_digest` |
 | `profiles` | `store`, `profile`, `grants` |
 | `assignments` | `store`, `person`, `profile` |
 | `sessions` | `store`, `serial`, `person`, `profile`, `client`, `expires_ms` |
 | `pending` | `store`, `serial`, `session`, `expires_ms`, `kind`, `profile`, `person`, `grants`, `terms` |
 | `attempts` | `store`, `person`, `attempts` |
-| `receipts` | `store`, `command`, `challenge`, `session`, `at_ms`, `terms` |
+| `receipts` | `store`, `command`, `challenge`, `session`, `at_ms`, `terms`, `independent` |
+| `policies` | `store`, `revision`, `owner`, `ask`, `passkey` |
+| `policy_audit` | `store`, `revision`, `person`, `client`, `at_ms`, `action`, `old_tier`, `new_tier` |
+| `requests` | `store`, `key_digest`, `session`, `person`, `profile`, `client`, `revision`, `fingerprint`, `command`, `expires_ms`, `terms_digest`, `rpc_digests`, `state` |
+| `reviews` | `store`, `challenge`, `session`, `revision`, `expires_ms`, `name`, `fingerprint`, `rpc_digest`, `reference`, `reviewer`, `is_write`, `terms_digest`, `mutation`, `staged`, `approved` |
 | `audit` | `event`, `store`, `person`, `profile`, `client`, `at_ms`, `stage`, `operation`, `target`, `target_profile`, `challenge`, `outcome` |
 
 ## baskrel_carts
@@ -64,18 +70,18 @@ Created by `baskrel-carts-postgres`.
 | Table | Columns |
 | --- | --- |
 | `carts` | `id`, `store`, `account`, `customer`, `company`, `membership`, `revision` |
-| `lines` | `cart_id`, `variant`, `thousandths` |
+| `lines` | `cart_id`, `variant`, `thousandths`, `line_id`, `position`, `selection` |
 
 ## baskrel_catalog
 
-Created by `baskrel-catalog-postgres`.
+Created by `baskrel-catalog-postgres`. Migration 0008 adds nullable `verified_revision` to `variant_choices`. A null value means the definition needs [review](products/catalogue.md#review-existing-definitions) before sale or indexing.
 
 | Table | Columns |
 | --- | --- |
 | `products` | `store`, `product_id`, `slug`, `title`, `status`, `tax_class`, `revision`, `updated_by`, `updated_at_ms`, `description`, `short_description`, `purchase_note` |
 | `variants` | `store`, `variant_id`, `product_id`, `sku`, `currency`, `regular_price_minor`, `sale_price_minor`, `shipping_class`, `selling_unit`, `step_thousandths`, `pieces_per_unit`, `min_thousandths`, `max_thousandths`, `status`, `revision`, `updated_by`, `updated_at_ms`, `description` |
 | `barcodes` | `store`, `code`, `product_id`, `variant_id` |
-| `variant_choices` | `store`, `product_id`, `attributes`, `variants`, `revision`, `updated_by`, `updated_at_ms` |
+| `variant_choices` | `store`, `product_id`, `attributes`, `variants`, `revision`, `updated_by`, `updated_at_ms`, `verified_revision` |
 | `taxonomy_terms` | `store`, `term_id`, `taxonomy`, `slug`, `label`, `revision`, `updated_by`, `updated_at_ms`, `parent_id`, `position`, `description`, `thumbnail_id` |
 | `product_terms` | `store`, `product_id`, `term_id` |
 | `product_upsells` | `store`, `product_id`, `target_product_id`, `position` |
@@ -127,8 +133,9 @@ Created by `baskrel-customer-accounts-postgres`.
 | --- | --- |
 | `tier_defs` | `store`, `tier_key`, `approval_required`, `active`, `revision`, `updated_by`, `updated_at_ms` |
 | `profile_field_defs` | `store`, `field_key`, `required`, `max_len`, `active`, `revision`, `updated_by`, `updated_at_ms` |
-| `accounts` | `store`, `account_id`, `customer_id`, `request_key`, `request_fingerprint`, `tier_key`, `approval_status`, `blocked`, `blocked_reason_code`, `revision`, `profile_json`, `created_at_ms`, `updated_at_ms`, `updated_by` |
+| `accounts` | `store`, `account_id`, `customer_id`, `request_key`, `request_fingerprint`, `tier_key`, `approval_status`, `blocked`, `blocked_reason_code`, `revision`, `profile_json`, `created_at_ms`, `updated_at_ms`, `updated_by`, `erased_at_ms` |
 | `account_events` | `id`, `store`, `account_id`, `revision`, `kind`, `from_status`, `to_status`, `from_tier`, `to_tier`, `reason_code`, `actor`, `at_ms` |
+| `addresses` | `store`, `address_id`, `account_id`, `kind`, `label`, `is_default`, `recipient_name`, `company`, `line1`, `line2`, `city`, `region`, `postal_code`, `country`, `phone`, `revision`, `created_at_ms`, `updated_at_ms`, `updated_by` |
 
 ## baskrel_customer
 
@@ -153,7 +160,7 @@ Created by `baskrel-forms-postgres`.
 
 | Table | Columns |
 | --- | --- |
-| `submissions` | `id`, `store`, `idempotency_key`, `kind`, `status`, `revision`, `client_key_digest`, `payload_sha256`, `payload_json`, `assigned_to`, `mail_outbox_id`, `created_at_ms`, `updated_at_ms` |
+| `submissions` | `id`, `store`, `idempotency_key`, `kind`, `status`, `revision`, `client_key_digest`, `payload_sha256`, `payload_json`, `assigned_to`, `mail_outbox_id`, `created_at_ms`, `updated_at_ms`, `scrubbed_at_ms` |
 | `triage_events` | `id`, `store`, `submission_id`, `from_status`, `to_status`, `revision`, `assigned_to`, `note_code`, `actor`, `occurred_at_ms` |
 
 ## baskrel_gift_cards
@@ -191,15 +198,24 @@ Created by `baskrel-inventory-postgres`.
 
 Views: `claim_lines`, `stock_history`.
 
-## baskrel_mail
+## baskrel_jobs
 
-Created by `baskrel-mail-postgres`.
+Created by `baskrel-jobs-postgres` (`0001_jobs.sql`). Also creates sequence `lease_token_seq`. `runs` has no foreign key to `schedules`.
 
 | Table | Columns |
 | --- | --- |
-| `outbox` | `id`, `store`, `idempotency_key`, `event_key`, `category`, `sensitivity`, `from_email`, `to_email`, `reply_to`, `consent_subject`, `subject`, `text_body`, `html_body`, `unsubscribe_url`, `subject_sha256`, `body_sha256`, `payload_fingerprint`, `status`, `attempts`, `lease_token`, `lease_expires_at_ms`, `available_at_ms`, `provider_message_id`, `last_error_code`, `scrubbed_at_ms`, `created_at_ms`, `updated_at_ms`, `provider_accepted_at_ms` |
+| `schedules` | `schedule_id`, `store`, `job_key`, `handler_key`, `target_key`, `schedule_kind`, `every_ms`, `weekday`, `hour`, `minute`, `zone`, `once_at_ms`, `max_attempts`, `base_delay_ms`, `max_delay_ms`, `lease_duration_ms`, `status`, `next_run_at_ms`, `consecutive_failures`, `lease_token`, `lease_worker_id`, `lease_expires_at_ms`, `last_run_id`, `last_run_status`, `last_run_at_ms`, `last_success_at_ms`, `last_error_code`, `last_attention_count`, `last_attention_code`, `revision`, `updated_by`, `created_at_ms`, `updated_at_ms` |
+| `runs` | `id`, `store`, `job_key`, `handler_key`, `target_key`, `attempt`, `lease_token`, `worker_id`, `scheduled_at_ms`, `started_at_ms`, `finished_at_ms`, `status`, `processed_count`, `skipped_count`, `attention_count`, `diagnostic_code` |
+
+## baskrel_mail
+
+Created by `baskrel-mail-postgres`. Migration 0004 marks [staff digest messages](operations/reporting.md#staff-digest-authority) for a live check before dispatch.
+
+| Table | Columns |
+| --- | --- |
+| `outbox` | `id`, `store`, `idempotency_key`, `event_key`, `category`, `sensitivity`, `from_email`, `to_email`, `reply_to`, `consent_subject`, `subject`, `text_body`, `html_body`, `unsubscribe_url`, `subject_sha256`, `body_sha256`, `payload_fingerprint`, `status`, `attempts`, `lease_token`, `lease_expires_at_ms`, `available_at_ms`, `provider_message_id`, `last_error_code`, `scrubbed_at_ms`, `created_at_ms`, `updated_at_ms`, `provider_accepted_at_ms`, `digest_guard` |
 | `attachments` | `id`, `outbox_id`, `position`, `filename`, `content_type`, `size_bytes`, `sha256`, `content`, `scrubbed_at_ms` |
-| `delivery_audit` | `id`, `store`, `outbox_id`, `attempt`, `event_key`, `category`, `sensitivity`, `outcome`, `recipient`, `subject_sha256`, `body_sha256`, `subject_preview`, `attachment_count`, `attachment_sha256s`, `provider_message_id`, `error_code`, `occurred_at_ms` |
+| `delivery_audit` | `id`, `store`, `outbox_id`, `attempt`, `event_key`, `category`, `sensitivity`, `outcome`, `recipient`, `subject_sha256`, `body_sha256`, `subject_preview`, `attachment_count`, `attachment_sha256s`, `provider_message_id`, `error_code`, `occurred_at_ms`, `scrubbed_at_ms` |
 | `triggers` | `store`, `policy`, `updated_by`, `updated_at_ms` |
 
 ## baskrel_marketing
@@ -208,9 +224,9 @@ Created by `baskrel-marketing-postgres`.
 
 | Table | Columns |
 | --- | --- |
-| `consents` | `store`, `consent_subject`, `email`, `status`, `revision`, `source`, `updated_at_ms` |
-| `consent_events` | `id`, `store`, `consent_subject`, `kind`, `email`, `revision`, `source`, `occurred_at_ms` |
-| `triggers` | `id`, `store`, `trigger_key`, `kind`, `consent_subject`, `email`, `status`, `request_fingerprint`, `cart_id`, `converted_order_id`, `converted_at_ms`, `target_year`, `coupon_id`, `coupon_instance_id`, `coupon_actor`, `coupon_code`, `coupon_expires_at`, `mail_outbox_id`, `dispatched_at_ms`, `sent_at_ms`, `created_at_ms`, `updated_at_ms` |
+| `consents` | `store`, `consent_subject`, `email`, `status`, `revision`, `source`, `updated_at_ms`, `scrubbed_at_ms` |
+| `consent_events` | `id`, `store`, `consent_subject`, `kind`, `email`, `revision`, `source`, `occurred_at_ms`, `scrubbed_at_ms` |
+| `triggers` | `id`, `store`, `trigger_key`, `kind`, `consent_subject`, `email`, `status`, `request_fingerprint`, `cart_id`, `converted_order_id`, `converted_at_ms`, `target_year`, `coupon_id`, `coupon_instance_id`, `coupon_actor`, `coupon_code`, `coupon_expires_at`, `mail_outbox_id`, `dispatched_at_ms`, `sent_at_ms`, `created_at_ms`, `updated_at_ms`, `scrubbed_at_ms` |
 
 ## baskrel_oauth
 
@@ -224,11 +240,11 @@ Created by `baskrel-oauth-postgres`.
 
 ## baskrel_orders
 
-Created by `baskrel-orders-postgres`.
+Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actions.md#recorded-choices), left join `line_choices` to `quote_lines` on `(order_id, revision, line_id)` using the quote’s creation revision. Keep plain and older lines with no match. Each `purchase` holds the selection and ordered display labels. Expanding the labels or joining multiple stock components can multiply report totals. Aggregate back to one record per line before summing money or quantities. `line_promises` records the original revision 0 split. Actual fulfilment needs separate evidence.
 
 | Table | Columns |
 | --- | --- |
-| `orders` | `order_id`, `currency`, `actor`, `accepted_ms`, `revision` |
+| `orders` | `order_id`, `currency`, `actor`, `accepted_ms`, `revision`, `store_id`, `customer_id`, `order_number`, `channel`, `summary_revision`, `status`, `updated_ms`, `completed_ms`, `cancelled_ms`, `net_minor`, `tax_minor`, `gross_minor`, `captured_minor`, `refunded_minor`, `net_captured_minor`, `balance_minor`, `has_pending_capture`, `has_pending_refund`, `line_count` |
 | `quotes` | `order_id`, `revision`, `line_count`, `component_count`, `rounding`, `coupon`, `tier_minimum`, `basis_points`, `spend_basis`, `spend_scaled`, `merchandise`, `discount`, `shipping`, `fees`, `net`, `tax`, `gross`, `per_line_scaled`, `per_line_settled` |
 | `quote_lines` | `order_id`, `revision`, `line_index`, `line_id`, `kind`, `price`, `unit`, `thousandths`, `eligible`, `base_scaled`, `reduction_scaled`, `discount`, `tax_status`, `net`, `tax`, `gross`, `returnable` |
 | `quote_components` | `order_id`, `revision`, `line_index`, `component_index`, `rate_id`, `ppm`, `compound`, `amount`, `rate_code` |
@@ -236,13 +252,23 @@ Created by `baskrel-orders-postgres`.
 | `substitutions` | `order_id`, `revision`, `request_key`, `stock_revision` |
 | `cancellations` | `order_id`, `revision`, `request_key`, `stock_revision`, `expired` |
 | `increases` | `order_id`, `revision`, `request_key`, `stock_revision` |
+| `promise_claims` | `order_id`, `request_key`, `channel`, `expires_ms` |
+| `line_promises` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `immediate`, `deferred`, `obligation` |
+| `line_choices` | `order_id`, `revision`, `line_id`, `purchase` |
 | `line_metadata` | `order_id`, `revision`, `line_id`, `description`, `sku`, `label` |
 | `line_stock_components` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `quantity_thousandths` |
-| `notes` | `order_id`, `note_id`, `visibility`, `actor`, `recorded_ms`, `body` |
+| `notes` | `order_id`, `note_id`, `visibility`, `actor`, `recorded_ms`, `body`, `scrubbed_at_ms` |
 | `returns` | `order_id`, `revision`, `request_key`, `stock_revision`, `disposition` |
 | `return_components` | `order_id`, `revision`, `request_key`, `location_id`, `variant_id`, `stock_revision`, `command_id`, `quantity_thousandths`, `disposition` |
 | `line_bundles` | `order_id`, `revision`, `line_id` |
 | `line_bundle_declarations` | `order_id`, `revision` |
+| `order_contacts` | `order_id`, `store_id`, `email`, `email_lower`, `name`, `phone`, `billing_json`, `shipping_json`, `revision`, `updated_by`, `updated_at_ms`, `scrubbed_at_ms` |
+| `order_contact_revisions` | `order_id`, `revision`, `command_id`, `actor`, `recorded_ms`, `reason`, `email`, `name`, `phone`, `billing_json`, `shipping_json`, `scrubbed_at_ms` |
+| `shipments` | `order_id`, `shipment_id`, `order_revision`, `actor`, `shipped_ms`, `carrier`, `tracking_number` |
+| `shipment_items` | `order_id`, `shipment_id`, `line_id`, `unit`, `thousandths` |
+| `payment_inquiries` | `store_id`, `command_id`, `actor`, `order_id`, `attempt_id`, `kind`, `account`, `currency`, `binding`, `target`, `done` |
+
+Migration 0018 allows one active [payment inquiry](../how-to/selling/payment-recovery.md) per attempt. Keep finished rows for deduplication.
 
 ## baskrel_passkeys
 
@@ -272,7 +298,7 @@ Created by `baskrel-payments-postgres`.
 
 ## baskrel_pos
 
-Created by `baskrel-pos-postgres`.
+Created by `baskrel-pos-postgres`. Migration 0003 adds nullable JSONB columns. `basket_lines.selection` stores a configured line’s complete values, product and revision. For configured basket retries, `sales.basket_terms` stores either coupon inputs (eligible line IDs in order, plain product and variant IDs, categories, sale flags and customer roles) or the manual override target, amount and authorizer. It stays null without a coupon or manual override. Receipt text and override reasons stay out of this column. Restrict access to these fields. Read receipt choices from `baskrel_orders.line_choices`.
 
 | Table | Columns |
 | --- | --- |
@@ -281,8 +307,8 @@ Created by `baskrel-pos-postgres`.
 | `operator_shifts` | `store_id`, `shift_id`, `register_id`, `session_id`, `operator_person`, `started_at_ms`, `ended_at_ms`, `request_key` |
 | `cash_movements` | `store_id`, `movement_id`, `session_id`, `kind`, `amount_minor`, `reason`, `actor`, `at_ms`, `request_key` |
 | `baskets` | `store_id`, `basket_id`, `register_id`, `status`, `revision`, `coupon_id`, `manual_override_json`, `customer_id`, `customer_roles` |
-| `basket_lines` | `store_id`, `basket_id`, `line_index`, `line_id`, `description`, `quantity_units`, `line_kind`, `product_id`, `variant_id`, `sku`, `label`, `unit_price_minor`, `tax_class`, `categories_json`, `on_sale`, `eligible`, `discountable`, `returnable`, `unit_id` |
-| `sales` | `store_id`, `order_id`, `register_id`, `opened_session_id`, `completed_session_id`, `basket_id`, `basket_revision`, `customer_id`, `currency`, `state`, `channel`, `stock_reservation_key`, `shortfall_keys_json`, `coupon_id`, `coupon_request_key`, `gift_card_request_key`, `order_gross_minor`, `cash_rounding_delta_minor`, `created_at_ms`, `settled_at_ms`, `request_key`, `complete_request_key`, `abort_request_key` |
+| `basket_lines` | `store_id`, `basket_id`, `line_index`, `line_id`, `description`, `quantity_units`, `line_kind`, `product_id`, `variant_id`, `sku`, `label`, `unit_price_minor`, `tax_class`, `categories_json`, `on_sale`, `eligible`, `discountable`, `returnable`, `unit_id`, `selection` |
+| `sales` | `store_id`, `order_id`, `register_id`, `opened_session_id`, `completed_session_id`, `basket_id`, `basket_revision`, `customer_id`, `currency`, `state`, `channel`, `stock_reservation_key`, `shortfall_keys_json`, `coupon_id`, `coupon_request_key`, `gift_card_request_key`, `order_gross_minor`, `cash_rounding_delta_minor`, `created_at_ms`, `settled_at_ms`, `request_key`, `complete_request_key`, `abort_request_key`, `basket_terms` |
 | `sale_legs` | `store_id`, `request_key`, `order_id`, `session_id`, `register_id`, `leg_kind`, `cash_rounding_increment_minor`, `rounding_delta_minor`, `cash_applied_minor`, `cash_collected_minor`, `change_minor`, `tenders_json`, `recorded_at_ms` |
 | `return_receipts` | `store_id`, `request_key`, `order_id`, `order_revision`, `final_order_revision`, `order_command_id`, `session_id`, `register_id`, `line_id`, `quantity_thousandths`, `disposition`, `refund_amount_minor`, `refund_allocations_json`, `variance_ids_json`, `variance_reason`, `post_close`, `at_ms` |
 | `abort_receipts` | `store_id`, `request_key`, `order_id`, `session_id`, `register_id`, `order_revision`, `final_order_revision`, `reason`, `refunds_json`, `variance_ids_json`, `variance_reason`, `post_close`, `at_ms` |
@@ -302,25 +328,42 @@ Created by `baskrel-previews-postgres`.
 | --- | --- |
 | `documents` | `digest`, `store`, `epoch`, `session_id`, `permissions`, `issued_ms`, `expires_ms`, `kind`, `body` |
 
+## baskrel_privacy
+
+Created by `baskrel-privacy-postgres`.
+
+| Table | Columns |
+| --- | --- |
+| `retention_policies` | `store`, `inactive_account_days`, `order_pii_retention_days`, `forms_retention_days`, `mail_retention_days`, `marketing_retention_days`, `revision`, `updated_by`, `updated_at_ms` |
+| `erasure_audit` | `id`, `store`, `request_key`, `subject_digest`, `actor`, `at_ms`, `summary_json` |
+
 ## baskrel_reports
 
-Created by `baskrel-reports-postgres`.
+Created by `baskrel-reports-postgres`. Migration 0003 records authority for each staff schedule and binds its runs to the source records and delivery. Existing schedules stay on their original path.
 
 | Table | Columns |
 | --- | --- |
 | `revisions` | `store`, `report_key`, `revision`, `actor`, `at_ms`, `definition` |
-| `digest_schedules` | `store`, `digest_key`, `cadence`, `zone`, `from_email`, `recipients`, `include_csv`, `enabled`, `revision`, `updated_by`, `updated_at_ms` |
-| `digest_runs` | `store`, `digest_key`, `period_key`, `cadence`, `zone`, `start_ms`, `end_ms`, `from_email`, `content_sha256`, `recipients`, `recipient_count`, `outbox_ids`, `recorded_at_ms` |
+| `digest_schedules` | `store`, `digest_key`, `cadence`, `zone`, `from_email`, `recipients`, `include_csv`, `enabled`, `revision`, `updated_by`, `updated_at_ms`, `staff`, `report_key`, `report_revision`, `author_profile`, `authority` |
+| `digest_runs` | `store`, `digest_key`, `period_key`, `cadence`, `zone`, `start_ms`, `end_ms`, `from_email`, `content_sha256`, `recipients`, `recipient_count`, `outbox_ids`, `recorded_at_ms`, `staff_revision`, `record_digests`, `delivery_binding` |
 
 ## baskrel_search
 
-Created by `baskrel-search-postgres`.
+Created by `baskrel-search-postgres`. Generic documents and catalogue builds share the [database limits](products/search.md#store-search-limits). For the catalogue, `offers.attributes` combines reachable values across groups. Only `offer_groups` preserves the winning combinations. [Catalogue reads](products/search.md#browse-the-public-catalogue) apply the live build and pending withdrawals to both cards and counts.
 
 | Table | Columns |
 | --- | --- |
 | `documents` | `store`, `doc_id`, `revision`, `sku`, `title`, `body`, `visibility`, `availability`, `price_cents`, `currency`, `categories`, `tags`, `normalized_text`, `trigrams`, `dictionary`, `search_vector`, `updated_at_ms` |
 | `document_attributes` | `store`, `doc_id`, `attr_key`, `attr_value` |
 | `document_revisions` | `store`, `doc_id`, `revision`, `deleted`, `updated_at_ms` |
+| `search_limits` | `singleton`, `max_concurrent`, `statement_timeout_ms`, `revision` |
+| `product_revisions` | `store`, `channel`, `currency`, `build`, `product`, `generation`, `deleted` |
+| `products` | `store`, `channel`, `currency`, `build`, `product`, `generation`, `title`, `representative_variant`, `sku`, `price_cents`, `availability`, `availability_buckets`, `attributes`, `categories`, `tags`, `updated_at_ms`, `dictionary`, `normalized_text`, `trigrams`, `search_vector` |
+| `offers` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `sku`, `title`, `price_cents`, `availability`, `updated_at_ms`, `attributes`, `choice_text`, `ordinary_text`, `ordinary_vector`, `normalized_text`, `trigrams`, `search_vector` |
+| `offer_groups` | `store`, `channel`, `currency`, `build`, `product`, `variant`, `ordinal`, `attributes` |
+| `refresh_work` | `id`, `store`, `channel`, `currency`, `product`, `withdrawal`, `variant`, `created_at_ms` |
+| `search_builds` | `store`, `channel`, `currency`, `live`, `staging`, `scan_complete` |
+| `product_generations` | `store`, `channel`, `currency`, `product`, `generation`, `withdrawn` |
 
 ## baskrel_seo
 

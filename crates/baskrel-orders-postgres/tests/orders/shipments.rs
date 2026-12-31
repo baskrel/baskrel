@@ -1,6 +1,6 @@
 use super::*;
 use baskrel_mail::{MailCategory, OutboundMessage, Sensitivity};
-use baskrel_orders_postgres::{Shipment, list_shipments, record_shipment};
+use baskrel_orders_postgres::{OrderMeta, Shipment, list_shipments, record_shipment};
 
 fn parcel(id: i64, amount: i64) -> Shipment {
     Shipment {
@@ -19,9 +19,11 @@ async fn partial_shipment_and_notice_commit_together_once() {
     let mut db = db().await;
     baskrel_mail_postgres::migrate(&mut db).await.unwrap();
     let id = 48001;
-    transaction(&mut db, async |tx| accept(tx, id, &basket(1000)).await)
-        .await
-        .unwrap();
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &OrderMeta::for_store(1), &basket(1000)).await
+    })
+    .await
+    .unwrap();
     let mut first = parcel(1, 125);
     first.items.insert(11, Quantity::from_thousandths(500, 3));
     let notice = |recipient: &str| OutboundMessage {
@@ -44,7 +46,8 @@ async fn partial_shipment_and_notice_commit_together_once() {
             if !record_shipment(tx, id, Cash::A, parcel).await? {
                 return Ok::<_, Error>(false);
             }
-            let receipt = baskrel_mail_postgres::enqueue(tx, 48, 12, &notice)
+            // Never due: mail workers in later test binaries share this database.
+            let receipt = baskrel_mail_postgres::enqueue(tx, 48, i64::MAX, &notice)
                 .await
                 .map_err(|_| Error::Invalid)?;
             if receipt.replayed {
@@ -108,9 +111,11 @@ async fn ship(db: &mut PgConnection, id: i64, shipment: Shipment) -> Result<bool
 async fn reject_empty_parcels_invalid_tracking_and_bad_quantities() {
     let mut db = db().await;
     let id = 48002;
-    transaction(&mut db, async |tx| accept(tx, id, &basket(1000)).await)
-        .await
-        .unwrap();
+    transaction(&mut db, async |tx| {
+        accept(tx, id, &OrderMeta::for_store(1), &basket(1000)).await
+    })
+    .await
+    .unwrap();
     for invalid in [
         Shipment {
             items: Default::default(),
@@ -155,7 +160,7 @@ async fn competing_dispatches_share_the_revised_limit() {
     let (mut a, mut b) = (db().await, db().await);
     let id = 48003;
     transaction(&mut a, async |tx| {
-        accept(tx, id, &basket(1000)).await?;
+        accept(tx, id, &OrderMeta::for_store(1), &basket(1000)).await?;
         record_shipment(tx, id, Cash::A, &parcel(1, 125)).await?;
         apply(tx, id, Cash::A, command(1, 0, reduce(125))).await
     })

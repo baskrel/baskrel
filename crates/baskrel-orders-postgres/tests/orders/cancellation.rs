@@ -2,6 +2,8 @@ use super::*;
 use baskrel_inventory::State;
 use baskrel_inventory_postgres::{self as stock, Key};
 use baskrel_orders_postgres::{CancellationReceipt, cancel};
+#[cfg(feature = "payments")]
+use baskrel_orders_postgres::{Commitment, commitment};
 
 fn qty(id: i64, n: i64) -> Quantity<Key> {
     Quantity::from_thousandths(
@@ -13,7 +15,15 @@ fn qty(id: i64, n: i64) -> Quantity<Key> {
     )
 }
 
+#[cfg(all(feature = "mcp", feature = "payments"))]
+#[path = "mcp_cancellation.rs"]
+mod mcp_cancellation;
+
 async fn held(id: i64, key: &str) -> PgConnection {
+    held_at(id, key, 1000).await
+}
+
+async fn held_at(id: i64, key: &str, price: i64) -> PgConnection {
     let mut db = db().await;
     stock::migrate(&mut db).await.unwrap();
     sqlx::query(
@@ -24,7 +34,14 @@ async fn held(id: i64, key: &str) -> PgConnection {
     .await
     .unwrap();
     transaction(&mut db, async |tx| {
-        accept(tx, id, &basket(1000)).await.unwrap();
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &basket(price),
+        )
+        .await
+        .unwrap();
         stock::reserve(tx, key, "web", i64::MAX, &[qty(id, 375), qty(id, 1000)]).await
     })
     .await
@@ -325,17 +342,17 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     };
     transaction(&mut db, async |tx| {
         assert!(
-            unpaid_candidates(tx, Cash::A, due - 1, timeout, id - 1, 4)
+            unpaid_candidates(tx, 1, Cash::A, due - 1, timeout, id - 1, 4)
                 .await?
                 .is_empty()
         );
         assert!(
-            cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due - 1))
+            cancel_if_unpaid(tx, 1, id, Cash::A, key, 0, timeout, sweep(due - 1))
                 .await?
                 .is_none()
         );
         assert_eq!(
-            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 4).await?,
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id - 1, 4).await?,
             [id, id + 1, id + 2, id + 3]
         );
         Ok::<_, Error>(())
@@ -393,9 +410,23 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     .await
     .unwrap();
 
+    let missing_attempt = transaction(&mut db, async |tx| {
+        sqlx::query("DELETE FROM baskrel_payments.attempts WHERE order_id=$1")
+            .bind(id + 1)
+            .execute(&mut **tx)
+            .await?;
+        commitment(tx, 1, id + 1).await
+    })
+    .await;
+    assert!(matches!(missing_attempt, Err(Error::Invalid)));
+
     for (offset, request) in (1..).zip(others) {
         let result = transaction(&mut db, async |tx| {
-            cancel_if_unpaid(tx, id + offset, Cash::A, request, 0, timeout, sweep(due)).await
+            assert!(matches!(
+                commitment(tx, 1, id + offset).await?,
+                Commitment::Committed { .. }
+            ));
+            cancel_if_unpaid(tx, 1, id + offset, Cash::A, request, 0, timeout, sweep(due)).await
         })
         .await
         .unwrap();
@@ -416,15 +447,15 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     .unwrap();
     let result = transaction(&mut db, async |tx| {
         assert_eq!(
-            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 1).await?,
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id - 1, 1).await?,
             [id]
         );
         assert!(
-            unpaid_candidates(tx, Cash::A, due, timeout, id, 3)
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id, 3)
                 .await?
                 .is_empty()
         );
-        cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due)).await
+        cancel_if_unpaid(tx, 1, id, Cash::A, key, 0, timeout, sweep(due)).await
     })
     .await
     .unwrap()
@@ -432,11 +463,11 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     assert_eq!(result.state, State::Released);
     let replay = transaction(&mut db, async |tx| {
         assert!(
-            unpaid_candidates(tx, Cash::A, due, timeout, id - 1, 4)
+            unpaid_candidates(tx, 1, Cash::A, due, timeout, id - 1, 4)
                 .await?
                 .is_empty()
         );
-        cancel_if_unpaid(tx, id, Cash::A, key, 0, timeout, sweep(due)).await
+        cancel_if_unpaid(tx, 1, id, Cash::A, key, 0, timeout, sweep(due)).await
     })
     .await
     .unwrap()
@@ -444,4 +475,364 @@ async fn unpaid_timeout_rechecks_payments_and_releases_only_the_due_hold() {
     assert!(replay.replayed);
     assert_eq!(reload(&mut db, id).await.status(), Status::Cancelled);
     assert_eq!(state(&mut db, key).await, "released");
+
+    // Cross-store cancel_if_unpaid MUST fail closed BEFORE the replay fallback
+    let cross_store = transaction(&mut db, async |tx| {
+        cancel_if_unpaid(tx, 2, id, Cash::A, key, 0, timeout, sweep(due)).await
+    })
+    .await;
+    assert!(matches!(cross_store, Err(Error::Invalid)));
+}
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unpaid_candidates_enforces_store_scope_zero_gross_and_global_backfill_guard() {
+    use baskrel_orders_postgres::{
+        OrderMeta, cancel_if_unpaid, rebuild_order_summary, unpaid_candidates,
+    };
+
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("set BASKREL_TEST_DATABASE_URL");
+    let mut admin = PgConnection::connect(&url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(
+        "DROP DATABASE IF EXISTS baskrel_unpaid_scope",
+    ))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe("CREATE DATABASE baskrel_unpaid_scope"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.unwrap();
+
+    let db_url = url.replacen("/postgres?", "/baskrel_unpaid_scope?", 1);
+    let mut conn = PgConnection::connect(&db_url).await.unwrap();
+    baskrel_orders_postgres::migrate(&mut conn).await.unwrap();
+    stock::migrate(&mut conn).await.unwrap();
+    baskrel_payments_postgres::migrate(&mut conn).await.unwrap();
+
+    let zero_order = Order::new(
+        baskrel_cart::quote(
+            &[baskrel_cart::Line {
+                id: 1,
+                kind: baskrel_cart::Kind::Product {
+                    unit_price: Money::from_minor(0, Cash::A).per(9_i64),
+                    quantity: Quantity::from_thousandths(1000, 9_i64),
+                    eligible: true,
+                },
+                treatment: baskrel_tax::Treatment::ZeroRated,
+            }],
+            baskrel_cart::Promotion::None,
+            baskrel_tax::RoundAt::Line,
+        )
+        .unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+
+    transaction(&mut conn, async |tx| {
+        accept(tx, 700_001, &OrderMeta::for_store(10), &basket(1000)).await?;
+        accept(tx, 700_002, &OrderMeta::for_store(20), &basket(1000)).await?;
+        accept(tx, 700_003, &OrderMeta::for_store(10), &zero_order).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    let timeout = 60_000;
+    let due = 10 + timeout;
+    // Store 10 sees only 700_001 (excludes store 20's 700_002 and zero-gross 700_003)
+    assert_eq!(
+        transaction(&mut conn, async |tx| {
+            unpaid_candidates(tx, 10, Cash::A, due, timeout, 0, 10).await
+        })
+        .await
+        .unwrap(),
+        vec![700_001]
+    );
+    assert_eq!(
+        transaction(&mut conn, async |tx| {
+            unpaid_candidates(tx, 20, Cash::A, due, timeout, 0, 10).await
+        })
+        .await
+        .unwrap(),
+        vec![700_002]
+    );
+
+    // Mark 700_002 as an unbackfilled legacy row (placeholder store_id = 1)
+    sqlx::query(
+        "UPDATE baskrel_orders.orders SET store_id = 1, summary_revision = -1 WHERE order_id = $1",
+    )
+    .bind(700_002_i64)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let sweep_cmd = Command {
+        id: 91,
+        expected: 0,
+        stamp: stamp(due),
+        action: Action::<Cash, i64>::Cancel(Reason::Correction),
+    };
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            unpaid_candidates(tx, 20, Cash::A, due, timeout, 0, 10).await
+        })
+        .await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        transaction(&mut conn, async |tx| {
+            cancel_if_unpaid(tx, 20, 700_002, Cash::A, "k-700002", 0, timeout, sweep_cmd).await
+        })
+        .await,
+        Err(Error::Invalid)
+    ));
+
+    // After backfill, store 20 sees 700_002 again
+    transaction(&mut conn, async |tx| {
+        rebuild_order_summary::<Cash, i64>(tx, 700_002, Cash::A, Some(&OrderMeta::for_store(20)))
+            .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        transaction(&mut conn, async |tx| {
+            unpaid_candidates(tx, 20, Cash::A, due, timeout, 0, 10).await
+        })
+        .await
+        .unwrap(),
+        vec![700_002]
+    );
+}
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cancellation_binds_hold_changes_even_without_an_order_revision() {
+    use baskrel_orders_postgres::request_authorize;
+    use baskrel_payments::{ProviderReference, gateway::GatewayOutcome};
+    use baskrel_payments_postgres::{
+        resolve_authorize, resolve_void_authorization, start_void_authorization,
+    };
+    let id = 200110;
+    let mut db = held(id, "review-hold").await;
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let approved = |txn, occurred_ms| GatewayOutcome::Approved {
+        provider_ref: ProviderReference::new("review-order", txn).unwrap(),
+        occurred_ms,
+    };
+    let review = async |db: &mut PgConnection| {
+        transaction(db, async |tx| commitment(tx, 1, id).await)
+            .await
+            .unwrap()
+    };
+    assert!(matches!(
+        transaction(&mut db, async |tx| commitment(tx, 2, id).await).await,
+        Err(Error::Invalid)
+    ));
+    let initial = review(&mut db).await;
+    assert!(matches!(initial, Commitment::Unpaid { .. }));
+    transaction(&mut db, async |tx| {
+        request_authorize::<_, i64>(
+            tx,
+            id,
+            Cash::A,
+            200110,
+            "review/shop",
+            Money::from_minor(100, Cash::A),
+            "review-order",
+            11,
+            100,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let pending = review(&mut db).await;
+    assert!(matches!(
+        pending,
+        Commitment::Committed {
+            pending_authorization: true,
+            ..
+        }
+    ));
+    transaction(&mut db, async |tx| {
+        resolve_authorize(tx, 200110, "AAA", Cash::A, &approved("hold", 12)).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let open = review(&mut db).await;
+    assert!(matches!(
+        open,
+        Commitment::Committed {
+            open_authorization: true,
+            pending_authorization: false,
+            ..
+        }
+    ));
+    assert_eq!(open, review(&mut db).await);
+    let missing_hold = transaction(&mut db, async |tx| {
+        sqlx::query("DELETE FROM baskrel_payments.authorizations WHERE order_id=$1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        commitment(tx, 1, id).await
+    })
+    .await;
+    assert!(matches!(missing_hold, Err(Error::Invalid)));
+    transaction(&mut db, async |tx| {
+        start_void_authorization(tx, 200110, 200111, "AAA", 13).await
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        review(&mut db).await,
+        Commitment::Committed {
+            pending_void: true,
+            ..
+        }
+    ));
+    transaction(&mut db, async |tx| {
+        resolve_void_authorization(
+            tx,
+            200111,
+            &GatewayOutcome::Declined {
+                occurred_ms: 14,
+                code: None,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let after_decline = review(&mut db).await;
+    assert!(matches!(
+        after_decline,
+        Commitment::Committed {
+            open_authorization: true,
+            pending_void: false,
+            ..
+        }
+    ));
+    assert_ne!(open, after_decline);
+    transaction(&mut db, async |tx| {
+        start_void_authorization(tx, 200110, 200112, "AAA", 15).await?;
+        resolve_void_authorization(tx, 200112, &approved("void", 16)).await
+    })
+    .await
+    .unwrap();
+    let released = review(&mut db).await;
+    assert!(matches!(released, Commitment::Unpaid { .. }));
+    assert_ne!(released, initial);
+    for change in [
+        "DELETE FROM baskrel_payments.authorization_operations WHERE operation_id = 200112",
+        "UPDATE baskrel_payments.authorization_operations
+         SET provider_txn_number = 'other-void' WHERE operation_id = 200112",
+    ] {
+        let inconsistent_void = transaction(&mut db, async |tx| {
+            sqlx::query(change).execute(&mut **tx).await?;
+            commitment(tx, 1, id).await
+        })
+        .await;
+        assert!(matches!(inconsistent_void, Err(Error::Invalid)));
+        assert_eq!(review(&mut db).await, released);
+    }
+    assert!(reload(&mut db, id).await.history().is_empty());
+}
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cancellation_requires_payment_evidence_even_after_a_full_refund() {
+    use baskrel_orders::payments::{Attempt, Outcome, Resolution};
+    use baskrel_orders_postgres::{OrderMeta, reconcile, reconcile_refund};
+
+    let id = 200113;
+    let mut db = db().await;
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let attempt = |id| Attempt {
+        id,
+        account: "cancel/history".into(),
+        amount: Money::from_minor(1, Cash::A),
+    };
+    transaction(&mut db, async |tx| {
+        // The fractional line rounds to zero and keeps the order open.
+        accept(tx, id, &OrderMeta::for_store(1), &basket(1)).await?;
+        apply(
+            tx,
+            id,
+            Cash::A,
+            command(1, 0, Action::RequestCapture(attempt(200113))),
+        )
+        .await?;
+        let before_inquiry = commitment(tx, 1, id).await?;
+        assert!(matches!(before_inquiry, Commitment::Committed { .. }));
+        baskrel_payments_postgres::seed_attempt_inquiry(tx, 200113, 11)
+            .await
+            .map_err(Error::Payment)?;
+        assert_ne!(commitment(tx, 1, id).await?, before_inquiry);
+        reconcile::<_, i64>(
+            tx,
+            id,
+            2,
+            stamp(12),
+            Resolution {
+                attempt: attempt(200113),
+                occurred_ms: 12,
+                outcome: Outcome::Captured {
+                    reference: "sale-history".into(),
+                },
+            },
+        )
+        .await?;
+        let remove = Action::Reduce {
+            line_id: 11,
+            quantity: Quantity::from_thousandths(1000, 3),
+            reason: Reason::CustomerRequest,
+        };
+        apply(tx, id, Cash::A, command(3, 2, remove)).await?;
+        let refund = Action::RequestRefund {
+            capture_id: 200113,
+            attempt: attempt(200114),
+        };
+        apply(tx, id, Cash::A, command(4, 3, refund)).await?;
+        let pending = commitment(tx, 1, id).await?;
+        assert!(matches!(pending, Commitment::Committed { .. }));
+        reconcile_refund::<_, i64>(
+            tx,
+            id,
+            5,
+            stamp(15),
+            200113,
+            Resolution {
+                attempt: attempt(200114),
+                occurred_ms: 15,
+                outcome: Outcome::Refunded {
+                    reference: "refund-history".into(),
+                },
+            },
+        )
+        .await?;
+        let history = commitment(tx, 1, id).await?;
+        assert!(matches!(history, Commitment::Committed { .. }));
+        assert_ne!(pending, history);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(reload(&mut db, id).await.net_captured().minor, 0);
+    let missing_refund = transaction(&mut db, async |tx| {
+        sqlx::query(
+            "DELETE FROM baskrel_payments.events WHERE order_id=$1 AND capture_id IS NOT NULL",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        commitment(tx, 1, id).await
+    })
+    .await;
+    assert!(matches!(missing_refund, Err(Error::Invalid)));
 }

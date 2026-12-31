@@ -880,4 +880,579 @@ mod mail_integration {
         tx.rollback().await?;
         Ok(())
     }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn revoked_profile_stops_a_scheduled_digest() -> Result<(), Error> {
+        use baskrel_access::{Access, Actor, Challenge, Profile, Tier, Verifier};
+        use baskrel_mail_postgres::worker::process_outbox_checked;
+        use baskrel_mcp::{Error as ToolError, Staff};
+        use baskrel_reports::{Definition, Fact};
+        use baskrel_reports_postgres::{
+            Scope, append,
+            mcp::{
+                Dataset, ReportFact,
+                ReportPermission::*,
+                ReportScope,
+                schedules::{self, ScheduleScope, Target},
+            },
+        };
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        struct NoProof;
+        impl Verifier for NoProof {
+            type Proof = ();
+            fn verify(&self, _: Challenge, _: &()) -> bool {
+                false
+            }
+        }
+        let (_guard, mut db) = isolated_mail_connection().await;
+        let mut tx = db.begin().await?;
+        let store = 404;
+        let key = "sales.daily";
+        let actor = Actor {
+            store,
+            person: 12,
+            profile: Profile::Admin,
+            client: 3,
+        };
+        let definition: Definition = serde_json::from_value(json!({
+            "dataset":"sales","columns":["net"],
+            "calculations":[{"key":"net","op":"difference","left":"gross","right":"discount"}]
+        }))
+        .unwrap();
+        let saved = Scope {
+            store,
+            key: "sales",
+        };
+        append(&mut tx, saved, 0, 12, &definition, |_| true).await?;
+        let period = daily_period(26);
+        let tomorrow = DigestPeriod::daily(
+            2026,
+            4,
+            27,
+            "America/Toronto",
+            DAY_END_MS,
+            DAY_END_MS + 86_400_000,
+        )
+        .unwrap();
+        let grants = [
+            SaveSchedule,
+            ListSchedules,
+            ReadSource,
+            RunReport,
+            ExportCsv,
+        ]
+        .into();
+        let datasets = BTreeMap::from([(
+            "sales".into(),
+            Dataset {
+                schema: baskrel_reports::Schema::new(
+                    "sales",
+                    vec![
+                        Column::new("gross", "Gross", Kind::Cents),
+                        Column::new("discount", "Discount", Kind::Cents),
+                    ],
+                )
+                .unwrap(),
+                fields: ["gross", "discount"].map(String::from).into(),
+                records: ["permitted".to_string()].into(),
+            },
+        )]);
+        let targets = BTreeMap::from([(
+            key.into(),
+            Target {
+                report_key: "sales".into(),
+                record_scope: 1,
+                from_email: "reports@example.test".into(),
+                zone: "America/Toronto".into(),
+                recipients: ["ops@example.test", "owner@example.test"]
+                    .map(String::from)
+                    .into(),
+                tier: Tier::Routine,
+            },
+        )]);
+        let scope = ScheduleScope {
+            reports: ReportScope {
+                actor,
+                grants: &grants,
+                datasets: &datasets,
+                keys: &["sales".into()].into(),
+                periods: &BTreeMap::from([
+                    ("yesterday".into(), period.clone()),
+                    ("today".into(), tomorrow.clone()),
+                ]),
+                currency: *b"CAD",
+                binding_key: &[47; 32],
+            },
+            targets: &targets,
+            now_ms: DAY_END_MS,
+        };
+        let registry = schedules::registry().unwrap();
+        let save = "reports.save_schedule";
+        let args = |expected: &str, preview: bool| {
+            json!({"key":key,"expected_revision":expected,
+            "report_revision":"1","cadence":"daily","include_csv":true,"enabled":true,
+            "recipients_json":r#"["OWNER@example.test","ops@example.test"]"#,
+            "preview":preview,"request_key": if preview {""} else {"save"}})
+            .to_string()
+        };
+        assert!(
+            registry
+                .select(&[SaveSchedule, RunReport].into(), save, &args("", false))
+                .is_err()
+        );
+        let invoke =
+            async |tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, name: &str, raw: String| {
+                let mut access = Access::bootstrap(store, actor.person, grants.clone(), 9, NoProof);
+                let session = access.sign_in(actor, 0, 1000).unwrap();
+                let call = registry.begin(
+                    Staff {
+                        access: Some(&mut access),
+                        session,
+                        now_ms: 1,
+                        expires_ms: 100,
+                    },
+                    name,
+                    &raw,
+                )?;
+                let snapshot = schedules::load(tx, &scope, name, call.arguments()).await?;
+                let response = call
+                    .complete_async(1, &snapshot, async |permit| {
+                        snapshot.apply(tx, permit.into_parts().1).await
+                    })
+                    .await?;
+                Ok::<_, ToolError>(response.result()["structuredContent"].clone())
+            };
+        invoke(&mut tx, save, args("", true)).await.unwrap();
+        assert!(load_schedule(&mut tx, store, key).await?.is_none());
+        invoke(&mut tx, save, args("", false)).await.unwrap();
+        assert_eq!(
+            invoke(&mut tx, save, args("", false)).await,
+            Err(ToolError::Unavailable)
+        );
+        let listed = invoke(
+            &mut tx,
+            "reports.list_schedules",
+            json!({"after":"","limit":1}).to_string(),
+        )
+        .await
+        .unwrap();
+        let rows: serde_json::Value =
+            serde_json::from_str(listed["schedules_json"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rows[0]["key"], key);
+        let mut nested = sqlx::Acquire::begin(&mut tx).await?;
+        sqlx::query("UPDATE baskrel_reports.digest_schedules SET from_email='private@example.test' WHERE store=404")
+            .execute(&mut *nested).await?;
+        let listed = invoke(
+            &mut nested,
+            "reports.list_schedules",
+            json!({"after":"","limit":1}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["schedules_json"]["text"], "[]");
+        nested.rollback().await?;
+        let legacy = base_schedule(vec!["owner@example.test"], true, true);
+        upsert_schedule(&mut tx, store, "legacy", 12, DAY_END_MS, &legacy).await?;
+        let ordinary = list_schedules(&mut tx, store, true).await?;
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].digest_key, "legacy");
+        assert!(
+            upsert_schedule(&mut tx, store, key, 12, DAY_END_MS, &legacy)
+                .await
+                .is_err()
+        );
+        assert!(
+            record_digest_run(&mut tx, store, key, 1, &period, DAY_END_MS, [3; 32])
+                .await
+                .is_err()
+        );
+        assert!(!schedules::authorize_run(&mut tx, store, "legacy", 1, Some(&scope)).await?);
+        assert!(!schedules::authorize_run(&mut tx, store + 1, key, 1, Some(&scope)).await?);
+        // Lost assignment pauses this version, even when the person is later reassigned.
+        assert!(
+            schedules::run(&mut tx, store, key, 1, None, &period, async |_, _| panic!(
+                "revoked profile"
+            ))
+            .await?
+            .is_none()
+        );
+        assert!(!schedules::authorize_run(&mut tx, store, key, 1, Some(&scope)).await?);
+        invoke(&mut tx, save, args("1", false)).await.unwrap();
+        let mut restricted = BTreeMap::from([(
+            "sales".into(),
+            Dataset {
+                schema: baskrel_reports::Schema::new(
+                    "sales",
+                    vec![
+                        Column::new("gross", "Gross", Kind::Cents),
+                        Column::new("discount", "Discount", Kind::Cents),
+                    ],
+                )
+                .unwrap(),
+                fields: ["gross".into()].into(),
+                records: ["permitted".into()].into(),
+            },
+        )]);
+        let mut denied = ScheduleScope {
+            reports: ReportScope {
+                datasets: &restricted,
+                ..scope.reports
+            },
+            ..scope
+        };
+        assert!(
+            schedules::run(
+                &mut tx,
+                store,
+                key,
+                2,
+                Some(&denied),
+                &period,
+                async |_, _| panic!("hidden operand")
+            )
+            .await?
+            .is_none()
+        );
+        invoke(&mut tx, save, args("2", false)).await.unwrap();
+        let mut raised = targets.clone();
+        raised.get_mut(key).unwrap().tier = Tier::Ask;
+        denied = ScheduleScope {
+            targets: &raised,
+            ..scope
+        };
+        assert!(
+            schedules::run(
+                &mut tx,
+                store,
+                key,
+                3,
+                Some(&denied),
+                &period,
+                async |_, _| panic!("interactive review")
+            )
+            .await?
+            .is_none()
+        );
+        invoke(&mut tx, save, args("3", false)).await.unwrap();
+        let mut narrowed = grants.clone();
+        narrowed.remove(&ExportCsv);
+        denied = ScheduleScope {
+            reports: ReportScope {
+                grants: &narrowed,
+                ..scope.reports
+            },
+            ..scope
+        };
+        assert!(!schedules::authorize_run(&mut tx, store, key, 4, Some(&denied)).await?);
+        invoke(&mut tx, save, args("4", false)).await.unwrap();
+        restricted
+            .get_mut("sales")
+            .unwrap()
+            .fields
+            .insert("discount".into());
+        restricted.get_mut("sales").unwrap().records.clear();
+        denied = ScheduleScope {
+            reports: ReportScope {
+                datasets: &restricted,
+                ..scope.reports
+            },
+            ..scope
+        };
+        assert!(!schedules::authorize_run(&mut tx, store, key, 5, Some(&denied)).await?);
+        invoke(&mut tx, save, args("5", false)).await.unwrap();
+        let fact = async |_: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+                          query: &baskrel_reports_postgres::mcp::FactQuery<'_>| {
+            assert_eq!(query.records, &["permitted".into()].into());
+            Ok(["permitted", "private"]
+                .map(|id| ReportFact {
+                    store,
+                    at_ms: DAY_START_MS,
+                    currency: *b"CAD",
+                    fact: Fact {
+                        id: id.into(),
+                        cells: vec![Cell::Number(4400), Cell::Number(100)],
+                    },
+                })
+                .into())
+        };
+        let first = schedules::run(&mut tx, store, key, 6, Some(&scope), &period, fact)
+            .await?
+            .unwrap();
+        assert!(!first.replayed);
+        sqlx::query("UPDATE baskrel_mail.outbox SET digest_guard=false WHERE id=$1")
+            .bind(first.outbox_ids[0])
+            .execute(&mut *tx)
+            .await?;
+        let again = schedules::run(&mut tx, store, key, 6, Some(&scope), &period, fact)
+            .await?
+            .unwrap();
+        assert!(again.replayed && first.outbox_ids == again.outbox_ids);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM baskrel_reports.digest_runs WHERE store=404"
+            )
+            .fetch_one(&mut *tx)
+            .await?,
+            1
+        );
+        assert!(
+            schedules::authorize_delivery(&mut tx, store, first.outbox_ids[0], Some(&scope))
+                .await?
+        );
+        assert!(
+            !schedules::authorize_delivery(&mut tx, store + 1, first.outbox_ids[0], Some(&scope))
+                .await?
+        );
+        // Fresh records in the same assignment may enter tomorrow's digest.
+        restricted.get_mut("sales").unwrap().records =
+            ["permitted", "new"].map(String::from).into();
+        let expanded = ScheduleScope {
+            reports: ReportScope {
+                datasets: &restricted,
+                ..scope.reports
+            },
+            now_ms: DAY_END_MS + 86_400_000,
+            ..scope
+        };
+        let today = schedules::run(
+            &mut tx,
+            store,
+            key,
+            6,
+            Some(&expanded),
+            &tomorrow,
+            async |_, query| {
+                assert!(query.records.contains("new"));
+                Ok(vec![ReportFact {
+                    store,
+                    at_ms: DAY_END_MS,
+                    currency: *b"CAD",
+                    fact: Fact {
+                        id: "new".into(),
+                        cells: vec![Cell::Number(4500), Cell::Number(500)],
+                    },
+                }])
+            },
+        )
+        .await?
+        .expect("new orders within the same assignment remain eligible");
+        assert!(
+            schedules::authorize_delivery(&mut tx, store, today.outbox_ids[0], Some(&expanded))
+                .await?
+        );
+        let mut nested = sqlx::Acquire::begin(&mut tx).await?;
+        assert!(
+            !schedules::authorize_delivery(&mut nested, store, today.outbox_ids[0], None).await?
+        );
+        // A queued run cannot shed the only revision that distinguishes a stale delivery.
+        let mut write = sqlx::Acquire::begin(&mut nested).await?;
+        let result = sqlx::query(
+            "UPDATE baskrel_reports.digest_runs SET staff_revision=NULL
+             WHERE store=$1 AND digest_key=$2 AND period_key=$3",
+        )
+        .bind(store as i64)
+        .bind(key)
+        .bind(tomorrow.period_key())
+        .execute(&mut *write)
+        .await;
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23514"))
+        );
+        write.rollback().await?;
+        assert!(!schedules::authorize_run(&mut nested, store, key, 6, Some(&expanded)).await?);
+        invoke(&mut nested, save, args("6", false)).await.unwrap();
+        assert!(
+            !schedules::authorize_delivery(
+                &mut nested,
+                store,
+                today.outbox_ids[0],
+                Some(&expanded)
+            )
+            .await?
+        );
+        assert!(schedules::authorize_run(&mut nested, store, key, 7, Some(&expanded)).await?);
+        nested.rollback().await?;
+        // Each denial must invalidate the whole version, including already queued recipients.
+        let mut reassigned = targets.clone();
+        reassigned.get_mut(key).unwrap().record_scope = 2;
+        for denied_scope in [
+            ScheduleScope {
+                now_ms: expanded.now_ms,
+                ..scope
+            },
+            ScheduleScope {
+                targets: &reassigned,
+                ..expanded
+            },
+            ScheduleScope {
+                reports: ReportScope {
+                    periods: &BTreeMap::new(),
+                    ..expanded.reports
+                },
+                ..expanded
+            },
+            ScheduleScope {
+                reports: ReportScope {
+                    actor: Actor {
+                        profile: Profile::Staff(5),
+                        ..actor
+                    },
+                    ..expanded.reports
+                },
+                ..expanded
+            },
+            ScheduleScope {
+                targets: &raised,
+                ..expanded
+            },
+            ScheduleScope {
+                reports: ReportScope {
+                    grants: &narrowed,
+                    ..expanded.reports
+                },
+                ..expanded
+            },
+        ] {
+            let mut nested = sqlx::Acquire::begin(&mut tx).await?;
+            assert!(
+                !schedules::authorize_delivery(
+                    &mut nested,
+                    store,
+                    today.outbox_ids[0],
+                    Some(&denied_scope)
+                )
+                .await?
+            );
+            assert!(!schedules::authorize_run(&mut nested, store, key, 6, Some(&expanded)).await?);
+            nested.rollback().await?;
+        }
+        for drift in [
+            "UPDATE baskrel_reports.digest_schedules SET include_csv=false WHERE store=404 AND digest_key='sales.daily'",
+            "UPDATE baskrel_reports.digest_runs SET start_ms=start_ms+1 WHERE store=404",
+            "UPDATE baskrel_mail.outbox SET payload_fingerprint=decode(repeat('ab',32),'hex') WHERE store=404",
+        ] {
+            let mut nested = sqlx::Acquire::begin(&mut tx).await?;
+            sqlx::query(drift).execute(&mut *nested).await?;
+            assert!(
+                !schedules::authorize_delivery(
+                    &mut nested,
+                    store,
+                    today.outbox_ids[0],
+                    Some(&expanded)
+                )
+                .await?
+            );
+            nested.rollback().await?;
+        }
+        let mut nested = sqlx::Acquire::begin(&mut tx).await?;
+        append(&mut nested, saved, 1, 12, &definition, |_| true).await?;
+        assert!(
+            !schedules::authorize_delivery(
+                &mut nested,
+                store,
+                today.outbox_ids[0],
+                Some(&expanded)
+            )
+            .await?
+        );
+        nested.rollback().await?;
+        tx.commit().await?;
+        let transport = RecordingTransport::new();
+        let policy = baskrel_mail::RetryPolicy::default();
+        assert_eq!(
+            process_outbox(
+                &mut db,
+                || DAY_END_MS,
+                10,
+                &policy,
+                &transport,
+                &DenyAllMarketingConsent
+            )
+            .await?
+            .claimed,
+            0
+        );
+        let mut other = connection().await;
+        let mut checked = async |scope: &ScheduleScope<'_>| {
+            process_outbox_checked(
+                &mut db,
+                || DAY_END_MS + 86_400_000,
+                2,
+                &policy,
+                &transport,
+                &DenyAllMarketingConsent,
+                async |store, id| {
+                    let mut tx = other.begin().await?;
+                    let allowed = schedules::authorize_delivery(&mut tx, store, id, Some(scope))
+                        .await
+                        .map_err(|_| baskrel_mail_postgres::Error::Invalid)?;
+                    tx.commit().await?;
+                    Ok(allowed)
+                },
+            )
+            .await
+        };
+        assert_eq!(checked(&expanded).await?.sent, 2);
+        assert_eq!(
+            transport.sent()[0].message.attachments[0].bytes,
+            b"\"net\"\r\n43.00\r\n"
+        );
+        let mut revoked = targets.clone();
+        revoked
+            .get_mut(key)
+            .unwrap()
+            .recipients
+            .remove("owner@example.test");
+        let pass = checked(&ScheduleScope {
+            targets: &revoked,
+            ..expanded
+        })
+        .await?;
+        assert_eq!((pass.suppressed, transport.sent().len()), (2, 2));
+        let mut tx = db.begin().await?;
+        assert!(!schedules::authorize_run(&mut tx, store, key, 6, Some(&scope)).await?);
+        invoke(&mut tx, save, args("6", false)).await.unwrap();
+        let missing_period = ScheduleScope {
+            reports: ReportScope {
+                periods: &BTreeMap::new(),
+                ..scope.reports
+            },
+            ..scope
+        };
+        assert!(matches!(
+            schedules::run(
+                &mut tx,
+                store,
+                key,
+                7,
+                Some(&missing_period),
+                &tomorrow,
+                async |_, _| panic!("premature period")
+            )
+            .await,
+            Err(Error::Invalid)
+        ));
+        assert!(schedules::authorize_run(&mut tx, store, key, 7, Some(&scope)).await?);
+        assert!(
+            schedules::run(
+                &mut tx,
+                store,
+                key,
+                7,
+                Some(&missing_period),
+                &period,
+                async |_, _| panic!("missing period")
+            )
+            .await?
+            .is_none()
+        );
+        tx.commit().await?;
+        let mut tx = db.begin().await?;
+        assert!(!schedules::authorize_run(&mut tx, store, key, 7, Some(&scope)).await?);
+        tx.rollback().await?;
+        Ok(())
+    }
 }

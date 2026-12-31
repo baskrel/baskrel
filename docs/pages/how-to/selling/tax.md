@@ -4,7 +4,7 @@ Use an effective date to replace the rate for one product class in one region. A
 
 ## Ask your assistant
 
-This needs [staff tools](../operations/staff-mcp.md) with the catalogue tools registered by your host. They read and set a product’s tax class. No bundled tool reads or changes tax rates.
+These prompts need [staff catalogue tools](../operations/staff-mcp.md) to read or set a product’s tax class. Use the separate tax tools below for rates.
 
 ```text
 Show me product 41 and the tax class it uses.
@@ -13,6 +13,16 @@ Show me product 41 and the tax class it uses.
 ```text
 Prepare a change of product 41 to the zero_rated tax class and show it to me before you save it.
 ```
+
+## Review a replacement through staff tools
+
+Ask “Which rate applies to this destination and class now? Preview changing 5% to 8% at the cutover.” Register the [tax tools](../../reference/operations/staff-tools.md#tax-and-shipping) only for an isolated store database. The schedules have no store key. Shared storage exposes no tax tools.
+
+1. With `Read`, use `tax.list` and `tax.resolve` to find the current schedule ID and effective window. Check the normalized destination and tax class.
+2. Preview `tax.replace` with `Read`, `Retire` and `Define`. Verify the original rate of 50,000 ppm, the proposed 80,000 ppm, codes, priority, compounding and the exact cutover. The original end is exclusive. Replacement retires and defines together.
+3. Submit under the strongest applicable tier. If the owner set Define to Ask, review that prompt. A competing retirement invalidates the proposal. Reload before proceeding. Accepted orders retain their original tax snapshots.
+
+To exchange schedules use `tax.export_csv` and preview `tax.import_csv`. Each page contains complete schedules and at most 50 data rows excluding the header. Continue after the last complete schedule ID. Raise a too-small page limit up to 50. Use the original Rust CSV export for a larger historical schedule. Only `tax.delete_future` can remove an eligible future schedule before its start.
 
 ## Define where the change applies
 

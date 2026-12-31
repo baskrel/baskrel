@@ -22,7 +22,7 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 
 | Package | Responsibility |
 | --- | --- |
-| [values](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-values) · [API](../api/baskrel_values/) | [Money, quantities and rounding](values.md). |
+| [values](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-values) · [API](../api/baskrel_values/) | [Money, quantities, rounding, addresses and contacts](values.md). |
 | [pricing](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-pricing) · [API](../api/baskrel_pricing/) | Unit prices by quantity and discounts by qualifying spend. |
 | [coupons](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-coupons) · [API](../api/baskrel_coupons/) | Coupon eligibility, discounts and gift card allocation rules. |
 | [coupons-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-coupons-postgres) · [API](../api/baskrel_coupons_postgres/) | Saved rules, tier schedules and atomic usage reservations. |
@@ -59,6 +59,7 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | [customer-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-customer-postgres) · [API](../api/baskrel_customer_postgres/) | Short-lived customer delegations and checks against the current account. |
 | [companies](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-companies) · [API](../api/baskrel_companies/) | Buyer choices and approvals for company purchases. |
 | [companies-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-companies-postgres) · [API](../api/baskrel_companies_postgres/) | Company records, membership and purchasing terms. |
+| [privacy-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-privacy-postgres) · [API](../api/baskrel_privacy_postgres/) | Coordinated personal data export, idempotent erasure audit and retention sweeps across opted-in adapters. |
 | [rate-limit](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-rate-limit) · [API](../api/baskrel_rate_limit/) | In-memory sliding windows keyed by IP prefix, session or both. |
 
 ## Staff and agents
@@ -101,3 +102,10 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | [evidence-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-evidence-postgres) · [API](../api/baskrel_evidence_postgres/) | Append-only financial evidence. |
 | [reports](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-reports) · [API](../api/baskrel_reports/) | Report definitions over a single dataset at a fixed level of detail. |
 | [reports-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-reports-postgres) · [API](../api/baskrel_reports_postgres/) | Published report definitions with append-only history. |
+
+## Operations
+
+| Package | Responsibility |
+| --- | --- |
+| [jobs](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs) · [API](../api/baskrel_jobs/) | Schedule specs, identifier validation, exponential retry policies and outcome sanitization. |
+| [jobs-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs-postgres) · [API](../api/baskrel_jobs_postgres/) | Schema `baskrel_jobs`, DST-safe timezone math, default seeding, revisioned schedule CRUD, lazy expired-lease cleanup on `schedule_once` updates, `resume_schedule` and `delete_schedule`, lease-fenced `worker` primitives (`reclaim_expired_leases`, `claim_due_jobs`, `extend_lease`, `finish_run`), claim-one `runner::run_due_once` (the host supplies the timer, and `run_due_once` invokes registered handlers one at a time up to the configured limit, capped at 100), keyset-paginated reads (`queries::list_schedules`, `queries::list_failures`, `queries::list_runs`), and bounded terminal run retention (`queries::purge_old_runs`, deleting up to `limit` rows and returning the deleted count without a cursor or 200-row page cap), plus optional `mcp` staff tools. |

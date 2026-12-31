@@ -2,6 +2,21 @@
 
 Use `baskrel_orders_postgres::cancel` for one open order backed by one complete reservation. This operation requires the `inventory` feature. A store that splits an order over independent reservations must coordinate those holds separately. Cancelling just one would strand the others.
 
+## Choose the staff cancellation
+
+Ask “Preview cancelling order number 820. Show the stock release, credit and any unresolved payment.” Both [cancellation tools](../../reference/operations/staff-tools.md#orders-and-payments) require order, totals and balance access. Enable `mcp`, `payments` and `inventory` in the order adapter. Check the locked evidence before choosing a grant.
+
+- Use `orders.cancel_unpaid` with `CancelUnpaid` for an eligible open order without a previous payment, live payment authorization or pending operation. It starts at Routine in a new policy.
+- Use `orders.cancel_committed` with `CancelCommitted` for any previous payment, even if refunded, an open authorization or an unresolved payment. It always requires Passkey.
+
+In the example, order number 820 has ID 230820, CAD 45.00 total and CAD 20.00 collected. Preview the committed cancellation.
+
+```json
+{"id":"230820","revision":"2","stock_revision":"0","reason":"customer_request","preview":true,"request_key":""}
+```
+
+Check the CAD 20.00 refundable amount and the whole reservation. Submit with a new key and `preview` false. The reservation stays held until independent approval commits. If a new authorization appears even at the same order revision, stop. Recheck the terms and required grant. Never switch tools automatically. Missing allocation evidence or physical capture also blocks cancellation. Use a separate coordinated workflow for multiple holds, bundles or deferred obligations. Arrange any [void](voids.md), [refund](refunds.md) or notification separately.
+
 ## Identify what has moved
 
 Load the order and resolve the reservation from the store’s own allocation records. Compare its remaining items, order revision, inventory edit revision and current payment status. A customer-supplied reservation key cannot establish ownership.
@@ -19,9 +34,9 @@ Load the order and resolve the reservation from the store’s own allocation rec
 
 The store schedules this sweep. Enable both `inventory` and `payments` on `baskrel-orders-postgres` and run the orders, inventory and payments migrations. Use the [transaction helper](../../reference/transactions.md) and route payment requests through the order adapter so they take the same order lock.
 
-1. Call `unpaid_candidates(tx, Cad, now_ms, 1_800_000, after_id, 100)` with trusted Unix milliseconds. Start at ID zero. Advance to the last returned ID on every page, including when you skip orders. Stop on an empty page and start the next sweep at zero. The page limit is 1–1,000 and the timeout must be positive.
+1. Call `unpaid_candidates(tx, store_id, Cad, now_ms, 1_800_000, after_id, 100)` with a positive `store_id` and trusted Unix milliseconds. Start at ID zero. Advance to the last returned ID on every page, including when you skip orders. Stop on an empty page and start the next sweep at zero. The page limit is 1–1,000 and the timeout must be positive. Both `unpaid_candidates` and `cancel_if_unpaid` fail closed with `Error::Invalid` if any pre-0.45 legacy row (`summary_revision = -1`) has not yet been backfilled via `rebuild_order_summary`.
 2. For each ID, start a separate transaction. Lock the order with `load`. Check the store’s approval for automatic cancellation and confirm this is an eligible online order. Exclude orders with deferred terms, unrecorded payments or multiple reservations. Resolve the full reservation and stock revision from trusted allocation records.
-3. Build a `Command` using a stable ID, the locked order revision, a trusted worker stamp and `Action::Cancel(Reason::Correction)`. Call `cancel_if_unpaid(tx, id, Cad, key, stock_revision, 1_800_000, command)`. It checks the deadline against the command stamp and reads payment state again under lock.
+3. Build a `Command` using a stable ID, the locked order revision, a trusted worker stamp and `Action::Cancel(Reason::Correction)`. Call `cancel_if_unpaid(tx, store_id, id, Cad, key, stock_revision, 1_800_000, command)`. It checks store ownership, backfill readiness, the deadline against the command stamp and payment state again under lock; missing or cross-store order IDs return `Error::Invalid`.
 4. For `Ok(Some(receipt))`, record the timeout reason and paired receipt in the same transaction. Follow the replay and rollback rules below. For `Ok(None)`, leave the order and stock alone. A payment may have arrived since discovery. On error, roll back, investigate that order and continue the page.
 
 The deadline runs from order acceptance. A pending payment does not extend the inventory lease. If stock expires first, a later cancellation preserves that expiry.

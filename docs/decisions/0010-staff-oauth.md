@@ -1,5 +1,7 @@
 # Decision 010 · OAuth for one active staff profile
 
+[Decision 013](0013-staff-mcp-policy.md) adds owner-selected approval tiers to the authenticated gateway. Legacy confirmation keeps its independent review.
+
 [Staff gateway integration guide](../../crates/baskrel-staff-postgres/README.md)
 
 ## First supported client

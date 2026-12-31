@@ -49,8 +49,12 @@ For a stale reading, request a fresh observation. For a future reading, inspect 
 
 ## Refresh the card and the search result
 
+For `SearchPool::catalogue`, [enqueue](../../reference/products/search.md#refresh-changed-products) `Change::Offer(variant_id)` in the stock or price transaction for every affected offer and public context. Include each SKU that draws from a shared balance. For a definition edit enqueue `Change::Rebuild`. To withdraw a listing or protect newly private data enqueue `Change::Withdraw` in that same transaction and invalidate cached results. A pending withdrawal hides the whole product, including its counts. Never wait for an indexing query during payment.
+
+Monitor `freshness(tx, &context)` for the pending count and oldest event time. An empty queue cannot prove that every source recorded its changes. Compare the displayed SKU and price against the current winner and check stock separately. For red XL on product 41 check 4102 even when the unfiltered card shows 4101.
+
 1. Read the same location, variant and channel again. Discard an older response that arrives after a newer one, even if both pass the age check. `decide_at` checks one reading at a time and keeps no previous observations.
-2. If the verified status changes, update the [search document](search.md#build-the-searchable-record) with a higher revision. Invalidate cached cards and filter counts that depend on that status. A missing or stale observation has no dedicated search availability value. If a public listing requires confirmed stock, [hide it](search.md#withdraw-and-restore-a-listing) until verified. An `OutOfStock` document still appears in a default public search.
+2. If the verified status changes and you maintain generic documents, update the [search document](search.md#build-the-searchable-record) with a higher revision. Invalidate cached cards and filter counts that depend on that status. A missing or stale observation has no dedicated search availability value. If a public listing requires confirmed stock, [hide it](search.md#withdraw-and-restore-a-listing) until verified. An `OutOfStock` document still appears in a default public search.
 3. Refresh at the earliest live hold deadline in `next_expiry_ms` if it comes before the age limit. For a reading at noon with a hold due at 12:00:08, read again at that deadline even though the reading passes the 30-second check.
 
 A fresh answer can change before the next click. Revalidate channel rules and [reserve under lock](reservations.md) even if the decision is only a second old.

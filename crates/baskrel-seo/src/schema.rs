@@ -277,6 +277,25 @@ pub struct FaqItem {
 }
 
 impl MerchantEntity {
+    /// Name and postal address, one part per line, for the seller text on a document.
+    /// Save the result with the issued document; later address edits must not change it.
+    pub fn document_block(&self) -> String {
+        let mut lines = vec![self.name.clone()];
+        if let Some(addr) = &self.address {
+            lines.extend(addr.street.clone());
+            let place: Vec<_> = [&addr.locality, &addr.region, &addr.postal_code]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            if !place.is_empty() {
+                lines.push(place.join(" "));
+            }
+            lines.push(addr.country.clone());
+        }
+        lines.join("\n")
+    }
+
     /// Validate merchant URL, contact fields, address, hours, profiles, and search template.
     pub fn validate(&self) -> Result<(), Error> {
         let site = origin(&self.url)?;

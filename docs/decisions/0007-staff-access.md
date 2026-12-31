@@ -1,5 +1,7 @@
 # Decision 007 · One staff identity per session
 
+[Decision 013](0013-staff-mcp-policy.md) adds owner-selected approval tiers to the authenticated gateway. Legacy confirmation keeps its independent review.
+
 See [staff tools and independent approval](0008-staff-integration.md) for an end-to-end example.
 
 ## Scope

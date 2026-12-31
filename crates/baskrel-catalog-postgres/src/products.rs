@@ -4,12 +4,13 @@ use crate::{
     validate_text,
 };
 use baskrel_catalog::CatalogError;
+use baskrel_catalog::choices::Prepared;
 use baskrel_catalog::pricing::OfferPrice;
 use baskrel_catalog::recommendations::{Links, upsells};
 use baskrel_catalog::units::{CheckedQuantity, OrderBounds, StaffOverride};
 use baskrel_pricing::SellingUnit;
 use baskrel_values::{Money, Quantity};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const DESCRIPTION_BYTES: usize = 8192;
 pub(crate) const SHORT_DESCRIPTION_BYTES: usize = 512;
@@ -522,20 +523,32 @@ pub async fn load_product(
     store: u64,
     product_id: i64,
 ) -> Result<Option<StoredProduct>, Error> {
-    let store_i64 = to_positive_i64(store)?;
-    require_positive_i64(product_id)?;
-    let row = sqlx::query_as::<_, ProductRow>(
+    Ok(products_by_id(
+        tx,
+        to_positive_i64(store)?,
+        &[require_positive_i64(product_id)?],
+    )
+    .await?
+    .pop())
+}
+
+async fn products_by_id(
+    tx: &mut Tx<'_>,
+    store: i64,
+    ids: &[i64],
+) -> Result<Vec<StoredProduct>, Error> {
+    let rows = sqlx::query_as::<_, ProductRow>(
         "SELECT store, product_id, slug, title, status, tax_class, revision, updated_by, updated_at_ms,
             description, short_description, purchase_note,
             weight_g, length_mm, width_mm, height_mm
          FROM baskrel_catalog.products
-         WHERE store = $1 AND product_id = $2",
+         WHERE store = $1 AND product_id = ANY($2) ORDER BY product_id",
     )
-    .bind(store_i64)
-    .bind(product_id)
-    .fetch_optional(&mut **tx)
+    .bind(store)
+    .bind(ids)
+    .fetch_all(&mut **tx)
     .await?;
-    row.map(ProductRow::into_stored).transpose()
+    rows.into_iter().map(ProductRow::into_stored).collect()
 }
 
 pub async fn list_products(
@@ -624,6 +637,7 @@ pub async fn upsert_variant(
     validate_variant_input(input)?;
     let (expected_i64, next_rev_i64) = next_revision_i64(expected_revision)?;
 
+    lock_product(tx, store_i64, input.product_id).await?;
     let row = match expected_i64 {
         None => sqlx::query_as::<_, VariantRow>(
             "INSERT INTO baskrel_catalog.variants
@@ -722,22 +736,109 @@ pub async fn load_variant(
     store: u64,
     variant_id: i64,
 ) -> Result<Option<StoredVariant>, Error> {
-    let store_i64 = to_positive_i64(store)?;
-    require_positive_i64(variant_id)?;
-    let row = sqlx::query_as::<_, VariantRow>(
+    Ok(variants_by_id(
+        tx,
+        to_positive_i64(store)?,
+        &[require_positive_i64(variant_id)?],
+    )
+    .await?
+    .pop())
+}
+
+async fn variants_by_id(
+    tx: &mut Tx<'_>,
+    store: i64,
+    ids: &[i64],
+) -> Result<Vec<StoredVariant>, Error> {
+    let rows = sqlx::query_as::<_, VariantRow>(
         "SELECT store, variant_id, product_id, sku, currency, regular_price_minor,
                 sale_price_minor, shipping_class, selling_unit, step_thousandths,
                 pieces_per_unit, min_thousandths, max_thousandths, status, revision,
                 updated_by, updated_at_ms, description,
                 weight_g, length_mm, width_mm, height_mm
          FROM baskrel_catalog.variants
-         WHERE store = $1 AND variant_id = $2",
+         WHERE store = $1 AND variant_id = ANY($2) ORDER BY variant_id",
     )
-    .bind(store_i64)
-    .bind(variant_id)
-    .fetch_optional(&mut **tx)
+    .bind(store)
+    .bind(ids)
+    .fetch_all(&mut **tx)
     .await?;
-    row.map(VariantRow::into_stored).transpose()
+    rows.into_iter().map(VariantRow::into_stored).collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaleProduct {
+    pub product: StoredProduct,
+    pub variants: Vec<StoredVariant>,
+    pub choices: Option<(u64, Prepared)>,
+}
+
+/// Lock parents in ID order and read each requested offer once. Check the resolved
+/// winner, publication, channel, price and stock before accepting a sale.
+pub async fn load_for_sale(
+    tx: &mut Tx<'_>,
+    store: u64,
+    variants: &[i64],
+) -> Result<Vec<SaleProduct>, Error> {
+    require_read_committed(tx).await?;
+    let store_id = to_positive_i64(store)?;
+    let requested: BTreeSet<_> = variants
+        .iter()
+        .copied()
+        .map(require_positive_i64)
+        .collect::<Result<_, _>>()?;
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<_> = requested.into_iter().collect();
+    let locked: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT v.variant_id, p.product_id FROM baskrel_catalog.products p
+         JOIN baskrel_catalog.variants v USING (store, product_id)
+         WHERE p.store = $1 AND v.variant_id = ANY($2)
+         ORDER BY p.product_id FOR SHARE OF p",
+    )
+    .bind(store_id)
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    if locked.len() != ids.len() {
+        return Err(Error::Missing);
+    }
+    let mut parents: Vec<_> = locked.iter().map(|&(_, product)| product).collect();
+    parents.dedup();
+    let membership: BTreeMap<_, _> = locked.into_iter().collect();
+
+    // READ COMMITTED takes a new snapshot after any wait for an editor.
+    let mut sale = BTreeMap::new();
+    for product in products_by_id(tx, store_id, &parents).await? {
+        sale.insert(
+            product.product_id,
+            SaleProduct {
+                product,
+                variants: Vec::new(),
+                choices: None,
+            },
+        );
+    }
+    let offers = variants_by_id(tx, store_id, &ids).await?;
+    if offers.len() != ids.len() {
+        return Err(Error::Missing);
+    }
+    for offer in offers {
+        if membership.get(&offer.variant_id) != Some(&offer.product_id) {
+            return Err(Error::Conflict);
+        }
+        sale.get_mut(&offer.product_id)
+            .ok_or(Error::Missing)?
+            .variants
+            .push(offer);
+    }
+    for (stored, prepared) in crate::variant_choices::verified_choices(tx, store, &parents).await? {
+        sale.get_mut(&stored.choices.product_id)
+            .ok_or(Error::Missing)?
+            .choices = Some((stored.revision, prepared));
+    }
+    Ok(sale.into_values().collect())
 }
 
 pub async fn list_variants_for_product(
@@ -1109,7 +1210,12 @@ pub async fn set_measurements(
             "UPDATE baskrel_catalog.variants
              SET weight_g = $4, length_mm = $5, width_mm = $6, height_mm = $7,
                  revision = $8, updated_by = $9, updated_at_ms = $10
-             WHERE store = $1 AND variant_id = $2 AND revision = $3",
+             WHERE store = $1 AND variant_id = $2 AND revision = $3
+               AND product_id = (
+                   SELECT p.product_id FROM baskrel_catalog.products p
+                   JOIN baskrel_catalog.variants v USING (store, product_id)
+                   WHERE p.store = $1 AND v.variant_id = $2 FOR NO KEY UPDATE OF p
+               )",
         ),
     };
     let store = to_positive_i64(store)?;
@@ -1286,6 +1392,26 @@ pub async fn list_product_terms(
     rows.into_iter().map(TaxonomyTermRow::into_stored).collect()
 }
 
+pub(crate) async fn lock_product(
+    tx: &mut Tx<'_>,
+    store: i64,
+    product_id: i64,
+) -> Result<(), Error> {
+    let locked: Option<i64> = sqlx::query_scalar(
+        "SELECT product_id FROM baskrel_catalog.products
+         WHERE store = $1 AND product_id = $2
+         FOR NO KEY UPDATE",
+    )
+    .bind(store)
+    .bind(product_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if locked.is_none() {
+        return Err(Error::Missing);
+    }
+    Ok(())
+}
+
 pub async fn replace_upsells(
     tx: &mut Tx<'_>,
     store: u64,
@@ -1304,18 +1430,7 @@ pub async fn replace_upsells(
     }
     // FOR NO KEY UPDATE serializes replacements on this source product while remaining
     // compatible with FK FOR KEY SHARE locks acquired by reciprocal upsell updates.
-    let locked: Option<i64> = sqlx::query_scalar(
-        "SELECT product_id FROM baskrel_catalog.products
-         WHERE store = $1 AND product_id = $2
-         FOR NO KEY UPDATE",
-    )
-    .bind(store_i64)
-    .bind(product_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if locked.is_none() {
-        return Err(Error::Missing);
-    }
+    lock_product(tx, store_i64, product_id).await?;
     if !seen.is_empty() {
         let sorted_targets: Vec<i64> = seen.iter().copied().collect();
         let found: Vec<i64> = sqlx::query_scalar(

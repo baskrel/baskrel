@@ -8,7 +8,14 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+mcp = ["dep:baskrel-access", "dep:baskrel-mcp", "dep:baskrel-values"]
+
 [dependencies]
+baskrel-access = { path = "../baskrel-access", optional = true }
+baskrel-mcp = { path = "../baskrel-mcp", optional = true }
+baskrel-values = { path = "../baskrel-values", optional = true }
 baskrel-shipping = { path = "../baskrel-shipping", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

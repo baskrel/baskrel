@@ -24,13 +24,13 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Staff product list | [Browse products, categories and variants and check stock through MCP](../how-to/products/staff-tools.md#check-variants-and-stock) | Core |
 | Stock management | [Counts](../how-to/products/counts.md) and [reservations](../how-to/products/reservations.md) | Core |
 | Backorders | [Backorder claims](../how-to/products/backorders.md) | Core |
-| Product search and filters | Name and SKU search in the starter, or [ranked search with filters](../how-to/products/search.md) | Starter, Core |
+| Product search and filters | Name and SKU search in the starter, or [product cards or distinct variants with filtered counts](../how-to/products/search.md#choose-what-one-result-means) | Starter, Core |
 | Reviews | None. [Tracked](https://github.com/baskrel/baskrel/issues/14) | Not included |
 | Downloadable products | None. [Tracked](https://github.com/baskrel/baskrel/issues/15) | Not included |
 | Subscriptions | None. WooCommerce sells this as an extension. | Not included |
 | Cost of goods sold | None. [Tracked](https://github.com/baskrel/baskrel/issues/16) | Not included |
 | Product descriptions and purchase notes | The starter reads a short description from its CSV. Core [saves short and long product descriptions, a purchase note and a description per variant](../how-to/products/publish.md#save-a-draft). | Starter, Core |
-| Attributes and variation choices | [Match a size or colour to a variant](../how-to/products/variants.md#match-a-size-to-a-variant) using shared or product-specific values, defaults and ordered matches. | Core |
+| Attributes and variation choices | [Match a size or colour to a variant](../how-to/products/variants.md#match-a-size-to-a-variant) using shared or local values, defaults and the most specific match. [Manage assignments through staff MCP](prompts.md#manage-product-variations) and [keep sizes on separate lines through checkout and returns](../how-to/selling/checkout.md#try-two-sizes-on-one-stock-balance). | Core |
 | Weight and dimensions | [Record product and variant measurements](products/catalogue.md#weight-and-dimensions) and [print a weight](../how-to/products/publish.md#record-the-weight-of-one-box) | Core |
 | GTIN and barcode | [Store and look up product and variant codes](products/catalogue.md#barcodes) | Core |
 | Scheduled sale prices | None. [Tracked](https://github.com/baskrel/baskrel/issues/28) | Not included |
@@ -78,7 +78,8 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Point of sale | [Split-payment sales](../how-to/selling/pos.md) and [register close](../how-to/selling/register-close.md) | Core |
 | Invoices and packing slips | [PDF invoices](../how-to/operations/invoices.md) and [packing slips](../how-to/operations/packing-slips.md) | Core |
 | Bank transfer, cheque and cash on delivery | [Record the money when it arrives](../how-to/selling/payments.md#record-money-received-another-way). There is no checkout choice. [Tracked](https://github.com/baskrel/baskrel/issues/50) | Not included |
-| Order list and search | Core loads one order by its ID. [Tracked](https://github.com/baskrel/baskrel/issues/54) | Not included |
+| Order list and search | [Store-scoped order and counter-sale listing, filtering, number search and keyset pagination](selling/order-actions.md#loading-and-listing-orders) | Core |
+| Order contact and delivery details | [Per-order contact details, billing/shipping address snapshots and confirmed staff edit history](selling/order-actions.md#contact-details-and-addresses) | Core |
 | Payment link for an order | None. [Tracked](https://github.com/baskrel/baskrel/issues/52) | Not included |
 | Refund of any amount | Refunds follow a return, reduction or charge credit by design. | Not included |
 | Automatic cancellation of unpaid orders | [Cancel unpaid orders after a timeout](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). Your store schedules the checks. | Core |
@@ -89,16 +90,18 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | WooCommerce | Baskrel | Provided by |
 | --- | --- | --- |
 | Customer accounts | [Account approval and profiles](../how-to/operations/accounts.md). You supply customer sign-in. | Core |
-| Customer order history | Your application keeps the link from customer to order. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Not included |
-| Billing and shipping addresses | None. [Tracked](https://github.com/baskrel/baskrel/issues/68) | Not included |
+| Customer order history | Core’s `baskrel_orders_postgres::list_orders` filters a store’s orders by optional opaque `customer_id` (`OrderMeta`); buyer pages, guest email tracking and starter Storefront account history remain separate. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Core (query) / Store |
+| Billing and shipping addresses | [Saved customer billing and shipping addresses](../how-to/operations/accounts.md#save-billing-and-shipping-addresses) in `baskrel-customer-accounts-postgres` (at most one default per account and kind) and [per-order contact details and billing/shipping snapshots](selling/order-actions.md#contact-details-and-addresses) in `baskrel-orders-postgres`. Your application renders address book screens and copies chosen addresses onto orders at checkout. | Core |
 | B2B accounts | [Company baskets and membership](../how-to/operations/companies.md) | Core |
+| Staff approval settings | [Set Routine, Ask or Passkey for one action](../how-to/operations/staff-mcp.md#choose-the-approval-for-an-action). Refunds and security changes always need Passkey. | Core |
+| Order administration | [Scoped order reads, cancellations, credits and payments](operations/staff-tools.md#orders-and-payments) and [order email](../how-to/operations/mail.md) | Core |
 | Staff roles | [Staff permissions](../how-to/operations/staff-access.md) | Core |
 | Staff passwords | [Passkeys](../how-to/operations/passkeys.md) | Core |
 | Order emails | [Mail queue](../how-to/operations/mail.md). [You write each message](../explanation/email.md) and supply the mail provider. [Ready-made order emails](https://github.com/baskrel/baskrel/issues/70) are tracked. | Core |
 | Abandoned-cart reminders | [Scheduled reminders](../how-to/operations/marketing.md) | Core |
 | Product feeds | [CSV, XML and JSON:API exports](../how-to/operations/feeds.md) | Core |
-| Analytics reports | A report engine. [Your application supplies the rows](../explanation/reports.md). [Ready-made sales reports](https://github.com/baskrel/baskrel/issues/73) are tracked. | Core |
-| Order attribution | None. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
+| Analytics reports | [Run saved reports, export CSV and schedule digests](../how-to/operations/reports.md). [Your application supplies the rows](../explanation/reports.md). [Ready-made sales reports](https://github.com/baskrel/baskrel/issues/73) are tracked. | Core |
+| Order attribution | Core’s `OrderMeta` and `list_orders` store and filter an optional sales `channel`; marketing source, medium and campaign attribution are not included. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
 
 ## Site and development
 
@@ -106,15 +109,16 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | --- | --- | --- |
 | Theme files | [HTML and CSS templates](../how-to/theme.md) | Starter |
 | Content blocks and store notice | [Page blocks and banners](../how-to/operations/templates.md) | Core |
+| Store address, currency and selling countries | [Set each one where it is used](../how-to/operations/store-details.md). Staff can edit the address. Delivery countries and their currency are saved with the shipping settings. | Core |
 | Settings screens | The [`baskrel.toml` file](storefront/project.md) | Starter |
 | WordPress dashboard | None. Staff can use [tools through an assistant](../how-to/operations/staff-mcp.md), or you can build screens. | Core |
 | Action and filter hooks | [A Rust rule in your own shop](../how-to/storefront/custom.md) | Starter, Core |
-| REST API | Two [read-only routes](storefront.md#read-only-endpoints). Staff operate over MCP with passkeys; your application adds any custom HTTP routes. | Starter, Core |
+| REST API | Two [read-only routes](storefront.md#read-only-endpoints). Staff use the separate [authenticated MCP gateway](operations/mcp.md). Your application adds custom HTTP routes. | Starter, Core |
 | Webhooks | None. [Tracked](https://github.com/baskrel/baskrel/issues/17) | Not included |
 | Coming-soon page | None. Handle maintenance gates in your host or reverse proxy. | Not included |
 | Translations | None. [Tracked](https://github.com/baskrel/baskrel/issues/92) | Not included |
-| Scheduled actions | [Functions you call from your own timer](../how-to/operations/scheduled-work.md). [Tracked](https://github.com/baskrel/baskrel/issues/86) | Not included |
-| Personal data export and erasure | None. [Tracked](https://github.com/baskrel/baskrel/issues/87) | Not included |
+| Scheduled actions | [Schedules, fenced leases, `run_due_once`, failure ledger and optional staff MCP tools](../how-to/operations/scheduled-work.md) via `baskrel-jobs` and `baskrel-jobs-postgres`. Your application supplies the outer timer; the starter Storefront runs none. | Core |
+| Personal data export and erasure | [Per-adapter export, erasure and retention sweeps and optional `baskrel-privacy-postgres` coordinator](../how-to/operations/profile-retention.md#export-erase-and-retain-personal-data-across-adapters) across accounts, orders, forms, marketing and mail, preserving immutable accounting records and reporting retained items. Your application verifies requester identity and schedules sweeps. | Core |
 | System status report | `baskrel doctor` checks the starter’s tools, catalogue and checkout. A Core shop has no report. [Tracked](https://github.com/baskrel/baskrel/issues/89) | Not included |
 | Permalinks and redirects | [Redirect rules](../how-to/discovery/redirects.md) | Core |
 | SEO plugins | [Page metadata](../how-to/discovery/product-pages.md) and [sitemaps](../how-to/discovery/sitemaps.md) | Core |

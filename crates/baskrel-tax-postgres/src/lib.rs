@@ -6,6 +6,8 @@
 //! half-open `[effective_from_ms, effective_to_ms)` windows.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod schedules;
 pub use schedules::{StoredSchedule, export_schedules_csv, import_schedules_csv, list_schedules};
 
@@ -64,6 +66,7 @@ impl From<sqlx::Error> for Error {
 /// Destination or schedule jurisdiction. Inputs are normalized to uppercase
 /// trimmed ASCII on both write and lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize, serde::Deserialize))]
 pub struct Jurisdiction {
     pub country: String,
     pub region: Option<String>,
@@ -71,6 +74,7 @@ pub struct Jurisdiction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize, serde::Deserialize))]
 pub enum RuleKind {
     Taxable,
     ZeroRated,
@@ -97,6 +101,7 @@ impl RuleKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize, serde::Deserialize))]
 pub struct RateInput {
     pub code: String,
     pub ppm: u32,
@@ -105,6 +110,7 @@ pub struct RateInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScheduleInput {
     pub jurisdiction: Jurisdiction,
     pub tax_class: String,
@@ -298,6 +304,38 @@ async fn lock_scope(
     Ok(())
 }
 
+async fn check_overlap(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &NormalizedJurisdiction,
+    tax_class: &str,
+    input: &ScheduleInput,
+) -> Result<(), Error> {
+    let overlaps: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM baskrel_tax.schedules
+             WHERE country = $1
+               AND region = $2
+               AND postal_prefix = $3
+               AND tax_class = $4
+               AND (effective_to_ms IS NULL OR $5 < effective_to_ms)
+               AND ($6::bigint IS NULL OR effective_from_ms < $6)
+         )",
+    )
+    .bind(&scope.country)
+    .bind(&scope.region)
+    .bind(&scope.postal_prefix)
+    .bind(tax_class)
+    .bind(input.effective_from_ms)
+    .bind(input.effective_to_ms)
+    .fetch_one(&mut **tx)
+    .await?;
+    if overlaps {
+        return Err(Error::Overlap);
+    }
+    Ok(())
+}
+
 /// Insert an immutable effective-dated tax schedule and its rate rows.
 ///
 /// Rejects overlapping half-open `[effective_from_ms, effective_to_ms)` windows
@@ -326,29 +364,7 @@ pub async fn define_schedule(
     )
     .await?;
 
-    let overlaps: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM baskrel_tax.schedules
-             WHERE country = $1
-               AND region = $2
-               AND postal_prefix = $3
-               AND tax_class = $4
-               AND (effective_to_ms IS NULL OR $5 < effective_to_ms)
-               AND ($6::bigint IS NULL OR effective_from_ms < $6)
-         )",
-    )
-    .bind(&scope.country)
-    .bind(&scope.region)
-    .bind(&scope.postal_prefix)
-    .bind(&tax_class)
-    .bind(input.effective_from_ms)
-    .bind(input.effective_to_ms)
-    .fetch_one(&mut **tx)
-    .await?;
-    if overlaps {
-        return Err(Error::Overlap);
-    }
+    check_overlap(tx, &scope, &tax_class, input).await?;
 
     let schedule_id: i64 = sqlx::query_scalar(
         "INSERT INTO baskrel_tax.schedules

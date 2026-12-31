@@ -1,0 +1,30 @@
+[package]
+name = "baskrel-jobs-postgres"
+description = "PostgreSQL schedule, fenced lease, and run ledger adapter for baskrel-jobs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+mcp = ["dep:baskrel-access", "dep:baskrel-mcp"]
+
+[dependencies]
+baskrel-access = { path = "../baskrel-access", optional = true }
+baskrel-jobs = { path = "../baskrel-jobs" }
+baskrel-mcp = { path = "../baskrel-mcp", optional = true }
+baskrel-postgres = { path = "../baskrel-postgres" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-coupons = { path = "../baskrel-coupons" }
+baskrel-coupons-postgres = { path = "../baskrel-coupons-postgres" }
+baskrel-mail = { path = "../baskrel-mail" }
+baskrel-mail-postgres = { path = "../baskrel-mail-postgres" }
+baskrel-values = { path = "../baskrel-values" }
+tokio.workspace = true

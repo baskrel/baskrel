@@ -80,6 +80,17 @@ pub(super) struct Pending<C: Operation> {
 }
 
 impl<C: Operation> Pending<C> {
+    pub(super) fn matches_policy(&self, policy: &Policy) -> bool {
+        match &self.request {
+            Request::Perform(command) => {
+                command.policy_terms().is_some_and(|(revision, actions)| {
+                    revision == policy.revision() && policy.tier(actions).is_ok()
+                })
+            }
+            Request::Switch(_) | Request::Manage(_) => true,
+        }
+    }
+
     pub(super) fn invalidated_by(&self, edit: &Change<C::Permission>) -> bool {
         // Treat directory previews as a unit. An edit may change the
         // effect of another admin's preview, including who would gain access.
@@ -104,7 +115,7 @@ impl<C: Operation, V: Verifier> Access<C, V> {
         session: Session,
         now: i64,
         request: &Request<C>,
-    ) -> Result<(), Denied> {
+    ) -> Result<Tier, Denied> {
         match request {
             Request::Switch(profile) => {
                 self.grants(session, now)?;
@@ -113,13 +124,12 @@ impl<C: Operation, V: Verifier> Access<C, V> {
                 {
                     return Err(Denied::Permission);
                 }
-                Ok(())
+                Ok(Tier::Passkey)
             }
-            Request::Manage(edit) => self.validate_change(session, now, edit),
-            Request::Perform(command) => {
-                self.check(session, now, command)?;
-                Ok(())
-            }
+            Request::Manage(edit) => self
+                .validate_change(session, now, edit)
+                .map(|_| Tier::Passkey),
+            Request::Perform(command) => self.check(session, now, command),
         }
     }
 
@@ -133,7 +143,8 @@ impl<C: Operation, V: Verifier> Access<C, V> {
         let action = request.action();
         let result = self
             .begin_request(session, now)
-            .and_then(|()| self.prepare(session, now, expires_ms, request));
+            .and_then(|()| self.check_request(session, now, &request))
+            .and_then(|_| self.prepare(session, now, expires_ms, request));
         self.record(
             session.actor,
             now,
@@ -151,7 +162,6 @@ impl<C: Operation, V: Verifier> Access<C, V> {
         expires_ms: i64,
         request: Request<C>,
     ) -> Result<Challenge, Denied> {
-        self.check_request(session, now, &request)?;
         if expires_ms <= now || expires_ms > session.expires_ms {
             return Err(Denied::Expired);
         }
@@ -195,8 +205,7 @@ impl<C: Operation, V: Verifier> Access<C, V> {
             .begin_request(session, now)
             .and_then(|()| self.bound_request(session, now, challenge))
             .and_then(|saved| {
-                self.check_request(session, now, current)?;
-                if saved != current {
+                if self.check_request(session, now, current)? == Tier::Ask || saved != current {
                     return Err(Denied::Mismatch);
                 }
                 Ok(())
@@ -291,6 +300,89 @@ impl<C: Operation, V: Verifier> Access<C, V> {
         Ok(())
     }
 
+    /// Resolve one client question against the freshly rebuilt command.
+    /// A negative answer removes the request even under admission pressure.
+    pub fn answer(
+        &mut self,
+        session: Session,
+        now: i64,
+        challenge: Challenge,
+        current: C,
+        yes: bool,
+    ) -> Result<Option<Authorized<C>>, Denied> {
+        let (now, admission) = if yes {
+            (now, self.begin_request(session, now))
+        } else {
+            (self.advance_time(now), Ok(()))
+        };
+        let (stage, action) = audit::answer(&current, yes);
+        let result =
+            admission.and_then(|()| self.resolve_answer(session, now, challenge, current, yes));
+        self.record(session.actor, now, stage, action, Some(challenge), result)
+    }
+
+    /// Decline a live Ask even when ordinary work is throttled. The trusted
+    /// adapter must validate the exact client response against the current
+    /// grants. Failed validation leaves the question open and follows the
+    /// usual rejection audit and rate limits. This never issues a permit.
+    pub fn decline_if(
+        &mut self,
+        session: Session,
+        now: i64,
+        challenge: Challenge,
+        current: &C,
+        validate: impl FnOnce(&BTreeSet<C::Permission>) -> Result<(), Denied>,
+    ) -> Result<(), Denied> {
+        let now = self.advance_time(now);
+        let result = self.consume_answer(session, now, challenge, current, validate);
+        self.record(
+            session.actor,
+            now,
+            Stage::Reject,
+            Action::Reject,
+            Some(challenge),
+            result,
+        )
+    }
+
+    pub(super) fn resolve_answer(
+        &mut self,
+        session: Session,
+        now: i64,
+        challenge: Challenge,
+        current: C,
+        yes: bool,
+    ) -> Result<Option<Authorized<C>>, Denied> {
+        self.consume_answer(session, now, challenge, &current, |_| Ok(()))?;
+        Ok(if yes {
+            Some(Authorized {
+                actor: session.actor,
+                command: current,
+            })
+        } else {
+            None
+        })
+    }
+
+    fn consume_answer(
+        &mut self,
+        session: Session,
+        now: i64,
+        challenge: Challenge,
+        current: &C,
+        validate: impl FnOnce(&BTreeSet<C::Permission>) -> Result<(), Denied>,
+    ) -> Result<(), Denied> {
+        let saved = self.bound_request(session, now, challenge)?;
+        if self.check(session, now, current)? != Tier::Ask
+            || !matches!(saved, Request::Perform(command) if command == current)
+        {
+            return Err(Denied::Mismatch);
+        }
+        validate(self.grants(session, now)?)?;
+        self.pending.remove(&challenge.id);
+        Ok(())
+    }
+
     /// Rebuild the exact command against locked records before confirming.
     pub fn confirm(
         &mut self,
@@ -322,8 +414,9 @@ impl<C: Operation, V: Verifier> Access<C, V> {
         proof: &V::Proof,
         current: Request<C>,
     ) -> Result<Outcome<C>, Denied> {
-        self.check_request(session, now, &current)?;
-        if self.bound_request(session, now, challenge)? != &current {
+        if self.check_request(session, now, &current)? == Tier::Ask
+            || self.bound_request(session, now, challenge)? != &current
+        {
             return Err(Denied::Mismatch);
         }
         if !self.verifier.verify(challenge, proof) {
@@ -355,6 +448,18 @@ impl<C: Operation, V: Verifier> Access<C, V> {
 }
 
 impl<C: Operation, V> Access<C, V> {
+    pub(super) fn resolve_challenge(
+        &self,
+        session: Session,
+        key: (u128, u64),
+    ) -> Result<Challenge, Denied> {
+        self.pending
+            .get(&key.1)
+            .map(|p| p.challenge)
+            .filter(|c| c.key() == key && c.session == session)
+            .ok_or(Denied::Mismatch)
+    }
+
     /// Drop expired requests and sessions. Decisions enforce the deadlines
     /// independently, even between cleanup passes.
     pub fn expire(&mut self, now_ms: i64) {
@@ -407,11 +512,7 @@ impl<C: Operation, V> Access<C, V> {
     /// Resolve a live reference from authenticated server state. Expiry and
     /// scope are checked by review, rejection or confirmation.
     pub fn challenge(&self, session: Session, key: (u128, u64)) -> Result<Challenge, Denied> {
-        self.pending
-            .get(&key.1)
-            .map(|p| p.challenge)
-            .filter(|c| c.key() == key && c.session == session)
-            .ok_or(Denied::Mismatch)
+        self.resolve_challenge(session, key)
     }
 
     /// Reauthorize a previously recorded effect. Never grants a new permit.
@@ -423,9 +524,22 @@ impl<C: Operation, V> Access<C, V> {
         current: &C,
         saved: (u64, u64, &C),
     ) -> Result<(), Denied> {
+        self.check_independent_receipt(session, now, key, current, Some(saved))
+    }
+
+    /// Count and audit conflicting confirmations even when the command ID
+    /// belongs to a receipt without an independent approval.
+    pub fn check_independent_receipt(
+        &mut self,
+        session: Session,
+        now: i64,
+        key: (u128, u64),
+        current: &C,
+        saved: Option<(u64, u64, &C)>,
+    ) -> Result<(), Denied> {
         let challenge = Challenge { session, id: key.1 };
         let result = self.begin_request(session, now).and_then(|()| {
-            if challenge.key() != key || saved != (session.id, key.1, current) {
+            if challenge.key() != key || saved != Some((session.id, key.1, current)) {
                 return Err(Denied::Mismatch);
             }
             self.check(session, now, current).map(|_| ())

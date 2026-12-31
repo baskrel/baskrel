@@ -2,6 +2,12 @@
 
 Use this Core workflow once an order is completed and the store has deducted the physical inventory. Enable `inventory` on `baskrel-orders-postgres` and `payments` when loading payment history. For an open order still on hold, [edit the held items](edits.md) or [cancel](cancellations.md). For a register sale use the [POS return workflow](pos-returns.md) so tender and drawer records agree.
 
+## Record a staff return
+
+Ask to preview a return on the completed order. Use [`orders.return`](../../reference/operations/staff-tools.md#orders-and-payments) with `ReturnOrder` plus order, totals and balance access. Verify the original line and allocation, received quantity in thousandths, unit, stock revision and disposition. The store must match an unused physical receipt and check every component of a whole bundle. Choose restock, quarantine or discard only from that evidence.
+
+Submit once under the owner’s tier. A credit leaves any [refund](refunds.md) for independent approval. For a register-linked sale, stop and use the [register return](pos-returns.md).
+
 ## Identify the original sale
 
 1. Check the employee’s return authority, locate the receipt and match the goods to the exact order and line ID. Two lines for the same SKU can have different discounts or belong to different sets.
@@ -15,6 +21,14 @@ Use this Core workflow once an order is completed and the store has deducted the
 | Bundle, even with one component | Use `return_bundle_line` for the entire untouched line. |
 | Returnable custom line with no stock | Apply `Action::Return` through the order adapter alone. |
 | Shipping or service fee | Use a net `CreditCharge` as described in [order actions](../../reference/selling/order-actions.md). |
+
+## Return the medium shirt
+
+For the [product 41 checkout](checkout.md#try-two-sizes-on-one-stock-balance), load `line_history(tx, 94102, 2)` after completing the order. Both shirts have the same SKU. Find red M on line 11 by its stored labels, even after the SKU changes. Check the revision 0 allocation and the delivery record.
+
+For an order using `reserve_reviewed`, call `load_promises(tx, id)` before completion and again before a return. **The host must verify fulfilment for each line.** A shared capture cannot prove that the medium shipped. Match deferred quantities to their obligations, cancellations and actual deliveries. Stop if evidence is missing. The example refuses mixed deliveries without those records.
+
+With both shirts delivered, call `return_line` for 1,000 thousandths on line 11 using its original key. On restock, one shirt goes back. Expect zero remaining on 11, one on 10 and CAD 10.50 gross remaining. Both purchases still appear at revision 3. An exact retry must leave those figures unchanged.
 
 ## Choose the physical outcome
 

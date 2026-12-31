@@ -2,6 +2,12 @@
 
 A customer wants to pay part by terminal and the rest in cash. Use `baskrel-pos` for the tender plan and `baskrel-pos-postgres` for the durable sale. Your register application supplies the screens, [devices and terminal integration](../../reference/selling/register-hardware.md). The pickup demo has no cash drawer.
 
+## Check a register close with staff tools
+
+Ask “Compare yesterday’s register closes with completed sales and show any differences.” Use [`reports.reconcile_register`](../../reference/operations/staff-tools.md#reporting-and-exports) with `ReconcileRegister`, `ReadSource` and complete register, day and field access. For example, compare `{"report":"z-close","day":"2026-03-08","offset":"0","limit":1}` and page through tenders. A hidden close or counted-cash field blocks the comparison.
+
+Investigate discrepancies. Reconciliation leaves evidence unchanged and grants no authority to archive or move money. A register-linked sale can appear in order reads. Keep edits, partial sales, tenders and [returns](pos-returns.md) on the register path.
+
 ## How a counter sale works
 
 A **register** is a device tied to one store, stock location and currency. A **session** runs from opening the drawer to closing it. A **basket** holds what the customer is buying. Committing a fully paid basket creates an order, takes the stock and records each payment. If part of the total is still due, Core holds the stock and any gift card. The stock hold has a deadline, so collect the rest before it passes. Your application draws the screen. Core has no point-of-sale app and no staff tool for the counter.
@@ -21,6 +27,8 @@ Create a `CounterBasket`. Resolve each barcode in the correct store before addin
 A parked basket reserves no stock or coupon use. Recheck both after resuming. Choose a cashier coupon **or** a manual override. Obtain the required permit for the override. On a fresh sale the checkout adapter also verifies a supplied manual coupon when a company discount wins instead.
 
 A scanner usually types the code and presses Enter. Remove the scanner terminator and keep leading zeros. If you use the [PostgreSQL catalogue](../../reference/products/catalogue.md#barcodes), call `lookup_barcode(tx, store, code)` before building the basket line. For a variant match, call `load_variant` and use its `product_id` to load the parent. For a product match, have the cashier choose the variant. Check both records are eligible for this sale and use the current price. If no code matches, stop and [check the assignment](pos-troubleshoot.md#a-scan-finds-nothing).
+
+A scan alone cannot identify which size the customer wants when two sizes share one SKU. For [configured products](../products/variants.md), resolve the complete values and call `CounterBasket::add_selected(line, selection)` with a separate line ID per size. After resuming, inspect `selection(line_id)`. For product 41, confirm that line 10 still says red S and line 11 red M, even though both show SHIRT. Before a new sale, compare the reviewed selections with the locked basket. For a direct sale, verify the reviewed lines themselves. If an older basket lacks a required choice, ask the customer to choose before charging.
 
 The register's `BarcodeLookup::lookup(store, code)` is synchronous. Your application can supply the resolved `CatalogLookupItem` from memory or keep its existing mapping.
 
@@ -122,7 +130,13 @@ settled true
 
 ## Commit or recover the sale
 
-Call `commit_sale` in a `READ COMMITTED` transaction. Include the reviewed order, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key for retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
+Use `commit_sale` for plain baskets. For a sale with choices, including one without a saved basket, use `commit_selected_sale`. Both take a `READ COMMITTED` transaction. Include the reviewed order, a nonblank `channel` (trimmed to 1–64 bytes with no control characters, required even for sales without stock lines), optional `order_number`, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key, `channel` and `order_number` unchanged on retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
+
+If any line has a configured selection, `commit_selected_sale` requires a positive whole number of units on every product and custom line. It rejects shipping and fee lines. These checks apply to the entire order, even without a saved basket.
+
+For a new sale, have the host check the catalogue in the same transaction. With the PostgreSQL catalogue, pass the saved values and whole quantities in thousandths to `review_items`. Check current prices, tax, channel and eligibility against the reviewed terms. Build `baskrel_orders_postgres::LineChoices` by line ID. Supply `Some(Purchase)` with the checked selection, variant, SKU and ordered display labels for each configured product. Use `None` for plain products, custom lines and bundle parents. Map each selected line to its own quantity of that same physical variant at the register location. Reject alternate stock IDs and pack conversions for these lines.
+
+After a lost response, recheck authority and check for the original sale before looking up today's offers. If it exists, retry the original request, metadata and choices. If it is absent, run the new sale checks again. A different size conflicts even at the same price. For a configured sale, keep the original basket ID and revision on retries even if the committed basket has since been deleted. For a plain basket sale, retain the committed basket for retries.
 
 - `Completed` means the sale settled. Issue the receipt from committed facts.
 - `OpenPartial` leaves a balance. Use `complete_partial_sale` in an open session with a new key for the second step. If the first step already held gift cards, do not add another card on the second.
@@ -130,9 +144,9 @@ Call `commit_sale` in a `READ COMMITTED` transaction. Include the reviewed order
 
 ## Give the customer a receipt
 
-[Render a thermal receipt](../operations/receipts.md) from the committed sale. To email it, put the rendered HTML in a message's `html_body` and [queue the message](../operations/mail.md). Core does not send it on its own.
+[Render a thermal receipt](../operations/receipts.md) from the committed sale. For configured lines, read `baskrel_orders_postgres::line_history` through the receipt revision. Match the original SKU and display labels by line ID and creation revision. Use that same line ID for returns. To email it, put the rendered HTML in a message's `html_body` and [queue the message](../operations/mail.md). Core does not send it on its own.
 
-To find an earlier sale, keep its order ID. Core loads an order by ID and has no list or search of past sales.
+Committed counter sales record their `store_id`, `customer_id`, `channel` and optional `order_number` in the order read model. To list or search past sales alongside online orders, use `baskrel_orders_postgres::list_orders` (filtering by `store_id`, `channel`, `customer_id`, `status`, date range or `order_number` prefix) or `get_order_summary_by_number`.
 
 Run the [cash and tender tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-pos/tests/tender.rs) and full-shift scenarios.
 

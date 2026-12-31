@@ -2,6 +2,12 @@
 
 Use `baskrel-order-workflow` to track a store’s packing queue separately from its [commercial order status](../../reference/selling/order-actions.md). The store defines the stages, grants and persistence. This guide uses a custom pickup workflow. The starter Storefront does not expose a staff queue.
 
+## Advance a staff ticket
+
+Ask to move a ticket from stage 1 to stage 2. Preview [`orders.advance`](../../reference/operations/staff-tools.md#orders-and-payments) with the order revision, workflow version, progress revision and destination stage. Check `ReadOrder`, `AdvanceFulfilment` and the exact transition grant. After a move from progress revision 0 to 1 the commercial revision can still be 0. Reload if another picker moved it first.
+
+Request `orders.complete` separately with `CompleteOrder`, `ReadOrder` and `ReadBalance`. Verify the balance is settled and there are no pending operations or open authorizations. Completion does not collect payment or deduct stock.
+
 ## Describe the permitted route
 
 Give each stage and permission a stable identity. Construct `Workflow::new` with a positive policy version, initial stage `Requested` and one tuple per allowed movement.
@@ -91,7 +97,7 @@ cargo +stable test --locked -p baskrel-order-workflow --test progress
 
 ## Record a parcel and queue one notice
 
-For a delivery, use `baskrel-orders-postgres` to record what left in each parcel. Run its migrations through `0013_shipments.sql` on a dedicated connection. Give the runtime role SELECT and INSERT on `baskrel_orders.shipments` and `baskrel_orders.shipment_items`. The order lock also needs UPDATE on the order row. For notifications, set up the [mail outbox](../operations/mail.md) in the same store database.
+For a delivery, use `baskrel-orders-postgres` to record what left in each parcel. Run its migrations through `0019_shipments.sql` on a dedicated connection. Give the runtime role SELECT and INSERT on `baskrel_orders.shipments` and `baskrel_orders.shipment_items`. The order lock also needs UPDATE on the order row. For notifications, set up the [mail outbox](../operations/mail.md) in the same store database.
 
 Suppose order 820 has three mugs on line 10. Two leave today. After checking staff access, payment, physical allocation and the carrier handover, build a `Shipment` with a positive ID unique within this order. Use the reviewed order revision and a trusted actor and time. Here the store uses unit code 3 for individual mugs.
 
@@ -114,6 +120,6 @@ let parcel = Shipment {
 2. On `true`, queue a transactional `OutboundMessage` with `baskrel_mail_postgres::enqueue(tx, store, now_ms, &notice).await?`. Verify the recipient against the order. Put carrier and tracking details in the body, use a redacted audit and reserve a stable key such as `shipment-820-1` for this notice. A new parcel needs a new notice. If the enqueue receipt has `replayed == true`, return a conflict and investigate the key. Propagate every error to roll back the transaction. Run the mail worker after commit.
 3. If the response is lost, recheck permission and repeat the exact parcel, including its stamp. A matching retry returns `false`. Skip enqueue. A changed parcel under the same ID returns `Conflict`. For a new parcel with a stale revision, reload the order and check the allocation again.
 
-**Which parcels have left for order 820?** Check the caller’s access to this order before calling `list_shipments(tx, 820).await?`. Results are in parcel ID order. Show the buyer only their tracking details and packed items. Keep staff IDs private. The [transaction tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/tests/orders/shipments.rs) demonstrate a split shipment, a failed notice and competing dispatches.
+**Which parcels have left for order 820?** Check the caller’s access to this order before calling `list_shipments(tx, 820).await?`. Results are in parcel ID order. Show the buyer only their tracking details and packed items. Keep staff IDs private. Order [export, erasure and retention sweeps](../operations/profile-retention.md#export-erase-and-retain-personal-data-across-adapters) do not include carrier or tracking details. Handle them in your own privacy process. The [transaction tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/tests/orders/shipments.rs) demonstrate a split shipment, a failed notice and competing dispatches.
 
 Recording a parcel leaves the order revision, payment, stock and workflow stage unchanged. Coordinate later edits and cancellations under the same order lock. Commercial actions do not check parcel history. A return reduces the uncredited quantity and leaves the original dispatch on record. Reconcile returns before sending further goods.

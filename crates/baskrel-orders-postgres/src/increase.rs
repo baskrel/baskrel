@@ -1,6 +1,9 @@
 //! Add new terms to an existing SKU without rewriting the original quote.
 use super::stock_links::Edit;
-use super::{Command, Currency, Error, Tx, load, revisions::apply_locked};
+use super::{
+    Command, Currency, Error, LineChoices, Receipt, Tx, load_backfilled,
+    revisions::{apply_locked, apply_stock_edit},
+};
 use baskrel_cart::Kind;
 use baskrel_inventory_postgres::{self as stock, Increase, Key};
 use baskrel_orders::{Action, Order, Reason};
@@ -81,11 +84,40 @@ pub async fn increase<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     command: Command<C, U>,
     map: impl FnMut(u64, U) -> Key,
 ) -> Result<IncreaseReceipt, Error> {
-    let order = load(tx, id, currency).await?;
+    let order = load_backfilled(tx, id, currency).await?;
     let change = stock_change(&order, &command, stock_revision, map)?;
     let order = apply_locked(tx, id, order, command).await?;
+    record_stock(tx, id, key, order, change).await
+}
+
+/// Save the incremental product's choices and standalone allocation on its new revision.
+/// The store supplies the trusted line-to-stock mapping in the order's unit scale.
+#[allow(clippy::too_many_arguments)]
+pub async fn increase_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    key: &str,
+    stock_revision: i64,
+    command: Command<C, U>,
+    map: impl FnMut(u64, U) -> Key,
+    lines: &LineChoices,
+) -> Result<IncreaseReceipt, Error> {
+    let order = load_backfilled(tx, id, currency).await?;
+    let change = stock_change(&order, &command, stock_revision, map)?;
+    let order = apply_stock_edit(tx, id, order, command, lines, change.add).await?;
+    record_stock(tx, id, key, order, change).await
+}
+
+async fn record_stock(
+    tx: &mut Tx<'_>,
+    id: i64,
+    key: &str,
+    order: Receipt,
+    change: Increase,
+) -> Result<IncreaseReceipt, Error> {
     let edit = Edit::Increase;
-    edit.verify_replay(tx, id, key, order, stock_revision)
+    edit.verify_replay(tx, id, key, order, change.expected)
         .await?;
     let held = stock::increase(tx, key, change)
         .await

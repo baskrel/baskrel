@@ -11,7 +11,7 @@ use baskrel_postgres::transaction;
 use sqlx::{Connection, PgConnection};
 use std::collections::BTreeMap;
 
-async fn require_read_committed(db: &mut PgConnection) -> Result<(), Error> {
+pub(crate) async fn require_read_committed(db: &mut PgConnection) -> Result<(), Error> {
     let read_committed: bool =
         sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
             .fetch_one(db)
@@ -44,7 +44,7 @@ async fn ensure_no_active_transaction(db: &mut PgConnection) -> Result<(), Error
     }
 }
 
-async fn lock_account_for_update(
+pub(crate) async fn lock_account_for_update(
     tx: &mut Tx<'_>,
     store_i: i64,
     account_i: i64,
@@ -53,7 +53,7 @@ async fn lock_account_for_update(
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
                 approval_status, blocked, blocked_reason_code, revision,
                 profile_json::text AS profile_json,
-                created_at_ms, updated_at_ms, updated_by
+                created_at_ms, updated_at_ms, updated_by, erased_at_ms
          FROM baskrel_customer_accounts.accounts
          WHERE store = $1 AND account_id = $2
          FOR UPDATE",
@@ -75,7 +75,7 @@ async fn lock_account_for_share(
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
                 approval_status, blocked, blocked_reason_code, revision,
                 profile_json::text AS profile_json,
-                created_at_ms, updated_at_ms, updated_by
+                created_at_ms, updated_at_ms, updated_by, erased_at_ms
          FROM baskrel_customer_accounts.accounts
          WHERE store = $1 AND account_id = $2
          FOR SHARE",
@@ -97,7 +97,7 @@ async fn lock_account_by_request_key(
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
                 approval_status, blocked, blocked_reason_code, revision,
                 profile_json::text AS profile_json,
-                created_at_ms, updated_at_ms, updated_by
+                created_at_ms, updated_at_ms, updated_by, erased_at_ms
          FROM baskrel_customer_accounts.accounts
          WHERE store = $1 AND request_key = $2
          FOR UPDATE",
@@ -108,7 +108,7 @@ async fn lock_account_by_request_key(
     .await?)
 }
 
-async fn lock_active_tier_for_share(
+pub(crate) async fn lock_active_tier_for_share(
     tx: &mut Tx<'_>,
     store_i: i64,
     tier_key: &str,
@@ -131,7 +131,7 @@ async fn lock_active_tier_for_share(
     Ok(tier)
 }
 
-async fn lock_active_profile_field_defs_for_share(
+pub(crate) async fn lock_active_profile_field_defs_for_share(
     tx: &mut Tx<'_>,
     store_i: i64,
 ) -> Result<Vec<StoredProfileFieldDef>, Error> {
@@ -150,21 +150,21 @@ async fn lock_active_profile_field_defs_for_share(
         .collect()
 }
 
-struct EventInsert<'a> {
-    store_i: i64,
-    account_i: i64,
-    revision_i: i64,
-    kind: AccountEventKind,
-    from_status: Option<ApprovalStatus>,
-    to_status: Option<ApprovalStatus>,
-    from_tier: Option<&'a str>,
-    to_tier: Option<&'a str>,
-    reason_code: Option<&'a str>,
-    actor_i: i64,
-    now_ms: i64,
+pub(crate) struct EventInsert<'a> {
+    pub(crate) store_i: i64,
+    pub(crate) account_i: i64,
+    pub(crate) revision_i: i64,
+    pub(crate) kind: AccountEventKind,
+    pub(crate) from_status: Option<ApprovalStatus>,
+    pub(crate) to_status: Option<ApprovalStatus>,
+    pub(crate) from_tier: Option<&'a str>,
+    pub(crate) to_tier: Option<&'a str>,
+    pub(crate) reason_code: Option<&'a str>,
+    pub(crate) actor_i: i64,
+    pub(crate) now_ms: i64,
 }
 
-async fn insert_event(tx: &mut Tx<'_>, event: EventInsert<'_>) -> Result<(), Error> {
+pub(crate) async fn insert_event(tx: &mut Tx<'_>, event: EventInsert<'_>) -> Result<(), Error> {
     sqlx::query(
         "INSERT INTO baskrel_customer_accounts.account_events
          (store, account_id, revision, kind, from_status, to_status,
@@ -198,6 +198,9 @@ fn verify_standing(account: &CustomerAccount) -> Result<(), Error> {
 }
 
 fn check_replay(row: AccountRow, fingerprint: &[u8; 32]) -> Result<RegisterReceipt, Error> {
+    if row.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
     if row.request_fingerprint.as_slice() != fingerprint.as_slice() {
         return Err(Error::Conflict);
     }
@@ -410,7 +413,7 @@ pub async fn register_account(
          RETURNING store, account_id, customer_id, request_fingerprint, tier_key,
                    approval_status, blocked, blocked_reason_code, revision,
                    profile_json::text AS profile_json,
-                   created_at_ms, updated_at_ms, updated_by",
+                   created_at_ms, updated_at_ms, updated_by, erased_at_ms",
     )
     .bind(store_i)
     .bind(account_i)
@@ -584,6 +587,9 @@ pub async fn set_approval_status(
     validate_timestamp(now_ms)?;
 
     let current = lock_account_for_update(tx, store_i, account_i).await?;
+    if current.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
     if current.revision != expected_revision {
         return Err(Error::Conflict);
     }
@@ -602,7 +608,7 @@ pub async fn set_approval_status(
          RETURNING store, account_id, customer_id, request_fingerprint, tier_key,
                    approval_status, blocked, blocked_reason_code, revision,
                    profile_json::text AS profile_json,
-                   created_at_ms, updated_at_ms, updated_by",
+                   created_at_ms, updated_at_ms, updated_by, erased_at_ms",
     )
     .bind(store_i)
     .bind(account_i)
@@ -666,6 +672,9 @@ pub async fn assign_tier(
     validate_timestamp(now_ms)?;
 
     let current = lock_account_for_update(tx, store_i, account_i).await?;
+    if current.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
     if current.revision != expected_revision {
         return Err(Error::Conflict);
     }
@@ -695,7 +704,7 @@ pub async fn assign_tier(
          RETURNING store, account_id, customer_id, request_fingerprint, tier_key,
                    approval_status, blocked, blocked_reason_code, revision,
                    profile_json::text AS profile_json,
-                   created_at_ms, updated_at_ms, updated_by",
+                   created_at_ms, updated_at_ms, updated_by, erased_at_ms",
     )
     .bind(store_i)
     .bind(account_i)
@@ -747,6 +756,9 @@ pub async fn update_profile(
     validate_timestamp(now_ms)?;
 
     let current = lock_account_for_update(tx, store_i, account_i).await?;
+    if current.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
     if current.revision != expected_revision {
         return Err(Error::Conflict);
     }
@@ -767,7 +779,7 @@ pub async fn update_profile(
          RETURNING store, account_id, customer_id, request_fingerprint, tier_key,
                    approval_status, blocked, blocked_reason_code, revision,
                    profile_json::text AS profile_json,
-                   created_at_ms, updated_at_ms, updated_by",
+                   created_at_ms, updated_at_ms, updated_by, erased_at_ms",
     )
     .bind(store_i)
     .bind(account_i)
@@ -832,6 +844,9 @@ pub async fn block_account(
     validate_timestamp(now_ms)?;
 
     let current = lock_account_for_update(tx, store_i, account_i).await?;
+    if current.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
     if current.revision != expected_revision || current.blocked {
         return Err(Error::Conflict);
     }
@@ -850,7 +865,7 @@ pub async fn block_account(
          RETURNING store, account_id, customer_id, request_fingerprint, tier_key,
                    approval_status, blocked, blocked_reason_code, revision,
                    profile_json::text AS profile_json,
-                   created_at_ms, updated_at_ms, updated_by",
+                   created_at_ms, updated_at_ms, updated_by, erased_at_ms",
     )
     .bind(store_i)
     .bind(account_i)
@@ -900,6 +915,9 @@ pub async fn unblock_account(
     validate_timestamp(now_ms)?;
 
     let current = lock_account_for_update(tx, store_i, account_i).await?;
+    if current.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
     if current.revision != expected_revision || !current.blocked {
         return Err(Error::Conflict);
     }
@@ -918,7 +936,7 @@ pub async fn unblock_account(
          RETURNING store, account_id, customer_id, request_fingerprint, tier_key,
                    approval_status, blocked, blocked_reason_code, revision,
                    profile_json::text AS profile_json,
-                   created_at_ms, updated_at_ms, updated_by",
+                   created_at_ms, updated_at_ms, updated_by, erased_at_ms",
     )
     .bind(store_i)
     .bind(account_i)
@@ -1008,7 +1026,7 @@ pub async fn load_account(
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
                 approval_status, blocked, blocked_reason_code, revision,
                 profile_json::text AS profile_json,
-                created_at_ms, updated_at_ms, updated_by
+                created_at_ms, updated_at_ms, updated_by, erased_at_ms
          FROM baskrel_customer_accounts.accounts
          WHERE store = $1 AND account_id = $2",
     )
@@ -1030,7 +1048,7 @@ pub async fn load_account_by_customer(
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
                 approval_status, blocked, blocked_reason_code, revision,
                 profile_json::text AS profile_json,
-                created_at_ms, updated_at_ms, updated_by
+                created_at_ms, updated_at_ms, updated_by, erased_at_ms
          FROM baskrel_customer_accounts.accounts
          WHERE store = $1 AND customer_id = $2",
     )
@@ -1056,7 +1074,7 @@ pub async fn list_accounts(
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
                 approval_status, blocked, blocked_reason_code, revision,
                 profile_json::text AS profile_json,
-                created_at_ms, updated_at_ms, updated_by
+                created_at_ms, updated_at_ms, updated_by, erased_at_ms
          FROM baskrel_customer_accounts.accounts
          WHERE store = $1
            AND ($2::text IS NULL OR approval_status = $2)

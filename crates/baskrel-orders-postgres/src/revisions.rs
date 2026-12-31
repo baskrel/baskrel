@@ -1,6 +1,6 @@
 use super::{
-    Currency, Error, StockComponent, Tx, is_bundle_line, load, load_stock_components,
-    metadata::has_bundle_declaration, quote,
+    Currency, Error, LineChoices, StockComponent, Tx, choices, is_bundle_line, load_backfilled,
+    load_stock_components, metadata::has_bundle_declaration, quote, summary::ProjectedColumns,
 };
 use baskrel_cart::Kind as LineKind;
 #[cfg(feature = "payments")]
@@ -240,6 +240,7 @@ async fn insert_revision<C: Currency, U: Copy + Eq>(
     id: i64,
     command: i64,
     order: &Order<C, U>,
+    projected: ProjectedColumns,
     fields: RevisionRow,
 ) -> Result<i64, Error> {
     let revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
@@ -254,11 +255,42 @@ async fn insert_revision<C: Currency, U: Copy + Eq>(
         .bind(event.totals.net.minor).bind(event.totals.tax.minor).bind(event.totals.gross.minor)
         .execute(&mut **tx).await?;
     let changed = sqlx::query(
-        "UPDATE baskrel_orders.orders SET revision=$2 WHERE order_id=$1 AND revision=$3",
+        "UPDATE baskrel_orders.orders
+         SET revision = $2,
+             summary_revision = $2,
+             status = $4,
+             updated_ms = $5,
+             completed_ms = $6,
+             cancelled_ms = $7,
+             net_minor = $8,
+             tax_minor = $9,
+             gross_minor = $10,
+             captured_minor = $11,
+             refunded_minor = $12,
+             net_captured_minor = $13,
+             balance_minor = $14,
+             has_pending_capture = $15,
+             has_pending_refund = $16,
+             line_count = $17
+         WHERE order_id = $1 AND revision = $3 AND summary_revision = $3",
     )
     .bind(id)
     .bind(revision)
     .bind(revision - 1)
+    .bind(projected.status)
+    .bind(projected.updated_ms)
+    .bind(projected.completed_ms)
+    .bind(projected.cancelled_ms)
+    .bind(projected.net_minor)
+    .bind(projected.tax_minor)
+    .bind(projected.gross_minor)
+    .bind(projected.captured_minor)
+    .bind(projected.refunded_minor)
+    .bind(projected.net_captured_minor)
+    .bind(projected.balance_minor)
+    .bind(projected.has_pending_capture)
+    .bind(projected.has_pending_refund)
+    .bind(projected.line_count)
     .execute(&mut **tx)
     .await?;
     if changed.rows_affected() != 1 {
@@ -275,6 +307,7 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
 ) -> Result<i64, Error> {
     let revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
     let event = order.history().last().ok_or(Error::Invalid)?;
+    let projected = ProjectedColumns::from_summary(&order.summary()?)?;
     let fields = match &event.action {
         Action::Reduce {
             line_id,
@@ -371,7 +404,7 @@ async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
             return Err(Error::Invalid);
         }
     };
-    insert_revision(tx, id, command, order, fields).await
+    insert_revision(tx, id, command, order, projected, fields).await
 }
 
 pub(super) fn quote_revision_and_quantity<C: Copy + Eq, U: Copy + Eq>(
@@ -432,20 +465,44 @@ pub async fn apply<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     currency: C,
     command: Command<C, U>,
 ) -> Result<Receipt, Error> {
-    let order = load(tx, id, currency).await?;
-    if let Some(revision) = check_replay(tx, id, &order, &command).await? {
-        return Ok(Receipt {
-            revision,
-            replayed: true,
-        });
+    let lines = plain_addition(&command);
+    apply_selected(tx, id, currency, command, &lines).await
+}
+
+fn plain_addition<C: Copy, U: Copy>(command: &Command<C, U>) -> LineChoices {
+    match &command.action {
+        Action::Add { quote, .. } => choices::plain(quote),
+        _ => LineChoices::new(),
     }
-    if let Action::Return { line_id, .. } = command.action
-        && let Ok((quote_revision, original_quantity)) =
+}
+
+/// Classify only the new quote on an addition. Other actions take an empty map.
+pub async fn apply_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    command: Command<C, U>,
+    lines: &LineChoices,
+) -> Result<Receipt, Error> {
+    let order = load_backfilled(tx, id, currency).await?;
+    if let Action::Return { line_id, .. } = command.action {
+        if !lines.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if let Some(revision) = check_replay(tx, id, &order, &command).await? {
+            return Ok(Receipt {
+                revision,
+                replayed: true,
+            });
+        }
+        if let Ok((quote_revision, original_quantity)) =
             quote_revision_and_quantity(&order, line_id)
-    {
-        ensure_ordinary_return_allowed(tx, id, quote_revision, line_id, original_quantity).await?;
+        {
+            ensure_ordinary_return_allowed(tx, id, quote_revision, line_id, original_quantity)
+                .await?;
+        }
     }
-    apply_locked(tx, id, order, command).await
+    apply_locked_selected(tx, id, order, command, lines).await
 }
 
 /// Reconcile a verified provider fact against the latest locked order.
@@ -484,7 +541,7 @@ async fn reconcile_payment<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     kind: Kind,
     result: Resolution<C>,
 ) -> Result<Receipt, Error> {
-    let order: Order<C, U> = load(tx, id, result.attempt.amount.currency).await?;
+    let order: Order<C, U> = load_backfilled(tx, id, result.attempt.amount.currency).await?;
     for (index, revision) in order.history().iter().enumerate() {
         if let Some((prior_kind, saved)) = revision.action.payment_resolution()
             && saved.attempt.id == result.attempt.id
@@ -542,7 +599,7 @@ pub async fn request_authorize<C: Currency, U: Copy + Eq + From<i64> + Into<i64>
     expires_ms: i64,
 ) -> Result<bool, Error> {
     crate::lock_order(tx, order_id).await?;
-    let order: Order<C, U> = load(tx, order_id, currency).await?;
+    let order: Order<C, U> = load_backfilled(tx, order_id, currency).await?;
     if order.status() != baskrel_orders::Status::Open {
         if operation_id == 0 {
             return Err(Error::Payment(baskrel_payments_postgres::Error::Invalid));
@@ -592,7 +649,7 @@ pub async fn request_capture_from_authorization<
     let Action::RequestCapture(attempt) = command.action.clone() else {
         return Err(Error::Invalid);
     };
-    let mut order: Order<C, U> = load(tx, id, currency).await?;
+    let mut order: Order<C, U> = load_backfilled(tx, id, currency).await?;
     if let Some(revision) = check_replay(tx, id, &order, &command).await? {
         let linked = baskrel_payments_postgres::authorization_for_payment(tx, attempt.id)
             .await
@@ -616,6 +673,7 @@ pub async fn request_capture_from_authorization<
         return Err(Error::Conflict);
     }
     let revision = i64::try_from(order.history().len()).map_err(|_| Error::Invalid)?;
+    let projected = ProjectedColumns::from_summary(&order.summary()?)?;
     baskrel_payments_postgres::start_capture_from_authorization(
         tx,
         id,
@@ -636,6 +694,7 @@ pub async fn request_capture_from_authorization<
         id,
         command.id,
         &order,
+        projected,
         RevisionRow::plain("request_capture", None),
     )
     .await?;
@@ -645,7 +704,6 @@ pub async fn request_capture_from_authorization<
     })
 }
 
-#[cfg_attr(not(feature = "inventory"), allow(dead_code))]
 pub(super) async fn check_replay<C: Currency, U: Copy + Eq>(
     tx: &mut Tx<'_>,
     id: i64,
@@ -685,13 +743,33 @@ pub(super) async fn check_replay<C: Currency, U: Copy + Eq>(
     Ok(Some(revision))
 }
 
+#[cfg(any(feature = "inventory", feature = "payments"))]
 pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    order: Order<C, U>,
+    command: Command<C, U>,
+) -> Result<Receipt, Error> {
+    let lines = plain_addition(&command);
+    apply_locked_selected(tx, id, order, command, &lines).await
+}
+
+async fn apply_locked_selected<C: Currency, U: Copy + Eq + Into<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
     mut order: Order<C, U>,
     command: Command<C, U>,
+    lines: &LineChoices,
 ) -> Result<Receipt, Error> {
+    if let Action::Add { quote, .. } = &command.action {
+        choices::validate(quote, lines)?;
+    } else if !lines.is_empty() {
+        return Err(Error::Invalid);
+    }
     if let Some(revision) = check_replay(tx, id, &order, &command).await? {
+        if matches!(command.action, Action::Add { .. }) {
+            choices::check_replay(tx, id, revision, lines).await?;
+        }
         return Ok(Receipt {
             revision,
             replayed: true,
@@ -705,8 +783,32 @@ pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
         return Err(Error::Conflict);
     }
     let revision = append(tx, id, command.id, &order).await?;
+    choices::save(tx, id, revision, lines).await?;
     Ok(Receipt {
         revision,
         replayed: false,
     })
+}
+
+#[cfg(feature = "inventory")]
+pub(super) async fn apply_stock_edit<C: Currency, U: Copy + Eq + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    order: Order<C, U>,
+    command: Command<C, U>,
+    lines: &LineChoices,
+    add: Quantity<baskrel_inventory_postgres::Key>,
+) -> Result<Receipt, Error> {
+    let receipt = apply_locked_selected(tx, id, order, command, lines).await?;
+    if !receipt.replayed {
+        let component = StockComponent {
+            line_id: *lines.keys().next().ok_or(Error::Invalid)?,
+            location_id: add.unit.location,
+            variant_id: add.unit.variant,
+            quantity_thousandths: add.thousandths,
+        };
+        crate::save_stock_components_classified(tx, id, receipt.revision, &[component], &[])
+            .await?;
+    }
+    Ok(receipt)
 }

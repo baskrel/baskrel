@@ -2,6 +2,8 @@
 
 Start with what happened. This guide is for a custom Core shop using `baskrel-mail-postgres`. The starter Storefront sends no email.
 
+With [staff mail tools](mail.md#check-or-resend-a-receipt), check `mail.status` first, then use `mail.delivery_audit` for safe outcomes and times. Missing access or a broken order link gives no evidence of non-delivery. Wait for live attempts. Requeue only an eligible dead letter. A verified sent document needs a separate resend. Never restore scrubbed content from the audit.
+
 | What you see | Go to |
 | --- | --- |
 | No row was queued | [Nothing queued](#nothing-was-queued) |

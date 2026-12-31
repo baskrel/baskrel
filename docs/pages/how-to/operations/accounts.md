@@ -18,7 +18,17 @@ Show me account 11, its tier, approval status and whether it is blocked.
 Prepare approval of account 11 with reason trade_verified for me to confirm.
 ```
 
-The tools cover review, tier changes and blocking. They can't create an account or edit its profile. New to the model? Read [how customer accounts work](../../explanation/customers.md).
+The original six tools handle review, tier assignment and blocking. Their legacy Confirm actions carry over as Passkey on adoption. In a new policy, applying an existing rule is configurable. Defining a tier changes access rules and always needs Passkey. Saved addresses use separate operations. Read [how customer accounts work](../../explanation/customers.md).
+
+## Change one profile field
+
+Ask “Can I change the name on account 10 without changing the phone?” Enable the [profile tools](../../reference/operations/staff-tools.md#account-profiles-and-order-mail) alongside the original registry. Use `accounts.register` for a verified customer and active tier. Keep registration retries tied to the original key.
+
+1. Read the current revision. With `UpdateProfile` and access to the name field, preview `accounts.update_profile`. The example host also requires `Lookup` for disclosure.
+2. Send only changed keys. At revision 1, use `{"account_id":"10","expected_revision":"1","profile_json":"{\"name\":\"Kim\"}","preview":true,"request_key":""}`.
+3. Check the permitted values. For an actual change, set `preview` false, use a fresh key and follow the owner’s tier. With Ask, a matching yes advances the revision to 2. Hidden phone data survives the merge.
+
+Stop on a stale revision, inaccessible field, erased account or retained inactive value. [Review retention](profile-retention.md) before retiring data. Preview `accounts.define_field` or `accounts.define_tier` separately. Changing definitions does not rewrite existing profiles or assign a new tier.
 
 ## Create the tier and fields
 
@@ -32,7 +42,7 @@ Run the adapter’s `migrate` on a dedicated migration connection. Use [Core tra
 
 `active` controls which fields Core accepts. Loading an account returns its stored profile, even if a definition has since been disabled. Make a separate allowlist for each view and each write. For example, show a reviewer the display name and tier, hide the phone number, and let the signed-in owner change the phone number. Leave both fields out of a basket-only assistant’s response.
 
-For a partial edit, load the current profile server-side, authorize the changed keys and merge them with the active values to keep. If the record contains an inactive value whose removal has not been approved, stop and [review its retention](profile-retention.md#preserve-unrelated-changes) first. Pass the **complete** map and reviewed account revision to `update_profile`. Omitting `phone` removes its value. Sending a disabled key fails validation. Plan how to retain or remove old data before disabling a field. On a revision conflict, reload and let the editor reconcile the changes.
+When calling the underlying Rust API directly for a partial edit, load the current profile server-side, authorize the changed keys and merge them with the active values to keep. If the record contains an inactive value whose removal has not been approved, stop and [review its retention](profile-retention.md#preserve-unrelated-changes) first. Pass the **complete** map and reviewed account revision to `update_profile`. Omitting `phone` removes its value. Sending a disabled key fails validation. Plan how to retain or remove old data before disabling a field. On a revision conflict, reload and let the editor reconcile the changes.
 
 A successful phone edit advances the account revision. A session carrying the previous revision now fails `verify_session_revision` with `Conflict`. Have the buyer sign in again before accepting another protected action.
 
@@ -60,7 +70,7 @@ Call `checkout_signup_and_guard` on a connection **outside any active transactio
 - For an eligible buyer, the helper verifies the account revision in a second transaction and calls the callback there. Give the order its own stable command ID. A failed callback rolls back that transaction and leaves the account in place.
 - For enrolment away from checkout, use `register_account` inside your own transaction. Commit the receipt’s account and check standing separately before granting access.
 
-If the response is lost, retry registration with the **original input**. Replacing `trade` with `retail` under the same key gives `Conflict`. Reconcile the existing account and any order receipt before trying to accept an order again.
+If the response is lost, retry registration with the **original input**. Replacing `trade` with `retail` under the same key gives `Conflict`. Once an account has been privacy-erased (`erased_at_ms` set and `request_fingerprint` zeroed), retrying `register_account` under its request key returns `Invalid`. Reconcile the existing account and any order receipt before trying to accept an order again.
 
 **A registration replay can run the order callback again.** For example, approve account 11 and submit the same signup twice. With unchanged standing, the helper calls the callback both times. The registration key prevents a second account. Inside the callback, use the original order command ID and verify the matching [order receipt](../../reference/transactions.md#acceptance-and-revisions) before repeating any work.
 
@@ -72,12 +82,54 @@ If the response is lost, retry registration with the **original input**. Replaci
 4. After authentication, call `enforce_login_standing` and bind the returned revision to the session. Call `verify_session_revision` in the transaction accepting protected work. On a stale session, require a fresh login and standing check.
 5. Requote the basket. Set [subtotal rounding](../../reference/selling/tax-calculation.md) explicitly for new quotes. If company prices apply, [check membership and terms](companies.md) before quoting.
 
+## Save billing and shipping addresses
+
+Store reusable billing and shipping addresses for an existing account in `baskrel_customer_accounts.addresses`. Run `save_address` and `delete_address` inside a `READ COMMITTED` transaction with a trusted `store`, `account_id`, `actor` and positive `now_ms`.
+
+- Supply `AddressInput` with a positive store-unique `address_id`, `AddressKind::Billing` or `AddressKind::Shipping`, an optional `label` (1–64 bytes after trimming, no control characters), `is_default` and a `baskrel_values::PostalAddress` (`line1`, `city` and a two-ASCII-letter `country` normalized uppercase are required; optional fields reject blank text, control characters and overlong values with `Error::Invalid`).
+- Pass `expected_revision = None` to create an address at revision 1 (`Error::Conflict` if `(store, address_id)` already exists). Pass `Some(revision)` to update an address owned by `(store, account_id)` and increment its revision (`Error::Missing` if absent or owned by another account, `Error::Conflict` on a stale revision, `Error::Invalid` if `now_ms` predates `created_at_ms`).
+- Each account can have at most one default `Billing` address and one default `Shipping` address (enforced by a partial unique index). Saving with `is_default = true` locks `(store, account_id)` in `accounts` `FOR UPDATE`, checks for an already-committed duplicate `(store, address_id)` before clearing other defaults, and clears `is_default` on any displaced default of the same kind while incrementing its `revision`, advancing `updated_at_ms` (`GREATEST(updated_at_ms, now_ms)`) and recording `updated_by`. Any stale update or delete against the displaced address’s old revision therefore returns `Error::Conflict`. Always roll back the transaction if `save_address` returns an error: two concurrent creates on different accounts in the same store using the same `address_id` lock only their own account row, so the losing transaction can pass the initial duplicate check, clear its account’s prior default and then return `Error::Conflict` at `INSERT`, which only rollback undoes. Neither `save_address` nor `delete_address` changes `accounts.revision`, so active login sessions remain valid.
+- Call `delete_address(tx, store, account_id, address_id, expected_revision, actor, now_ms)` to delete an address after checking its ownership, revision and timestamp. Deleting a default address leaves that kind with no default and does not promote another saved address.
+
+**What is the default delivery address for this customer?** Call `default_address(tx, store, account_id, AddressKind::Shipping)` for the authenticated store and account. It returns `Ok(Some(StoredAddress))` when a default delivery address is marked, or `Ok(None)` when none is set. Use `default_address(tx, store, account_id, AddressKind::Billing)` for the default billing address, `load_address(tx, store, account_id, address_id)` for one saved address and `list_addresses(tx, store, account_id, kind)` (ordered `is_default DESC, address_id ASC`, with `None` for both kinds or `Some(AddressKind::...)` for one kind) to render the customer's address book.
+
+```rust
+use baskrel_customer_accounts_postgres::{
+    AddressInput, AddressKind, default_address, save_address,
+};
+use baskrel_values::PostalAddress;
+
+let shipping = AddressInput {
+    address_id: 201,
+    kind: AddressKind::Shipping,
+    label: Some("Workshop".into()),
+    is_default: true,
+    address: PostalAddress {
+        recipient_name: Some("Robin River".into()),
+        company: Some("River Workshop".into()),
+        line1: "100 Main St".into(),
+        line2: None,
+        city: "Montreal".into(),
+        region: Some("QC".into()),
+        postal_code: Some("H2X 1Y4".into()),
+        country: "ca".into(),
+        phone: Some("+1-514-555-0101".into()),
+    },
+};
+
+let saved = save_address(tx, store, 11, &shipping, None, actor, now_ms).await?;
+let default_delivery = default_address(tx, store, 11, AddressKind::Shipping).await?;
+```
+
+At checkout, copy the selected `StoredAddress.address` (`PostalAddress`) into an `OrderContact` and persist it with [`baskrel_orders_postgres::save_order_contact`](../selling/manual-order.md) (or your own snapshot table if you do not use `order_contacts`). Later edits or deletions of saved customer addresses only change `baskrel_customer_accounts.addresses` and never mutate snapshots stored on accepted orders. Both `AddressInput` and `StoredAddress` redact `label` and `address` in `Debug` output.
+
 ## Verify the blocked path
 
 From a Core checkout with [PostgreSQL server tools](../postgres.md), run the disposable tests.
 
 ```sh
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test accounts
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test addresses
 ```
 
-The [signup test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/accounts.rs) checks both pending registration and a failed order callback. For earlier failures, compare the input and connection state with [field limits and account errors](../../reference/operations/account-states.md).
+The [signup test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/accounts.rs) checks both pending registration and a failed order callback, and the [addresses test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/addresses.rs) checks saved billing and shipping addresses, default switching, revision conflicts and that a cloned `PostalAddress` snapshot stays unchanged after editing or deleting the saved record. For earlier failures, compare the input and connection state with [field limits and account errors](../../reference/operations/account-states.md).

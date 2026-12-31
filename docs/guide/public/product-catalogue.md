@@ -16,7 +16,13 @@ The shop can order categories, give each a description and thumbnail, and group 
 
 ## Which sizes do we sell for product 41?
 
-Check the saved choices in your shop. For example, a T-shirt might come in small and medium, with small selected by default. If medium comes in blue only, hide the red option when the shopper chooses medium. Check that each matching SKU is active, the product is published and the shop can sell it through this channel.
+In this example, product 41 comes in S, M and XL. Choose red or blue. Size defaults to S. The shared SKU SHIRT (4101) covers every combination except red XL. That exact choice belongs to SHIRT-RED-XL (4102), which is sold out. Red S, red M and blue XL are still available. Stock on 4101 cannot fill a red XL order.
+
+Ask staff to check your shop’s actual assignments and stock separately. A store using Core can connect the staff tools below. The starter Storefront’s read-only get_stock tool returns stock and price for one SKU. It cannot inspect or edit variant assignments.
+
+## Why does product 41 appear for red but disappear for red XL in stock?
+
+Core catalogue search can show one red product or two matching variants. Choose XL as well and only 4102 matches. Require stock and neither qualifies. If the store hides 4102, red XL disappears from public results and stays assigned to 4102.
 
 ## Show the exact format
 
@@ -40,10 +46,26 @@ A case of 24 costs $15. Two cases cost $30 and contain 48 pieces. Keeping the se
 
 For loose goods priced at $12 per kilogram, a 250 g purchase costs $3 before discounts and tax. A store can define the smallest increment it sells. Quantity pricing can choose a different price for a larger order.
 
-## List our products with their variants and current stock
+## Which variants of product 41 are in stock?
 
-Ask a connected staff assistant to list products, show the variants of product 41 and check each SKU at location 4. Staff with catalogue browsing access can also list categories. Stock requires separate permission. Ask which sales channel the figures cover. A missing balance means the quantity is unknown.
+Ask to list every page of variants for product 41, then check each variant at location 4 for the store’s sales channel. Catalogue browsing and stock lookup need separate permissions. Single-product read access alone does not allow browsing. An unassigned location is unavailable. Missing stock is unknown. A blocked channel can show zero available even when goods are on hand.
+
+## Can I export a catalogue feed?
+
+Ask for the authorized channel, location and format. Check the permitted prices and stock on each page before publishing. The feed needs export, catalogue, product, price and stock access. Exporting does not reserve stock.
+
+## How do I list available quantities?
+
+Ask for stock availability at the assigned location and sales channel. You need both stock and availability access. Read every page. Check the unit before comparing quantities in thousandths with a shelf count.
 
 ## Check the right stock
 
 A store can hold an item back from online sale while keeping it available at one location. Reservations protect stock during checkout. If a physical count comes up short, staff can keep missing units out of circulation while they investigate.
+
+## Prompts for managing variations with a staff assistant
+
+- “Use catalog.get_variant_choices for product 41. List the sizes in red and blue, the defaults and the winning variant IDs. Check prices with catalog.get_variant and stock separately with inventory.get_stock at location 4. Tell me which channel the figures cover. Make no changes.”
+- “Read product 41’s latest choice revision. Change only the default size from S to M. Preserve all values and assignments. Show me the differences and ask before proposing the full replacement with catalog.replace_variant_choices. After staff confirmation, read back the saved defaults and revision.”
+- “Prepare to create a new hidden variant for product 41. Ask me for the new ID, SKU, price, unit and any missing details. Stop if the ID or SKU already exists. Show me the complete record and wait for my approval. Use catalog.upsert_variant for creation only, with expected_revision set to an empty string. Stop on any conflict. Read back the new record. Leave stock and assignments alone.”
+
+For more examples, see “Manage product variations” in the Core assistant prompts. Choice replacements require separate human confirmation. An authorized variant edit can take effect immediately.

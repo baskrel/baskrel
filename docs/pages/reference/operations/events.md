@@ -15,6 +15,10 @@ Core returns typed decisions, receipts and audit records at different stages of 
 | `Denied` | Current authorization failed. Recheck session, active profile, record scope and deadline. |
 | `Denied::AuditFull` | Ordinary admissions have reached audit capacity. Successful sign-out and rejection can still be recorded. Drain `take_audit` to a trusted sink and investigate the backlog. |
 
+The [policy gateway](mcp.md) can return `input_required` for a client question, `declined` when the answer closes it, or `approval_required` for external review. A protected disclosure may yield `read_approved` before a separate write. Only `committed` with the original command ID confirms the local mutation. Check payment evidence or mail delivery separately.
+
+Policy changes record the store, revision, person, client, action, time and previous and new tiers in `baskrel_access.policy_audit`. Retain denial evidence across rollbacks. Exclude raw arguments, private terms, state, assertions and credentials from operational logs.
+
 An account’s [event history](account-states.md) is a separate record of changes that took effect. For example, confirmation of `accounts.block` alone cannot establish a completed suspension. The account revision, `Blocked` event and revocations in the [suspension transaction](../../how-to/operations/company-approval.md) establish the result.
 
 ## Form forwarding
@@ -45,7 +49,7 @@ The staff notification is transactional and uses `RedactedAudit`. Changing the s
 | Equal-time unsubscribe on `Unsubscribed` | Existing revision, no new event |
 | Later valid action | New revision with the supplied source and decision |
 
-An unsubscribe before signup returns an empty email string in `ConsentRecord`. After a previous opt-in, withdrawal retains the previous email in the current row and the unsubscribe event. An equal-time retry that returns the existing revision retains its original source label too. See [changing the recipient](../../how-to/operations/preferences.md#change-the-recipient-address).
+An unsubscribe before signup returns an empty email string in `ConsentRecord`. After a previous opt-in, ordinary withdrawal retains the previous email in the current row and the unsubscribe event; however, `scrub_marketing_by_email` (and `scrub_marketing_older_than` once an unsubscribed consent’s `updated_at_ms` predates the cutoff) clears `email` to `NULL` across matching `consents`, `consent_events` (including prior `opt_in` events) and `triggers` and sets `scrubbed_at_ms`, after which `ConsentRecord.email` returns an empty string (when `scrub_marketing_older_than` scrubs only older triggers for a recently unsubscribed subject, the consent and event emails are retained and `ConsentRecord.email` remains populated). An equal-time retry that returns the existing revision retains its original source label too. See [changing the recipient](../../how-to/operations/preferences.md#change-the-recipient-address).
 
 An [analytics dispatch](../../how-to/operations/analytics.md#check-consent-at-dispatch) returns a separate result. `Ok(false)` means no sink call. `Ok(true)` means the sink returned success. Neither writes the marketing ledger or records a campaign conversion.
 

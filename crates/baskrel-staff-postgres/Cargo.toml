@@ -8,8 +8,21 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+inventory = ["dep:baskrel-inventory-postgres", "dep:hmac"]
+feeds = ["dep:baskrel-feeds", "dep:hmac"]
+register = ["dep:baskrel-pos-postgres", "dep:baskrel-reports", "dep:hmac"]
+
 [dependencies]
+hmac = { version = "0.13", optional = true }
+baskrel-feeds = { path = "../baskrel-feeds", optional = true }
+baskrel-inventory-postgres = { path = "../baskrel-inventory-postgres", optional = true }
+baskrel-pos-postgres = { path = "../baskrel-pos-postgres", optional = true }
+baskrel-reports = { path = "../baskrel-reports", optional = true }
+getrandom = "0.4"
 http = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 sqlx.workspace = true
@@ -24,6 +37,24 @@ baskrel-passkeys = { path = "../baskrel-passkeys" }
 baskrel-passkeys-postgres = { path = "../baskrel-passkeys-postgres" }
 
 [dev-dependencies]
+baskrel-cart = { path = "../baskrel-cart" }
+baskrel-orders = { path = "../baskrel-orders" }
+baskrel-orders-postgres = { path = "../baskrel-orders-postgres", features = ["inventory", "payments", "mcp"] }
+baskrel-payments-postgres = { path = "../baskrel-payments-postgres" }
+baskrel-shipping-postgres = { path = "../baskrel-shipping-postgres", features = ["mcp"] }
+baskrel-tax = { path = "../baskrel-tax" }
+baskrel-values = { path = "../baskrel-values" }
+baskrel-catalog-postgres = { path = "../baskrel-catalog-postgres", features = ["mcp"] }
+baskrel-coupons-postgres = { path = "../baskrel-coupons-postgres", features = ["mcp"] }
+baskrel-customer-accounts-postgres = { path = "../baskrel-customer-accounts-postgres", features = ["mcp"] }
+baskrel-inventory-postgres = { path = "../baskrel-inventory-postgres", features = ["mcp"] }
+baskrel-seo-postgres = { path = "../baskrel-seo-postgres", features = ["mcp"] }
+baskrel-template-mcp = { path = "../baskrel-template-mcp" }
+baskrel-evidence-postgres = { path = "../baskrel-evidence-postgres" }
 base64 = "0.23"
 tokio.workspace = true
 webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
+
+[[example]]
+name = "staff"
+required-features = ["inventory"]

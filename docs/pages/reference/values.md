@@ -47,3 +47,14 @@ At 5% exclusive tax with line rounding, a 9.9-cent base incurs zero cents in tax
 | `Shipping` and `Fee` | No | No | No |
 
 `Quote` records the applied promotion, rounding policy, lines and totals. Each `QuotedLine` retains its exact `base` and `reduction` alongside the settled `discount` and tax assessment. The store controls which fields a shopper can see. The [pickup example](examples.md#pickup-orders) uses the quote to create an order.
+
+## Postal addresses and contacts
+
+`baskrel-values` also provides `PostalAddress`, `ContactDetails` and `AddressError`. `PostalAddress` and `ContactDetails` support optional `serde` serialization and deserialization (`AddressError` does not), and both redact personal data in `fmt::Debug` output (`PostalAddress` prints `country` only when it is two ASCII letters—and `"<redacted>"` otherwise—alongside `has_*` field presence flags without names, street lines, city, region, postal code or phone; `ContactDetails` prints `email_len`, `has_name` and `has_phone` without raw email, name or phone). Their fields are public and deserialization does not validate them, so callers must explicitly call `normalized()` or `validate()` on constructed or deserialized values before storing or trusting them.
+
+| Type | Required fields | Optional fields and limits |
+| --- | --- | --- |
+| `PostalAddress` | `line1` (1–200 bytes), `city` (1–120 bytes), `country` (two ASCII letters, uppercased to `^[A-Z]{2}$`) | `recipient_name` (1–120), `company` (1–120), `line2` (1–200), `region` (1–120), `postal_code` (1–32), `phone` (1–40) |
+| `ContactDetails` | `email` (trimmed, ASCII-lowercased, 5–254 bytes such as `a@b.c`, local 1–64 bytes, dotted domain 3–253 bytes, no whitespace) | `name` (1–120), `phone` (1–40) |
+
+Country validation checks only for two ASCII letters after trimming and uppercasing; it does not check an ISO 3166-1 assignment registry. Every field rejects control characters (`AddressError::ControlCharacter`). Blank required or `Some("")` optional text fields return `EmptyField`, a blank country returns `MissingCountry`, a non-two-letter (including overlong) country returns `InvalidCountry`, a blank, malformed or overlong email returns `InvalidEmail`, and all other text fields over their byte limit return `TooLong`.

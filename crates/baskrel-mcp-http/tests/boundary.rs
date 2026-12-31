@@ -179,6 +179,9 @@ fn body_json(req: &Request<Vec<u8>>) -> Value {
 fn parse(req: Request<Vec<u8>>) -> Result<Rpc, Response<Vec<u8>>> {
     endpoint().receive(req).unwrap().parse()
 }
+fn parse_with_forms(req: Request<Vec<u8>>) -> Result<Rpc, Response<Vec<u8>>> {
+    endpoint().receive(req).unwrap().parse_with_forms()
+}
 fn malformed(req: Request<Vec<u8>>) -> Response<Vec<u8>> {
     parse(req)
         .err()
@@ -378,4 +381,153 @@ fn invalid_version_metadata_cannot_reflect_arbitrary_values_in_protocol_errors()
     let response = malformed(req);
     assert_eq!(response.status(), 400);
     assert!(!body(&response).to_string().contains("secret"));
+}
+
+fn advertise(mut req: Request<Vec<u8>>, modes: Value) -> Request<Vec<u8>> {
+    let mut data = body_json(&req);
+    data["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"] = modes;
+    *req.body_mut() = data.to_string().into_bytes();
+    req
+}
+
+fn retry(state: &str, confirm: Value) -> Request<Vec<u8>> {
+    let mut req = advertise(call(), json!({"form":{}}));
+    let mut data = body_json(&req);
+    data["id"] = 2.into();
+    data["params"]["requestState"] = state.into();
+    data["params"]["inputResponses"] = json!({"confirm":confirm});
+    *req.body_mut() = data.to_string().into_bytes();
+    req
+}
+
+#[test]
+fn legacy_parser_rejects_form_answers_instead_of_dispatching_a_fresh_call() {
+    for decision in [
+        json!({"action":"decline"}),
+        json!({"action":"accept","content":{"proceed":true}}),
+    ] {
+        let response = malformed(retry("state1", decision));
+        assert_eq!(response.status(), 400);
+        assert_eq!(body(&response)["error"]["code"], -32602);
+    }
+}
+
+#[test]
+fn only_explicit_true_answers_the_prompt() {
+    let yes = json!({"action":"accept","content":{"proceed":true}});
+    let accepted = parse_with_forms(retry("state1", yes.clone())).unwrap();
+    assert_eq!(accepted.id(), 2);
+    assert_eq!(accepted.answer(), Some(("state1", true)));
+    assert!(matches!(accepted.method(), Method::Call { arguments, .. } if arguments == "{}"));
+    let other = parse_with_forms(retry("state2", yes.clone())).unwrap();
+    assert_eq!(other.answer(), Some(("state2", true)));
+    for refusal in [
+        json!({"action":"accept","content":{"proceed":false}}),
+        json!({"action":"decline"}),
+        json!({"action":"cancel"}),
+    ] {
+        let cancelled = parse_with_forms(retry("state1", refusal)).unwrap();
+        assert_eq!(cancelled.answer(), Some(("state1", false)));
+    }
+
+    let mut fake = advertise(call(), json!({}));
+    let mut data = body_json(&fake);
+    data["params"]["arguments"] = json!({"confirmed":true});
+    *fake.body_mut() = data.to_string().into_bytes();
+    let fake = parse(fake).unwrap();
+    assert!(fake.supports_form());
+    assert_eq!(fake.answer(), None);
+    assert!(
+        matches!(fake.method(), Method::Call { arguments, .. } if arguments == r#"{"confirmed":true}"#)
+    );
+    let url_only = parse(advertise(call(), json!({"url":{}}))).unwrap();
+    assert!(!url_only.supports_form());
+
+    let mut req = retry("state1", yes);
+    *req.body_mut() = String::from_utf8(req.body().clone())
+        .unwrap()
+        .replace(
+            r#""proceed":true"#,
+            r#""proceed":false,"\u0070roceed":true"#,
+        )
+        .into_bytes();
+    let duplicate = parse_with_forms(req);
+    let malformed = parse_with_forms(retry("state1", json!({"action":"accept"})));
+    assert!(duplicate.is_err() && malformed.is_err());
+}
+
+#[test]
+fn asks_only_form_clients_and_never_defaults_the_decision() {
+    let rpc = parse(advertise(call(), json!({"form":{}, "url":{}}))).unwrap();
+    assert!(rpc.supports_form());
+    assert_eq!(rpc.id(), "n");
+    let question = "Show the balance change for order 820?";
+    let response = rpc.ask("state1", question);
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        body(&response),
+        json!({
+            "jsonrpc":"2.0", "id":"n", "result":{
+                "resultType":"input_required", "requestState":"state1",
+                "inputRequests":{"confirm":{
+                    "method":"elicitation/create",
+                    "params":{"mode":"form", "message":question, "requestedSchema":{
+                        "type":"object", "properties":{"proceed":{"type":"boolean"}}, "required":["proceed"]
+                    }}
+                }}
+            }
+        })
+    );
+
+    for request in [call(), advertise(call(), json!({"url":{}}))] {
+        let denied = parse(request).unwrap().ask("state1", question);
+        assert_eq!(denied.status(), 400);
+        let data = body(&denied);
+        assert_eq!(data["error"]["code"], -32021);
+        assert_eq!(
+            data["error"]["data"]["requiredCapabilities"],
+            json!({"elicitation":{"form":{}}})
+        );
+        assert!(!data.to_string().contains(question) && !data.to_string().contains("state1"));
+    }
+}
+
+#[test]
+fn rejects_malformed_form_retries_before_dispatch() {
+    let yes = json!({"action":"accept","content":{"proceed":true}});
+    for confirm in [
+        json!({"action":"accept","content":{"proceed":"true"}}),
+        json!({"action":"accept","content":{"proceed":true,"other":false}}),
+        json!({"action":"cancel","content":{"proceed":true}}),
+        json!({"action":"yes","content":{"proceed":true}}),
+        json!({"action":"decline","other":false}),
+    ] {
+        let response = parse_with_forms(retry("state1", confirm)).err().unwrap();
+        assert_eq!(response.status(), 400);
+    }
+    for mut req in [call(), envelope("tools/list"), envelope("server/discover")] {
+        req = advertise(req, json!({}));
+        let mut data = body_json(&req);
+        data["params"]["requestState"] = "state1".into();
+        *req.body_mut() = data.to_string().into_bytes();
+        assert!(parse_with_forms(req.clone()).is_err());
+        data["params"]["inputResponses"] = json!({"confirm":yes});
+        if data["method"] == "tools/call" {
+            data["params"]["inputResponses"]["other"] = yes.clone();
+        }
+        *req.body_mut() = data.to_string().into_bytes();
+        assert!(parse_with_forms(req).is_err());
+    }
+    assert!(parse_with_forms(retry("", yes.clone())).is_err());
+    for modes in [
+        json!(null),
+        json!({"form":true}),
+        json!({"form":{},"url":false}),
+    ] {
+        assert!(parse_with_forms(advertise(retry("state1", yes.clone()), modes)).is_err());
+    }
+    let no_form = advertise(retry("state1", yes), json!({"url":{}}));
+    let response = parse_with_forms(no_form).err().unwrap();
+    assert_eq!(body(&response)["error"]["code"], -32021);
 }

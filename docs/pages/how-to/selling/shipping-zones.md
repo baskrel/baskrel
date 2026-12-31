@@ -2,6 +2,12 @@
 
 Use this Core integration to offer a local courier within a postal prefix and a different service elsewhere. The sample Storefront checkout offers pickup only. A delivery integration supplies the zone table, service catalogue and address form. See [how shipping works](../../explanation/shipping.md).
 
+## Review zones through staff tools
+
+Ask to show every zone and exclusion before changing coverage. With `ReadSettings`, call [`shipping.get_settings`](../../reference/operations/staff-tools.md#tax-and-shipping) with `{}`. Save the revision and complete `settings_json`. Check zone order, priorities and all country, region and postal rules. An inaccessible record does not mean no settings exist.
+
+To [replace settings](shipping-rates.md#preview-a-staff-replacement), keep every unchanged rate and exclusion. A removed postal rule can change the winning zone even if every rate stays the same.
+
 ## Build the coverage table
 
 In `baskrel_shipping::zones`, give each `Zone` a unique positive ID, numeric priority and at least one `ZoneRule`. A rule contains a two-letter country and optionally a region and postal pattern. Build patterns with `PostalPattern::parse`. Omit a field with `None`.

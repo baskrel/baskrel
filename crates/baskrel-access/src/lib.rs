@@ -8,12 +8,14 @@ mod audit;
 mod directory;
 mod dispatch;
 mod limits;
+mod policy;
 use approval::Pending;
 pub use approval::{Challenge, Outcome, Request, Reviewed, Verifier};
 pub use audit::{Action, Audit, Stage};
 pub use directory::Change;
 pub use dispatch::{Dispatch, Invocation, Rejected};
 pub use limits::Limits;
+pub use policy::{Effect, Kind, Policy, Tier};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Protection {
@@ -30,6 +32,11 @@ pub trait Operation: Eq {
     type Permission: Permission;
     fn permission(&self) -> Self::Permission;
     fn target(&self) -> u64;
+    /// Bind the current policy revision and every trusted action code to
+    /// equality and durable command terms. Legacy operations return None.
+    fn policy_terms(&self) -> Option<(u64, &[u32])> {
+        None
+    }
     fn in_scope(&self, actor: Actor, grants: &BTreeSet<Self::Permission>) -> bool;
 }
 
@@ -95,6 +102,7 @@ impl<C> Authorized<C> {
 pub struct Access<C: Operation, V> {
     epoch: u128,
     verifier: V,
+    policy: Option<Policy>,
     audit: Vec<Audit<C::Permission>>,
     pending: BTreeMap<u64, Pending<C>>,
     store: u64,
@@ -134,6 +142,7 @@ impl<C: Operation, V> Access<C, V> {
             store,
             epoch,
             verifier,
+            policy: None,
             audit: Vec::new(),
             pending: BTreeMap::new(),
             profiles: BTreeMap::from([(Profile::Admin, grants.into_iter().collect())]),
@@ -224,24 +233,36 @@ impl<C: Operation, V> Access<C, V> {
             .begin_request(session, now_ms)
             .and_then(|()| self.check(session, now_ms, &command))
             .and_then(|level| match level {
-                Protection::Routine => Ok(Authorized {
+                Tier::Routine => Ok(Authorized {
                     actor: session.actor,
                     command,
                 }),
-                Protection::Confirm => Err(Denied::ConfirmationRequired),
+                Tier::Ask | Tier::Passkey => Err(Denied::ConfirmationRequired),
             });
         self.record(session.actor, now_ms, Stage::Direct, action, None, result)
     }
 
-    fn check(&self, session: Session, now_ms: i64, command: &C) -> Result<Protection, Denied> {
+    fn check(&self, session: Session, now_ms: i64, command: &C) -> Result<Tier, Denied> {
         let grants = self.grants(session, now_ms)?;
-        if !grants.contains(&command.permission()) {
+        let (tier, owner_only) = match (&self.policy, command.policy_terms()) {
+            (None, None) => (Tier::legacy(command.permission()), false),
+            (Some(policy), Some((revision, codes))) if revision == policy.revision() => {
+                policy.resolve(codes)?
+            }
+            _ => return Err(Denied::Mismatch),
+        };
+        if owner_only {
+            self.policy
+                .as_ref()
+                .ok_or(Denied::Mismatch)?
+                .require_owner(session.actor)?;
+        } else if !grants.contains(&command.permission()) {
             return Err(Denied::Permission);
         }
         if !command.in_scope(session.actor, grants) {
             return Err(Denied::Scope);
         }
-        Ok(command.permission().protection())
+        Ok(tier)
     }
 }
 

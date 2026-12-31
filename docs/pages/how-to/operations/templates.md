@@ -38,7 +38,7 @@ Read the current revision with `templates.get`. For a banner at revision 1, send
 }
 ```
 
-Open the [private preview](previews.md). Check the heading, placement, target and escaped text. Send the same edit to `templates.publish` and complete the independent staff confirmation. A changed revision requires loading the latest content and reviewing a new draft.
+Open the [private preview](previews.md). Check the heading, placement, target and escaped text. With both inspection and publication grants for the same kind, send the reviewed edit to `templates.publish`. Legacy publication requires independent confirmation. At adoption this carries over as Passkey. On a [policy gateway](staff-mcp.md#choose-the-approval-for-an-action) check the current tier first. Routine publication applies immediately. A changed revision requires loading the latest content and reviewing a new draft.
 
 ## Try a change in code
 

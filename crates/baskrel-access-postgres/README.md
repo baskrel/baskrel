@@ -24,3 +24,15 @@ Keep `Access::revoke_sessions(person, now_ms)` private to the trusted recovery s
 This removes all of that person's sessions and pending approvals in the store, including expired sessions awaiting cleanup. It preserves profile assignments and grants no replacement session. A retry with no sessions returns zero. Each removed session produces a sign-out audit entry for its profile and client. Separately audit who authorized the credential change, even if there were no sessions. Protect the last administrator's independent recovery path.
 
 Run `scripts/check-postgres.sh -p baskrel-access-postgres` for the [disposable database tests](tests/access.rs).
+
+## Activate owner policy
+
+Stop old workers and apply `0002_staff_policy.sql` before deploying the updated adapter, including legacy deployments. Check runtime access to `policies`, `authorities.policy_digest` and `receipts.independent` before using [owner policy](../../docs/decisions/0013-staff-mcp-policy.md). Migration alone leaves policy inactive. Provision the verified owner with an active Admin assignment. Supply the same `StoredOperation::catalogue()` on every worker, including login and approval workers. Use `Policy::new` for a new policy or `Policy::from_legacy` with the strongest previous protection per effect for adoption. In a separate trusted transaction call `policy::adopt(tx, store, &policy)` once. This discards old business proposals. Fail closed on a missing policy, inconsistent digest or incompatible catalogue.
+
+Use the [staff gateway](../baskrel-staff-postgres/README.md) for these operations inside `run`.
+
+- Call `requests::begin` before allocating a second ID or rejecting a completed call’s old revision. Bind the canonical tool name and arguments separately from the RPC ID. Recheck the original session, grants and record scope before returning a completed receipt. A closed key stays closed.
+- Stage a review with a separate ID for a protected disclosure. Store only versioned, immutable command terms or references in access storage. Expire abandoned payloads in the host. Keep private review and public result references distinct.
+- Commit `requests::complete` with the business change. A Passkey write requires the independent receipt from `execute`. Only the authorized policy command may call `policy::change` inside that callback. A new policy revision closes old prompts while retaining completed receipts.
+
+Run the [policy tests](tests/policy.rs) and rehearse [rollback](../../docs/pages/how-to/operations/staff-mcp.md#roll-back-with-traffic-stopped). Older workers cannot enforce the policy.

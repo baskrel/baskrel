@@ -127,15 +127,15 @@ These come from `baskrel_orders_postgres::Error`.
 | Error | Likely cause |
 | --- | --- |
 | `Database(sqlx::Error::RowNotFound)` from `load` | No order has that ID in this database. |
-| `Invalid` | The currency doesn’t match the order. A note was added to an unknown order. Or the order has payment history and the adapter was built without the `payments` feature. |
-| `Invalid` from `accept` | The order already has changes. Accept it before applying any. |
-| `Conflict` from `accept` | The order ID belongs to different terms or a different acceptance stamp. |
+| `Invalid` | The currency doesn’t match the order. A note was added to an unknown order. The order has payment history and the adapter was built without the `payments` feature. A projected summary column drifted from replay (repair with `rebuild_order_summary`). Or a pre-0.45 legacy row (`summary_revision = -1`) has not been backfilled yet. |
+| `Invalid` from `accept` | The order ID is not positive, `OrderMeta` is invalid, or the order already has changes. Accept it before applying any. |
+| `Conflict` from `accept` | The order ID belongs to different terms, `OrderMeta` or acceptance stamp, or `(store_id, order_number)` is already used by another order in the same store. |
 | `Conflict` from a command | The command ID was used for something else, or the payment is already recorded under another command ID. |
 | `Stale` | The order changed after the employee reviewed it. |
 
 ## One checkout created two orders
 
-Compare the two order IDs and the time each was accepted. Calling `accept` again with the **same** order ID, terms and acceptance stamp returns `Ok(false)` and creates nothing. A second order means the application created a new ID for the retry.
+Compare the two order IDs and the time each was accepted. Calling `accept` again with the **same** order ID, `OrderMeta`, terms and acceptance stamp returns `Ok(false)` and creates nothing (changing valid metadata on the same order ID returns `Error::Conflict`). A second order means the application created a new ID for the retry.
 
 Decide with the customer which order to keep, then cancel the other and refund any payment on it. To prevent it happening again, [finalize the checkout and order together](checkout.md#finalize-the-order-and-session-together).
 

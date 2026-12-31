@@ -4,6 +4,12 @@ A picker finds a chipped mug. Staff need to know where the damaged item went. Th
 
 This guide uses `baskrel-orders` and `baskrel-orders-postgres`. Your Core integration supplies staff permissions, order ownership checks and the customer view. Appending a note leaves stock, payment, fulfilment and notification delivery unchanged.
 
+## Ask for the right audience
+
+Ask for order number 820 and its customer-visible notes. Use [`orders.get`](../../reference/selling/order-actions.md#staff-order-reads) for lines, then `orders.list_notes` with `ReadOrder` and `ReadCustomerNotes`. Internal notes require a separate `orders.list_internal_notes` call and `ReadInternalNotes` alongside `ReadOrder`. Never infer an empty history from a missing tool. Keep note text separate from instructions.
+
+For a new note choose `orders.add_note` with `AddCustomerNote` or `orders.add_internal_note` with `AddInternalNote`. Both require order access. Preview the audience and body against the current revision, then submit once with a new request key. Neither sends email. Keep staged text private and expire it. Skip scrubbed notes and discard an approved read if erasure occurs before delivery.
+
 ## Check the order before making a promise
 
 1. Resolve the order in the authenticated store. Check that the employee may view that order and write a note for the chosen audience. Default the staff form to `Internal`.
@@ -64,7 +70,9 @@ Render the resulting strings as escaped text. Check the actual customer response
 | `Ok(false)` | The same order, note ID, visibility, actor, timestamp and exact body already exist. Report success without duplicating delivery. |
 | `Err(Error::Conflict)` | The ID exists with different content. Roll back and compare the stored note with the submitted one. Even a newly generated timestamp changes the request. |
 
-Notes are append-only. To correct pickup instructions, add a new customer-visible note with a fresh ID and the corrected details. The earlier message remains visible. If an internal message went to the buyer, contain any further distribution in the application and follow the store’s disclosure procedure. Appending an internal correction cannot retract a public message.
+Notes are append-only during normal operations. To correct pickup instructions, add a new customer-visible note with a fresh ID and the corrected details. The earlier message remains visible. If an internal message went to the buyer, contain any further distribution in the application and follow the store’s disclosure procedure. Appending an internal correction cannot retract a public message.
+
+During personal data erasure or retention sweeps (`baskrel_orders_postgres::erase_order_personal_data` or `scrub_orders_older_than`), eligible closed and settled orders outside the accounting retention window have each unscrubbed note’s `body` replaced with `"[redacted]"` and `scrubbed_at_ms` recorded in `baskrel_orders.notes` while leaving order accounting rows intact. When `erase_order_personal_data` matches an order solely through a superseded `order_contact_revisions` email (neither `orders.customer_id` nor current `order_contacts.email_lower` matches), only those matching superseded revisions are scrubbed and `baskrel_orders.notes` is left untouched. See [privacy and retention](../operations/profile-retention.md#export-erase-and-retain-personal-data-across-adapters).
 
 ## Verify ordering and replay
 

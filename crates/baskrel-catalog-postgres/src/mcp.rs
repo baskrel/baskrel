@@ -5,20 +5,25 @@ use crate::products::{
     StoredProduct, StoredVariant, VariantInput, VariantStatus, validate_product_input,
     validate_variant_input,
 };
-use baskrel_access::{Actor, Operation, Permission, Protection};
+use crate::variant_choices::{StoredVariantChoices, VariantChoices, verified_choices};
+use baskrel_access::{Actor, Authorized, Operation, Permission, Protection};
 use baskrel_catalog::bundle::{AllowedChild, BundleDefinition};
+use baskrel_catalog::choices::{Attribute, Prepared, Values, VariantChoice};
 use baskrel_catalog::gallery::{Edit, Gallery, Photo};
 use baskrel_catalog::options::{
     OptionChoice, OptionGroup, OptionScope, ProductFeeOverride, SelectionMode,
 };
-use baskrel_mcp::{Arguments, Error as McpError, Input, Tool};
+use baskrel_mcp::{Arguments, Error as McpError, Field, Input, Output, Tool};
 use baskrel_values::Money;
-use serde::Deserialize;
-use std::collections::BTreeSet;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Permissions for catalog MCP tools.
 ///
-/// Archival (`ArchiveProduct`, `ArchiveVariant`) and deactivation
+/// Choice replacement, archival (`ArchiveProduct`, `ArchiveVariant`) and deactivation
 /// (`DeactivateBundle`, `DeactivateOptionGroup`) require `Protection::Confirm`.
 /// The `Routine` upsert tools reject archiving products/variants, mutating
 /// already-archived records, deactivating active bundles/option groups,
@@ -38,6 +43,7 @@ pub enum CatalogPermission {
     UpsertFeeOverride,
     /// Enumerate products and categories and inspect variants. Excludes stock.
     Browse,
+    ReplaceVariantChoices,
 }
 
 impl Permission for CatalogPermission {
@@ -51,7 +57,8 @@ impl Permission for CatalogPermission {
             | Self::UpsertBundle
             | Self::UpsertOptionGroup
             | Self::UpsertFeeOverride => Protection::Routine,
-            Self::ArchiveProduct
+            Self::ReplaceVariantChoices
+            | Self::ArchiveProduct
             | Self::ArchiveVariant
             | Self::DeactivateBundle
             | Self::DeactivateOptionGroup => Protection::Confirm,
@@ -75,6 +82,13 @@ pub enum CatalogAction {
     ListCategories,
     GetProduct {
         product_id: i64,
+    },
+    GetVariantChoices {
+        product_id: i64,
+    },
+    ReplaceVariantChoices {
+        choices: VariantChoices,
+        expected_revision: Option<u64>,
     },
     UpsertProduct {
         input: ProductInput,
@@ -139,7 +153,10 @@ impl Operation for CatalogCommand {
             | CatalogAction::ListVariants { .. }
             | CatalogAction::GetVariant { .. }
             | CatalogAction::ListCategories => CatalogPermission::Browse,
-            CatalogAction::GetProduct { .. } => CatalogPermission::Read,
+            CatalogAction::GetProduct { .. } | CatalogAction::GetVariantChoices { .. } => {
+                CatalogPermission::Read
+            }
+            CatalogAction::ReplaceVariantChoices { .. } => CatalogPermission::ReplaceVariantChoices,
             CatalogAction::UpsertProduct { .. } => CatalogPermission::UpsertProduct,
             CatalogAction::ArchiveProduct { .. } => CatalogPermission::ArchiveProduct,
             CatalogAction::UpsertVariant { .. } => CatalogPermission::UpsertVariant,
@@ -161,8 +178,10 @@ impl Operation for CatalogCommand {
             CatalogAction::GetVariant { variant_id } => *variant_id,
             CatalogAction::ListVariants { product_id }
             | CatalogAction::GetProduct { product_id }
+            | CatalogAction::GetVariantChoices { product_id }
             | CatalogAction::ArchiveProduct { product_id, .. }
             | CatalogAction::EditGallery { product_id, .. } => *product_id,
+            CatalogAction::ReplaceVariantChoices { choices, .. } => choices.product_id,
             CatalogAction::UpsertProduct { input, .. } => input.product_id,
             CatalogAction::UpsertVariant { input, .. } => input.variant_id,
             CatalogAction::ArchiveVariant { variant_id, .. } => *variant_id,
@@ -193,6 +212,8 @@ pub struct CatalogSnapshot {
     pub store: u64,
     pub product: Option<StoredProduct>,
     pub variant: Option<StoredVariant>,
+    /// Locked choice record for replacement. Use None only for creation or unrelated calls.
+    pub variant_choices: Option<StoredVariantChoices>,
     pub gallery: Option<StoredGallery>,
     pub bundle: Option<StoredBundle>,
     pub option_group: Option<StoredOptionGroup>,
@@ -428,6 +449,173 @@ fn prepare_get_product(
     Ok(CatalogCommand {
         store,
         action: CatalogAction::GetProduct { product_id },
+    })
+}
+
+fn prepare_get_variant_choices(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let product_id = parse_positive_i64_arg(args, "product_id")?;
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::GetVariantChoices { product_id },
+    })
+}
+
+const CHOICE_JSON_LIMIT: usize = 32_768;
+
+fn choice_field(value: impl Serialize) -> Result<Field<CatalogPermission>, McpError> {
+    let text = serde_json::to_string(&value).map_err(|_| McpError::Unavailable)?;
+    if text.chars().count() > CHOICE_JSON_LIMIT {
+        return Err(McpError::Unavailable);
+    }
+    Ok(Field::Untrusted {
+        source: "catalog",
+        text,
+    })
+}
+
+/// Dispatch a permitted read under the host lock. Only allow a complete
+/// definition when every field, product and assigned variant is in scope.
+/// Missing, unchecked, denied or oversized results are unavailable. For
+/// authorized upgrade review, use [`crate::inspect_choices`] separately.
+pub async fn get_variant_choices(
+    tx: &mut crate::Tx<'_>,
+    permit: Authorized<CatalogCommand>,
+    allowed: impl FnOnce(Actor, &VariantChoices) -> bool,
+) -> Result<Output<CatalogPermission>, McpError> {
+    let (actor, cmd) = permit.into_parts();
+    let CatalogAction::GetVariantChoices { product_id } = cmd.action else {
+        return Err(McpError::InvalidArguments);
+    };
+    let (stored, prepared) = verified_choices(tx, cmd.store, &[product_id])
+        .await
+        .map_err(|_| McpError::Unavailable)?
+        .pop()
+        .ok_or(McpError::Unavailable)?;
+    let choices = stored.choices;
+    if !allowed(actor, &choices) {
+        return Err(McpError::Unavailable);
+    }
+    let groups: BTreeMap<_, _> = choices
+        .variants
+        .iter()
+        .filter_map(|row| {
+            let groups = prepared.groups(row.variant_id);
+            (!groups.is_empty()).then_some((row.variant_id, groups))
+        })
+        .collect();
+    #[derive(Serialize)]
+    struct Definition {
+        attributes: Vec<Attribute>,
+        variants: Vec<VariantChoice>,
+    }
+    let definition = Definition {
+        attributes: choices.attributes,
+        variants: choices.variants,
+    };
+    Ok([
+        ("product_id", Field::Integer(product_id)),
+        ("revision", Field::Integer(stored.revision as i64)),
+        ("choices_json", choice_field(definition)?),
+        ("groups_json", choice_field(groups)?),
+    ]
+    .into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChoicesDto {
+    attributes: Vec<AttributeDto>,
+    variants: Vec<AssignmentDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttributeDto {
+    key: String,
+    values: Vec<String>,
+    default: Option<String>,
+    global: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignmentDto {
+    variant_id: i64,
+    #[serde(deserialize_with = "unique_values")]
+    values: Values,
+}
+
+fn unique_values<'de, D: Deserializer<'de>>(decoder: D) -> Result<Values, D::Error> {
+    struct UniqueValues;
+    impl<'de> Visitor<'de> for UniqueValues {
+        type Value = Values;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("assignment with unique keys")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut values = Values::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if values.insert(key, value).is_some() {
+                    return Err(de::Error::custom("duplicate assignment key"));
+                }
+            }
+            Ok(values)
+        }
+    }
+    decoder.deserialize_map(UniqueValues)
+}
+
+fn prepare_replace_variant_choices(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let product_id = parse_positive_i64_arg(args, "product_id")?;
+    let expected_revision = parse_optional_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        product_id,
+        expected_revision,
+        snapshot
+            .variant_choices
+            .as_ref()
+            .map(|row| (row.store, row.choices.product_id, row.revision)),
+    )?;
+    let dto: ChoicesDto =
+        serde_json::from_str(args.text("choices_json")?).map_err(|_| McpError::InvalidArguments)?;
+    let choices = VariantChoices {
+        product_id,
+        attributes: dto
+            .attributes
+            .into_iter()
+            .map(|a| Attribute {
+                key: a.key,
+                values: a.values,
+                default: a.default,
+                global: a.global,
+            })
+            .collect(),
+        variants: dto
+            .variants
+            .into_iter()
+            .map(|v| VariantChoice {
+                variant_id: v.variant_id,
+                values: v.values,
+            })
+            .collect(),
+    };
+    Prepared::new(product_id, &choices.attributes, &choices.variants)
+        .map_err(|_| McpError::InvalidArguments)?;
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::ReplaceVariantChoices {
+            choices,
+            expected_revision,
+        },
     })
 }
 
@@ -843,6 +1031,9 @@ fn prepare_upsert_fee_override(
 /// Build the closed set of catalog MCP tools. For Browse, supply the trusted
 /// store and dispatch to [`crate::list_products_page`], [`crate::list_variants_for_product`],
 /// [`crate::load_variant`] or [`crate::list_taxonomy_terms`] (only [`crate::CATEGORY_TAXONOMY`]).
+/// Dispatch choice reads with [`get_variant_choices`]. Rebuild replacements
+/// from current records at review and confirmation. Only send confirmed
+/// terms to [`crate::upsert_variant_choices`].
 /// Apply host visibility and field restrictions before returning results.
 pub fn tools() -> Vec<Tool<CatalogCommand, CatalogSnapshot>> {
     vec![
@@ -917,6 +1108,24 @@ pub fn tools() -> Vec<Tool<CatalogCommand, CatalogSnapshot>> {
             permission: CatalogPermission::Read,
             inputs: GET_PRODUCT_INPUTS,
             prepare: prepare_get_product,
+        },
+        Tool {
+            name: "catalog.get_variant_choices",
+            description: "Read the ordered definition, revision and reachable combinations by variant for one product. Stock requires separate inventory access.",
+            permission: CatalogPermission::Read,
+            inputs: GET_PRODUCT_INPUTS,
+            prepare: prepare_get_variant_choices,
+        },
+        Tool {
+            name: "catalog.replace_variant_choices",
+            description: "Request confirmation to replace all attributes and variant assignments. Supply choices_json with ordered attributes and variants, and the choice revision as text (empty to create).",
+            permission: CatalogPermission::ReplaceVariantChoices,
+            inputs: &[
+                Input::Positive("product_id"),
+                Input::Text("choices_json", CHOICE_JSON_LIMIT),
+                Input::Text("expected_revision", 20),
+            ],
+            prepare: prepare_replace_variant_choices,
         },
         Tool {
             name: "catalog.upsert_product",

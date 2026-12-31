@@ -9,7 +9,17 @@ mod cancellation;
 #[cfg(feature = "inventory")]
 mod increase;
 #[cfg(feature = "inventory")]
-pub use increase::{IncreaseReceipt, increase};
+pub use increase::{IncreaseReceipt, increase, increase_selected};
+mod choices;
+pub use choices::{LineChoices, Purchase, line_history};
+mod contacts;
+pub use contacts::{
+    OrderContact, OrderContactCommand, OrderContactPermission, OrderContactReceipt,
+    OrderContactRevision, StoredOrderContact, load_order_contact, load_order_contact_history,
+    save_order_contact, update_order_contact,
+};
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod metadata;
 pub use metadata::{
     LineMetadata, StockComponent, backfill_standalone_declaration, is_bundle_line,
@@ -18,31 +28,49 @@ pub use metadata::{
 };
 mod notes;
 pub use notes::{append_note, list_notes};
+mod privacy;
+pub use privacy::{
+    ExportedOrderNote, OrderErasureReport, OrderPersonalData, OrderRetentionReason, RetainedOrder,
+    erase_order_personal_data, export_order_personal_data, scrub_orders_older_than,
+};
+#[cfg(feature = "inventory")]
+mod promises;
+#[cfg(feature = "inventory")]
+pub use promises::{Promise, load_promises, reserve_reviewed};
 pub mod quote;
 #[cfg(feature = "inventory")]
 mod returns;
 #[cfg(feature = "inventory")]
 pub use returns::{BundleReturnReceipt, ReturnReceipt, return_bundle_line, return_line};
+mod query;
 mod revisions;
 mod shipments;
+mod summary;
 #[cfg(feature = "inventory")]
 pub use cancellation::{CancellationReceipt, cancel};
 pub use shipments::{Shipment, list_shipments, record_shipment};
 #[cfg(all(feature = "inventory", feature = "payments"))]
 mod unpaid;
 #[cfg(all(feature = "inventory", feature = "payments"))]
-pub use unpaid::{cancel_if_unpaid, unpaid_candidates};
+pub use unpaid::{Commitment, cancel_if_unpaid, commitment, unpaid_candidates};
 #[cfg(feature = "inventory")]
 mod stock_links;
 #[cfg(feature = "inventory")]
 mod substitution;
-pub use revisions::{Command, Receipt, apply};
+#[cfg(feature = "mcp")]
+pub use query::list_scoped;
+pub use query::{
+    BalanceFilter, OrderCursor, OrderFilter, OrderNumberQuery, OrderPage, OrderSort,
+    get_order_summary, get_order_summary_by_number, list_orders,
+};
+pub use revisions::{Command, Receipt, apply, apply_selected};
 #[cfg(feature = "payments")]
 pub use revisions::{
     reconcile, reconcile_refund, request_authorize, request_capture_from_authorization,
 };
 #[cfg(feature = "inventory")]
-pub use substitution::{SubstitutionReceipt, substitute};
+pub use substitution::{SubstitutionReceipt, substitute, substitute_selected};
+pub use summary::{OrderMeta, OrderStatus, OrderSummary, rebuild_order_summary};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -51,6 +79,7 @@ pub enum Error {
     Invalid,
     Conflict,
     Stale,
+    Unauthorized,
     Order(baskrel_orders::Error),
     #[cfg(feature = "inventory")]
     Stock(baskrel_inventory_postgres::Error),
@@ -99,55 +128,160 @@ pub trait Currency: Copy + Eq {
 pub async fn accept<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
+    meta: &OrderMeta,
     order: &Order<C, U>,
 ) -> Result<bool, Error> {
-    if !order.history().is_empty() {
+    accept_selected(tx, id, meta, order, &choices::plain(order.original())).await
+}
+
+/// Accept the reviewed merchandise classifications together with the original quote.
+pub async fn accept_selected<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+) -> Result<bool, Error> {
+    if id <= 0 || !order.history().is_empty() {
         return Err(Error::Invalid);
     }
+    choices::validate(order.original(), lines)?;
+    let vmeta = summary::validate_meta(meta)?;
+    let order_summary = order.summary()?;
+    let projected = summary::ProjectedColumns::from_summary(&order_summary)?;
     let stamp = order.accepted();
     let currency = order.original().totals.gross.currency;
     let result = sqlx::query(
-        "INSERT INTO baskrel_orders.orders(order_id,currency,actor,accepted_ms)
-        VALUES($1,$2,$3,$4) ON CONFLICT(order_id) DO NOTHING",
+        "INSERT INTO baskrel_orders.orders(
+            order_id, currency, actor, accepted_ms, revision,
+            store_id, customer_id, order_number, channel,
+            summary_revision, status, updated_ms, completed_ms, cancelled_ms,
+            net_minor, tax_minor, gross_minor, captured_minor, refunded_minor,
+            net_captured_minor, balance_minor, has_pending_capture, has_pending_refund,
+            line_count
+        )
+        VALUES(
+            $1, $2, $3, $4, 0,
+            $5, $6, $7, $8,
+            0, $9, $10, $11, $12,
+            $13, $14, $15, $16, $17,
+            $18, $19, $20, $21,
+            $22
+        )
+        ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(currency.code())
     .bind(i64::try_from(stamp.actor).map_err(|_| Error::Invalid)?)
     .bind(stamp.at_ms)
+    .bind(vmeta.store_id)
+    .bind(vmeta.customer_id)
+    .bind(vmeta.order_number)
+    .bind(vmeta.channel)
+    .bind(projected.status)
+    .bind(projected.updated_ms)
+    .bind(projected.completed_ms)
+    .bind(projected.cancelled_ms)
+    .bind(projected.net_minor)
+    .bind(projected.tax_minor)
+    .bind(projected.gross_minor)
+    .bind(projected.captured_minor)
+    .bind(projected.refunded_minor)
+    .bind(projected.net_captured_minor)
+    .bind(projected.balance_minor)
+    .bind(projected.has_pending_capture)
+    .bind(projected.has_pending_refund)
+    .bind(projected.line_count)
     .execute(&mut **tx)
     .await?;
     if result.rows_affected() == 0 {
-        let previous = original(tx, id, currency).await?;
+        let Some((header, previous)) = original_optional(tx, id, currency).await? else {
+            return Err(Error::Conflict);
+        };
+        if header.summary_revision == -1 {
+            return Err(Error::Invalid);
+        }
+        let stored_meta = header.meta()?;
         if previous.accepted() != stamp
+            || stored_meta != *meta
             || !quote::matches_replay(previous.original(), order.original())
         {
             return Err(Error::Conflict);
         }
+        choices::check_replay(tx, id, 0, lines).await?;
         return Ok(false);
     }
     quote::save(tx, id, 0, order.original()).await?;
+    choices::save(tx, id, 0, lines).await?;
     Ok(true)
+}
+
+async fn original_optional<C: Currency, U: Copy + Eq + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+) -> Result<Option<(summary::OrderHeaderRow, Order<C, U>)>, Error> {
+    let header: Option<summary::OrderHeaderRow> =
+        sqlx::query_as(summary::SELECT_HEADER_BY_ID_FOR_UPDATE)
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    if header.currency != currency.code() {
+        return Err(Error::Invalid);
+    }
+    let stamp = Stamp {
+        actor: u64::try_from(header.actor).map_err(|_| Error::Invalid)?,
+        at_ms: header.accepted_ms,
+    };
+    let order = Order::new(quote::load(tx, id, 0, currency).await?, stamp)?;
+    Ok(Some((header, order)))
 }
 
 async fn original<C: Currency, U: Copy + Eq + From<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
     currency: C,
-) -> Result<Order<C, U>, Error> {
-    let (code, actor, at_ms): (String, i64, i64) = sqlx::query_as(
-        "SELECT currency,actor,accepted_ms FROM baskrel_orders.orders WHERE order_id=$1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_one(&mut **tx)
-    .await?;
-    if code != currency.code() {
+) -> Result<(summary::OrderHeaderRow, Order<C, U>), Error> {
+    let header: summary::OrderHeaderRow = sqlx::query_as(summary::SELECT_HEADER_BY_ID_FOR_UPDATE)
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if header.currency != currency.code() {
         return Err(Error::Invalid);
     }
     let stamp = Stamp {
-        actor: u64::try_from(actor).map_err(|_| Error::Invalid)?,
-        at_ms,
+        actor: u64::try_from(header.actor).map_err(|_| Error::Invalid)?,
+        at_ms: header.accepted_ms,
     };
-    Ok(Order::new(quote::load(tx, id, 0, currency).await?, stamp)?)
+    let order = Order::new(quote::load(tx, id, 0, currency).await?, stamp)?;
+    Ok((header, order))
+}
+
+pub(crate) async fn load_raw_with_header<C: Currency, U: Copy + Eq + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+) -> Result<(summary::OrderHeaderRow, Order<C, U>), Error> {
+    let (header, mut order) = original(tx, id, currency).await?;
+    revisions::replay(tx, id, currency, &mut order).await?;
+    Ok((header, order))
+}
+
+pub(crate) async fn load_backfilled<C: Currency, U: Copy + Eq + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+) -> Result<Order<C, U>, Error> {
+    let (header, order) = load_raw_with_header(tx, id, currency).await?;
+    if header.summary_revision == -1 {
+        return Err(Error::Invalid);
+    }
+    let computed = order.summary()?;
+    header.verify_matches(&computed)?;
+    Ok(order)
 }
 
 pub async fn load<C: Currency, U: Copy + Eq + From<i64>>(
@@ -155,7 +289,10 @@ pub async fn load<C: Currency, U: Copy + Eq + From<i64>>(
     id: i64,
     currency: C,
 ) -> Result<Order<C, U>, Error> {
-    let mut order = original(tx, id, currency).await?;
-    revisions::replay(tx, id, currency, &mut order).await?;
+    let (header, order) = load_raw_with_header(tx, id, currency).await?;
+    if header.summary_revision >= 0 {
+        let computed = order.summary()?;
+        header.verify_matches(&computed)?;
+    }
     Ok(order)
 }

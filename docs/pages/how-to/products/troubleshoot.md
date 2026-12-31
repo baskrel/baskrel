@@ -108,7 +108,7 @@ A staff tool reports most refusals as `InvalidArguments`. It also [rejects free 
 
 ## Search is missing or out of date
 
-The index is a copy. Core never updates it when you edit the catalogue. [Diagnose the missing result](search.md#diagnose-a-missing-result), then [rebuild](reindex.md) if needed. Price sorting without a currency returns `Error::Invalid(baskrel_search::Error::InvalidFacet)`.
+The index is a copy. Core never updates it when you edit the catalogue. [Diagnose the missing result](search.md#diagnose-a-missing-result), then [rebuild generic search documents](reindex.md) or [stage a rebuild for `SearchPool::catalogue`](../../reference/products/search.md#rebuild-during-catalogue-traffic) if needed. Price sorting without a currency returns `Error::Invalid(baskrel_search::Error::InvalidFacet)`.
 
 ## The wrong photo shows
 

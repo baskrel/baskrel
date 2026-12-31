@@ -1,5 +1,6 @@
 //! Resolve a catalogue offer for one sales channel.
 #![forbid(unsafe_code)]
+pub mod choices;
 
 /// Errors returned by catalogue pricing, unit-bound, bundle, and option validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

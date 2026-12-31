@@ -1,5 +1,7 @@
 # Decision 008 · Staff tools and independent approval
 
+[Decision 013](0013-staff-mcp-policy.md) adds owner-selected approval tiers to the authenticated gateway. Legacy confirmation keeps its independent review.
+
 [Decision 007](0007-staff-access.md) defines the authority. Staff need to read a catalogue entry without exposing restricted stock figures. An instruction in a customer note must never suffice to refund an order, even in an administrator session.
 
 ## One protected command

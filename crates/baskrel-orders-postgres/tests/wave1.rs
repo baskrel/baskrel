@@ -102,7 +102,13 @@ async fn credit_charge_persists_replays_and_survives_no_default_features() {
     };
 
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         assert_eq!(
             apply(
                 tx,
@@ -254,7 +260,13 @@ async fn zero_net_shipping_with_tax_cancel_persists_and_replays() {
     let order = Order::new(accepted, stamp(10)).unwrap();
 
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         let r = apply(
             tx,
             id,
@@ -323,7 +335,13 @@ async fn credit_charge_persists_on_completed_order() {
     let order = base_order(1, 2_000, 1_000);
     let gross = order.totals().gross;
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         apply(
             tx,
             id,
@@ -426,7 +444,13 @@ async fn return_line_orchestrates_order_and_inventory_atomically() {
     let order = Order::new(accepted, stamp(10)).unwrap();
     let opening = Quantity::from_thousandths(3_000, unit);
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         stock::load_opening(tx, &[opening]).await.unwrap();
         stock::reserve(tx, key, "web", i64::MAX, &[opening])
             .await
@@ -712,7 +736,13 @@ async fn return_line_rejects_multi_component_and_handles_inventory_only_zero_bal
     };
     let opening2 = Quantity::from_thousandths(1_000, unit2);
     transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components(
             tx,
             id,
@@ -811,7 +841,13 @@ async fn return_line_rejects_multi_component_and_handles_inventory_only_zero_bal
     )
     .unwrap();
     transaction(&mut db, async |tx| {
-        accept(tx, id_mismatch, &single_order).await?;
+        accept(
+            tx,
+            id_mismatch,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &single_order,
+        )
+        .await?;
         save_stock_components(
             tx,
             id_mismatch,
@@ -960,7 +996,13 @@ async fn return_line_rejects_classified_pack_multiplier_without_mutation() {
 
     let opening = Quantity::from_thousandths(6_000, component_key);
     let completed = transaction(&mut db, async |tx| {
-        accept(tx, id, &order).await?;
+        accept(
+            tx,
+            id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         save_stock_components_classified(
             tx,
             id,
@@ -1084,7 +1126,13 @@ async fn request_capture_from_authorization_and_reconcile_end_to_end() {
                             auth_minor: i64| {
         let initial = Order::new(product_quote(1, order_gross_minor), stamp(10)).unwrap();
         transaction(db, async |tx| {
-            accept(tx, order_id, &initial).await?;
+            accept(
+                tx,
+                order_id,
+                &baskrel_orders_postgres::OrderMeta::for_store(1),
+                &initial,
+            )
+            .await?;
             pay::start_authorize(
                 tx,
                 order_id,
@@ -1571,7 +1619,13 @@ async fn request_authorize_locks_order_snapshots_terms_and_checks_replay_and_con
     let op_id = 9430101u64;
     let initial = Order::new(product_quote(1, 10_000), stamp(10)).unwrap();
     transaction(&mut db, async |tx| {
-        accept(tx, order_id, &initial).await?;
+        accept(
+            tx,
+            order_id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &initial,
+        )
+        .await?;
         apply(
             tx,
             order_id,
@@ -1742,7 +1796,13 @@ async fn request_authorize_locks_order_snapshots_terms_and_checks_replay_and_con
     let auth_guard = 9430201u64;
     let initial_guard = Order::new(product_quote(1, 10_000), stamp(10)).unwrap();
     transaction(&mut db, async |tx| {
-        accept(tx, order_guard, &initial_guard).await?;
+        accept(
+            tx,
+            order_guard,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &initial_guard,
+        )
+        .await?;
         apply(
             tx,
             order_guard,
@@ -1906,7 +1966,13 @@ async fn request_refund_seeds_attempt_inquiry_requested_ms_and_expires_on_late_p
     };
 
     transaction(&mut db, async |tx| {
-        accept(tx, order_id, &order).await?;
+        accept(
+            tx,
+            order_id,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &order,
+        )
+        .await?;
         apply(
             tx,
             order_id,
@@ -2075,7 +2141,13 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
     let cancelled_op = 9431001u64;
     let initial = Order::new(product_quote(1, 5_000), stamp(10)).unwrap();
     transaction(&mut db, async |tx| {
-        accept(tx, cancelled_order, &initial).await?;
+        accept(
+            tx,
+            cancelled_order,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &initial,
+        )
+        .await?;
         apply(
             tx,
             cancelled_order,
@@ -2121,9 +2193,17 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
     // request_authorize starts waiting, then commits before request_authorize reads state.
     let race_order = 94311;
     let race_op = 9431101u64;
-    transaction(&mut db, async |tx| accept(tx, race_order, &initial).await)
+    transaction(&mut db, async |tx| {
+        accept(
+            tx,
+            race_order,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &initial,
+        )
         .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let locker_url = url.clone();
     let locker = tokio::spawn(async move {
@@ -2180,7 +2260,13 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
     let completed_op = 9431201u64;
     let gross = initial.totals().gross;
     transaction(&mut db, async |tx| {
-        accept(tx, completed_order, &initial).await?;
+        accept(
+            tx,
+            completed_order,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &initial,
+        )
+        .await?;
         apply(
             tx,
             completed_order,
@@ -2242,7 +2328,13 @@ async fn request_authorize_rejects_terminal_orders_and_preserves_existing_confli
     let existing_order = 94313;
     let existing_op = 9431301u64;
     let replay_err = transaction(&mut db, async |tx| {
-        accept(tx, existing_order, &initial).await?;
+        accept(
+            tx,
+            existing_order,
+            &baskrel_orders_postgres::OrderMeta::for_store(1),
+            &initial,
+        )
+        .await?;
         let inserted = request_authorize::<Cad, i64>(
             tx,
             existing_order,

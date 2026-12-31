@@ -97,7 +97,7 @@ pub async fn accept(
 
 ## Work the queue
 
-Authorize each read and change for the store in your application. Both `list` and `load` return private data. Filter `list` by kind and status, request 1 to 200 records, then use the last returned ID as `after_id`. Results are in ascending ID order.
+Authorize each read and change for the store in your application. Both `list` and `load` return private data for unscrubbed enquiries only: rows scrubbed via `scrub_submissions_by_email` or `scrub_submissions_older_than` (`scrubbed_at_ms IS NOT NULL`, `payload_json = {}`) are omitted from `list` so staff queue pagination continues uninterrupted, return `Ok(None)` from `load`, and fail with `Error::Invalid` on `transition_status`. Filter `list` by kind and status, request 1 to 200 records, then use the last returned ID as `after_id`. Results are in ascending ID order.
 
 For Robin’s enquiry, call `transition_status` with the current revision, a trusted staff actor, time in milliseconds and the intended assignee. The assignment replaces the old one. Passing `None` clears it.
 

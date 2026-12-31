@@ -202,6 +202,7 @@ dependencies = [
  "baskrel-mcp",
  "baskrel-passkeys",
  "baskrel-postgres",
+ "sha2",
  "sqlx",
  "tokio",
  "webauthn-authenticator-rs",
@@ -214,12 +215,16 @@ dependencies = [
  "baskrel-pricing",
  "baskrel-tax",
  "baskrel-values",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "baskrel-carts-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-cart",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
@@ -230,6 +235,7 @@ version = "0.45.0"
 dependencies = [
  "baskrel-pricing",
  "baskrel-values",
+ "serde",
 ]
 
 [[package]]
@@ -237,6 +243,7 @@ name = "baskrel-catalog-postgres"
 version = "0.45.0"
 dependencies = [
  "baskrel-access",
+ "baskrel-cart",
  "baskrel-catalog",
  "baskrel-invoices",
  "baskrel-mcp",
@@ -254,6 +261,22 @@ dependencies = [
 name = "baskrel-checkout-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-cart",
+ "baskrel-carts-postgres",
+ "baskrel-catalog-postgres",
+ "baskrel-inventory",
+ "baskrel-inventory-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
+ "baskrel-payments-postgres",
+ "baskrel-postgres",
+ "baskrel-pricing",
+ "baskrel-search",
+ "baskrel-search-postgres",
+ "baskrel-tax",
+ "baskrel-values",
+ "serde",
+ "serde_json",
  "sha2",
  "sqlx",
  "tokio",
@@ -311,7 +334,9 @@ dependencies = [
  "baskrel-mcp",
  "baskrel-oauth",
  "baskrel-postgres",
+ "baskrel-values",
  "http",
+ "serde",
  "serde_json",
  "sha2",
  "sqlx",
@@ -381,6 +406,8 @@ dependencies = [
  "baskrel-mail",
  "baskrel-mail-postgres",
  "baskrel-postgres",
+ "baskrel-values",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",
@@ -429,6 +456,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-jobs"
+version = "0.45.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "baskrel-jobs-postgres"
+version = "0.45.0"
+dependencies = [
+ "baskrel-access",
+ "baskrel-coupons",
+ "baskrel-coupons-postgres",
+ "baskrel-jobs",
+ "baskrel-mail",
+ "baskrel-mail-postgres",
+ "baskrel-mcp",
+ "baskrel-postgres",
+ "baskrel-values",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-mail"
 version = "0.45.0"
 dependencies = [
@@ -444,9 +498,13 @@ dependencies = [
 name = "baskrel-mail-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
  "baskrel-invoices",
  "baskrel-mail",
+ "baskrel-mcp",
+ "baskrel-orders-postgres",
  "baskrel-postgres",
+ "baskrel-values",
  "serde",
  "serde_json",
  "sha2",
@@ -475,6 +533,7 @@ dependencies = [
  "baskrel-marketing",
  "baskrel-postgres",
  "baskrel-values",
+ "serde",
  "sha2",
  "sqlx",
  "tokio",
@@ -561,11 +620,15 @@ dependencies = [
 name = "baskrel-orders-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
+ "baskrel-access-postgres",
  "baskrel-cart",
  "baskrel-inventory",
  "baskrel-inventory-postgres",
  "baskrel-mail",
  "baskrel-mail-postgres",
+ "baskrel-mcp",
+ "baskrel-order-workflow",
  "baskrel-orders",
  "baskrel-payments",
  "baskrel-payments-postgres",
@@ -574,6 +637,12 @@ dependencies = [
  "baskrel-tax",
  "baskrel-tax-postgres",
  "baskrel-values",
+ "getrandom",
+ "hex",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
 ]
@@ -720,6 +789,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-privacy-postgres"
+version = "0.45.0"
+dependencies = [
+ "baskrel-cart",
+ "baskrel-customer-accounts-postgres",
+ "baskrel-forms",
+ "baskrel-forms-postgres",
+ "baskrel-mail",
+ "baskrel-mail-postgres",
+ "baskrel-marketing",
+ "baskrel-marketing-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
+ "baskrel-payments-postgres",
+ "baskrel-postgres",
+ "baskrel-tax",
+ "baskrel-values",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-rate-limit"
 version = "0.45.0"
 dependencies = [
@@ -747,12 +841,16 @@ dependencies = [
 name = "baskrel-reports-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
  "baskrel-mail",
  "baskrel-mail-postgres",
+ "baskrel-mcp",
  "baskrel-postgres",
  "baskrel-reports",
+ "hmac",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
 ]
@@ -761,6 +859,7 @@ dependencies = [
 name = "baskrel-search"
 version = "0.45.0"
 dependencies = [
+ "baskrel-catalog",
  "serde",
  "unicode-normalization",
 ]
@@ -769,8 +868,11 @@ dependencies = [
 name = "baskrel-search-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-catalog",
  "baskrel-postgres",
  "baskrel-search",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
@@ -820,6 +922,8 @@ dependencies = [
 name = "baskrel-shipping-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
+ "baskrel-mcp",
  "baskrel-shipping",
  "baskrel-values",
  "serde",
@@ -835,13 +939,33 @@ dependencies = [
  "base64 0.23.1",
  "baskrel-access",
  "baskrel-access-postgres",
+ "baskrel-cart",
+ "baskrel-catalog-postgres",
+ "baskrel-coupons-postgres",
+ "baskrel-customer-accounts-postgres",
+ "baskrel-evidence-postgres",
+ "baskrel-feeds",
+ "baskrel-inventory-postgres",
  "baskrel-mcp",
  "baskrel-mcp-http",
  "baskrel-oauth",
  "baskrel-oauth-postgres",
+ "baskrel-orders",
+ "baskrel-orders-postgres",
  "baskrel-passkeys",
  "baskrel-passkeys-postgres",
+ "baskrel-payments-postgres",
+ "baskrel-pos-postgres",
+ "baskrel-reports",
+ "baskrel-seo-postgres",
+ "baskrel-shipping-postgres",
+ "baskrel-tax",
+ "baskrel-template-mcp",
+ "baskrel-values",
+ "getrandom",
+ "hmac",
  "http",
+ "serde",
  "serde_json",
  "sha2",
  "sqlx",
@@ -950,9 +1074,13 @@ dependencies = [
 name = "baskrel-tax-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
+ "baskrel-mcp",
  "baskrel-tax",
  "baskrel-values",
  "csv",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
 ]
@@ -2980,7 +3108,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx-core",
+ "sqlx-mysql",
  "sqlx-postgres",
+ "sqlx-sqlite",
  "syn 2.0.119",
  "thiserror 2.0.21",
  "tokio",

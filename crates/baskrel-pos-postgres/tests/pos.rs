@@ -1551,6 +1551,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
                 basket_id: Some(1),
                 expected_basket_revision: Some(resumed.revision()),
                 order_id: 50_001,
+                order_number: None,
                 order: &order,
                 line_metadata: &line_meta,
                 channel: "pos",
@@ -1644,6 +1645,7 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
                 basket_id: Some(1),
                 expected_basket_revision: Some(resumed.revision()),
                 order_id: 50_001,
+                order_number: None,
                 order: &order,
                 line_metadata: &line_meta,
                 channel: "pos",
@@ -1894,6 +1896,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                 basket_id: Some(101),
                 expected_basket_revision: Some(basket_a.revision()),
                 order_id: 60_001,
+                order_number: None,
                 order: &order_a,
                 line_metadata: &meta_a,
                 channel: "pos",
@@ -2174,6 +2177,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                 basket_id: Some(102),
                 expected_basket_revision: Some(basket_b.revision()),
                 order_id: 60_002,
+                order_number: None,
                 order: &order_b,
                 line_metadata: &meta_b,
                 channel: "pos",
@@ -2441,6 +2445,7 @@ async fn counter_shortfall_protects_web_hold_and_post_capture_return_reclassifie
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 70_001,
+                order_number: None,
                 order: &order,
                 line_metadata: &meta,
                 channel: "pos",
@@ -2869,6 +2874,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                 basket_id: Some(301),
                 expected_basket_revision: Some(b.revision()),
                 order_id: 80_001,
+                order_number: None,
                 order: &order,
                 line_metadata: &meta,
                 channel: "pos",
@@ -2955,6 +2961,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 80_002,
+                order_number: None,
                 order: &ord_dur,
                 line_metadata: &meta_dur,
                 channel: "pos",
@@ -3430,6 +3437,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         basket_id: None,
                         expected_basket_revision: None,
                         order_id: 80_011,
+                        order_number: None,
                         order: &order_c1,
                         line_metadata: &meta_1,
                         channel: "pos",
@@ -3488,6 +3496,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         basket_id: None,
                         expected_basket_revision: None,
                         order_id: 80_012,
+                        order_number: None,
                         order: &order_c2,
                         line_metadata: &meta_2,
                         channel: "pos",
@@ -3563,6 +3572,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         basket_id: None,
                         expected_basket_revision: None,
                         order_id: 80_013,
+                        order_number: None,
                         order: &order_p1,
                         line_metadata: &meta_p1,
                         channel: "pos",
@@ -3621,6 +3631,7 @@ async fn enforces_lock_order_isolation_replay_parity_and_access_revocation() {
                         basket_id: None,
                         expected_basket_revision: None,
                         order_id: 80_014,
+                        order_number: None,
                         order: &order_p2,
                         line_metadata: &meta_p2,
                         channel: "pos",
@@ -3793,6 +3804,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 730_001,
+                order_number: None,
                 order: &tiny_order,
                 line_metadata: &tiny_meta,
                 channel: "pos",
@@ -3879,6 +3891,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 730_002,
+                order_number: None,
                 order: &two_order,
                 line_metadata: &two_meta,
                 channel: "pos",
@@ -3940,6 +3953,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 730_003,
+                order_number: None,
                 order: &mix_order,
                 line_metadata: &mix_meta,
                 channel: "pos",
@@ -4115,6 +4129,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 730_004,
+                order_number: None,
                 order: &mgc_order,
                 line_metadata: &mgc_meta,
                 channel: "pos",
@@ -4262,6 +4277,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 basket_id: Some(730),
                 expected_basket_revision: Some(b_part_730.revision()),
                 order_id: 730_005,
+                order_number: None,
                 order: &part_order,
                 line_metadata: &part_meta,
                 channel: "pos",
@@ -4316,6 +4332,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 basket_id: Some(730),
                 expected_basket_revision: Some(b_part_730.revision()),
                 order_id: 730_005,
+                order_number: None,
                 order: &part_order,
                 line_metadata: &part_meta,
                 channel: "pos",
@@ -4364,6 +4381,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 basket_id: Some(730),
                 expected_basket_revision: Some(b_part_730.revision()),
                 order_id: 730_005,
+                order_number: None,
                 order: &part_order,
                 line_metadata: &part_meta,
                 channel: "pos",
@@ -4668,6 +4686,7 @@ async fn review_round_1_return_replay_rounding_zero_lock_order_shortfall_and_rec
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 730_006,
+                order_number: None,
                 order: &tiny2_order,
                 line_metadata: &tiny2_meta,
                 channel: "pos",
@@ -4854,6 +4873,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 830_001,
+                order_number: None,
                 order: &ord_c1,
                 line_metadata: &meta_c1,
                 channel: "pos",
@@ -4901,6 +4921,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     basket_id: None,
                     expected_basket_revision: None,
                     order_id: 830_001,
+                    order_number: None,
                     order: &ord_c1,
                     line_metadata: &meta_c1,
                     channel: "pos",
@@ -4951,6 +4972,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 830_002,
+                order_number: None,
                 order: &ord_i1,
                 line_metadata: &meta_i1,
                 channel: "pos",
@@ -5030,6 +5052,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 830_002,
+                order_number: None,
                 order: &ord_i1,
                 line_metadata: &meta_i1,
                 channel: "pos",
@@ -5080,6 +5103,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 830_003,
+                order_number: None,
                 order: &ord_gc2,
                 line_metadata: &meta_gc2,
                 channel: "pos",
@@ -5220,6 +5244,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 basket_id: Some(601),
                 expected_basket_revision: Some(9),
                 order_id: 830_004,
+                order_number: None,
                 order: &ord_ov,
                 line_metadata: &meta_ov,
                 channel: "pos",
@@ -5266,6 +5291,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 830_004,
+                order_number: None,
                 order: &ord_ov,
                 line_metadata: &meta_ov,
                 channel: "pos",
@@ -5333,6 +5359,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 basket_id: Some(601),
                 expected_basket_revision: Some(b2.revision()),
                 order_id: 830_004,
+                order_number: None,
                 order: &ord_ov,
                 line_metadata: &meta_ov,
                 channel: "pos",
@@ -5391,6 +5418,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     basket_id: None,
                     expected_basket_revision: None,
                     order_id: 830_005,
+                    order_number: None,
                     order: &ord_c3,
                     line_metadata: &meta_c3,
                     channel: "pos",
@@ -5440,6 +5468,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                     basket_id: None,
                     expected_basket_revision: None,
                     order_id: 830_006,
+                    order_number: None,
                     order: &ord_c1,
                     line_metadata: &meta_c1,
                     channel: "pos",
@@ -5492,6 +5521,7 @@ async fn final_fix_wave_settlement_replay_basket_stock_and_authority() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 830_007,
+                order_number: None,
                 order: &ord_i11,
                 line_metadata: &meta_i11,
                 channel: "pos",
@@ -5647,6 +5677,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                     basket_id: None,
                     expected_basket_revision: None,
                     order_id: oid,
+                    order_number: None,
                     order: &ord,
                     line_metadata: &meta,
                     channel: "pos",
@@ -5813,6 +5844,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 840_010,
+                order_number: None,
                 order: &ord_cust,
                 line_metadata: &meta_cust,
                 channel: "pos",
@@ -5946,6 +5978,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 basket_id: Some(702),
                 expected_basket_revision: Some(b_zero.revision()),
                 order_id: 840_011,
+                order_number: None,
                 order: &ord_zero,
                 line_metadata: &meta_zero,
                 channel: "pos",
@@ -6047,6 +6080,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 840_012,
+                order_number: None,
                 order: &ord_two,
                 line_metadata: &meta_two,
                 channel: "pos",
@@ -6182,6 +6216,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 840_013,
+                order_number: None,
                 order: &ord_part,
                 line_metadata: &meta_part,
                 channel: "pos",
@@ -6337,6 +6372,7 @@ async fn final_fix_wave_refund_rounding_receipts_custom_zero_and_reclass() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 840_014,
+                order_number: None,
                 order: &ord_part,
                 line_metadata: &meta_part,
                 channel: "pos",
@@ -6504,6 +6540,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 850_001,
+                order_number: None,
                 order: &ord_term,
                 line_metadata: &meta_term,
                 channel: "pos",
@@ -6545,6 +6582,7 @@ async fn final_fix_wave_z_close_cutoff_fingerprint_variances_shifts_and_evidence
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 850_002,
+                order_number: None,
                 order: &ord_abort,
                 line_metadata: &meta_term,
                 channel: "pos",
@@ -7016,6 +7054,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: Some(901),
                 expected_basket_revision: Some(2),
                 order_id: 910_001,
+                order_number: None,
                 order: &ord_var,
                 line_metadata: &meta_var,
                 channel: "pos",
@@ -7117,6 +7156,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_002,
+                order_number: None,
                 order: &ord_fixed,
                 line_metadata: &meta_fixed,
                 channel: "pos",
@@ -7209,6 +7249,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: Some(903),
                 expected_basket_revision: Some(b_coup.revision()),
                 order_id: 910_003,
+                order_number: None,
                 order: &ord_line_ov,
                 line_metadata: &meta_fixed,
                 channel: "pos",
@@ -7288,6 +7329,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: Some(903),
                 expected_basket_revision: Some(b_coup.revision()),
                 order_id: 910_003,
+                order_number: None,
                 order: &ord_unsettled_bypass,
                 line_metadata: &meta_fixed,
                 channel: "pos",
@@ -7359,6 +7401,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: Some(903),
                 expected_basket_revision: Some(b_coup.revision()),
                 order_id: 910_004,
+                order_number: None,
                 order: &ord_valid_c,
                 line_metadata: &meta_valid_c,
                 channel: "pos",
@@ -7413,6 +7456,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_004,
+                order_number: None,
                 order: &ord_valid_c,
                 line_metadata: &meta_valid_c,
                 channel: "pos",
@@ -7507,6 +7551,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_005,
+                order_number: None,
                 order: &ord_mix,
                 line_metadata: &meta_mix,
                 channel: "pos",
@@ -7640,6 +7685,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_006,
+                order_number: None,
                 order: &ord_edit,
                 line_metadata: &meta_edit,
                 channel: "pos",
@@ -7831,6 +7877,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_007,
+                order_number: None,
                 order: &ord_gc_ok,
                 line_metadata: &meta_gc_ok,
                 channel: "pos",
@@ -7904,6 +7951,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_008,
+                order_number: None,
                 order: &ord_gc_ab,
                 line_metadata: &meta_gc_ab,
                 channel: "pos",
@@ -7980,6 +8028,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_007,
+                order_number: None,
                 order: &ord_gc_ok,
                 line_metadata: &meta_gc_ok,
                 channel: "pos",
@@ -8030,6 +8079,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_008,
+                order_number: None,
                 order: &ord_gc_ab,
                 line_metadata: &meta_gc_ab,
                 channel: "pos",
@@ -8197,6 +8247,7 @@ async fn fix_pass_2_checkout_authority_and_replay_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 910_009,
+                order_number: None,
                 order: &ord_inel,
                 line_metadata: &meta_inel,
                 channel: "pos",
@@ -8506,6 +8557,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 920_001,
+                order_number: None,
                 order: &ord_800,
                 line_metadata: &meta_800,
                 channel: "pos",
@@ -8547,6 +8599,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 920_002,
+                order_number: None,
                 order: &ord_2c,
                 line_metadata: &meta_2c,
                 channel: "pos",
@@ -8797,6 +8850,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 920_003,
+                order_number: None,
                 order: &ord_rc,
                 line_metadata: &meta_rc,
                 channel: "pos",
@@ -9024,6 +9078,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                     basket_id: None,
                     expected_basket_revision: None,
                     order_id: oid,
+                    order_number: None,
                     order: ord,
                     line_metadata: meta,
                     channel: "pos",
@@ -9075,6 +9130,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 920_013,
+                order_number: None,
                 order: &ord_k_part,
                 line_metadata: &meta_k_part,
                 channel: "pos",
@@ -9261,6 +9317,7 @@ async fn fix_pass_2_z_close_and_concurrency_regressions() {
                         basket_id: None,
                         expected_basket_revision: None,
                         order_id: 920_014,
+                        order_number: None,
                         order: &ord_k_full,
                         line_metadata: &meta_k_full,
                         channel: "pos",
@@ -9501,6 +9558,7 @@ async fn fix_pass_3_regressions() {
                 basket_id: Some(951_001),
                 expected_basket_revision: Some(b_ab.revision()),
                 order_id: 951_001,
+                order_number: None,
                 order: &ord_forged,
                 line_metadata: &meta_ba,
                 channel: "pos",
@@ -9573,6 +9631,7 @@ async fn fix_pass_3_regressions() {
                 basket_id: Some(951_001),
                 expected_basket_revision: Some(b_ab.revision()),
                 order_id: 951_001,
+                order_number: None,
                 order: &ord_valid_ba,
                 line_metadata: &meta_ba,
                 channel: "pos",
@@ -9638,6 +9697,7 @@ async fn fix_pass_3_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 951_002,
+                order_number: None,
                 order: &ord_loc,
                 line_metadata: &meta_loc,
                 channel: "pos",
@@ -9702,6 +9762,7 @@ async fn fix_pass_3_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 951_003,
+                order_number: None,
                 order: &ord_p2,
                 line_metadata: &meta_p2,
                 channel: "pos",
@@ -9802,6 +9863,7 @@ async fn fix_pass_3_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 951_004,
+                order_number: None,
                 order: &ord_ext,
                 line_metadata: &meta_ext,
                 channel: "pos",
@@ -9935,6 +9997,7 @@ async fn fix_pass_3_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 951_005,
+                order_number: None,
                 order: &ord_ab,
                 line_metadata: &meta_ab,
                 channel: "pos",
@@ -9986,6 +10049,7 @@ async fn fix_pass_3_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 951_006,
+                order_number: None,
                 order: &ord_sep,
                 line_metadata: &meta_sep,
                 channel: "pos",
@@ -11196,6 +11260,7 @@ async fn fix_pass_4_regressions() {
                 basket_id: Some(401_001),
                 expected_basket_revision: Some(b_perm.revision()),
                 order_id: 401_001,
+                order_number: None,
                 order: &ord_bad_perm,
                 line_metadata: &meta_ba,
                 channel: "pos",
@@ -11270,6 +11335,7 @@ async fn fix_pass_4_regressions() {
                     basket_id: Some(401_001),
                     expected_basket_revision: Some(b_perm.revision()),
                     order_id: 401_001,
+                    order_number: None,
                     order: &ord_good_perm,
                     line_metadata: &meta_ba,
                     channel: "pos",
@@ -11325,6 +11391,7 @@ async fn fix_pass_4_regressions() {
                 basket_id: Some(401_001),
                 expected_basket_revision: Some(b_perm.revision()),
                 order_id: 401_001,
+                order_number: None,
                 order: &ord_good_perm,
                 line_metadata: &meta_ba,
                 channel: "pos",
@@ -11428,6 +11495,7 @@ async fn fix_pass_4_regressions() {
                     basket_id: Some(401_002),
                     expected_basket_revision: Some(b_role.revision()),
                     order_id: 401_002,
+                    order_number: None,
                     order: &ord_role,
                     line_metadata: &meta_role,
                     channel: "pos",
@@ -11484,6 +11552,7 @@ async fn fix_pass_4_regressions() {
                 basket_id: Some(401_002),
                 expected_basket_revision: Some(b_role.revision()),
                 order_id: 401_002,
+                order_number: None,
                 order: &ord_role,
                 line_metadata: &meta_role,
                 channel: "pos",
@@ -11588,6 +11657,7 @@ async fn fix_pass_4_regressions() {
                     basket_id: Some(401_003),
                     expected_basket_revision: Some(b_excl.revision()),
                     order_id: 401_003,
+                    order_number: None,
                     order: &ord_excl,
                     line_metadata: &meta_excl,
                     channel: "pos",
@@ -11674,6 +11744,7 @@ async fn fix_pass_4_regressions() {
                     basket_id: None,
                     expected_basket_revision: None,
                     order_id: oid_1,
+                    order_number: None,
                     order: &ord_1,
                     line_metadata: &meta_1,
                     channel: "pos",
@@ -11715,6 +11786,7 @@ async fn fix_pass_4_regressions() {
                     basket_id: None,
                     expected_basket_revision: None,
                     order_id: oid_2,
+                    order_number: None,
                     order: &ord_2,
                     line_metadata: &meta_2,
                     channel: "pos",
@@ -11914,6 +11986,7 @@ async fn fix_pass_4_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 401_020,
+                order_number: None,
                 order: &ord_ret_src,
                 line_metadata: &meta_ret_src,
                 channel: "pos",
@@ -12021,6 +12094,7 @@ async fn fix_pass_4_regressions() {
                         basket_id: None,
                         expected_basket_revision: None,
                         order_id: 401_022,
+                        order_number: None,
                         order: &ord_part_1,
                         line_metadata: &meta_part_1,
                         channel: "pos",
@@ -12089,6 +12163,7 @@ async fn fix_pass_4_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 401_023,
+                order_number: None,
                 order: &ord_abort_src,
                 line_metadata: &meta_abort_src,
                 channel: "pos",
@@ -12200,6 +12275,7 @@ async fn fix_pass_4_regressions() {
                         basket_id: None,
                         expected_basket_revision: None,
                         order_id: 401_024,
+                        order_number: None,
                         order: &ord_part_2,
                         line_metadata: &meta_part_2,
                         channel: "pos",
@@ -12274,6 +12350,7 @@ async fn fix_pass_4_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 401_025,
+                order_number: None,
                 order: &ord_abort_a,
                 line_metadata: &meta_abort_a,
                 channel: "pos",
@@ -12327,6 +12404,7 @@ async fn fix_pass_4_regressions() {
                 basket_id: None,
                 expected_basket_revision: None,
                 order_id: 401_026,
+                order_number: None,
                 order: &ord_abort_b,
                 line_metadata: &meta_abort_b,
                 channel: "pos",
@@ -12470,4 +12548,1218 @@ async fn fix_pass_4_regressions() {
         assert_collision_not_deadlock(&err_a, "two-abort-gc-a");
         assert_collision_not_deadlock(&err_b, "two-abort-gc-b");
     }
+}
+
+fn shirt_basket(store: u64, basket_id: u64) -> CounterBasket {
+    let mut basket = CounterBasket::new(basket_id, store, 1).unwrap();
+    for (id, size) in [(7, "S"), (8, "M")] {
+        let mut line = catalog_line(id, 4101, 1200, 1);
+        if let BasketLineKind::Catalog {
+            product_id, sku, ..
+        } = &mut line.kind
+        {
+            *product_id = 41;
+            *sku = "SHIRT".into();
+        }
+        basket
+            .add_selected(
+                line,
+                baskrel_cart::selections::Selection {
+                    product: 41,
+                    revision: 1,
+                    values: [
+                        ("size".into(), size.into()),
+                        ("colour".into(), "red".into()),
+                    ]
+                    .into(),
+                },
+            )
+            .unwrap();
+    }
+    basket
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn parked_sizes_are_distinct() {
+    let mut db = connect_all().await;
+    let store = 194_100;
+    let mut tx = db.begin().await.unwrap();
+    register_device(&mut tx, &register_cfg(store, 1))
+        .await
+        .unwrap();
+    let basket = shirt_basket(store, 1);
+    save_basket(&mut tx, &basket, None).await.unwrap();
+    park_basket(&mut tx, store, 1).await.unwrap();
+    let mut resumed = resume_basket(&mut tx, store, 1).await.unwrap();
+    assert_eq!(resumed.selection(7).unwrap().values["size"], "S");
+    assert_eq!(resumed.selection(8).unwrap().values["size"], "M");
+    let rev = resumed.revision();
+    resumed.remove_line(7).unwrap();
+    resumed.add_line(custom_line(7, 500, 1)).unwrap();
+    save_basket(&mut tx, &resumed, Some(rev)).await.unwrap();
+    assert_eq!(load_basket(&mut tx, store, 1).await.unwrap(), resumed);
+    sqlx::query(
+        "UPDATE baskrel_pos.basket_lines SET product_id=42 WHERE store_id=$1 AND line_id=8",
+    )
+    .bind(store as i64)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert!(matches!(
+        load_basket(&mut tx, store, 1).await,
+        Err(Error::Pos(baskrel_pos::Error::Invalid))
+    ));
+    tx.rollback().await.unwrap();
+}
+
+async fn counter_catalog(db: &mut PgConnection, store: u64) {
+    use baskrel_catalog_postgres::*;
+    migrate(db).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    for (product_id, slug) in [(41, "shirt"), (4201, "plain")] {
+        let product = ProductInput {
+            product_id,
+            slug: slug.into(),
+            title: slug.into(),
+            description: String::new(),
+            short_description: String::new(),
+            purchase_note: String::new(),
+            status: ProductStatus::Published,
+            tax_class: "std".into(),
+        };
+        upsert_product(&mut tx, store, &product, None, 7, 1000)
+            .await
+            .unwrap();
+    }
+    for (product_id, variant_id, sku) in [
+        (41, 4101, "SHIRT"),
+        (41, 4102, "SHIRT-RED-XL"),
+        (4201, 4201, "SKU-4201"),
+    ] {
+        let variant = VariantInput {
+            product_id,
+            variant_id,
+            sku: sku.into(),
+            description: String::new(),
+            currency: *b"CAD",
+            regular_price_minor: 1200,
+            sale_price_minor: None,
+            shipping_class: "parcel".into(),
+            selling_unit: "each".into(),
+            step_thousandths: 1000,
+            pieces_per_unit: 1,
+            min_thousandths: 1000,
+            max_thousandths: None,
+            status: VariantStatus::Active,
+        };
+        upsert_variant(&mut tx, store, &variant, None, 7, 1000)
+            .await
+            .unwrap();
+    }
+    let choices = VariantChoices {
+        product_id: 41,
+        attributes: vec![
+            Attribute {
+                key: "size".into(),
+                values: vec!["S".into(), "M".into(), "XL".into()],
+                default: Some("S".into()),
+                global: false,
+            },
+            Attribute {
+                key: "colour".into(),
+                values: vec!["red".into(), "blue".into()],
+                default: None,
+                global: false,
+            },
+        ],
+        variants: vec![
+            VariantChoice {
+                variant_id: 4101,
+                values: Default::default(),
+            },
+            VariantChoice {
+                variant_id: 4102,
+                values: [
+                    ("size".into(), "XL".into()),
+                    ("colour".into(), "red".into()),
+                ]
+                .into(),
+            },
+        ],
+    };
+    upsert_variant_choices(&mut tx, store, &choices, None, 7, 1000)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+// The host reviews new sales in the command transaction and retains the exact result for retries.
+async fn review_counter(
+    tx: &mut Transaction<'_, Postgres>,
+    basket: &CounterBasket,
+) -> orders::LineChoices {
+    let mut lines = orders::LineChoices::new();
+    let mut items = Vec::new();
+    for line in basket.lines() {
+        lines.insert(line.line_id, None);
+        if let BasketLineKind::Catalog { variant_id, .. } = line.kind {
+            items.push(baskrel_cart::selections::Item {
+                id: line.line_id,
+                variant: variant_id as i64,
+                thousandths: i64::from(line.quantity_units) * 1000,
+                selection: basket.selection(line.line_id).cloned(),
+            });
+        }
+    }
+    for checked in baskrel_catalog_postgres::review_items(tx, basket.store(), &items)
+        .await
+        .unwrap()
+    {
+        let line = basket
+            .lines()
+            .iter()
+            .find(|l| l.line_id == checked.item.id)
+            .unwrap();
+        let BasketLineKind::Catalog {
+            product_id,
+            sku,
+            unit_price_minor,
+            tax_class,
+            ..
+        } = &line.kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(*product_id as i64, checked.product.product_id);
+        assert_eq!(sku, &checked.variant.sku);
+        assert_eq!(tax_class, &checked.product.tax_class);
+        assert_eq!(
+            Money::from_minor(*unit_price_minor, *b"CAD"),
+            checked.variant.effective_price().unwrap()
+        );
+        if let Some(selection) = checked.item.selection {
+            let display = checked
+                .keys
+                .into_iter()
+                .map(|key| (key.clone(), key.clone(), selection.values[&key].clone()))
+                .collect();
+            lines.insert(
+                line.line_id,
+                Some(orders::Purchase {
+                    variant: checked.item.variant,
+                    sku: checked.variant.sku,
+                    selection,
+                    display,
+                }),
+            );
+        }
+    }
+    lines
+}
+
+fn check_shirt_report(order: &Order<Cad, i64>, original_gross: i64) {
+    use baskrel_reports::{Cell, Column, Definition, Fact, Kind, Schema};
+    let schema = Schema::new(
+        "sales",
+        vec![
+            Column::new("quantity", "Quantity", Kind::Integer),
+            Column::new("gross", "Gross", Kind::Cents),
+        ],
+    )
+    .unwrap();
+    let definition = Definition {
+        dataset: "sales".into(),
+        columns: vec!["quantity".into(), "gross".into()],
+        group_by: vec![],
+        labels: Default::default(),
+        filters: Default::default(),
+        sort: None,
+        calculations: vec![],
+    };
+    let facts = order.original().lines.iter().map(|line| Fact {
+        id: line.id.to_string(),
+        cells: vec![
+            Cell::Number(order.remaining(line.id).unwrap().thousandths / 1000),
+            Cell::Number(line.assessment.gross.minor),
+        ],
+    });
+    let table = schema.run(&definition, |_| true, facts).unwrap();
+    assert_eq!(
+        table.totals,
+        [Cell::Number(2), Cell::Number(original_gross)]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn counter_replay_cannot_swap_sizes() {
+    use baskrel_pos_postgres::checkout::commit_selected_sale;
+    let mut db = connect_all().await;
+    let store = 194_101;
+    let mut cfg = register_cfg(store, 1);
+    cfg.location_id = 194_101;
+    let key = StockKey {
+        location: cfg.location_id,
+        variant: 4101,
+    };
+    let plain = StockKey {
+        variant: 4201,
+        ..key
+    };
+    let now = db_now_ms(&mut db).await;
+    let catalog = tender_catalog();
+    let coupons = FakeCouponUsage::default();
+    let cards = FakeGiftCards::default();
+    counter_catalog(&mut db, store).await;
+    let rule = Rule::new(42, Cad, Benefit::Percent(1000));
+    coupons.register_rule(store, &rule, 1, true);
+    let ctx = Context {
+        now: (now + 1).div_euclid(1000),
+        roles: Some(&["member"]),
+        recipient_matches: None,
+        first_order: None,
+        spend: ExactAmount::from(Money::from_minor(2400, Cad)),
+        used: Some(0),
+        used_by_customer: Some(0),
+        applied: &[],
+    };
+    let parked = transaction(&mut db, async |tx| {
+        register_device(tx, &cfg).await?;
+        open_session(
+            tx,
+            &OpenSessionRequest {
+                session_id: 1,
+                config: &cfg,
+                actor: 7,
+                at_ms: now,
+                local_day: "2026-03-07",
+                opening_float_minor: Some(0),
+                request_key: "open-shirts",
+            },
+        )
+        .await?;
+        stock::load_opening(
+            tx,
+            &[
+                Quantity::from_thousandths(10_000, key),
+                Quantity::from_thousandths(1000, plain),
+            ],
+        )
+        .await?;
+        let mut basket = shirt_basket(store, 1);
+        basket.set_customer(Some(123), Some(vec!["member".into()]))?;
+        basket.set_coupon(42)?;
+        save_basket(tx, &basket, None).await?;
+        park_basket(tx, store, 1).await?;
+        resume_basket(tx, store, 1).await
+    })
+    .await
+    .unwrap();
+
+    let mut mixed = Vec::new();
+    for id in [2, 3, 4] {
+        let mut basket = shirt_basket(store, id);
+        basket.add_line(custom_line(9, 500, 1)).unwrap();
+        if id == 2 {
+            basket
+                .set_customer(Some(123), Some(vec!["member".into()]))
+                .unwrap();
+            basket.set_coupon(42).unwrap();
+        } else if id == 4 {
+            basket
+                .set_manual_override(ManualDiscountOverride {
+                    target: DiscountTarget::Cart,
+                    amount_minor: 200,
+                    authorized_by: 7,
+                    at_ms: now,
+                    reason: "Private override note".into(),
+                })
+                .unwrap();
+        }
+        mixed.push(
+            transaction(&mut db, async |tx| {
+                save_basket(tx, &basket, None).await?;
+                park_basket(tx, store, id).await?;
+                resume_basket(tx, store, id).await
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    let mut direct = shirt_basket(store, 1);
+    direct.add_line(custom_line(9, 500, 1)).unwrap();
+    direct
+        .add_line(catalog_line(u64::MAX, 4201, 1200, 1))
+        .unwrap();
+    for (basket, basket_id, order_id, request_key) in [
+        (&parked, Some(1), 194_101, "parked-shirts"),
+        (&mixed[0], Some(2), 194_104, "discounted-mixed-shirts"),
+        (&mixed[1], Some(3), 194_105, "mixed-shirts"),
+        (&mixed[2], Some(4), 194_106, "overridden-mixed-shirts"),
+        (&direct, None, 194_102, "direct-shirts"),
+    ] {
+        let coupon_rule = basket.coupon_id().map(|_| (&rule, &ctx));
+        let quote = quote_basket::<Cad, i64>(
+            basket,
+            Cad,
+            RoundAt::Line,
+            |_| Ok(Treatment::Exempt),
+            coupon_rule,
+        )
+        .unwrap();
+        let stamp = Stamp {
+            actor: 7,
+            at_ms: now + 1,
+        };
+        let order = Order::new(quote.cart_quote, stamp).unwrap();
+        let gross = order.totals().gross.minor;
+        let entries = [TenderSplitEntry {
+            tender_code: "cash".into(),
+            amount_minor: gross,
+            external_ref: None,
+            gift_card_digest: None,
+            payment_id: order_id as u64,
+        }];
+        let mut stock_lines = vec![
+            StockLine {
+                line_id: 7,
+                stock: Quantity::from_thousandths(1000, key),
+            },
+            StockLine {
+                line_id: 8,
+                stock: Quantity::from_thousandths(1000, key),
+            },
+        ];
+        if basket_id.is_none() {
+            stock_lines.push(StockLine {
+                line_id: u64::MAX,
+                stock: Quantity::from_thousandths(1000, plain),
+            });
+        }
+        let req = CommitSaleRequest {
+            store,
+            register_id: 1,
+            session_id: 1,
+            basket_id,
+            expected_basket_revision: basket_id.map(|_| basket.revision()),
+            order_id,
+            order_number: None,
+            order: &order,
+            line_metadata: &metadata_from_quote(&quote.line_metadata),
+            channel: "pos",
+            stock_lines: &stock_lines,
+            bundle_lines: &[],
+            stock_expires_ms: now + 600_000,
+            shortfall_overrides: &[],
+            coupon: basket.coupon_id().map(|coupon_id| CouponCommitSpec {
+                coupon_id,
+                customer_id: Some(123),
+                expected_rule_revision: Some(1),
+            }),
+            coupon_rule,
+            tier_purchase: None,
+            entries: &entries,
+            catalog: &catalog,
+            rounding: CashRoundingPolicy::Exact,
+            base_command_id: 1,
+            stamp,
+            request_key,
+        };
+        let permit = || {
+            basket.manual_override().map(|ov| {
+                mint_permit(
+                    store,
+                    7,
+                    PosCommand {
+                        permission: PosPermission::ManualDiscountOverride,
+                        store,
+                        register_id: 1,
+                        session_id: 1,
+                        expected_revision: basket.revision(),
+                        order_id: Some(order_id as u64),
+                        amount_minor: Some(ov.amount_minor),
+                        effect: Some(PosCommandEffect::ManualOverride {
+                            target: ov.target,
+                            amount_minor: ov.amount_minor,
+                            currency: *b"CAD",
+                        }),
+                    },
+                )
+            })
+        };
+        let commit = async |db: &mut PgConnection,
+                            request: &CommitSaleRequest<'_, Cad, i64>,
+                            lines: &orders::LineChoices| {
+            transaction(db, async |tx| {
+                commit_selected_sale(
+                    tx,
+                    request,
+                    lines,
+                    &coupons,
+                    &cards,
+                    &DenyAllBundles,
+                    permit(),
+                )
+                .await
+            })
+            .await
+        };
+        let legacy = async |db: &mut PgConnection| {
+            transaction(db, async |tx| {
+                commit_sale(tx, &req, &coupons, &cards, &DenyAllBundles, NO_PERMIT).await
+            })
+            .await
+        };
+        let mut tx = db.begin().await.unwrap();
+        let reviewed = review_counter(&mut tx, basket).await;
+        tx.rollback().await.unwrap();
+        let mut swapped = reviewed.clone();
+        swapped.insert(7, reviewed[&8].clone());
+        swapped.insert(8, reviewed[&7].clone());
+        if basket_id.is_some() {
+            assert!(legacy(&mut db).await.is_err());
+            assert!(matches!(
+                commit(
+                    &mut db,
+                    &CommitSaleRequest {
+                        expected_basket_revision: Some(2),
+                        ..req
+                    },
+                    &reviewed
+                )
+                .await,
+                Err(Error::Stale)
+            ));
+            assert!(commit(&mut db, &req, &swapped).await.is_err());
+            let mut wrong = reviewed.clone();
+            wrong
+                .get_mut(&7)
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .selection
+                .product = 42;
+            assert!(commit(&mut db, &req, &wrong).await.is_err());
+        } else {
+            let mut fractional = order.original().clone();
+            let baskrel_cart::Kind::Product { quantity, .. } = &mut fractional.lines[0].kind else {
+                unreachable!()
+            };
+            quantity.thousandths = 500;
+            let mut bad_stock = stock_lines.clone();
+            bad_stock[0].stock.thousandths = 500;
+            let half = CommitSaleRequest {
+                order: &Order::new(fractional, stamp).unwrap(),
+                stock_lines: &bad_stock,
+                ..req
+            };
+            assert!(matches!(
+                commit(&mut db, &half, &reviewed).await,
+                Err(Error::Invalid)
+            ));
+
+            bad_stock[0].stock = Quantity::from_thousandths(1000, plain);
+            assert!(matches!(
+                commit(
+                    &mut db,
+                    &CommitSaleRequest {
+                        stock_lines: &bad_stock,
+                        ..req
+                    },
+                    &reviewed
+                )
+                .await,
+                Err(Error::Invalid)
+            ));
+        }
+
+        let receipt = transaction(&mut db, async |tx| {
+            let current = review_counter(tx, basket).await;
+            assert_eq!(current, reviewed);
+            commit_selected_sale(
+                tx,
+                &req,
+                &current,
+                &coupons,
+                &cards,
+                &DenyAllBundles,
+                permit(),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(receipt.state, SaleState::Completed);
+        assert_eq!(
+            receipt.settlement.as_ref().unwrap().order_gross_minor,
+            gross
+        );
+        assert_eq!(
+            receipt.stock_state,
+            Some(baskrel_inventory::State::Captured)
+        );
+        let mut tx = db.begin().await.unwrap();
+        let original_order = orders::load::<Cad, i64>(&mut tx, order_id, Cad)
+            .await
+            .unwrap();
+        let history = orders::line_history(&mut tx, order_id, 0).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].2.display[0].2, "S");
+        assert_eq!(history[1].2.display[0].2, "M");
+        assert_eq!(
+            orders::load_line_metadata(&mut tx, order_id, 0)
+                .await
+                .unwrap(),
+            req.line_metadata
+        );
+        if let Some(id) = basket_id {
+            if id == 1 {
+                assert_eq!(gross, 2160);
+                check_shirt_report(&original_order, gross);
+            } else {
+                let evidence: Option<String> = sqlx::query_scalar("SELECT basket_terms::text FROM baskrel_pos.sales WHERE store_id=$1 AND order_id=$2")
+                    .bind(store as i64).bind(order_id).fetch_one(&mut *tx).await.unwrap();
+                if id != 3 {
+                    let evidence = evidence.unwrap();
+                    assert!(
+                        !evidence.contains("4101"),
+                        "duplicated the accepted variant"
+                    );
+                    for private in [
+                        "Private override note",
+                        "Gift wrap",
+                        "Gift Wrap",
+                        "WRAP",
+                        "Item 4101",
+                        "Product 4101",
+                    ] {
+                        assert!(
+                            !evidence.contains(private),
+                            "receipt text leaked into replay evidence"
+                        );
+                    }
+                } else {
+                    assert!(evidence.is_none());
+                }
+            }
+            sqlx::query("DELETE FROM baskrel_pos.baskets WHERE store_id=$1 AND basket_id=$2")
+                .bind(store as i64)
+                .bind(id as i64)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query(
+                "UPDATE baskrel_catalog.variants SET sku='RENAMED'
+                         WHERE store=$1 AND variant_id=4101",
+            )
+            .bind(store as i64)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert!(legacy(&mut db).await.is_err());
+        assert!(commit(&mut db, &req, &swapped).await.is_err());
+        let mut changed_metadata = req.line_metadata.to_vec();
+        changed_metadata[0].sku = Some("RENAMED".into());
+        assert!(
+            commit(
+                &mut db,
+                &CommitSaleRequest {
+                    line_metadata: &changed_metadata,
+                    ..req
+                },
+                &reviewed
+            )
+            .await
+            .is_err()
+        );
+        if basket.manual_override().is_some() {
+            let denied = transaction(&mut db, async |tx| {
+                commit_selected_sale(
+                    tx,
+                    &req,
+                    &reviewed,
+                    &coupons,
+                    &cards,
+                    &DenyAllBundles,
+                    NO_PERMIT,
+                )
+                .await
+            })
+            .await;
+            assert!(matches!(
+                denied,
+                Err(Error::Pos(baskrel_pos::Error::Unauthorized))
+            ));
+        }
+        let retry = commit(&mut db, &req, &reviewed).await.unwrap();
+        assert!(retry.replayed && retry.order_replayed && retry.stock_replayed == Some(true));
+        assert_eq!(retry.order_revision, receipt.order_revision);
+        assert_eq!(retry.settlement, receipt.settlement);
+        let retry_order = transaction(&mut db, async |tx| {
+            orders::load::<Cad, i64>(tx, order_id, Cad).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(retry_order.original(), original_order.original());
+        assert_eq!(retry_order.totals(), original_order.totals());
+        assert_eq!(retry_order.history().len(), original_order.history().len());
+    }
+    let mut tx = db.begin().await.unwrap();
+    let components = orders::load_stock_components(&mut tx, 194_101, 0)
+        .await
+        .unwrap();
+    let returned = return_pos_line(
+        &mut tx,
+        &PosReturnRequest {
+            store,
+            session_id: 1,
+            order_id: 194_101,
+            currency: Cad,
+            line_id: 7,
+            quantity: Quantity::from_thousandths(1000, 1_i64),
+            disposition: ReturnDisposition::Restock,
+            expected_order_revision: 2,
+            expected_stock_revision: 0,
+            catalog: &catalog,
+            refund_payment_ids: &[194_103],
+            variance_ids: &[],
+            variance_reason: None,
+            base_command_id: 10,
+            stamp: Stamp {
+                actor: 7,
+                at_ms: now + 2,
+            },
+            request_key: "return-small",
+        },
+        &cards,
+        return_permit(
+            store,
+            1,
+            1,
+            2,
+            194_101,
+            7,
+            1000,
+            ReturnDisposition::Restock,
+            1080,
+            vec![(194_101, "cash".into(), 1080, 1080)],
+            7,
+        ),
+        |line_id, _| {
+            let c = components.iter().find(|c| c.line_id == line_id).unwrap();
+            StockKey {
+                location: c.location_id,
+                variant: c.variant_id,
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let order = orders::load::<Cad, i64>(&mut tx, 194_101, Cad)
+        .await
+        .unwrap();
+    let history = orders::line_history(&mut tx, 194_101, returned.order_revision)
+        .await
+        .unwrap();
+    assert_eq!(history[0].2.sku, "SHIRT");
+    let remaining: Vec<_> = history
+        .iter()
+        .filter(|(_, id, _)| order.remaining(*id).unwrap().thousandths > 0)
+        .map(|(_, _, purchase)| &purchase.selection.values["size"])
+        .collect();
+    assert_eq!(remaining, ["M"]);
+    assert_eq!(order.totals().gross.minor, 1080);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
+    let mut db = connect_all().await;
+    let store = 990_001_u64;
+    let register_id = 990_001_u64;
+    let location = 990_001_i64;
+    let variant = 990_001_i64;
+    let session_id = 990_001_u64;
+    let cfg = RegisterConfig {
+        store,
+        register_id,
+        location_id: location,
+        code: "RM-REG-1".into(),
+        label: "Read Model Register".into(),
+        currency: *b"CAD",
+    };
+    let catalog = tender_catalog();
+    let coupons = FakeCouponUsage::default();
+    let gift_cards = FakeGiftCards::default();
+    let t0 = db_now_ms(&mut db).await;
+    let stock_exp = t0 + 600_000;
+
+    sqlx::query(
+        "INSERT INTO baskrel_inventory.balances(location_id, variant_id, on_hand) VALUES ($1, $2, 10000)",
+    )
+    .bind(location)
+    .bind(variant)
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    transaction(&mut db, async |tx| {
+        register_device(tx, &cfg).await?;
+        open_session(
+            tx,
+            &OpenSessionRequest {
+                session_id,
+                config: &cfg,
+                actor: 7,
+                at_ms: t0,
+                local_day: "2026-12-30",
+                opening_float_minor: None,
+                request_key: "rm-open-1",
+            },
+        )
+        .await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+
+    // 1. Completed sale with customer_id=777, order_number="POS-9901", channel="pos"
+    let mut b1 = CounterBasket::new(990_001, store, register_id).unwrap();
+    b1.add_line(catalog_line(1, variant as u64, 1_000, 1))
+        .unwrap();
+    b1.set_customer(Some(777), None).unwrap();
+    let b1 = transaction(&mut db, async |tx| {
+        save_basket(tx, &b1, None).await?;
+        load_basket(tx, store, 990_001).await
+    })
+    .await
+    .unwrap();
+    let q1 =
+        quote_basket::<Cad, i64>(&b1, Cad, RoundAt::Line, |_| Ok(Treatment::Exempt), None).unwrap();
+    let s1_stamp = Stamp {
+        actor: 7,
+        at_ms: t0 + 1_000,
+    };
+    let ord1 = Order::new(q1.cart_quote, s1_stamp).unwrap();
+    let lm1 = metadata_from_quote(&q1.line_metadata);
+    let sl1 = [StockLine {
+        line_id: 1,
+        stock: Quantity::from_thousandths(1_000, StockKey { location, variant }),
+    }];
+    let e1 = [TenderSplitEntry {
+        tender_code: "cash".into(),
+        amount_minor: 1_000,
+        external_ref: None,
+        gift_card_digest: None,
+        payment_id: 990_101,
+    }];
+
+    let r1 = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id,
+                basket_id: Some(990_001),
+                expected_basket_revision: Some(b1.revision()),
+                order_id: 990_001,
+                order_number: Some("POS-9901"),
+                order: &ord1,
+                line_metadata: &lm1,
+                channel: "pos",
+                stock_lines: &sl1,
+                bundle_lines: &[],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                tier_purchase: None,
+                entries: &e1,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: s1_stamp,
+                request_key: "rm-sale-1",
+            },
+            &coupons,
+            &gift_cards,
+            &DenyAllBundles,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(r1.state, SaleState::Completed);
+
+    // Exact replay with same order_number succeeds
+    let r1_replay = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id,
+                basket_id: Some(990_001),
+                expected_basket_revision: Some(b1.revision()),
+                order_id: 990_001,
+                order_number: Some("POS-9901"),
+                order: &ord1,
+                line_metadata: &lm1,
+                channel: "pos",
+                stock_lines: &sl1,
+                bundle_lines: &[],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                tier_purchase: None,
+                entries: &e1,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: s1_stamp,
+                request_key: "rm-sale-1",
+            },
+            &coupons,
+            &gift_cards,
+            &DenyAllBundles,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(r1_replay.replayed);
+
+    // Replay with changed order_number must return Error::Order(orders::Error::Conflict)
+    let mismatch = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id,
+                basket_id: Some(990_001),
+                expected_basket_revision: Some(b1.revision()),
+                order_id: 990_001,
+                order_number: Some("POS-9999"),
+                order: &ord1,
+                line_metadata: &lm1,
+                channel: "pos",
+                stock_lines: &sl1,
+                bundle_lines: &[],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                tier_purchase: None,
+                entries: &e1,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: s1_stamp,
+                request_key: "rm-sale-1",
+            },
+            &coupons,
+            &gift_cards,
+            &DenyAllBundles,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(
+        mismatch,
+        Err(Error::Order(orders::Error::Conflict))
+    ));
+
+    // 2. Open partial sale with order_number="POS-9902" -> visible as Open with balance due
+    let mut b2 = CounterBasket::new(990_002, store, register_id).unwrap();
+    b2.add_line(catalog_line(1, variant as u64, 1_000, 1))
+        .unwrap();
+    b2.set_customer(Some(777), None).unwrap();
+    let b2 = transaction(&mut db, async |tx| {
+        save_basket(tx, &b2, None).await?;
+        load_basket(tx, store, 990_002).await
+    })
+    .await
+    .unwrap();
+    let q2 =
+        quote_basket::<Cad, i64>(&b2, Cad, RoundAt::Line, |_| Ok(Treatment::Exempt), None).unwrap();
+    let s2_stamp = Stamp {
+        actor: 7,
+        at_ms: t0 + 2_000,
+    };
+    let ord2 = Order::new(q2.cart_quote, s2_stamp).unwrap();
+    let lm2 = metadata_from_quote(&q2.line_metadata);
+    let e2 = [TenderSplitEntry {
+        tender_code: "card".into(),
+        amount_minor: 400,
+        external_ref: Some("TERM-RM-2".into()),
+        gift_card_digest: None,
+        payment_id: 990_201,
+    }];
+    let r2 = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id,
+                basket_id: Some(990_002),
+                expected_basket_revision: Some(b2.revision()),
+                order_id: 990_002,
+                order_number: Some("POS-9902"),
+                order: &ord2,
+                line_metadata: &lm2,
+                channel: "pos",
+                stock_lines: &sl1,
+                bundle_lines: &[],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                tier_purchase: None,
+                entries: &e2,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: s2_stamp,
+                request_key: "rm-sale-2",
+            },
+            &coupons,
+            &gift_cards,
+            &DenyAllBundles,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(r2.state, SaleState::OpenPartial);
+
+    // Query through baskrel_orders_postgres read model
+    let mut filter = orders::OrderFilter::for_store(store);
+    filter.channel = Some("pos".into());
+    filter.customer_id = Some(777);
+    filter.order_number = Some(orders::OrderNumberQuery::Prefix("POS-99".into()));
+    let page = transaction(&mut db, async |tx| orders::list_orders(tx, &filter).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items.iter().map(|i| i.order_id).collect::<Vec<_>>(),
+        vec![990_002, 990_001]
+    );
+    assert_eq!(page.items[0].status, orders::OrderStatus::Open);
+    assert_eq!(page.items[0].captured_minor, 400);
+    assert_eq!(page.items[0].balance_minor, 600);
+    assert_eq!(page.items[1].status, orders::OrderStatus::Completed);
+    assert_eq!(page.items[1].captured_minor, 1_000);
+    assert_eq!(page.items[1].balance_minor, 0);
+
+    let by_num = transaction(&mut db, async |tx| {
+        orders::get_order_summary_by_number(tx, store, "POS-9901").await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(by_num.order_id, 990_001);
+    assert_eq!(by_num.customer_id, Some(777));
+    assert_eq!(by_num.channel.as_deref(), Some("pos"));
+
+    // Abort partial sale -> status flips to Cancelled, balance 0 (after refund)
+    let abort_r = transaction(&mut db, async |tx| {
+        abort_partial_sale::<Cad, i64, _, _, _>(
+            tx,
+            &AbortPartialRequest {
+                store,
+                session_id,
+                order_id: 990_002,
+                currency: Cad,
+                expected_order_revision: 1,
+                expected_stock_revision: 0,
+                reason: Reason::CustomerRequest,
+                refund_ids: &[CapturedRefundId {
+                    capture_payment_id: 990_201,
+                    refund_payment_id: 990_202,
+                }],
+                variance_ids: &[],
+                variance_reason: None,
+                base_command_id: 10,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 3_000,
+                },
+                request_key: "rm-abort-2",
+                unit: PhantomData,
+            },
+            &coupons,
+            &gift_cards,
+            Some(abort_paid_permit(
+                store,
+                register_id,
+                session_id,
+                1,
+                990_002,
+                400,
+                vec![(990_201, "card".into(), 400, 0)],
+                7,
+            )),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(abort_r.state, SaleState::Aborted);
+
+    let after_abort = transaction(&mut db, async |tx| {
+        orders::get_order_summary(tx, store, 990_002).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(after_abort.status, orders::OrderStatus::Cancelled);
+    assert_eq!(after_abort.captured_minor, 400);
+    assert_eq!(after_abort.refunded_minor, 400);
+    assert_eq!(after_abort.balance_minor, 0);
+
+    // Return completed sale line -> refunded_minor updates, status stays Completed
+    transaction(&mut db, async |tx| {
+        return_pos_line(
+            tx,
+            &PosReturnRequest {
+                store,
+                session_id,
+                order_id: 990_001,
+                currency: Cad,
+                line_id: 1,
+                quantity: Quantity::from_thousandths(1_000, 1_i64),
+                disposition: ReturnDisposition::Restock,
+                expected_order_revision: 2,
+                expected_stock_revision: 0,
+                catalog: &catalog,
+                refund_payment_ids: &[990_102],
+                variance_ids: &[],
+                variance_reason: None,
+                base_command_id: 20,
+                stamp: Stamp {
+                    actor: 7,
+                    at_ms: t0 + 4_000,
+                },
+                request_key: "rm-ret-1",
+            },
+            &gift_cards,
+            return_permit(
+                store,
+                register_id,
+                session_id,
+                2,
+                990_001,
+                1,
+                1_000,
+                ReturnDisposition::Restock,
+                1_000,
+                vec![(990_101, "cash".into(), 1_000, 1_000)],
+                7,
+            ),
+            |_, _| StockKey { location, variant },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    let after_ret = transaction(&mut db, async |tx| {
+        orders::get_order_summary(tx, store, 990_001).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(after_ret.status, orders::OrderStatus::Completed);
+    assert_eq!(after_ret.gross_minor, 0);
+    assert_eq!(after_ret.captured_minor, 1_000);
+    assert_eq!(after_ret.refunded_minor, 1_000);
+    assert_eq!(after_ret.balance_minor, 0);
+
+    // 3. Stale basket revision (e.g. customer edited concurrently) rolls back orders::accept
+    let mut b3 = CounterBasket::new(990_003, store, register_id).unwrap();
+    b3.add_line(catalog_line(1, variant as u64, 500, 1))
+        .unwrap();
+    b3.set_customer(Some(777), None).unwrap();
+    let rev_before = transaction(&mut db, async |tx| save_basket(tx, &b3, None).await)
+        .await
+        .unwrap();
+    b3.set_customer(Some(888), None).unwrap();
+    transaction(&mut db, async |tx| {
+        save_basket(tx, &b3, Some(rev_before)).await
+    })
+    .await
+    .unwrap();
+    let q3 =
+        quote_basket::<Cad, i64>(&b3, Cad, RoundAt::Line, |_| Ok(Treatment::Exempt), None).unwrap();
+    let s3_stamp = Stamp {
+        actor: 7,
+        at_ms: t0 + 5_000,
+    };
+    let ord3 = Order::new(q3.cart_quote, s3_stamp).unwrap();
+    let lm3 = metadata_from_quote(&q3.line_metadata);
+    let e3 = [TenderSplitEntry {
+        tender_code: "cash".into(),
+        amount_minor: 500,
+        external_ref: None,
+        gift_card_digest: None,
+        payment_id: 990_301,
+    }];
+    let stale_err = transaction(&mut db, async |tx| {
+        commit_sale(
+            tx,
+            &CommitSaleRequest {
+                store,
+                register_id,
+                session_id,
+                basket_id: Some(990_003),
+                expected_basket_revision: Some(rev_before),
+                order_id: 990_003,
+                order_number: Some("POS-9903"),
+                order: &ord3,
+                line_metadata: &lm3,
+                channel: "pos",
+                stock_lines: &sl1,
+                bundle_lines: &[],
+                stock_expires_ms: stock_exp,
+                shortfall_overrides: &[],
+                coupon: None,
+                coupon_rule: None,
+                tier_purchase: None,
+                entries: &e3,
+                catalog: &catalog,
+                rounding: CashRoundingPolicy::Exact,
+                base_command_id: 1,
+                stamp: s3_stamp,
+                request_key: "rm-sale-3-stale",
+            },
+            &coupons,
+            &gift_cards,
+            &DenyAllBundles,
+            NO_PERMIT,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(stale_err, Err(Error::Stale)));
+    assert!(
+        transaction(&mut db, async |tx| {
+            orders::get_order_summary(tx, store, 990_003).await
+        })
+        .await
+        .unwrap()
+        .is_none()
+    );
 }

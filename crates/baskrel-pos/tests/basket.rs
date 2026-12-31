@@ -429,3 +429,72 @@ fn whole_minor_capped_coupon_preserves_cap_via_allocated_settlement() {
     assert_eq!(quoted.cart_quote.totals.discount.minor, 499);
     assert_eq!(quoted.cart_quote.totals.gross.minor, 1);
 }
+
+#[test]
+fn parked_sizes_are_distinct() {
+    use baskrel_cart::selections::Selection;
+    let shirt = CatalogLookupItem {
+        product_id: 41,
+        variant_id: 4101,
+        sku: "SHIRT".into(),
+        ..MemoryLookup.lookup(1, "012345678905").unwrap().unwrap()
+    };
+    let size = |value: &str| Selection {
+        product: 41,
+        revision: 1,
+        values: [
+            ("size".into(), value.into()),
+            ("colour".into(), "red".into()),
+        ]
+        .into(),
+    };
+    let mut basket = CounterBasket::new(1, 1, 10).unwrap();
+    for (id, value) in [(7, "S"), (8, "M")] {
+        basket
+            .add_selected(catalog_line(id, shirt.clone(), 1), size(value))
+            .unwrap();
+    }
+    basket.park().unwrap();
+    assert_eq!(
+        basket.add_selected(catalog_line(9, shirt, 1), size("M")),
+        Err(Error::InvalidState)
+    );
+    basket.resume().unwrap();
+    assert_eq!(basket.revision(), 4);
+    assert_eq!(basket.selection(7).unwrap().values["size"], "S");
+    assert_eq!(basket.selection(8).unwrap().values["size"], "M");
+    let small = basket.remove_line(7).unwrap();
+    basket.add_line(custom_line(7, false, true)).unwrap();
+    assert!(basket.selection(7).is_none());
+    assert_eq!(basket.selection(8), Some(&size("M")));
+    basket.remove_line(8).unwrap();
+    let before = basket.clone();
+    for id in [7, 99] {
+        assert_eq!(
+            basket.restore_selections([(id, size("M"))].into()),
+            Err(Error::Invalid)
+        );
+    }
+    for invalid in [
+        Selection {
+            product: 42,
+            ..size("S")
+        },
+        Selection {
+            revision: 0,
+            ..size("S")
+        },
+    ] {
+        assert_eq!(
+            basket.add_selected(
+                BasketLine {
+                    line_id: 9,
+                    ..small.clone()
+                },
+                invalid
+            ),
+            Err(Error::Invalid)
+        );
+    }
+    assert_eq!(basket, before);
+}
