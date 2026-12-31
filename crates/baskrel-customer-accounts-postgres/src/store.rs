@@ -11,7 +11,7 @@ use baskrel_postgres::transaction;
 use sqlx::{Connection, PgConnection};
 use std::collections::BTreeMap;
 
-async fn require_read_committed(db: &mut PgConnection) -> Result<(), Error> {
+pub(crate) async fn require_read_committed(db: &mut PgConnection) -> Result<(), Error> {
     let read_committed: bool =
         sqlx::query_scalar("SELECT current_setting('transaction_isolation') = 'read committed'")
             .fetch_one(db)
@@ -44,7 +44,7 @@ async fn ensure_no_active_transaction(db: &mut PgConnection) -> Result<(), Error
     }
 }
 
-async fn lock_account_for_update(
+pub(crate) async fn lock_account_for_update(
     tx: &mut Tx<'_>,
     store_i: i64,
     account_i: i64,

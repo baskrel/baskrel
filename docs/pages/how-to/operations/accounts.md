@@ -18,7 +18,7 @@ Show me account 11, its tier, approval status and whether it is blocked.
 Prepare approval of account 11 with reason trade_verified for me to confirm.
 ```
 
-The tools cover review, tier changes and blocking. They can't create an account or edit its profile. New to the model? Read [how customer accounts work](../../explanation/customers.md).
+The tools cover review, tier changes and blocking. They can't create an account, edit its profile or edit saved addresses. New to the model? Read [how customer accounts work](../../explanation/customers.md).
 
 ## Create the tier and fields
 
@@ -72,12 +72,54 @@ If the response is lost, retry registration with the **original input**. Replaci
 4. After authentication, call `enforce_login_standing` and bind the returned revision to the session. Call `verify_session_revision` in the transaction accepting protected work. On a stale session, require a fresh login and standing check.
 5. Requote the basket. Set [subtotal rounding](../../reference/selling/tax-calculation.md) explicitly for new quotes. If company prices apply, [check membership and terms](companies.md) before quoting.
 
+## Save billing and shipping addresses
+
+Store reusable billing and shipping addresses for an existing account in `baskrel_customer_accounts.addresses`. Run `save_address` and `delete_address` inside a `READ COMMITTED` transaction with a trusted `store`, `account_id`, `actor` and positive `now_ms`.
+
+- Supply `AddressInput` with a positive store-unique `address_id`, `AddressKind::Billing` or `AddressKind::Shipping`, an optional `label` (1–64 bytes after trimming, no control characters), `is_default` and a `baskrel_values::PostalAddress` (`line1`, `city` and a two-ASCII-letter `country` normalized uppercase are required; optional fields reject blank text, control characters and overlong values with `Error::Invalid`).
+- Pass `expected_revision = None` to create an address at revision 1 (`Error::Conflict` if `(store, address_id)` already exists). Pass `Some(revision)` to update an address owned by `(store, account_id)` and increment its revision (`Error::Missing` if absent or owned by another account, `Error::Conflict` on a stale revision, `Error::Invalid` if `now_ms` predates `created_at_ms`).
+- Each account can have at most one default `Billing` address and one default `Shipping` address (enforced by a partial unique index). Saving with `is_default = true` clears `is_default` on any previous default of the same kind for that account while locking `(store, account_id)` in `accounts` `FOR UPDATE`. Clearing the displaced default does not advance that displaced address's revision, so a stale save against its old revision with `is_default = true` can silently switch it back to default. Reloading defaults alone cannot prevent that race because another writer can switch defaults before `save_address` locks the account; to prevent a stale restore, lock the account row `FOR UPDATE` before rereading and comparing defaults, then call `save_address` in the same transaction. Neither `save_address` nor `delete_address` changes `accounts.revision`, so active login sessions remain valid.
+- Call `delete_address(tx, store, account_id, address_id, expected_revision, actor, now_ms)` to delete an address after checking its ownership, revision and timestamp. Deleting a default address leaves that kind with no default and does not promote another saved address.
+
+**What is the default delivery address for this customer?** Call `default_address(tx, store, account_id, AddressKind::Shipping)` for the authenticated store and account. It returns `Ok(Some(StoredAddress))` when a default delivery address is marked, or `Ok(None)` when none is set. Use `default_address(tx, store, account_id, AddressKind::Billing)` for the default billing address, `load_address(tx, store, account_id, address_id)` for one saved address and `list_addresses(tx, store, account_id, kind)` (ordered `is_default DESC, address_id ASC`, with `None` for both kinds or `Some(AddressKind::...)` for one kind) to render the customer's address book.
+
+```rust
+use baskrel_customer_accounts_postgres::{
+    AddressInput, AddressKind, default_address, save_address,
+};
+use baskrel_values::PostalAddress;
+
+let shipping = AddressInput {
+    address_id: 201,
+    kind: AddressKind::Shipping,
+    label: Some("Workshop".into()),
+    is_default: true,
+    address: PostalAddress {
+        recipient_name: Some("Robin River".into()),
+        company: Some("River Workshop".into()),
+        line1: "100 Main St".into(),
+        line2: None,
+        city: "Montreal".into(),
+        region: Some("QC".into()),
+        postal_code: Some("H2X 1Y4".into()),
+        country: "ca".into(),
+        phone: Some("+1-514-555-0101".into()),
+    },
+};
+
+let saved = save_address(tx, store, 11, &shipping, None, actor, now_ms).await?;
+let default_delivery = default_address(tx, store, 11, AddressKind::Shipping).await?;
+```
+
+Core orders have no address field, so at checkout your application must copy the selected `StoredAddress.address` (`PostalAddress`) and persist that snapshot separately keyed by order ID. Later edits or deletions of saved customer addresses only change `baskrel_customer_accounts.addresses` and never mutate snapshots stored by your application. Both `AddressInput` and `StoredAddress` redact `label` and `address` in `Debug` output.
+
 ## Verify the blocked path
 
 From a Core checkout with [PostgreSQL server tools](../postgres.md), run the disposable tests.
 
 ```sh
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test accounts
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test addresses
 ```
 
-The [signup test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/accounts.rs) checks both pending registration and a failed order callback. For earlier failures, compare the input and connection state with [field limits and account errors](../../reference/operations/account-states.md).
+The [signup test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/accounts.rs) checks both pending registration and a failed order callback, and the [addresses test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/addresses.rs) checks saved billing and shipping addresses, default switching, revision conflicts and that a cloned `PostalAddress` snapshot stays unchanged after editing or deleting the saved record. For earlier failures, compare the input and connection state with [field limits and account errors](../../reference/operations/account-states.md).

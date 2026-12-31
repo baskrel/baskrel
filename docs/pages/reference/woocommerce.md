@@ -90,7 +90,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | --- | --- | --- |
 | Customer accounts | [Account approval and profiles](../how-to/operations/accounts.md). You supply customer sign-in. | Core |
 | Customer order history | Core’s `baskrel_orders_postgres::list_orders` filters a store’s orders by optional opaque `customer_id` (`OrderMeta`); buyer pages, guest email tracking and starter Storefront account history remain separate. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Core (query) / Store |
-| Billing and shipping addresses | None. [Tracked](https://github.com/baskrel/baskrel/issues/68) | Not included |
+| Billing and shipping addresses | [Saved customer billing and shipping addresses](../how-to/operations/accounts.md#save-billing-and-shipping-addresses) in `baskrel-customer-accounts-postgres` with at most one default per account and kind. Your application renders address book screens and persists snapshots separately by order ID at checkout; order-level contact and address snapshots are separate ([tracked](https://github.com/baskrel/baskrel/issues/55)). | Core |
 | B2B accounts | [Company baskets and membership](../how-to/operations/companies.md) | Core |
 | Staff roles | [Staff permissions](../how-to/operations/staff-access.md) | Core |
 | Staff passwords | [Passkeys](../how-to/operations/passkeys.md) | Core |

@@ -140,5 +140,7 @@ fn settle<C: Eq>(
     Ok(Money::from_minor(minor, currency))
 }
 
+mod address;
 mod exact;
+pub use address::{AddressError, ContactDetails, PostalAddress};
 pub use exact::ExactAmount;
