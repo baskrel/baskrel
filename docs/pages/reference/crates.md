@@ -108,3 +108,4 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | Package | Responsibility |
 | --- | --- |
 | [jobs](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs) · [API](../api/baskrel_jobs/) | Schedule specs, identifier validation, exponential retry policies and outcome sanitization. |
+| [jobs-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs-postgres) · [API](../api/baskrel_jobs_postgres/) | Schema `baskrel_jobs`, DST-safe timezone math, default seeding, revisioned schedule CRUD and lazy expired-lease cleanup on `schedule_once` updates, `resume_schedule` and `delete_schedule`. |

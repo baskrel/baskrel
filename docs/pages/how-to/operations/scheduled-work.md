@@ -112,9 +112,11 @@ The mail worker claims one message at a time with a lease, so another worker can
 
 ## Schedule and retry defaults
 
-Core does not run a background scheduler or execute jobs on its own; the host application remains responsible for triggering passes on a timer, cron job, or scheduled invocation, persisting schedule state, and handling retries.
+Core does not run a background scheduler or execute jobs on its own; the host application remains responsible for triggering passes on a timer, cron job, or scheduled invocation and executing handlers.
 
 The `baskrel-jobs` crate provides pure Rust schedule specifications (`Interval`, `Daily`, `Weekly`, `Once`), identifier validation, and `RetryPolicy` defaults (`max_attempts: 5`, `base_delay_ms: 30_000`, `max_delay_ms: 3_600_000`, `lease_duration_ms: 60_000`, with exponential doubling clamped to `max_delay_ms` and checked `i64` arithmetic). `baskrel_mail::RetryPolicy::default()` uses the same retry and lease defaults for the mail outbox worker.
+
+The optional `baskrel-jobs-postgres` crate persists those schedules in schema `baskrel_jobs` (migration `0001_jobs.sql`) with PostgreSQL `pg_timezone_names` validation and DST-safe `AT TIME ZONE` scheduling, insert-if-absent default seeding (`sync_default_schedules`), revisioned schedule CRUD (`upsert_recurring_schedule`, `schedule_once`, `pause_schedule`, `resume_schedule`, `trigger_now`, `retry_dead_letter`, `delete_schedule`, `load_schedule`), lazy expired-lease cleanup on `schedule_once` updates, `resume_schedule`, and `delete_schedule` (whereas `trigger_now` returns `Error::InvalidState` for non-active or `Once` schedules before checking leases, and `Error::ActiveLease` for active recurring schedules while any lease remains recorded, even after expiry), and `purge_completed_once`. The host still triggers and executes the jobs themselves.
 
 ## Watch the results
 

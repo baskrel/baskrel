@@ -22,6 +22,7 @@ The starter Storefront keeps its own order journal and uses none of these tables
 | [`baskrel-forms-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-forms-postgres/migrations) | `baskrel_forms` | `_baskrel_forms_migrations` | `&mut PgConnection` |
 | [`baskrel-gift-cards-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-gift-cards-postgres/migrations) | `baskrel_gift_cards` | `_baskrel_gift_cards_migrations` | `&mut PgConnection` |
 | [`baskrel-inventory-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-inventory-postgres/migrations) | `baskrel_inventory` | `_baskrel_inventory_migrations` | `&mut PgConnection` |
+| [`baskrel-jobs-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs-postgres/migrations) | `baskrel_jobs` | `_baskrel_jobs_migrations` | `&PgPool` |
 | [`baskrel-mail-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-mail-postgres/migrations) | `baskrel_mail` | `_baskrel_mail_migrations` | `&mut PgConnection` |
 | [`baskrel-marketing-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-marketing-postgres/migrations) | `baskrel_marketing` | `_baskrel_marketing_migrations` | `&mut PgConnection` |
 | [`baskrel-oauth-postgres`](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-oauth-postgres/migrations) | `baskrel_oauth` | `_baskrel_oauth_migrations` | `&mut PgConnection` |
@@ -192,6 +193,15 @@ Created by `baskrel-inventory-postgres`.
 | `low_stock_alerts` | `id`, `location_id`, `variant_id`, `threshold`, `available` |
 
 Views: `claim_lines`, `stock_history`.
+
+## baskrel_jobs
+
+Created by `baskrel-jobs-postgres` (`0001_jobs.sql`). Also creates sequence `lease_token_seq`. `runs` has no foreign key to `schedules`.
+
+| Table | Columns |
+| --- | --- |
+| `schedules` | `schedule_id`, `store`, `job_key`, `handler_key`, `target_key`, `schedule_kind`, `every_ms`, `weekday`, `hour`, `minute`, `zone`, `once_at_ms`, `max_attempts`, `base_delay_ms`, `max_delay_ms`, `lease_duration_ms`, `status`, `next_run_at_ms`, `consecutive_failures`, `lease_token`, `lease_worker_id`, `lease_expires_at_ms`, `last_run_id`, `last_run_status`, `last_run_at_ms`, `last_success_at_ms`, `last_error_code`, `last_attention_count`, `last_attention_code`, `revision`, `updated_by`, `created_at_ms`, `updated_at_ms` |
+| `runs` | `id`, `store`, `job_key`, `handler_key`, `target_key`, `attempt`, `lease_token`, `worker_id`, `scheduled_at_ms`, `started_at_ms`, `finished_at_ms`, `status`, `processed_count`, `skipped_count`, `attention_count`, `diagnostic_code` |
 
 ## baskrel_mail
 

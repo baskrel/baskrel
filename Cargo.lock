@@ -463,6 +463,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-jobs-postgres"
+version = "0.45.0"
+dependencies = [
+ "baskrel-access",
+ "baskrel-jobs",
+ "baskrel-mcp",
+ "baskrel-postgres",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "baskrel-mail"
 version = "0.45.0"
 dependencies = [
