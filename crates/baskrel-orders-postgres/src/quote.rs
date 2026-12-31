@@ -47,7 +47,7 @@ fn index(n: usize) -> Result<i32, Error> {
 
 // Currency and unit tags are stored once. Check every place where the
 // in-memory representation repeats one, before any write.
-fn validate<C: Copy + Eq, U: Copy + Eq>(quote: &Quote<C, U>) -> Result<(), Error> {
+pub(crate) fn validate<C: Copy + Eq, U: Copy + Eq>(quote: &Quote<C, U>) -> Result<(), Error> {
     let t = quote.totals;
     let currency = t.gross.currency;
     let promotion_currency = match quote.promotion {

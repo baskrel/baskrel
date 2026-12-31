@@ -1,8 +1,15 @@
 //! Runtime-neutral entry points for the trusted sign-in website and the staff MCP resource.
 #![forbid(unsafe_code)]
+mod approval;
 mod browser;
+#[cfg(any(feature = "inventory", feature = "feeds", feature = "register"))]
+pub mod operations;
+pub mod policy;
+pub mod requests;
+pub use requests::{Binding, StaffHost};
 mod selection;
 mod transport;
+pub use approval::{ApprovalPrompt, Reviewer};
 pub use browser::{Approved, Browser};
 pub use selection::{Current, Selection, SwitchPrompt};
 

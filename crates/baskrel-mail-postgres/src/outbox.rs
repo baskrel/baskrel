@@ -359,6 +359,25 @@ impl TryFrom<AuditRow> for DeliveryAuditEntry {
     }
 }
 
+/// Bind the guard in the same transaction on both fresh claims and retries.
+pub async fn enqueue_guarded_digest(
+    tx: &mut Tx<'_>,
+    store: u64,
+    now_ms: i64,
+    message: &OutboundMessage,
+) -> Result<EnqueueReceipt, Error> {
+    if message.category != MailCategory::Transactional {
+        return Err(Error::Invalid);
+    }
+    let receipt = enqueue(tx, store, now_ms, message).await?;
+    sqlx::query("UPDATE baskrel_mail.outbox SET digest_guard=true WHERE store=$1 AND id=$2")
+        .bind(positive_i64(store)?)
+        .bind(receipt.outbox_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(receipt)
+}
+
 /// Enqueue a validated message, attachments, and `'enqueued'` audit row inside the caller's transaction.
 ///
 /// Replaying the same `(store, idempotency_key)` with an identical payload fingerprint returns
@@ -542,6 +561,33 @@ pub async fn list_delivery_audit(
     rows.into_iter().map(DeliveryAuditEntry::try_from).collect()
 }
 
+/// Keep the staff page bounded and leave private audit columns in the database.
+#[cfg(feature = "mcp")]
+pub(crate) async fn delivery_states(
+    tx: &mut Tx<'_>,
+    store: u64,
+    id: i64,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<(AuditOutcome, i64)>, Error> {
+    if offset < 0 || !(1..=50).contains(&limit) {
+        return Err(Error::Invalid);
+    }
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT outcome, occurred_at_ms FROM baskrel_mail.delivery_audit
+         WHERE store=$1 AND outbox_id=$2 ORDER BY id LIMIT $3 OFFSET $4",
+    )
+    .bind(positive_i64(store)?)
+    .bind(id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter()
+        .map(|(outcome, at)| Ok((parse_audit_outcome(&outcome)?, at)))
+        .collect()
+}
+
 #[derive(FromRow)]
 struct RequeueRow {
     event_key: String,
@@ -553,6 +599,35 @@ struct RequeueRow {
     body_sha256: Vec<u8>,
     status: String,
     scrubbed_at_ms: Option<i64>,
+}
+
+pub(crate) async fn check_requeue(
+    tx: &mut Tx<'_>,
+    outbox_id: i64,
+    sensitivity: Sensitivity,
+    scrubbed_at_ms: Option<i64>,
+    status: OutboxStatus,
+) -> Result<(), Error> {
+    if sensitivity != Sensitivity::Standard || scrubbed_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
+    let has_integrity_failure: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM baskrel_mail.delivery_audit
+             WHERE outbox_id = $1 AND outcome = 'integrity_failed'
+         )",
+    )
+    .bind(outbox_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if has_integrity_failure {
+        return Err(Error::Invalid);
+    }
+    if status != OutboxStatus::DeadLetter {
+        return Err(Error::Conflict);
+    }
+
+    Ok(())
 }
 
 /// Requeue a `Standard` `DeadLetter` outbox item back to `Pending`.
@@ -586,24 +661,14 @@ pub async fn requeue_dead_letter(
     .ok_or(Error::Invalid)?;
 
     let sensitivity = parse_sensitivity(&row.sensitivity)?;
-    if sensitivity != Sensitivity::Standard || row.scrubbed_at_ms.is_some() {
-        return Err(Error::Invalid);
-    }
-    let has_integrity_failure: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-             SELECT 1 FROM baskrel_mail.delivery_audit
-             WHERE outbox_id = $1 AND outcome = 'integrity_failed'
-         )",
+    check_requeue(
+        tx,
+        outbox_id,
+        sensitivity,
+        row.scrubbed_at_ms,
+        OutboxStatus::parse(&row.status)?,
     )
-    .bind(outbox_id)
-    .fetch_one(&mut **tx)
     .await?;
-    if has_integrity_failure {
-        return Err(Error::Invalid);
-    }
-    if OutboxStatus::parse(&row.status)? != OutboxStatus::DeadLetter {
-        return Err(Error::Conflict);
-    }
 
     sqlx::query(
         "UPDATE baskrel_mail.outbox
@@ -661,4 +726,123 @@ pub async fn requeue_dead_letter(
     .await?;
 
     Ok(())
+}
+
+/// Lock only the assigned order's transactional row. Report digests have separate authority.
+#[cfg(feature = "mcp")]
+pub(crate) async fn lock_order_mail(
+    tx: &mut Tx<'_>,
+    store: u64,
+    id: i64,
+) -> Result<OutboxRecord, Error> {
+    sqlx::query(
+        "SELECT 1 FROM baskrel_mail.outbox WHERE store=$1 AND id=$2
+                AND category='transactional' AND NOT digest_guard
+                AND event_key NOT LIKE 'report.digest.%' FOR UPDATE",
+    )
+    .bind(positive_i64(store)?)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Invalid)?;
+    load_outbox_item(tx, store, id).await?.ok_or(Error::Invalid)
+}
+
+#[cfg(feature = "mcp")]
+const RESEND: &str = "staff-resend:";
+
+/// The parent order lock serializes staff attempts across all its outbox rows.
+/// Only a replay of the same enqueue may match an existing live copy.
+#[cfg(feature = "mcp")]
+pub(crate) async fn check_live_attempt(
+    tx: &mut Tx<'_>,
+    row: &OutboxRecord,
+    resend_key: Option<&str>,
+) -> Result<(), Error> {
+    let source = match row.idempotency_key.strip_prefix(RESEND) {
+        None => row.id,
+        Some(_) if resend_key.is_some() => return Err(Error::Invalid),
+        Some(copy) => {
+            let (original, _) = copy.split_once(':').ok_or(Error::Invalid)?;
+            original.parse::<i64>().map_err(|_| Error::Invalid)?
+        }
+    };
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM baskrel_mail.outbox WHERE store=$1
+         AND (id=$2 OR starts_with(idempotency_key,$3))
+         AND idempotency_key IS DISTINCT FROM $4 AND status IN ('pending','in_flight'))",
+    )
+    .bind(positive_i64(row.store)?)
+    .bind(source)
+    .bind(format!("{RESEND}{source}:"))
+    .bind(resend_key)
+    .fetch_one(&mut **tx)
+    .await?;
+    if live {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mcp")]
+pub(crate) async fn verified_copy(
+    tx: &mut Tx<'_>,
+    row: &OutboxRecord,
+    original: &OutboundMessage,
+    command_id: Option<u64>,
+) -> Result<OutboundMessage, Error> {
+    if row.status != OutboxStatus::Sent
+        || row.sensitivity != Sensitivity::Standard
+        || row.scrubbed_at_ms.is_some()
+        || original.payload_fingerprint() != row.payload_fingerprint
+    {
+        return Err(Error::Invalid);
+    }
+    original.validate()?;
+    let key = format!("{RESEND}{}:{}", row.id, command_id.unwrap_or_default());
+    check_live_attempt(tx, row, Some(&key)).await?;
+
+    // Check the current stored bytes too. A scrub or edit need not change the original digest.
+    let attachments: Vec<(String, String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT filename,content_type,sha256,content FROM baskrel_mail.attachments
+         WHERE outbox_id=$1 AND scrubbed_at_ms IS NULL AND octet_length(content)=size_bytes
+         ORDER BY position FOR UPDATE",
+    )
+    .bind(row.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut message = OutboundMessage {
+        idempotency_key: row.idempotency_key.clone(),
+        event_key: row.event_key.clone(),
+        category: row.category,
+        sensitivity: row.sensitivity,
+        from_email: row.from_email.clone(),
+        to_email: row.to_email.clone(),
+        reply_to: row.reply_to.clone(),
+        consent_subject: row.consent_subject.clone(),
+        subject: row.subject.clone(),
+        text_body: row.text_body.clone().ok_or(Error::Invalid)?,
+        html_body: row.html_body.clone(),
+        unsubscribe_url: row.unsubscribe_url.clone(),
+        attachments: attachments
+            .into_iter()
+            .map(|(name, ty, sha, bytes)| {
+                Ok(baskrel_mail::MailAttachment::from_stored(
+                    name,
+                    ty,
+                    bytes,
+                    decode_sha256(&sha)?,
+                )?)
+            })
+            .collect::<Result<_, Error>>()?,
+    };
+    message.validate()?;
+    if message.payload_fingerprint() != row.payload_fingerprint
+        || message.subject_sha256() != row.subject_sha256
+        || message.body_sha256() != row.body_sha256
+    {
+        return Err(Error::Conflict);
+    }
+    message.idempotency_key = key;
+    Ok(message)
 }

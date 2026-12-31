@@ -4,6 +4,12 @@ A customer phones to order two mugs, a gift box and delivery. In Baskrel you pri
 
 For a sale at the counter, use [a point-of-sale sale](pos.md) instead.
 
+## Create from a staff quote
+
+Ask “Preview an order from quote 41, revision 7. Show choices, quantities, fees and stock. Take no payment.” With `CreateOrder`, use [`orders.create`](../../reference/operations/staff-tools.md#orders-and-payments) and `{"quote_id":"41","revision":"7","preview":true,"request_key":""}`. In the example, `ReadTotals` reveals CAD 45.25 including CAD 0.25 in fees. A quantity of 3,000 thousandths is three units.
+
+The host verifies the customer, channel, location and current quote. Stop if the terms changed or the stock channel is blocked. To accept, set `preview` false and use a new key. Follow the owner’s tier. Acceptance and the applicable reservation commit together. Retry a lost reply with the same key to avoid a second order.
+
 ## Choose the lines
 
 | What you’re selling | Line kind | Stock |

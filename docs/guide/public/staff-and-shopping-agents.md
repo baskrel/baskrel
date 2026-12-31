@@ -8,17 +8,56 @@ A customer could ask, “Which pack sizes fit my budget?” The store can offer 
 
 When the customer is ready to buy, the assistant can hand the selection to the store through a short-lived browser link. The shopper signs in and reviews the purchase there. Payment details stay out of the conversation.
 
-## Work under a staff profile
+## Work under a staff profile with a passkey
 
-A team member can work under one assigned profile at a time. An assistant helping with an invoice layout can prepare a preview. Publishing a change can require a separate review and passkey confirmation by an authorized person.
+Connect the store’s authenticated staff assistant and sign in with one assigned profile. Ask which tools are available. A grant lets you work on particular records or fields. The owner’s approval policy determines what happens next. A new store starts every configurable action at Routine. Your existing store can have stricter settings.
+
+- Routine runs immediately. Ask for a preview if you want to check a change first.
+- Ask shows a question in your client. Check the exact terms before answering. No, dismissal or expiry leaves the proposal unapplied.
+- Passkey asks you to review and sign on the store’s own site. Never paste a code or proof into the chat.
+
+## How does protected read approval work?
+
+The store may ask to show a protected value before it can show you the proposed change. Permission to see the value never approves the change. After passkey approval, have your client call `requests.result` in the original session.
+
+- For a standalone read or preview, the client can collect the result once.
+- If you submitted a change and the client receives `read_approved`, have it resume the unchanged request with its original key. Review the change separately. If the terms change, review a fresh proposal.
+
+## How do I require a prompt before staff replace shipping rates?
+
+Sign in as the verified store owner with the Admin profile. Ask for the current policy, find shipping replacement and check its revision. Set that action to Ask and confirm the change with your passkey on the store site. Check the new policy. Resetting a configurable action to Routine also needs your passkey.
+
+An MCP client without form support cannot proceed with Ask. The store never lowers the approval tier automatically.
+
+To test this policy in a disposable store, have an authorized editor use a client that supports forms. First, check the shipping settings revision and preview the new rates. Then submit the actual replacement. Decline the prompt and check that the shipping settings revision stayed the same.
+
+Changing the tier gives nobody shipping access. Another administrator cannot change this policy. Money operations, payment recovery, committed cancellations, customer erasure and security changes always need a passkey. Existing independent confirmations carry over as Passkey when a store adopts the policy.
+
+## Can I edit one customer field without losing others?
+
+Ask to preview a change to just the field you may edit at the current account revision. Omitted fields, including hidden values, stay intact. Stop if the account changed or a saved field is inactive. Review the definition with an authorized operator. An erased profile cannot be restored by editing it. The store’s retention rules still apply to historical records.
+
+## How do I assign a customer tier?
+
+Ask for a registration preview or an assignment to an existing tier separately. Applying existing rules follows the owner’s setting. Defining a customer tier changes access rules and needs a passkey. Check the proposed requirements and revision. A new rule leaves existing assignments intact.
+
+## How do I run yesterday’s sales report?
+
+List the saved reports available to you. Ask for yesterday’s sales using the current report revision, store day and currency. Check every page. You need both report and source access, even to a discount used only in a calculation. Losing a required field blocks the whole report. A CSV export requires separate permission and uses the same permitted rows.
+
+Ask to schedule a digest only for authorized recipients. The store checks the author’s profile, report version, records, fields and recipients again before running and sending. A revoked grant or a required interactive decision can pause the schedule. Have an authorized operator review and save a new version.
+
+## Can I reconcile yesterday’s register close?
+
+Ask for register reconciliation for the complete trading day. Check gross and cash differences against every close. Missing access to one close or a required field prevents reconciliation. The comparison leaves the evidence and drawer unchanged.
 
 ## What do I need to reorder this week?
 
 Ask your staff assistant to list low stock at a specific location. With the inventory tool enabled and permission to use it, you can see which variants have reached or fallen below their thresholds. The store can set a default and choose a different threshold for a variant. A drop across the threshold queues one alert. Stock must rise above it before another drop can queue a new alert. Your store arranges delivery.
 
-## Review what will happen
+## How do I recover a lost reply?
 
-The store checks permissions again when a tool runs. A confirmation can be tied to a specific change, so changing its terms requires a fresh decision. Store owners choose which workflows they offer through assistants.
+If you lose a reply, have the same client retry the unchanged request in the original session with its original request key. Check the receipt before starting another operation. A local commitment can still be waiting on a provider. The read-only Baskrel guide can explain the steps. It cannot query your store or approve a request.
 
 ## Example requests to try with your agent
 

@@ -2,6 +2,10 @@
 
 A customer cancels a pickup before packing. The store has a $9.00 hold and no charge. Use a void to release the hold. Handle the [order cancellation and stock](cancellations.md) separately. This procedure requires a Core store with a payment gateway and `baskrel-payments-postgres`. The sample pickup checkout places no hold.
 
+## Void through the staff gateway
+
+Ask to preview releasing the exact unused authorization. Use [`payments.void`](../../reference/operations/staff-tools.md#orders-and-payments) with `VoidPayment` and access to the order, balance and payment history. Match the authorization ID, currency and full held amount. Sign with a fresh passkey. An order cancellation cannot release this payment hold. If the hold was captured, check the credit and [refund](refunds.md) instead. For a timeout, [recover the original void](payment-recovery.md).
+
 ## Decide whether to void
 
 Find the original authorization operation in the store's payment history. Load the authorization with `load_authorization(tx, authorization_id, currency_code, currency)` and verify the order, account and amount against the customer's request. Use the store's trusted clock for the deadline.

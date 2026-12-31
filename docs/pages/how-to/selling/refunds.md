@@ -10,6 +10,16 @@ The [guide search](../guide.md) connection can explain the steps. It cannot see 
 Using the Baskrel guide, explain how staff compare a cancelled order with confirmed payments before refunding.
 ```
 
+## Request a separate staff refund
+
+Ask “Preview refunding CAD 20.00 to the original tender on cancelled order number 820.” With `Refund`, `ReadOrder`, `ReadBalance` and `ReadPaymentHistory`, preview [`payments.refund`](../../reference/operations/staff-tools.md#orders-and-payments) using the actual order and capture IDs. In the [cancellation example](cancellations.md#choose-the-staff-cancellation) the order is now at revision 3.
+
+```json
+{"id":"230820","revision":"3","currency":"CAD","amount_minor":"2000","capture_id":"230821","preview":true,"request_key":""}
+```
+
+Check the credit and original tender capacity. Submit once with a new key and `preview` false. Sign the refund separately on the store site. The cancellation signature cannot authorize it. A local receipt may still show a pending provider result. Recover a lost reply with the same key. Reconcile verified evidence against the original attempt before considering another refund.
+
 ## Check the credit and tender
 
 Reload the order under current permissions. Read `order.balance()`. Continue only for `Balance::Refund`. Match the original account, currency, capture ID and amount already refunded to that tender.

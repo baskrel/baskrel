@@ -1,6 +1,6 @@
 # Preview and approve a search result
 
-Use this in a store that has registered the [SEO staff tools](../../reference/discovery/tools.md). A specialist can preview a title and social card with read access. Publishing requires permission for that change and a confirmed operation.
+Use this in a store that has registered the [SEO staff tools](../../reference/discovery/tools.md). A specialist can preview a title and social card with read access. Publishing requires edit permission. Legacy confirmation carries over as Passkey at adoption. Check the owner’s current tier before submitting a change.
 
 ## Ask your assistant
 
@@ -40,7 +40,7 @@ Open the private preview using the store’s viewer. Check the title length, des
 
 ## Publish or undo
 
-Submit the reviewed arguments to `seo.upsert_editorial`. The reviewer checks the store, route, revision and changed values on the confirmation page. After approval and successful execution, inspect again and compare the rendered guest page with the preview.
+Submit the reviewed arguments to `seo.upsert_editorial`. Check the store, route, revision and changed values before submitting. For Passkey, verify them again on the trusted site. After approval and successful execution, inspect again and compare the rendered guest page with the preview.
 
 If another editor saved first, reload the current revision, merge intended fields and preview again. Never replay the old approval against a new revision.
 

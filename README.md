@@ -57,7 +57,9 @@ For an agent-led setup, follow the [local verification steps](docs/getting-start
 
 ### 1. No `/wp-admin` — pure MCP store operations
 
-Staff connect compatible confidential MCP clients (verify client support for the stateless JSON subset of [MCP 2026-07-28](crates/baskrel-mcp/README.md) + pre-registered OAuth with S256 PKCE) under a scoped profile. Read-only lookups check live stock and walk-in holds; layout edits stay in sandboxed previews ([`baskrel-template-mcp`](crates/baskrel-template-mcp)); and protected mutations only create a pending proposal until an authorized reviewer signs on a minimal store-hosted confirmation page. See [staff integration](docs/decisions/0008-staff-integration.md) and [`baskrel-mcp-http`](crates/baskrel-mcp-http/README.md).
+Connect a pre-registered confidential client using S256 PKCE and [stateless MCP 2026-07-28](crates/baskrel-mcp-http/README.md). Staff use one assigned profile to check stock, inspect orders, review shipping changes and run reports. The store chooses which [tools](docs/pages/reference/operations/staff-tools.md) to register.
+
+An owner can set each configurable action to Routine, Ask in a compatible client, or Passkey on the trusted store site. Refunds always need a separate passkey. See [connect staff tools](docs/pages/how-to/operations/staff-mcp.md), the [approval decision](docs/decisions/0013-staff-mcp-policy.md) and the [PostgreSQL example](crates/baskrel-staff-postgres/examples/staff.rs). The Storefront stock demo and read-only documentation guide are separate connections.
 
 ### 2. Post-password auth — WebAuthn passkeys only for staff
 

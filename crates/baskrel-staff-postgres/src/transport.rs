@@ -1,7 +1,7 @@
 use super::*;
 use baskrel_access::{Actor, Authorized, Challenge, Rejected, Verifier};
 use baskrel_mcp::{Error as ToolError, Output, Registry, Staff};
-use baskrel_mcp_http::Method;
+use baskrel_mcp_http::{Method, Rpc};
 use sqlx::Acquire;
 
 // No proof value can be constructed at this boundary.
@@ -67,11 +67,83 @@ where
         ) -> Result<Output<C::Permission>, ToolError>,
         pending: impl AsyncFnOnce(&mut Tx<'_>, Session, &S, Challenge) -> Result<(), Error>,
     ) -> Reply {
+        self.handle(
+            db,
+            request,
+            tools,
+            false,
+            async move |tx, a, session, now_ms, deadline, rpc| {
+                let Method::Call { name, arguments } = rpc.method() else {
+                    return Err(Error::Invalid);
+                };
+                let call = match tools.begin(staff(a, session, now_ms), name, arguments) {
+                    Ok(call) => call,
+                    Err(e) => return Ok(rpc.error(e)),
+                };
+                let snapshot = load(tx, session.actor(), call.name(), call.arguments()).await?;
+                let now = (self.clock)();
+                if now >= deadline {
+                    call.expired(now);
+                    return Ok(self.endpoint.unauthorized());
+                }
+                let reply = call
+                    .complete_async(now, &snapshot, async |permit| {
+                        // A routine tool rejection still commits admission and audit.
+                        // Keep its partial artifacts out of that commit.
+                        let mut savepoint = tx.begin().await.map_err(|_| ToolError::Unavailable)?;
+                        let result = read(&mut savepoint, session, &snapshot, permit).await;
+                        if result.is_ok() {
+                            savepoint.commit().await
+                        } else {
+                            savepoint.rollback().await
+                        }
+                        .map_err(|_| ToolError::Unavailable)?;
+                        result
+                    })
+                    .await;
+                if (self.clock)() >= deadline {
+                    return Err(Error::Invalid);
+                }
+                let outcome = match reply {
+                    Ok(reply) => {
+                        if let Some(c) = reply.challenge() {
+                            pending(tx, session, &snapshot, c).await?;
+                        }
+                        Ok(reply.result().clone())
+                    }
+                    Err(ToolError::Unavailable) => return Err(Error::Invalid),
+                    Err(error) => Err(error),
+                };
+                Ok(match outcome {
+                    Ok(value) => rpc.success(value),
+                    Err(e) => rpc.error(e),
+                })
+            },
+        )
+        .await
+        .unwrap_or_else(|_| self.endpoint.unavailable())
+    }
+
+    pub(super) async fn handle<S>(
+        &self,
+        db: &mut PgConnection,
+        request: Request<Vec<u8>>,
+        tools: &Registry<C, S>,
+        policy: bool,
+        invoke: impl AsyncFnOnce(
+            &mut Tx<'_>,
+            &mut Access<C, Resource>,
+            Session,
+            i64,
+            i64,
+            Rpc,
+        ) -> Result<Reply, Error>,
+    ) -> Result<Reply, Error> {
         let incoming = match self.endpoint.receive(request) {
             Ok(r) => r,
-            Err(r) => return r,
+            Err(r) => return Ok(r),
         };
-        let result = pg::run(
+        pg::run(
             db,
             self.store,
             Resource,
@@ -85,7 +157,12 @@ where
                 if !self.oauth.has_client(session.actor().client) {
                     return Ok(self.endpoint.unauthorized());
                 }
-                let rpc = match incoming.parse() {
+                let parsed = if policy {
+                    incoming.parse_with_forms()
+                } else {
+                    incoming.parse()
+                };
+                let rpc = match parsed {
                     Ok(r) => r,
                     Err(r) => {
                         // Charge and audit an authenticated, malformed invocation without
@@ -96,66 +173,36 @@ where
                         return Ok(r);
                     }
                 };
-                let outcome = match rpc.method() {
-                    Method::Discover => {
-                        return Ok(match a.discover(session, scope.now_ms) {
-                            Ok(_) => rpc.discover(),
-                            Err(reason) => rpc.error(ToolError::Denied(reason)),
-                        });
-                    }
-                    Method::List => tools.list(staff(a, session, scope.now_ms)),
-                    Method::Call { name, arguments } => {
-                        let call =
-                            match tools.begin(staff(a, session, scope.now_ms), name, arguments) {
-                                Ok(call) => call,
-                                Err(e) => return Ok(rpc.error(e)),
-                            };
-                        let snapshot =
-                            load(tx, session.actor(), call.name(), call.arguments()).await?;
-                        let now = (self.clock)();
-                        if now >= deadline {
-                            call.expired(now);
-                            return Ok(self.endpoint.unauthorized());
-                        }
-                        let reply = call
-                            .complete_async(now, &snapshot, async |permit| {
-                                // A routine tool rejection still commits admission and audit.
-                                // Keep its partial artifacts out of that commit.
-                                let mut savepoint =
-                                    tx.begin().await.map_err(|_| ToolError::Unavailable)?;
-                                let result = read(&mut savepoint, session, &snapshot, permit).await;
-                                if result.is_ok() {
-                                    savepoint.commit().await
-                                } else {
-                                    savepoint.rollback().await
+                if a.policy().is_some() != policy {
+                    let _ = a.dispatch(session, scope.now_ms, scope.now_ms, |_| {
+                        Err(Rejected::Invalid(ToolError::InvalidArguments))
+                    });
+                    return Ok(rpc.error(ToolError::InvalidArguments));
+                }
+                match rpc.method() {
+                    Method::Discover => Ok(match a.discover(session, scope.now_ms) {
+                        Ok(_) => rpc.discover(),
+                        Err(reason) => rpc.error(ToolError::Denied(reason)),
+                    }),
+                    Method::List => Ok(match tools.list(staff(a, session, scope.now_ms)) {
+                        Ok(mut value) => {
+                            if policy {
+                                let list = value["tools"].as_array_mut().ok_or(Error::Invalid)?;
+                                if !list.is_empty() {
+                                    list.push(approval::result_tool());
                                 }
-                                .map_err(|_| ToolError::Unavailable)?;
-                                result
-                            })
-                            .await;
-                        if (self.clock)() >= deadline {
-                            return Err(Error::Invalid);
-                        }
-                        match reply {
-                            Ok(reply) => {
-                                if let Some(c) = reply.challenge() {
-                                    pending(tx, session, &snapshot, c).await?;
-                                }
-                                Ok(reply.result().clone())
                             }
-                            Err(ToolError::Unavailable) => return Err(Error::Invalid),
-                            Err(error) => Err(error),
+                            rpc.success(value)
                         }
+                        Err(error) => rpc.error(error),
+                    }),
+                    Method::Call { .. } => {
+                        invoke(tx, a, session, scope.now_ms, deadline, rpc).await
                     }
-                };
-                Ok(match outcome {
-                    Ok(value) => rpc.success(value),
-                    Err(error) => rpc.error(error),
-                })
+                }
             },
         )
-        .await;
-        result.unwrap_or_else(|_| self.endpoint.unavailable())
+        .await
     }
 }
 

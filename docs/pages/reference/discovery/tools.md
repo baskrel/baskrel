@@ -4,7 +4,7 @@ The `mcp` feature of `baskrel-seo-postgres` exposes `mcp::seo_tools()`. The stor
 
 ## Read and preview
 
-These calls require `SeoPermission::Read` and use routine access. The store assembles a trusted `SeoSnapshot` for the active store with its configured origin, live paths, relevant base page and options, editorial revision, site settings, redirect set and audited routes.
+These calls require `SeoPermission::Read`. The original registry marks them Routine. A policy gateway also enforces the owner’s current tier. The store assembles a trusted `SeoSnapshot` for the active store with its configured origin, live paths, relevant base page and options, editorial revision, site settings, redirect set and audited routes.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ Treat the returned `Field::Untrusted` JSON from `baskrel_seo` as merchant data. 
 
 ## Confirmed changes
 
-Every row requires the named permission and confirmation of the exact operation. Supply `expected_revision` as a decimal **string**. Creation uses `"0"`. Edits and removals use the current saved revision. The additional arguments below are required alongside it.
+The original registry requires independent confirmation for every row. At adoption, `Protection::Confirm` carries over as Passkey. On a [policy gateway](../operations/staff-tools.md#adopting-earlier-tools), check the current tier for each action. Configurable edits start at Routine in a new store. The named permission and exact terms are always required. Supply `expected_revision` as a decimal **string**. Creation uses `"0"`. Edits and removals use the current saved revision. The additional arguments below are required alongside it.
 
 | Tool | Permission | Other arguments |
 | --- | --- | --- |
@@ -39,7 +39,7 @@ An [editorial patch](../../how-to/discovery/editorial.md) preserves omitted fiel
 - Editorial fields include `focus_keyword`, `secondary_keywords`, `meta_keywords_override` and `notes`.
 - Social fields include `og_title_override`, `og_description_override`, `og_image_override`, `og_image_alt_override`, `twitter_card_override`, `twitter_title_override`, `twitter_description_override` and `twitter_image_override`.
 
-Treat site settings and [redirect rules](../../how-to/discovery/redirects.md) as complete values. Load the current object before editing. For example, a new store with only a title template can submit the following to `seo.upsert_site_settings`.
+Treat site settings and [redirect rules](../../how-to/discovery/redirects.md) as complete values. Load the current object before editing. For example, the following `seo.upsert_site_settings` arguments create settings in the original registry. On a policy gateway also include the preview flag and request key.
 
 ```json
 {

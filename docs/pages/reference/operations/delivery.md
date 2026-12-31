@@ -15,7 +15,11 @@ The configured set must be nonempty. Core rejects control characters **before** 
 
 Saving an invalid status gives `baskrel_mail::Error::InvalidPolicy`, wrapped in `Error::Mail` by the PostgreSQL adapter. During dispatch an invalid incoming status returns `Ok(None)` for a valid store, time and policy. The caller supplies the transition. No background process watches order changes.
 
+The [staff trigger tool](staff-tools.md#account-profiles-and-order-mail) uses `set_invoice_trigger_checked` to compare the observed settings, including absence, before replacement. Read again after a conflict.
+
 ## Outbox lifecycle
+
+Reserve the `staff-resend:` prefix for approved copies of a sent order document. A guarded digest cannot be requeued or resent as order mail. The ordinary worker skips these items. Use [checked dispatch](reporting.md#staff-digest-authority) for every guarded delivery.
 
 `enqueue` identifies a dispatch by store and idempotency key. A matching payload fingerprint returns the existing `outbox_id`, current status and `replayed = true`. A changed fingerprint gives `Conflict`. The fingerprint covers the envelope, bodies and ordered attachment metadata and digests. Replaying a key does not restart delivery.
 

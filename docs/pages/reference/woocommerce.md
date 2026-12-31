@@ -93,12 +93,14 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Customer order history | Core’s `baskrel_orders_postgres::list_orders` filters a store’s orders by optional opaque `customer_id` (`OrderMeta`); buyer pages, guest email tracking and starter Storefront account history remain separate. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Core (query) / Store |
 | Billing and shipping addresses | [Saved customer billing and shipping addresses](../how-to/operations/accounts.md#save-billing-and-shipping-addresses) in `baskrel-customer-accounts-postgres` (at most one default per account and kind) and [per-order contact details and billing/shipping snapshots](selling/order-actions.md#contact-details-and-addresses) in `baskrel-orders-postgres`. Your application renders address book screens and copies chosen addresses onto orders at checkout. | Core |
 | B2B accounts | [Company baskets and membership](../how-to/operations/companies.md) | Core |
+| Staff approval settings | [Set Routine, Ask or Passkey for one action](../how-to/operations/staff-mcp.md#choose-the-approval-for-an-action). Refunds and security changes always need Passkey. | Core |
+| Order administration | [Scoped order reads, cancellations, credits and payments](operations/staff-tools.md#orders-and-payments) and [order email](../how-to/operations/mail.md) | Core |
 | Staff roles | [Staff permissions](../how-to/operations/staff-access.md) | Core |
 | Staff passwords | [Passkeys](../how-to/operations/passkeys.md) | Core |
 | Order emails | [Mail queue](../how-to/operations/mail.md). [You write each message](../explanation/email.md) and supply the mail provider. [Ready-made order emails](https://github.com/baskrel/baskrel/issues/70) are tracked. | Core |
 | Abandoned-cart reminders | [Scheduled reminders](../how-to/operations/marketing.md) | Core |
 | Product feeds | [CSV, XML and JSON:API exports](../how-to/operations/feeds.md) | Core |
-| Analytics reports | A report engine. [Your application supplies the rows](../explanation/reports.md). [Ready-made sales reports](https://github.com/baskrel/baskrel/issues/73) are tracked. | Core |
+| Analytics reports | [Run saved reports, export CSV and schedule digests](../how-to/operations/reports.md). [Your application supplies the rows](../explanation/reports.md). [Ready-made sales reports](https://github.com/baskrel/baskrel/issues/73) are tracked. | Core |
 | Order attribution | Core’s `OrderMeta` and `list_orders` store and filter an optional sales `channel`; marketing source, medium and campaign attribution are not included. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
 
 ## Site and development
@@ -111,7 +113,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Settings screens | The [`baskrel.toml` file](storefront/project.md) | Starter |
 | WordPress dashboard | None. Staff can use [tools through an assistant](../how-to/operations/staff-mcp.md), or you can build screens. | Core |
 | Action and filter hooks | [A Rust rule in your own shop](../how-to/storefront/custom.md) | Starter, Core |
-| REST API | Two [read-only routes](storefront.md#read-only-endpoints). Staff operate over MCP with passkeys; your application adds any custom HTTP routes. | Starter, Core |
+| REST API | Two [read-only routes](storefront.md#read-only-endpoints). Staff use the separate [authenticated MCP gateway](operations/mcp.md). Your application adds custom HTTP routes. | Starter, Core |
 | Webhooks | None. [Tracked](https://github.com/baskrel/baskrel/issues/17) | Not included |
 | Coming-soon page | None. Handle maintenance gates in your host or reverse proxy. | Not included |
 | Translations | None. [Tracked](https://github.com/baskrel/baskrel/issues/92) | Not included |
