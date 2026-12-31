@@ -9,6 +9,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 mod consent_store;
 #[cfg(any(feature = "mail", feature = "coupons"))]
 mod integrations;
+mod privacy;
 mod triggers;
 
 pub use consent_store::{load_consent, record_opt_in, record_unsubscribe};
@@ -22,6 +23,10 @@ pub use integrations::{
 pub use integrations::{
     PgConsentLedger, reconcile_mail_trigger_status, run_abandoned_cart_with_mail,
     run_winback_with_mail,
+};
+pub use privacy::{
+    ExportedConsent, ExportedMarketingTrigger, MarketingPersonalData, MarketingScrubReport,
+    export_marketing_by_email, scrub_marketing_by_email, scrub_marketing_older_than,
 };
 pub use triggers::{
     TriggerOutcome, TriggerReceipt, TriggerRecord, TriggerStatus,

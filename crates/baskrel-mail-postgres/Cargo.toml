@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 baskrel-mail = { path = "../baskrel-mail" }
 baskrel-postgres = { path = "../baskrel-postgres" }
+baskrel-values = { path = "../baskrel-values" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

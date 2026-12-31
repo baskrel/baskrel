@@ -3,6 +3,7 @@
 
 use super::{Currency, Error, Tx, load_raw_with_header};
 use baskrel_orders::{Balance, Status, Summary};
+use serde::{Deserialize, Serialize};
 
 /// Opaque store scoping and lookup metadata recorded immutably on an order.
 /// Contact details and addresses are stored separately in scrubbable
@@ -28,7 +29,8 @@ impl OrderMeta {
 }
 
 /// Lifecycle status stored in the queryable order read model.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OrderStatus {
     Open,
     Cancelled,

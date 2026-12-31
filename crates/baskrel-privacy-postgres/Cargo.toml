@@ -1,0 +1,39 @@
+[package]
+name = "baskrel-privacy-postgres"
+description = "PostgreSQL personal data export, erasure audit, and retention policy coordinator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+accounts = ["dep:baskrel-customer-accounts-postgres"]
+orders = ["dep:baskrel-orders-postgres"]
+forms = ["dep:baskrel-forms-postgres"]
+marketing = ["dep:baskrel-marketing-postgres"]
+mail = ["dep:baskrel-mail-postgres"]
+
+[dependencies]
+baskrel-customer-accounts-postgres = { path = "../baskrel-customer-accounts-postgres", optional = true }
+baskrel-forms-postgres = { path = "../baskrel-forms-postgres", optional = true }
+baskrel-mail-postgres = { path = "../baskrel-mail-postgres", optional = true }
+baskrel-marketing-postgres = { path = "../baskrel-marketing-postgres", optional = true }
+baskrel-orders-postgres = { path = "../baskrel-orders-postgres", optional = true }
+baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx.workspace = true
+
+[dev-dependencies]
+baskrel-cart = { path = "../baskrel-cart" }
+baskrel-forms = { path = "../baskrel-forms" }
+baskrel-mail = { path = "../baskrel-mail" }
+baskrel-marketing = { path = "../baskrel-marketing" }
+baskrel-orders = { path = "../baskrel-orders" }
+baskrel-postgres = { path = "../baskrel-postgres" }
+baskrel-tax = { path = "../baskrel-tax" }
+tokio.workspace = true

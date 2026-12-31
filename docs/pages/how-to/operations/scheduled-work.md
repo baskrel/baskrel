@@ -28,6 +28,7 @@ Prepare a cleanup of up to 100 expired single-use coupons for my review.
 | Send report digests | [`enqueue_digest_emails`](reports.md) when `DigestPeriod::is_due` | No digest is queued. |
 | Build product feeds | [`FeedScheduler::due_window`](feeds.md), then build and deliver | The feed goes stale. |
 | Remove expired staff sessions and approvals | `Access::expire` inside `baskrel_access_postgres::run` | Rows usually stay until the next sign-in or approval request. Expired ones are still refused. |
+| Enforce personal data retention windows | `baskrel_privacy_postgres::enforce_retention` after [configuring a store retention policy](profile-retention.md#configure-a-store-retention-policy) | Expired account profiles, order contacts/notes, inquiry forms, unsubscribed marketing rows and terminal mail stay unscrubbed. |
 | Save audit events, in-memory `Access` only | `Access::take_audit` | The buffer fills and requests are refused. Sign-out and rejecting a proposal still work. |
 
 The PostgreSQL access adapter saves audit events itself. No function trims that table, so set your own retention rule.

@@ -5,6 +5,7 @@ use crate::summary::validate_positive_u64;
 use crate::{Error, Tx};
 use baskrel_access::{Actor, Authorized, Operation, Permission, Protection};
 use baskrel_values::{ContactDetails, PostalAddress};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -30,7 +31,7 @@ impl fmt::Debug for OrderContact {
 }
 
 /// Current stored contact details and address snapshots for one order.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredOrderContact {
     pub order_id: i64,
     pub store_id: u64,
@@ -62,7 +63,7 @@ impl fmt::Debug for StoredOrderContact {
 }
 
 /// One historical revision of an order's contact details and address snapshots.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderContactRevision {
     pub order_id: i64,
     pub revision: i64,

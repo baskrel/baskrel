@@ -8,11 +8,16 @@ use sqlx::{PgConnection, Postgres, Transaction};
 
 #[cfg(feature = "mail")]
 mod mail_forward;
+mod privacy;
 mod store;
 
 #[cfg(feature = "mail")]
 pub use mail_forward::{
     ForwardingConfig, SubmitWithMailReceipt, submit_checked_with_mail, submit_with_mail,
+};
+pub use privacy::{
+    FormPersonalData, export_submissions_by_email, scrub_submissions_by_email,
+    scrub_submissions_older_than,
 };
 pub use store::{StoredSubmission, SubmitReceipt, list, load, submit, transition_status};
 

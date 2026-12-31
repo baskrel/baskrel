@@ -7,12 +7,17 @@ use baskrel_mail::{AuditOutcome, MailCategory, Sensitivity};
 use sqlx::PgConnection;
 
 mod outbox;
+mod privacy;
 mod triggers;
 pub mod worker;
 
 pub use outbox::{
     DeliveryAuditEntry, EnqueueReceipt, OutboxRecord, OutboxStatus, enqueue, list_delivery_audit,
     load_outbox_item, requeue_dead_letter,
+};
+pub use privacy::{
+    ExportedMailRecord, MailPersonalData, MailScrubReport, export_mail_by_email,
+    scrub_mail_by_email, scrub_mail_older_than,
 };
 pub use triggers::{enqueue_invoice_on_status, load_invoice_trigger, set_invoice_trigger};
 pub use worker::DeliveryReport;

@@ -70,3 +70,50 @@ Run the [account suite](https://github.com/baskrel/baskrel/blob/main/crates/bask
 ```sh
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test accounts
 ```
+
+## Export, erase and retain personal data across adapters
+
+To answer "What personal data do we hold for this customer?", erase eligible records on request or run scheduled retention sweeps, use the per-adapter privacy primitives or the optional coordinator crate `baskrel-privacy-postgres` (enabling only the Cargo features for adapters your store uses: `accounts`, `orders`, `forms`, `marketing`, `mail`). Before calling any privacy API, run the embedded migrations on a dedicated migration connection for each adapter your store uses (`customer-accounts` through `0003`, `orders` through `0017`, `forms` through `0002`, `marketing` through `0002`, `mail` through `0003`), and also run `baskrel_privacy_postgres::migrate(&pool)` (`0001_privacy.sql`) if using the optional coordinator crate.
+
+| Domain | Adapter functions | What gets scrubbed |
+| --- | --- | --- |
+| Customer accounts | `export_account_personal_data`, `erase_account_personal_data`, `erase_inactive_accounts_older_than` | Deletes saved addresses in `baskrel_customer_accounts.addresses`, clears `profile_json` to `{}`, sets `blocked = true`, `blocked_reason_code = "personal_data_erased"` and `erased_at_ms`, increments `revision` and appends `AccountEventKind::PersonalDataErased`. Subsequent account or address writes return `Error::Invalid`. |
+| Orders | `export_order_personal_data`, `erase_order_personal_data`, `scrub_orders_older_than` | Scrubs `order_contacts`, `order_contact_revisions` and `notes` (`body = "[redacted]"`) only on closed, settled orders outside the accounting retention window. Immutable accounting tables (`orders`, `quotes`, `revisions`, `payments`) are never mutated. Any un-backfilled legacy order (`summary_revision = -1`) in any store blocks order privacy export, erasure and retention sweeps globally with `Error::Invalid` until every legacy order is backfilled via `rebuild_order_summary`. |
+| Inquiry forms | `export_submissions_by_email`, `scrub_submissions_by_email`, `scrub_submissions_older_than` | Clears `payload_json` to `{}` and sets `scrubbed_at_ms` on matching unscrubbed rows. Scrubbed submissions are omitted from `list` (preserving queue pagination), return `Ok(None)` from `load`, and fail with `Error::Invalid` on `transition_status`. |
+| Marketing | `export_marketing_by_email`, `scrub_marketing_by_email`, `scrub_marketing_older_than` | Matches any `consent_subject` referencing the email in `consents`, `consent_events` or `triggers`; unsubscribes opted-in matching consents (even if the match came from a historical email on an event or trigger) and clears `email` to `NULL` with `scrubbed_at_ms` across all unscrubbed `consents`, `consent_events` and `triggers` for those subjects. Retention sweeps leave active `opted_in` consents untouched. `load_trigger` still returns scrubbed triggers with SQL `NULL` mapped to an empty `TriggerRecord.email`; callers must treat an empty `email` as a missing recipient. |
+| Mail | `export_mail_by_email`, `scrub_mail_by_email`, `scrub_mail_older_than` | Redacts terminal outbox rows (`sent`, `suppressed`, `dead_letter`), clears bodies/attachments and redacts `delivery_audit.recipient` and `subject_preview`. Leaves `pending` and `in_flight` messages untouched and reports their IDs. |
+
+### Configure a store retention policy
+
+Before running `enforce_retention`—and before running `erase_personal_data` when the `orders` feature is enabled—save a store retention policy with `save_retention_policy` (`order_pii_retention_days` is required, `1..=36500`; optional domain windows accept `1..=36500` or `None`). Pass `None` for initial creation and `Some(revision)` for optimistic updates.
+
+```rust
+use baskrel_privacy_postgres::{RetentionPolicyInput, save_retention_policy};
+
+let policy = RetentionPolicyInput {
+    inactive_account_days: Some(730),
+    order_pii_retention_days: 2555,
+    forms_retention_days: Some(180),
+    mail_retention_days: Some(90),
+    marketing_retention_days: Some(30),
+};
+let stored = save_retention_policy(tx, store, &policy, None, actor, now_ms).await?;
+```
+
+### Export and erase one customer
+
+1. Verify the requester's identity in your application, verify **every** identifier you supply in `PrivacySubject` (`customer_id`, `account_id` and `email`) belongs to that requester, and authorize the staff actor or self-service route. `baskrel-orders-postgres` matches orders by `customer_id` **OR** current (`order_contacts.email_lower`) or historical (`order_contact_revisions.email`) email, so passing an unverified email or mismatched `customer_id` can export or scrub another buyer's orders.
+2. Build a `PrivacySubject` with all verified identifiers for the customer (at least one of `customer_id`, `account_id` or `email`; emails are validated and normalized via `baskrel_values::ContactDetails`). Enabled adapters whose required identifiers are `None` are **silently skipped without error**: `accounts` requires `account_id` or `customer_id`, `orders` requires `customer_id` or `email`, and `forms`, `marketing` and `mail` each require `email`. Omitting an identifier leaves those domains untouched.
+3. Call `export_personal_data(tx, store, &subject)` to gather matching records across enabled adapters into a `PersonalDataExport` (with PII-redacted `Debug`). Before delivering an export to a customer, filter out internal and third-party fields: `PersonalDataExport.orders` includes both `Internal` and `CustomerVisible` order notes as well as staff actor IDs (`actor`, `updated_by`), `PersonalDataExport.account` includes the full profile map and `updated_by`, and `PersonalDataExport.mail` matches both `to_email` and `reply_to` (for example, staff-forwarded form emails whose `to_email` is an internal or third-party inbox). Never return internal notes, staff identities or third-party recipient addresses and subjects to the buyer.
+4. To erase, supply an **opaque, non-personal** `request_key` (never include an email address, name or other personal data, because `baskrel_privacy.erasure_audit` stores `request_key` verbatim) and call `erase_personal_data(tx, store, request_key, &subject, actor, now_ms)` inside a `READ COMMITTED` transaction, **rolling back the entire transaction on any error** (never commit after a failed erasure call, which could commit partial adapter scrubs without an audit entry or leave an inconsistent state that blocks clean retry/replay). Note that `scrub_mail_by_email` matches both `to_email` and `reply_to` (as well as `delivery_audit.recipient`), so matching a requester's `reply_to` also scrubs those terminal messages, their attachments and their `delivery_audit` records. The coordinator records the audit entry keyed by `(store, request_key)` with a domain-separated SHA-256 `subject_digest` and PII-free counts/retained-record summary. Replaying the same `(store, request_key)` with the same normalized subject returns `replayed: true` with the stored `ErasureReport`; reusing `request_key` for a different subject returns `Error::Conflict`. Warning: compiling `baskrel-privacy-postgres` with its default empty feature set can still record a successful zero-domain erasure, and reusing that `request_key` after later enabling adapter features only replays the stored empty report—enable every adapter feature your store uses before running erasures, or issue a fresh `request_key` after enabling additional adapters.
+5. Inspect `ErasureReport.retained_records`. Records that could not be scrubbed are reported explicitly with non-PII IDs and a `RetentionReason` (`OpenOrder`, `UnsettledBalance`, `PendingPayment`, `AccountingRetentionWindow`, or `InFlightMail`). Communicate any retained accounting or in-flight records to the requester according to your legal obligations.
+
+### Run scheduled retention sweeps
+
+From your store's [scheduled job](scheduled-work.md), call `enforce_retention(tx, store, actor, now_ms)` inside a `READ COMMITTED` transaction. It loads the store's `StoredRetentionPolicy` (failing with `Error::Missing` if unconfigured) and invokes each enabled adapter's age-based scrub helper using checked day-to-millisecond arithmetic. Setting an optional domain window (`inactive_account_days`, `forms_retention_days`, `mail_retention_days`, `marketing_retention_days`) to `None` disables that domain's sweep. Note that `erase_inactive_accounts_older_than` checks `baskrel_customer_accounts.accounts.updated_at_ms < cutoff_ms` alone: recent logins, sessions, saved-address edits and order purchases do not update `accounts.updated_at_ms` and therefore do not prevent erasure if `inactive_account_days` is enabled. For marketing, `scrub_marketing_older_than` scrubs all unscrubbed events and triggers belonging to any unsubscribed consent whose `updated_at_ms < cutoff_ms` (so newer triggers for that unsubscribed subject can be scrubbed when the consent itself predates the cutoff), and also scrubs any unscrubbed triggers with `sent_at_ms < cutoff_ms` for recently unsubscribed subjects even when their consent and consent events are retained. For orders, `scrub_orders_older_than` silently skips open, unsettled, pending-payment and in-window orders instead of listing them in `retained_records`.
+
+Run the coordinator suite across all five domains in [disposable PostgreSQL](../postgres.md):
+
+```sh
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-privacy-postgres --all-features
+```

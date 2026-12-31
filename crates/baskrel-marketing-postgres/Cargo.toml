@@ -19,11 +19,12 @@ baskrel-coupons-postgres = { path = "../baskrel-coupons-postgres", optional = tr
 baskrel-mail = { path = "../baskrel-mail", optional = true }
 baskrel-mail-postgres = { path = "../baskrel-mail-postgres", optional = true }
 baskrel-marketing = { path = "../baskrel-marketing" }
+baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 sqlx.workspace = true
 
 [dev-dependencies]
 baskrel-coupons = { path = "../baskrel-coupons" }
 baskrel-postgres = { path = "../baskrel-postgres" }
-baskrel-values = { path = "../baskrel-values" }
 tokio.workspace = true

@@ -2,12 +2,14 @@ use crate::Tx;
 use crate::store::{lock_account_for_update, require_read_committed};
 use crate::types::{Error, next_revision, to_positive_i64, to_positive_u64, validate_timestamp};
 use baskrel_values::PostalAddress;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 const MAX_LABEL_LEN: usize = 64;
 
 /// Whether a saved customer address is used for billing or shipping.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AddressKind {
     Billing,
     Shipping,
@@ -53,7 +55,7 @@ impl fmt::Debug for AddressInput {
 }
 
 /// Persisted billing or shipping address owned by a customer account.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredAddress {
     pub store: u64,
     pub account_id: u64,
@@ -369,7 +371,10 @@ pub async fn save_address(
         .map(|rev| Ok::<_, Error>((to_positive_i64(rev)?, next_revision(rev)?)))
         .transpose()?;
 
-    lock_account_for_update(tx, save.store_i, save.account_i).await?;
+    let account = lock_account_for_update(tx, save.store_i, save.account_i).await?;
+    if account.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
 
     match expected {
         None => create_address(tx, &save).await,
@@ -480,7 +485,10 @@ pub async fn delete_address(
     let _actor_i = to_positive_i64(actor)?;
     validate_timestamp(now_ms)?;
 
-    lock_account_for_update(tx, store_i, account_i).await?;
+    let account = lock_account_for_update(tx, store_i, account_i).await?;
+    if account.erased_at_ms.is_some() {
+        return Err(Error::Invalid);
+    }
 
     let (existing_revision, created_at_ms) =
         lock_existing_address(tx, store_i, account_i, address_i).await?;
