@@ -102,3 +102,10 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | [evidence-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-evidence-postgres) · [API](../api/baskrel_evidence_postgres/) | Append-only financial evidence. |
 | [reports](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-reports) · [API](../api/baskrel_reports/) | Report definitions over a single dataset at a fixed level of detail. |
 | [reports-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-reports-postgres) · [API](../api/baskrel_reports_postgres/) | Published report definitions with append-only history. |
+
+## Operations
+
+| Package | Responsibility |
+| --- | --- |
+| [jobs](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs) · [API](../api/baskrel_jobs/) | Schedule specs, identifier validation, exponential retry policies and outcome sanitization. |
+| [jobs-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs-postgres) · [API](../api/baskrel_jobs_postgres/) | Schema `baskrel_jobs`, DST-safe timezone math, default seeding, revisioned schedule CRUD, lazy expired-lease cleanup on `schedule_once` updates, `resume_schedule` and `delete_schedule`, lease-fenced `worker` primitives (`reclaim_expired_leases`, `claim_due_jobs`, `extend_lease`, `finish_run`), claim-one `runner::run_due_once` (the host supplies the timer, and `run_due_once` invokes registered handlers one at a time up to the configured limit, capped at 100), keyset-paginated reads (`queries::list_schedules`, `queries::list_failures`, `queries::list_runs`), and bounded terminal run retention (`queries::purge_old_runs`, deleting up to `limit` rows and returning the deleted count without a cursor or 200-row page cap), plus optional `mcp` staff tools. |

@@ -118,7 +118,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Webhooks | None. [Tracked](https://github.com/baskrel/baskrel/issues/17) | Not included |
 | Coming-soon page | None. Handle maintenance gates in your host or reverse proxy. | Not included |
 | Translations | None. [Tracked](https://github.com/baskrel/baskrel/issues/92) | Not included |
-| Scheduled actions | [Functions you call from your own timer](../how-to/operations/scheduled-work.md). [Tracked](https://github.com/baskrel/baskrel/issues/86) | Not included |
+| Scheduled actions | [Schedules, fenced leases, `run_due_once`, failure ledger and optional staff MCP tools](../how-to/operations/scheduled-work.md) via `baskrel-jobs` and `baskrel-jobs-postgres`. Your application supplies the outer timer; the starter Storefront runs none. | Core |
 | Personal data export and erasure | [Per-adapter export, erasure and retention sweeps and optional `baskrel-privacy-postgres` coordinator](../how-to/operations/profile-retention.md#export-erase-and-retain-personal-data-across-adapters) across accounts, orders, forms, marketing and mail, preserving immutable accounting records and reporting retained items. Your application verifies requester identity and schedules sweeps. | Core |
 | System status report | `baskrel doctor` checks the starter’s tools, catalogue and checkout. A Core shop has no report. [Tracked](https://github.com/baskrel/baskrel/issues/89) | Not included |
 | Permalinks and redirects | [Redirect rules](../how-to/discovery/redirects.md) | Core |

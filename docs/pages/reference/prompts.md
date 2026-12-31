@@ -420,6 +420,94 @@ Preview the counter receipt with its current layout.
 Prepare my previewed change to the counter receipt for my review.
 ```
 
+## Background jobs
+
+Staff tools from `baskrel-jobs-postgres` with the `mcp` feature, registered with `mcp::tools()`. The permission is a `JobsPermission` value.
+
+Changing or triggering a schedule updates `baskrel_jobs.schedules` (and `jobs.resume`, `jobs.schedule_once` updates, and `jobs.delete_schedule` may also mark an expired lease run `lease_expired` in `baskrel_jobs.runs`). The host application still invokes `run_due_once` from its own timer to execute handlers.
+
+### `jobs.list_status`
+
+`Read`, routine.
+
+```text
+Show the first 50 scheduled background jobs, excluding completed one-time runs, with next run time, last status, overdue status and attention summary.
+```
+
+### `jobs.list_failures`
+
+`Read`, routine.
+
+```text
+Which background jobs failed today? Show dead-lettered schedules and every failed, lease-expired or attention-needed run from 00:00 today (inclusive) to 00:00 tomorrow (exclusive) UTC as epoch milliseconds.
+```
+
+The window filters by run start time. To catch overnight runs that failed today, start the window earlier.
+
+### `jobs.get_run_history`
+
+`Read`, routine.
+
+```text
+Show the latest 20 runs for mail.outbox, newest first.
+```
+
+### `jobs.trigger_now`
+
+`Operate`, confirm.
+
+```text
+Prepare an immediate run of the active recurring job mail.outbox at its current revision for my review.
+```
+
+### `jobs.retry_dead_letter`
+
+`Operate`, confirm.
+
+```text
+Prepare to retry the dead-lettered job reports.eod_digest at its current revision for my review.
+```
+
+### `jobs.pause`
+
+`Operate`, confirm.
+
+```text
+Prepare to pause the active job mail.outbox at its current revision for my review.
+```
+
+### `jobs.resume`
+
+`Operate`, confirm.
+
+```text
+Prepare to resume the paused job mail.outbox at its current revision for my review.
+```
+
+### `jobs.upsert_schedule`
+
+`ManageSchedules`, confirm.
+
+```text
+Prepare a daily recurring schedule for reports.eod_digest using allow-listed handler reports.digest at 18:00 America/Toronto with default retry settings for my review.
+```
+
+### `jobs.schedule_once`
+
+`ManageSchedules`, confirm.
+
+```text
+Prepare a one-time job sales.activate:boxing-day-2026 using allow-listed handler sales.toggle with target boxing-day-2026 at the UTC epoch millisecond time I provide, using default retry settings, for my review.
+```
+
+### `jobs.delete_schedule`
+
+`ManageSchedules`, confirm.
+
+```text
+Prepare to delete the unleased job sales.activate:boxing-day-2026 at its current revision for my review, keeping its run history.
+```
+
 ## Owner policy and staff results
 
 Only the verified owner using Admin can manage policy. Setting or resetting an action needs a passkey. Use your store’s own action mapping.
