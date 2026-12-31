@@ -601,6 +601,28 @@ async fn test_keyset_pagination_overdue_and_store_isolation() {
     .await
     .unwrap();
     insert_interval(&mut db, other_store, "other.job", "handler.other", BASE_MS).await;
+    insert_interval(
+        &mut db,
+        other_store,
+        "other.dead_letter",
+        "handler.other",
+        BASE_MS,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE baskrel_jobs.schedules
+         SET status = 'dead_letter',
+             next_run_at_ms = NULL,
+             last_error_code = 'other_dead',
+             updated_at_ms = $3
+         WHERE store = $1 AND job_key = $2",
+    )
+    .bind(i64::try_from(other_store).unwrap())
+    .bind("other.dead_letter")
+    .bind(BASE_MS - 10_000_000)
+    .execute(&mut db)
+    .await
+    .unwrap();
 
     // Make `b.leased_overdue` hold a lease expiring at BASE_MS.
     let lease_token: i64 = sqlx::query_scalar("SELECT nextval('baskrel_jobs.lease_token_seq')")
@@ -727,10 +749,11 @@ async fn test_keyset_pagination_overdue_and_store_isolation() {
     assert_eq!(with_completed.items[4].schedule.job_key, "e.completed_once");
     assert!(!with_completed.items[4].is_overdue);
 
-    // Seed runs with colliding started_at_ms timestamps to verify (started_at_ms DESC, id DESC).
+    // Seed runs with three tied started_at_ms timestamps (f2, f3, f4) so limit = 2 splits
+    // directly between tied rows (f3 | f2) and proves (started_at_ms DESC, id DESC) keyset paging.
     let win_start = BASE_MS + 10_000;
     let win_end = BASE_MS + 20_000;
-    let _before = insert_run_row(
+    let before = insert_run_row(
         &mut db,
         SeedRun {
             store,
@@ -786,7 +809,21 @@ async fn test_keyset_pagination_overdue_and_store_isolation() {
         },
     )
     .await;
-    let _ok = insert_run_row(
+    let f4 = insert_run_row(
+        &mut db,
+        SeedRun {
+            store,
+            job_key: "b.leased_overdue",
+            handler_key: "handler.b",
+            status: "failed",
+            started_at_ms: win_start + 1_000,
+            finished_at_ms: Some(win_start + 1_700),
+            attention_count: 0,
+            diagnostic_code: Some("err_tied"),
+        },
+    )
+    .await;
+    let ok = insert_run_row(
         &mut db,
         SeedRun {
             store,
@@ -800,7 +837,7 @@ async fn test_keyset_pagination_overdue_and_store_isolation() {
         },
     )
     .await;
-    let _running = insert_run_row(
+    let running = insert_run_row(
         &mut db,
         SeedRun {
             store,
@@ -814,7 +851,7 @@ async fn test_keyset_pagination_overdue_and_store_isolation() {
         },
     )
     .await;
-    let _at_end = insert_run_row(
+    let at_end = insert_run_row(
         &mut db,
         SeedRun {
             store,
@@ -828,7 +865,7 @@ async fn test_keyset_pagination_overdue_and_store_isolation() {
         },
     )
     .await;
-    let _other = insert_run_row(
+    let other = insert_run_row(
         &mut db,
         SeedRun {
             store: other_store,
@@ -865,11 +902,12 @@ async fn test_keyset_pagination_overdue_and_store_isolation() {
         }
     }
     assert_eq!(pages, 2);
-    assert_eq!(failure_ids, vec![f3, f2, f1]);
+    assert_eq!(failure_ids, vec![f4, f3, f2, f1]);
 
     // Paginate single-job run history with limit = 2 (exact multiple check at end).
     let mut job_runs = Vec::new();
     let mut run_cursor: Option<RunCursor> = None;
+    let mut run_pages = 0usize;
     loop {
         let page = transaction::<_, Error>(&mut db, async |tx| {
             list_runs(tx, store, Some("a.due_overdue"), run_cursor, 2).await
@@ -877,25 +915,36 @@ async fn test_keyset_pagination_overdue_and_store_isolation() {
         .await
         .unwrap();
         job_runs.extend(page.items.into_iter().map(|r| r.id));
+        run_pages += 1;
         match page.next_cursor {
             Some(c) => run_cursor = Some(c),
             None => break,
         }
     }
-    assert_eq!(job_runs.len(), 6);
-    assert!(job_runs.contains(&f1));
-    assert!(job_runs.contains(&f2));
-    assert!(!job_runs.contains(&f3));
-    assert!(!job_runs.contains(&_other));
+    assert_eq!(run_pages, 3);
+    assert_eq!(job_runs, vec![at_end, running, ok, f2, f1, before]);
 
-    // Whole-store isolation check.
+    // Whole-store isolation check (runs and dead_letter_schedules).
     let other_runs = transaction::<_, Error>(&mut db, async |tx| {
         list_runs(tx, other_store, None, None, 10).await
     })
     .await
     .unwrap();
     assert_eq!(other_runs.items.len(), 1);
-    assert_eq!(other_runs.items[0].id, _other);
+    assert_eq!(other_runs.items[0].id, other);
+
+    let other_failures = transaction::<_, Error>(&mut db, async |tx| {
+        list_failures(tx, other_store, win_start, win_end, None, 10).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(other_failures.dead_letter_schedules.len(), 1);
+    assert_eq!(
+        other_failures.dead_letter_schedules[0].job_key,
+        "other.dead_letter"
+    );
+    assert_eq!(other_failures.runs.len(), 1);
+    assert_eq!(other_failures.runs[0].id, other);
 
     // Input validation checks.
     assert!(
