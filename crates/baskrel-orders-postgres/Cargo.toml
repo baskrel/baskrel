@@ -8,14 +8,21 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+mcp = ["dep:baskrel-mcp", "dep:baskrel-order-workflow", "dep:hex", "dep:hmac", "dep:sha2"]
 inventory = ["dep:baskrel-inventory-postgres", "dep:baskrel-inventory"]
-payments = ["dep:baskrel-payments", "dep:baskrel-payments-postgres"]
+payments = ["dep:baskrel-payments", "dep:baskrel-payments-postgres", "dep:baskrel-postgres"]
 
 [dependencies]
+baskrel-order-workflow = { path = "../baskrel-order-workflow", optional = true }
+baskrel-mcp = { path = "../baskrel-mcp", optional = true }
+hex = { version = "0.4", optional = true }
+hmac = { version = "0.13", optional = true }
+sha2 = { version = "0.11", optional = true }
 baskrel-inventory-postgres = { path = "../baskrel-inventory-postgres", optional = true }
 baskrel-inventory = { path = "../baskrel-inventory", optional = true }
 baskrel-payments = { path = "../baskrel-payments", optional = true }
 baskrel-payments-postgres = { path = "../baskrel-payments-postgres", optional = true }
+baskrel-postgres = { path = "../baskrel-postgres", optional = true }
 sqlx.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -27,6 +34,8 @@ baskrel-values = { path = "../baskrel-values", features = ["serde"] }
 baskrel-pricing = { path = "../baskrel-pricing" }
 
 [dev-dependencies]
+baskrel-access-postgres = { path = "../baskrel-access-postgres" }
+baskrel-mail-postgres = { path = "../baskrel-mail-postgres" }
 baskrel-tax-postgres = { path = "../baskrel-tax-postgres" }
 tokio.workspace = true
 baskrel-postgres = { path = "../baskrel-postgres" }

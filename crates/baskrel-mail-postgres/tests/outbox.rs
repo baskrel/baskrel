@@ -2363,3 +2363,47 @@ async fn negative_provider_accepted_ms_commits_sent_scrubs_redacted_and_never_re
     assert_eq!(retry.sent, 0);
     assert_eq!(transport.calls().len(), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unchecked_workers_skip_guarded_mail_and_checked_workers_renew_before_deciding() {
+    use baskrel_mail_postgres::{enqueue_guarded_digest, worker::process_outbox_checked};
+    let (_guard, mut db) = isolated_connection().await;
+    let mut observer = connection().await;
+    let mut tx = db.begin().await.unwrap();
+    let protected = base_message("protected", Sensitivity::Standard);
+    let receipt = enqueue_guarded_digest(&mut tx, 19, NOW_MS, &protected)
+        .await
+        .unwrap();
+    let retry = enqueue_guarded_digest(&mut tx, 19, NOW_MS, &protected)
+        .await
+        .unwrap();
+    assert!(retry.replayed && retry.outbox_id == receipt.outbox_id);
+    let ordinary = enqueue(
+        &mut tx,
+        19,
+        NOW_MS,
+        &base_message("ordinary", Sensitivity::Standard),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let transport = RecordingTransport::new([]);
+    let consent = FixedConsent::new(Ok(ConsentDecision::Allowed));
+    let policy = default_policy();
+    let pass = process_outbox(&mut db, || NOW_MS, 2, &policy, &transport, &consent)
+        .await
+        .unwrap();
+    assert_eq!((pass.claimed, pass.sent), (1, 1));
+    assert_eq!(transport.calls()[0].outbox_id, ordinary.outbox_id);
+    let mut now = NOW_MS;
+    let pass = process_outbox_checked(&mut db, || {now += 1; now}, 1, &policy, &transport, &consent, async |store, id| {
+        assert_eq!((store, id), (19, receipt.outbox_id));
+        let expiry: i64 = sqlx::query_scalar("SELECT lease_expires_at_ms FROM baskrel_mail.outbox WHERE id=$1 AND status='in_flight'")
+            .bind(id).fetch_one(&mut observer).await?;
+        assert!(expiry > NOW_MS + 1 + policy.lease_duration_ms);
+        Ok(false)
+    }).await.unwrap();
+    assert_eq!((pass.claimed, pass.suppressed, pass.sent), (1, 1, 0));
+    assert_eq!(transport.calls().len(), 1);
+}

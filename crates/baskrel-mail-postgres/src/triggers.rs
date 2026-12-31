@@ -38,23 +38,70 @@ pub async fn set_invoice_trigger(
     Ok(())
 }
 
+/// Compare the reviewed policy atomically. `None` requires an absent row, even
+/// though the effective default in that case is also `ManualOnly`.
+pub async fn set_invoice_trigger_checked(
+    tx: &mut Tx<'_>,
+    store: u64,
+    actor: u64,
+    now_ms: i64,
+    expected: Option<&InvoiceDispatchTrigger>,
+    next: &InvoiceDispatchTrigger,
+) -> Result<(), Error> {
+    next.validate()?;
+    let query = if let Some(previous) = expected {
+        previous.validate()?;
+        sqlx::query("UPDATE baskrel_mail.triggers SET policy=$2::text::jsonb, updated_by=$3, updated_at_ms=$4
+                     WHERE store=$1 AND policy=$5::text::jsonb")
+    } else {
+        sqlx::query(
+            "INSERT INTO baskrel_mail.triggers (store, policy, updated_by, updated_at_ms)
+                     VALUES ($1,$2::text::jsonb,$3,$4) ON CONFLICT (store) DO NOTHING",
+        )
+    };
+    let encode = |trigger| serde_json::to_string(trigger).map_err(|_| Error::Invalid);
+    let mut query = query
+        .bind(positive_i64(store)?)
+        .bind(encode(next)?)
+        .bind(positive_i64(actor)?)
+        .bind(non_negative_timestamp(now_ms)?);
+    if let Some(previous) = expected {
+        query = query.bind(encode(previous)?);
+    }
+    if query.execute(&mut **tx).await?.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 /// Load a store's invoice dispatch trigger policy, defaulting to `ManualOnly`.
 pub async fn load_invoice_trigger(
     tx: &mut Tx<'_>,
     store: u64,
 ) -> Result<InvoiceDispatchTrigger, Error> {
-    let store_id = positive_i64(store)?;
-    let json: Option<String> =
-        sqlx::query_scalar("SELECT policy::text FROM baskrel_mail.triggers WHERE store = $1")
-            .bind(store_id)
-            .fetch_optional(&mut **tx)
-            .await?;
+    Ok(read_trigger(tx, store, false).await?.unwrap_or_default())
+}
+
+pub(crate) async fn read_trigger(
+    tx: &mut Tx<'_>,
+    store: u64,
+    lock: bool,
+) -> Result<Option<InvoiceDispatchTrigger>, Error> {
+    let sql = if lock {
+        "SELECT policy::text FROM baskrel_mail.triggers WHERE store=$1 FOR UPDATE"
+    } else {
+        "SELECT policy::text FROM baskrel_mail.triggers WHERE store=$1"
+    };
+    let json: Option<String> = sqlx::query_scalar(sql)
+        .bind(positive_i64(store)?)
+        .fetch_optional(&mut **tx)
+        .await?;
     let Some(raw) = json else {
-        return Ok(InvoiceDispatchTrigger::ManualOnly);
+        return Ok(None);
     };
     let trigger: InvoiceDispatchTrigger = serde_json::from_str(&raw).map_err(|_| Error::Invalid)?;
     trigger.validate()?;
-    Ok(trigger)
+    Ok(Some(trigger))
 }
 
 /// Conditionally enqueue an invoice email when the store's trigger matches `order_status`.

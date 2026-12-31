@@ -4,7 +4,7 @@ Use this Core workflow to give a customer 10% off eligible merchandise once. The
 
 ## Ask your assistant
 
-These need the [staff tools](../operations/staff-mcp.md) with the [coupon tools](../../reference/operations/staff-tools.md#coupons) registered by your store. Listing codes needs a separate permission from looking up a known code. Creating a modest coupon is a routine action that needs no confirmation, so ask to see it first.
+These need the [staff tools](../operations/staff-mcp.md) with the [coupon tools](../../reference/operations/staff-tools.md#coupons) registered by your store. Listing codes needs a separate permission from looking up a known code. Ask to see the coupon first. The original routine tool can save immediately. At adoption both rule upsert routes carry over the stronger protection as Passkey. Check the [current action tier](../../reference/operations/staff-tools.md#adopting-earlier-tools) and keep the separate grants and limits.
 
 ```text
 Look up coupon WELCOME10 and tell me its discount, minimum spend, expiry and whether it is active.

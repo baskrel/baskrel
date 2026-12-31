@@ -668,3 +668,6 @@ fn time_rollback_cannot_block_rejection_or_logout() {
         Denied::Mismatch
     );
 }
+
+#[path = "access/policy.rs"]
+mod policy;

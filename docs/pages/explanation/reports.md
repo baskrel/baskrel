@@ -14,6 +14,12 @@ A report has three parts.
 
 Core has **one built-in dataset**, `register_close_reconciliation`, which compares register closes with the day's completed orders. For every other report you write the schema and build the facts. The starter Storefront has no reports.
 
+## Why a saved report can become unavailable
+
+Suppose yesterday’s sales report shows net sales by region. Even with access to the region and gross amount, a reader could infer the hidden discount by subtraction. The [staff tools](../reference/operations/staff-tools.md#reporting-and-exports) check the task grant, source access and every input, including filters, grouping, sorting and both calculation operands. The store restricts records before aggregation. Staff notes and payment history stay out of general reports.
+
+A revoked source field blocks preview, results and CSV before the fact query. A scheduled email could deliver the same information later, so the store [checks again at run and delivery](../reference/operations/reporting.md#staff-digest-authority). A schedule never supplies a future interactive approval.
+
 ## Find the WooCommerce report you know
 
 | WooCommerce report | In Baskrel | What you still supply or lack |

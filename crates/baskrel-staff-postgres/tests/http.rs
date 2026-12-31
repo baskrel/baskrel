@@ -97,6 +97,15 @@ fn gateway(store: u64) -> Gateway<Command> {
     with_clock(store, || NOW)
 }
 fn with_clock(store: u64, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Gateway<Command> {
+    configured(store, clock)
+}
+fn configured<C: StoredOperation>(
+    store: u64,
+    clock: impl Fn() -> i64 + Send + Sync + 'static,
+) -> Gateway<C>
+where
+    C::Permission: StoredPermission,
+{
     let client = Client {
         id: 12,
         name: "desk".into(),
@@ -919,3 +928,24 @@ async fn a_failed_projection_cannot_leave_a_preview_in_the_store() {
         assert_eq!(count, 0);
     }
 }
+
+#[path = "http/ask.rs"]
+mod ask;
+
+#[path = "http/approval.rs"]
+mod approval;
+
+#[path = "http/policy.rs"]
+mod policy;
+
+#[cfg(feature = "inventory")]
+#[path = "http/composition.rs"]
+mod composition;
+
+#[cfg(feature = "inventory")]
+#[path = "../examples/staff.rs"]
+mod staff;
+
+#[cfg(feature = "inventory")]
+#[path = "http/commerce.rs"]
+mod commerce;

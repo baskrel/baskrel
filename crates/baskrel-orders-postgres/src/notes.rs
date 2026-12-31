@@ -79,3 +79,27 @@ pub async fn list_notes(tx: &mut Tx<'_>, order_id: i64) -> Result<Vec<OrderNote>
     .await?;
     rows.iter().map(decode_note).collect()
 }
+
+#[cfg(feature = "mcp")]
+pub(crate) async fn page(
+    tx: &mut Tx<'_>,
+    order_id: i64,
+    visibility: NoteVisibility,
+    after: u64,
+    limit: u32,
+) -> Result<Vec<OrderNote>, Error> {
+    let rows = sqlx::query(
+        "SELECT note_id::text AS note_id_text, visibility, actor, recorded_ms, body
+         FROM baskrel_orders.notes
+         WHERE order_id=$1 AND visibility=$2 AND scrubbed_at_ms IS NULL
+           AND note_id > $3::text::numeric
+         ORDER BY note_id LIMIT $4",
+    )
+    .bind(order_id)
+    .bind(visibility_name(visibility))
+    .bind(after.to_string())
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(decode_note).collect()
+}

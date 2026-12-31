@@ -2,6 +2,16 @@
 
 Use a separate authorization when the final amount depends on what staff can pack. A store might authorize $100.00, then capture $85.00 after a shortage. The sample pickup checkout simulates an order without payment. This workflow requires a provider integration, `baskrel-payments-postgres` and the `payments` feature of `baskrel-orders-postgres`.
 
+## Request a staff payment
+
+Ask for the current balance and the original payment history separately. All [staff payment writes](../../reference/operations/staff-tools.md#orders-and-payments) require `ReadOrder`, `ReadBalance`, `ReadPaymentHistory`, the action grant and a separate passkey. Verify the order, amount, currency, destination account and tender in the trusted review. Never supply card data in chat.
+
+1. Preview `payments.authorize` for a hold. After approval wait for the verified result.
+2. Preview `payments.capture` with the exact authorization ID and final amount. Use an empty authorization ID only for an intentional direct charge.
+3. Use `payments.record_manual` only for independently verified money already received. It never calls a provider.
+
+Only a fresh commit may start the provider request. Check history after a local receipt. If uncertain, [recover the original attempt](payment-recovery.md).
+
 ## Prepare the payment method
 
 Choose a [permitted method](company-methods.md) for the buyer’s current company tier and account standing. Keep provider credentials and payment details inside the store’s trusted payment flow. The application supplies a gateway implementing `PaymentGateway` and handles network requests outside database transactions. The [Moneris adapter](moneris.md) includes Canadian gateway and hosted tokenization support.

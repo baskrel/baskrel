@@ -26,6 +26,7 @@ enum Command {
     View,
     Refund,
     Inspect { id: u64, assigned: u64, cost: bool },
+    Stock(Stock),
 }
 impl Operation for Command {
     type Permission = Grant;
@@ -33,16 +34,25 @@ impl Operation for Command {
         match self {
             Self::View | Self::Inspect { .. } => Grant::View,
             Self::Refund => Grant::Refund,
+            Self::Stock(stock) => stock_grant(stock.permission()),
         }
     }
     fn target(&self) -> u64 {
         match self {
             Self::Inspect { id, .. } => *id,
+            Self::Stock(stock) => stock.target(),
             _ => 42,
         }
     }
     fn in_scope(&self, a: Actor, g: &BTreeSet<Grant>) -> bool {
         match self {
+            Self::Stock(stock) => {
+                let grants = [StockGrant::Read, StockGrant::Location]
+                    .into_iter()
+                    .filter(|grant| g.contains(&stock_grant(*grant)))
+                    .collect();
+                stock.in_scope(a, &grants)
+            }
             Self::Inspect { id, assigned, cost } => {
                 *id == 42 && a.person == *assigned && (!cost || g.contains(&Grant::Evidence))
             }
@@ -807,5 +817,321 @@ fn a_tool_can_require_extra_live_grants_before_record_loading() {
     assert_eq!(
         registry.require("missing", [Grant::View]),
         Err(Error::InvalidDefinition)
+    );
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum StockGrant {
+    Read,
+    Location,
+}
+
+impl Permission for StockGrant {
+    fn protection(self) -> Protection {
+        Protection::Routine
+    }
+}
+
+fn stock_grant(grant: StockGrant) -> Grant {
+    match grant {
+        StockGrant::Read => Grant::View,
+        StockGrant::Location => Grant::Evidence,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Stock {
+    store: u64,
+    location: u64,
+}
+
+impl Operation for Stock {
+    type Permission = StockGrant;
+
+    fn permission(&self) -> StockGrant {
+        StockGrant::Read
+    }
+    fn target(&self) -> u64 {
+        self.location
+    }
+    fn in_scope(&self, actor: Actor, grants: &BTreeSet<StockGrant>) -> bool {
+        self.store == actor.store && self.location == 7 && grants.contains(&StockGrant::Location)
+    }
+}
+
+fn stock() -> Tool<Stock, u64> {
+    Tool {
+        name: "inventory.read",
+        description: "Read assigned stock",
+        permission: StockGrant::Read,
+        inputs: &[Input::Positive("location")],
+        prepare: |&store, args| {
+            Ok(Stock {
+                store,
+                location: args.positive("location")?,
+            })
+        },
+    }
+}
+
+fn mapped_tools() -> Registry<Command, Option<u64>> {
+    let mut registry = Registry::new([]).unwrap();
+    let orders = Registry::new([
+        view(),
+        Tool {
+            prepare: |_, _| Ok(Command::Refund),
+            ..refund()
+        },
+    ])
+    .unwrap();
+    registry
+        .extend_mapped(orders, |_| Some(&()), |c| c, |g| g)
+        .unwrap();
+    let mut inventory = Registry::new([stock()]).unwrap();
+    inventory
+        .require("inventory.read", [StockGrant::Location])
+        .unwrap();
+    registry
+        .extend_mapped(inventory, Option::as_ref, Command::Stock, stock_grant)
+        .unwrap();
+    registry
+}
+
+#[test]
+fn mapped_tools_keep_grants_schemas_and_scope_in_one_session() {
+    let (mut access, admin, user) = setup();
+    let registry = mapped_tools();
+    let args = r#"{"location":7}"#;
+    let listing = registry.list(staff(&mut access, user)).unwrap();
+    assert_eq!(listing["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["tools"][0]["name"], "orders.view");
+    assert!(matches!(
+        registry.begin(staff(&mut access, user), "inventory.read", args),
+        Err(Error::UnknownTool)
+    ));
+    assert!(matches!(
+        registry.begin(
+            staff(&mut access, admin),
+            "inventory.read",
+            r#"{"location":7,"store":1}"#
+        ),
+        Err(Error::InvalidArguments)
+    ));
+    for (snapshot, raw, expected) in [
+        (None, args, Error::InvalidDefinition),
+        (Some(2), args, Error::Denied(baskrel_access::Denied::Scope)),
+        (
+            Some(1),
+            r#"{"location":8}"#,
+            Error::Denied(baskrel_access::Denied::Scope),
+        ),
+    ] {
+        assert_eq!(
+            registry
+                .call(
+                    staff(&mut access, admin),
+                    "inventory.read",
+                    raw,
+                    &snapshot,
+                    |_| panic!()
+                )
+                .err(),
+            Some(expected)
+        );
+    }
+    for (name, raw, expected) in [
+        ("orders.view", "{}", Command::View),
+        (
+            "inventory.read",
+            args,
+            Command::Stock(Stock {
+                store: 1,
+                location: 7,
+            }),
+        ),
+    ] {
+        registry
+            .call(staff(&mut access, admin), name, raw, &Some(1), |permit| {
+                assert_eq!(permit.into_parts(), (admin.actor(), expected));
+                Ok(Output::default())
+            })
+            .unwrap();
+    }
+    let pending = registry
+        .call(
+            staff(&mut access, admin),
+            "orders.refund",
+            "{}",
+            &None,
+            |_| panic!(),
+        )
+        .unwrap();
+    assert!(pending.challenge().is_some());
+}
+
+#[test]
+fn mapped_tools_check_both_the_original_and_wrapped_permission() {
+    let (mut access, admin, _) = setup();
+    for (declared, wrapped) in [
+        (StockGrant::Location, Command::Stock as fn(Stock) -> Command),
+        (StockGrant::Read, |_| Command::Refund),
+    ] {
+        let mut registry = Registry::<Command, Option<u64>>::new([]).unwrap();
+        let source = Registry::new([Tool {
+            permission: declared,
+            ..stock()
+        }])
+        .unwrap();
+        registry
+            .extend_mapped(source, Option::as_ref, wrapped, |_| Grant::View)
+            .unwrap();
+        assert!(matches!(
+            registry.call(
+                staff(&mut access, admin),
+                "inventory.read",
+                r#"{"location":7}"#,
+                &Some(1),
+                |_| panic!()
+            ),
+            Err(Error::InvalidDefinition)
+        ));
+    }
+}
+
+#[test]
+fn mapped_name_collisions_leave_the_existing_registry_unchanged() {
+    let (mut access, admin, _) = setup();
+    let mut registry = Registry::new([view()]).unwrap();
+    let source = Registry::new([
+        refund(),
+        Tool {
+            name: "orders.view",
+            ..refund()
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        registry.extend_mapped(source, |s| Some(s), |c| c, |g| g),
+        Err(Error::InvalidDefinition)
+    );
+    assert_eq!(
+        registry.list(staff(&mut access, admin)).unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    registry
+        .call(staff(&mut access, admin), "orders.view", "{}", &(), |_| {
+            Ok(Output::default())
+        })
+        .unwrap();
+}
+
+#[test]
+fn mapped_grants_cannot_drop_a_prerequisite_or_legacy_confirmation() {
+    let mut registry = Registry::<Command, ()>::new([]).unwrap();
+    let mut view = Registry::new([view()]).unwrap();
+    view.require("orders.view", [Grant::Evidence]).unwrap();
+    let refund = Registry::new([refund()]).unwrap();
+    for source in [refund, view] {
+        assert_eq!(
+            registry.extend_mapped(source, |s| Some(s), |c| c, |_| Grant::View),
+            Err(Error::InvalidDefinition)
+        );
+    }
+}
+
+#[test]
+fn stored_tool_lookup_rechecks_live_mapped_grants_without_arguments() {
+    let (mut access, admin, _) = setup();
+    let registry = mapped_tools();
+    let full = BTreeSet::from([Grant::View, Grant::Evidence]);
+    for (grants, expected) in [
+        (full.clone(), Some(Grant::View)),
+        ([Grant::View].into(), None),
+        (full, Some(Grant::View)),
+        ([Grant::Evidence].into(), None),
+    ] {
+        edit(&mut access, admin, Change::Replace(2, grants));
+        let user = access
+            .sign_in(actor(2, Profile::Staff(2)), 10, 100)
+            .unwrap();
+        let live = access.permissions(user, 10).unwrap();
+        assert_eq!(registry.permitted(live, "inventory.read"), expected);
+        assert_eq!(registry.permitted(live, "unknown"), None);
+    }
+}
+
+#[test]
+fn registry_and_selection_can_be_borrowed_by_catch_unwind() {
+    fn assert_ref_unwind_safe<T: std::panic::RefUnwindSafe>() {}
+    assert_ref_unwind_safe::<Registry<Command, ()>>();
+    assert_ref_unwind_safe::<Selection<'_, Command, ()>>();
+}
+
+#[test]
+fn owner_tools_keep_structural_eligibility_across_composition() {
+    use baskrel_access::{Effect, Kind, Policy};
+
+    let (mut access, admin, staff_user) = setup();
+    edit(&mut access, admin, Change::Assign(2, Profile::Admin));
+    let owner = access.sign_in(actor(2, Profile::Admin), 10, 100).unwrap();
+    let mut tools = Registry::<Command, ()>::new([]).unwrap();
+    let mut source = Registry::owner_only([view()]).unwrap();
+    source.require("orders.view", [Grant::Evidence]).unwrap();
+    tools
+        .extend_mapped(
+            source,
+            |snapshot| Some(snapshot),
+            |command| command,
+            |grant| grant,
+        )
+        .unwrap();
+    assert!(
+        tools
+            .begin(staff(&mut access, owner), "orders.view", "{}")
+            .is_err()
+    );
+    access
+        .install_policy(
+            Policy::new(
+                1,
+                2,
+                &[Effect {
+                    code: 9,
+                    kind: Kind::PolicyList,
+                }],
+                &[],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for session in [admin, staff_user] {
+        let listed = tools.list(staff(&mut access, session)).unwrap();
+        assert!(listed["tools"].as_array().unwrap().is_empty());
+        assert!(matches!(
+            tools.begin(staff(&mut access, session), "orders.view", "{}"),
+            Err(Error::UnknownTool)
+        ));
+    }
+    assert!(
+        tools
+            .begin(staff(&mut access, owner), "orders.view", "{}")
+            .is_ok()
+    );
+    assert!(
+        tools
+            .permitted(&[Grant::View, Grant::Evidence].into(), "orders.view")
+            .is_none()
+    );
+    assert!(
+        tools
+            .permitted_for(&BTreeSet::new(), "orders.view", true)
+            .is_none()
+    );
+    assert_eq!(
+        tools.permitted_for(&[Grant::Evidence].into(), "orders.view", true),
+        Some(Grant::View)
     );
 }

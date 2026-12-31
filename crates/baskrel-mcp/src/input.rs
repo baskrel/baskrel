@@ -49,6 +49,27 @@ pub(super) fn schema(inputs: &[Input]) -> Value {
 pub struct Arguments(BTreeMap<&'static str, Value>);
 
 impl Arguments {
+    /// Stable ordering and typed scalars for request binding. Hash before storage.
+    pub fn canonical(&self, name: &str) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&(name, &self.0)).map_err(|_| Error::InvalidArguments)
+    }
+
+    /// Policy-enabled mutations reserve these two fields as a pair.
+    pub fn mutation(&self) -> Result<Option<(bool, &str)>, Error> {
+        if !self.0.contains_key("preview") && !self.0.contains_key("request_key") {
+            return Ok(None);
+        }
+        let preview = self.flag("preview")?;
+        let key = self.text("request_key")?;
+        if (!preview && key.is_empty())
+            || key.len() > 128
+            || !key.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::InvalidArguments);
+        }
+        Ok(Some((preview, key)))
+    }
+
     pub fn positive(&self, key: &str) -> Result<u64, Error> {
         self.0
             .get(key)

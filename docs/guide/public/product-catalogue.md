@@ -46,9 +46,17 @@ A case of 24 costs $15. Two cases cost $30 and contain 48 pieces. Keeping the se
 
 For loose goods priced at $12 per kilogram, a 250 g purchase costs $3 before discounts and tax. A store can define the smallest increment it sells. Quantity pricing can choose a different price for a larger order.
 
-## List our products with their variants and current stock
+## Which variants of product 41 are in stock?
 
-Ask a connected staff assistant to list products, show the variants of product 41 and check each SKU at location 4. Staff with catalogue browsing access can also list categories. Stock requires separate permission. Ask which sales channel the figures cover. A missing balance means the quantity is unknown.
+Ask to list every page of variants for product 41, then check each variant at location 4 for the store’s sales channel. Catalogue browsing and stock lookup need separate permissions. Single-product read access alone does not allow browsing. An unassigned location is unavailable. Missing stock is unknown. A blocked channel can show zero available even when goods are on hand.
+
+## Can I export a catalogue feed?
+
+Ask for the authorized channel, location and format. Check the permitted prices and stock on each page before publishing. The feed needs export, catalogue, product, price and stock access. Exporting does not reserve stock.
+
+## How do I list available quantities?
+
+Ask for stock availability at the assigned location and sales channel. You need both stock and availability access. Read every page. Check the unit before comparing quantities in thousandths with a shelf count.
 
 ## Check the right stock
 

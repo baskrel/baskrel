@@ -492,3 +492,441 @@ async fn mcp_discovery_routine_confirm_and_denial_flows() {
     assert_eq!(current.revision, 2);
     assert!(current.blocked);
 }
+
+use baskrel_access::{Dispatch, Operation, Policy, Tier};
+use baskrel_customer_accounts_postgres::{
+    Tx, erase_account_personal_data, list_account_events,
+    mcp::profile::{self, ProfileCommand, ProfilePermission, ProfileScope, ProfileSnapshot},
+};
+use serde_json::{Value, json};
+
+#[derive(Debug, Eq, PartialEq)]
+struct Adopted(ProfileCommand);
+
+impl Operation for Adopted {
+    type Permission = ProfilePermission;
+
+    fn permission(&self) -> ProfilePermission {
+        self.0.permission()
+    }
+    fn target(&self) -> u64 {
+        self.0.target()
+    }
+    fn in_scope(
+        &self,
+        actor: Actor,
+        grants: &std::collections::BTreeSet<ProfilePermission>,
+    ) -> bool {
+        self.0.in_scope(actor, grants)
+    }
+    fn policy_terms(&self) -> Option<(u64, &[u32])> {
+        use ProfilePermission::*;
+        Some((
+            1,
+            match self.permission() {
+                UpdateProfile => &[1],
+                DefineTier => &[3],
+                Register => &[4],
+                DefineField => &[5],
+            },
+        ))
+    }
+}
+
+struct Profiles {
+    registry: Registry<ProfileCommand, ProfileSnapshot>,
+    access: Access<ProfileCommand, Device>,
+    session: Session,
+    scope: ProfileScope,
+}
+
+impl Profiles {
+    fn new(store: u64, grants: &[ProfilePermission]) -> Self {
+        let mut access = Access::bootstrap(store, 1, grants.iter().copied(), 812, Device);
+        let session = access
+            .sign_in(actor(store, 1, Profile::Admin), 100, 1000)
+            .unwrap();
+        Self {
+            registry: Registry::new(profile::tools()).unwrap(),
+            access,
+            session,
+            scope: ProfileScope {
+                actor: session.actor(),
+                account: Some((10, 100)),
+                fields: ["name".into(), "phone".into()].into(),
+            },
+        }
+    }
+
+    async fn prepare(
+        &mut self,
+        tx: &mut Tx<'_>,
+        name: &str,
+        args: &Value,
+    ) -> Result<(ProfileSnapshot, ProfileCommand), McpError> {
+        let staff = Staff {
+            access: Some(&mut self.access),
+            session: self.session,
+            now_ms: 100,
+            expires_ms: 500,
+        };
+        let call = self.registry.begin(staff, name, &args.to_string())?;
+        let snapshot = ProfileSnapshot::load(tx, &self.scope, name, call.arguments()).await?;
+        let tool = profile::tools()
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap();
+        let cmd = (tool.prepare)(&snapshot, call.arguments())?;
+        Ok((snapshot, cmd))
+    }
+
+    async fn run(
+        &mut self,
+        tx: &mut Tx<'_>,
+        name: &str,
+        args: &Value,
+    ) -> Result<Output<ProfilePermission>, McpError> {
+        let (snapshot, cmd) = self.prepare(tx, name, args).await?;
+        let permit = self.access.authorize(self.session, 100, cmd)?;
+        let (actor, command) = permit.into_parts();
+        snapshot.apply(tx, actor, 100, command).await
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn profile_edits_preserve_hidden_fields_and_standing_rules() {
+    use ProfilePermission::*;
+    let store = 811_002;
+    let mut db = connect().await;
+    let mut tx = db.begin().await.unwrap();
+    let mut host = Profiles::new(store, &[Register, UpdateProfile, DefineTier, DefineField]);
+    let mut hidden = Profiles::new(store, &[Register]);
+    assert!(matches!(
+        hidden
+            .prepare(&mut tx, "accounts.update_profile", &json!({}))
+            .await,
+        Err(McpError::UnknownTool)
+    ));
+    upsert_tier_def(
+        &mut tx,
+        store,
+        TierDefInput {
+            tier_key: "retail".into(),
+            approval_required: false,
+            active: true,
+        },
+        None,
+        1,
+        100,
+    )
+    .await
+    .unwrap();
+    let field = |key, active, revision: &str| {
+        json!({"field_key":key, "active":active,
+        "expected_revision": revision, "max_len":32, "required":false,
+        "preview":false,"request_key":format!("field-{key}-{revision}")})
+    };
+    for key in ["name", "phone"] {
+        host.run(&mut tx, "accounts.define_field", &field(key, true, ""))
+            .await
+            .unwrap();
+    }
+    let registration = json!({"customer_id":"100", "tier_key":"retail",
+        "profile_json":r#"{"name":"Jo","phone":"555-0199"}"#, "request_key":"registration-1","preview":false});
+    let mut preview = registration.clone();
+    preview["request_key"] = json!("");
+    assert!(
+        host.prepare(&mut tx, "accounts.register", &preview)
+            .await
+            .is_err()
+    );
+    preview["preview"] = json!(true);
+    let (snapshot, cmd) = host
+        .prepare(&mut tx, "accounts.register", &preview)
+        .await
+        .unwrap();
+    assert!(matches!(
+        snapshot.preview(&cmd).unwrap()["approval_required"],
+        Field::Flag(false)
+    ));
+    assert!(
+        snapshot
+            .apply(&mut tx, host.session.actor(), 100, cmd)
+            .await
+            .is_err()
+    );
+    assert!(load_account(&mut tx, store, 10).await.unwrap().is_none());
+    for expected in [false, true] {
+        let receipt = host
+            .run(&mut tx, "accounts.register", &registration)
+            .await
+            .unwrap();
+        assert!(matches!(receipt["replayed"], Field::Flag(replayed) if replayed == expected));
+    }
+    assert!(
+        host.prepare(&mut tx, "accounts.register", &preview)
+            .await
+            .is_err()
+    );
+    let mut collision = registration.clone();
+    collision["customer_id"] = json!("101");
+    hidden.scope.account = Some((11, 101));
+    assert!(matches!(
+        hidden
+            .prepare(&mut tx, "accounts.register", &collision)
+            .await,
+        Err(McpError::Unavailable)
+    ));
+    let mut changed = registration.clone();
+    changed["profile_json"] = json!(r#"{"name":"Kim"}"#);
+    assert!(
+        host.run(&mut tx, "accounts.register", &changed)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        list_account_events(&mut tx, store, 10).await.unwrap().len(),
+        1
+    );
+    let before = load_account(&mut tx, store, 10).await.unwrap().unwrap();
+
+    host.scope.fields.remove("phone");
+    let edit = |revision: &str, patch: &str| {
+        json!({"account_id":"10",
+        "expected_revision":revision, "profile_json":patch, "preview":false,"request_key":"edit-1"})
+    };
+    for patch in [
+        r#"{"phone":"unknown"}"#,
+        r#"{"name":"Kim","name":"Leo"}"#,
+        r#"{"unknown":"x"}"#,
+    ] {
+        assert!(
+            host.prepare(&mut tx, "accounts.update_profile", &edit("1", patch))
+                .await
+                .is_err()
+        );
+    }
+    let edit_name = edit("1", r#"{"name":"Kim"}"#);
+    let (snapshot, command) = host
+        .prepare(&mut tx, "accounts.update_profile", &edit_name)
+        .await
+        .unwrap();
+    let review = snapshot.preview(&command).unwrap();
+    let Field::Untrusted { text, .. } = &review["changes"] else {
+        panic!()
+    };
+    assert!(!text.contains("555-0199"));
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        json!({"name":"Kim"})
+    );
+    let encoded = serde_json::to_string(&command).unwrap();
+    for private in ["Kim", "555-0199", "edit-1"] {
+        assert!(!encoded.contains(private));
+        assert!(!format!("{command:?}").contains(private));
+    }
+    assert_eq!(
+        serde_json::from_str::<ProfileCommand>(&encoded).unwrap(),
+        command
+    );
+    let mut other = host.session.actor();
+    other.store += 1;
+    assert!(!command.in_scope(other, &[UpdateProfile].into()));
+
+    let policy = Policy::new(
+        1,
+        1,
+        &[
+            command.permission().effect(1),
+            AccountPermission::AssignTier.effect(2),
+            DefineTier.effect(3),
+        ],
+        &[(1, Tier::Ask)],
+    )
+    .unwrap();
+    assert_eq!(policy.tier(&[1]), Ok(Tier::Ask));
+    let mut adopted = Access::bootstrap(store, 1, [UpdateProfile, DefineTier], 813, Device);
+    adopted.install_policy(policy.clone()).unwrap();
+    let session = adopted.sign_in(host.session.actor(), 100, 1000).unwrap();
+    let Dispatch::Pending(question) = adopted
+        .dispatch::<Denied>(session, 100, 500, |_| Ok(Adopted(command)))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        load_account(&mut tx, store, 10).await.unwrap().unwrap(),
+        before
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    let (_, altered) = host
+        .prepare(
+            &mut tx,
+            "accounts.update_profile",
+            &edit("1", r#"{"name":"Lee"}"#),
+        )
+        .await
+        .unwrap();
+    assert!(
+        adopted
+            .answer(session, 101, question, Adopted(altered), true)
+            .is_err()
+    );
+    let (snapshot, current) = host
+        .prepare(&mut tx, "accounts.update_profile", &edit_name)
+        .await
+        .unwrap();
+    let permit = adopted
+        .answer(session, 101, question, Adopted(current), true)
+        .unwrap()
+        .unwrap();
+    let (staff_actor, Adopted(command)) = permit.into_parts();
+    snapshot
+        .apply(&mut tx, staff_actor, 101, command)
+        .await
+        .unwrap();
+    let after = load_account(&mut tx, store, 10).await.unwrap().unwrap();
+    assert_eq!(after.profile["phone"], before.profile["phone"]);
+    assert_eq!(after.profile["name"], "Kim");
+    assert_eq!(after.revision, 2);
+    assert!(
+        host.prepare(&mut tx, "accounts.update_profile", &edit_name)
+            .await
+            .is_err()
+    );
+
+    let tier = json!({"tier_key":"retail", "approval_required":true, "active":true,
+        "expected_revision":"1","preview":false,"request_key":"tier-rules"});
+    let (rules, cmd) = host
+        .prepare(&mut tx, "accounts.define_tier", &tier)
+        .await
+        .unwrap();
+    assert_eq!(
+        (policy.tier(&[2]).unwrap(), policy.tier(&[3]).unwrap()),
+        (Tier::Routine, Tier::Passkey)
+    );
+    let review = rules.preview(&cmd).unwrap();
+    assert!(matches!(
+        review["previous_approval_required"],
+        Field::Flag(false)
+    ));
+    assert!(matches!(review["approval_required"], Field::Flag(true)));
+    assert!(matches!(
+        adopted.authorize(session, 101, Adopted(cmd.clone())),
+        Err(Denied::ConfirmationRequired)
+    ));
+    let challenge = adopted
+        .propose(session, 101, 500, Request::Perform(Adopted(cmd.clone())))
+        .unwrap();
+    assert!(
+        adopted
+            .answer(session, 101, challenge, Adopted(cmd.clone()), true)
+            .is_err()
+    );
+    let Outcome::Permit(permit) = adopted
+        .confirm(
+            session,
+            101,
+            challenge,
+            &challenge,
+            Request::Perform(Adopted(cmd)),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (actor, Adopted(cmd)) = permit.into_parts();
+    rules.apply(&mut tx, actor, 101, cmd).await.unwrap();
+    assert_eq!(
+        load_account(&mut tx, store, 10).await.unwrap().unwrap(),
+        after
+    );
+
+    let retry = edit("2", r#"{"name":"Lou"}"#);
+    let (stale, prior) = host
+        .prepare(&mut tx, "accounts.update_profile", &retry)
+        .await
+        .unwrap();
+    let permit = host.access.authorize(host.session, 100, prior).unwrap();
+    let (actor, command) = permit.into_parts();
+    let mut changed_definition = field("name", true, "1");
+    changed_definition["max_len"] = json!(16);
+    host.run(&mut tx, "accounts.define_field", &changed_definition)
+        .await
+        .unwrap();
+    let (fresh, rebuilt) = host
+        .prepare(&mut tx, "accounts.update_profile", &retry)
+        .await
+        .unwrap();
+    assert_ne!(command, rebuilt);
+    assert!(fresh.preview(&command).is_err());
+    assert!(stale.apply(&mut tx, actor, 101, command).await.is_err());
+
+    host.scope.fields.insert("phone".into());
+    host.run(
+        &mut tx,
+        "accounts.define_field",
+        &field("phone", false, "1"),
+    )
+    .await
+    .unwrap();
+    // Retry after a profile edit and a field deactivation. Only the original receipt survives.
+    let events = list_account_events(&mut tx, store, 10).await.unwrap();
+    let (replay, cmd) = host
+        .prepare(&mut tx, "accounts.register", &registration)
+        .await
+        .unwrap();
+    let review = replay.preview(&cmd).unwrap();
+    let receipt = host
+        .run(&mut tx, "accounts.register", &registration)
+        .await
+        .unwrap();
+    for output in [review, receipt] {
+        assert_eq!(output.len(), 3);
+        assert!(matches!(output["replayed"], Field::Flag(true)));
+        assert!(matches!(&output["account_id"], Field::Untrusted { text, .. } if text == "10"));
+        assert!(matches!(&output["revision"], Field::Untrusted { text, .. } if text == "1"));
+    }
+    assert_eq!(
+        list_account_events(&mut tx, store, 10).await.unwrap(),
+        events
+    );
+    assert_eq!(
+        load_account(&mut tx, store, 10).await.unwrap().unwrap(),
+        after
+    );
+    host.scope.fields.remove("phone");
+    assert!(
+        host.prepare(&mut tx, "accounts.register", &registration)
+            .await
+            .is_err()
+    );
+    let inactive = host
+        .prepare(
+            &mut tx,
+            "accounts.update_profile",
+            &edit("2", r#"{"name":"Lou"}"#),
+        )
+        .await;
+    erase_account_personal_data(&mut tx, store, Some(10), None, 1, 101)
+        .await
+        .unwrap();
+    let erased = host
+        .prepare(
+            &mut tx,
+            "accounts.update_profile",
+            &edit("3", r#"{"name":"Lou"}"#),
+        )
+        .await;
+    assert!(inactive.is_err() && erased.is_err());
+    host.scope.fields.insert("phone".into());
+    assert!(
+        host.prepare(&mut tx, "accounts.register", &registration)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+}

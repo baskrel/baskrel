@@ -2,6 +2,20 @@
 
 [`baskrel-orders`](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders/src/lib.rs) preserves the accepted quote and applies changes through an ordered history. An accepted order starts at revision zero with `Status::Open`. Status, payment balance and physical inventory state are independent.
 
+## Staff order reads
+
+Use [the order tools](../operations/staff-tools.md#orders-and-payments) on the authenticated store. Filter assignments and locations before paging. For order **number** 820, the first `orders.get` call uses `{"id":"","number":"820","cursor":"","limit":20}`. Use the returned order **ID** for changes. The example store uses ID `230820`.
+
+| Grant | Projection |
+| --- | --- |
+| `ListOrders` | Scoped headers, status, channel, acceptance, revision and line count |
+| `ReadOrder` | Order details, permitted lines, choices, current quantities and available progress |
+| `ReadTotals` | Monetary totals and detail amounts. `original_discount_minor` is the accepted discount. Use current net and charge amounts after edits. |
+| `ReadBalance` | Due, refundable, settled and pending indicators |
+| `ReadCustomer`, `ReadShippingAddress`, `ReadBillingAddress` | Independent current snapshot groups on detail |
+
+An omitted field is unknown. Never substitute the current account profile or expose address history. Customer-visible notes, internal notes and payment history each require a separate call, `ReadOrder` and their own grant. Exclude scrubbed data. Reload before review and delivery even if the commercial revision still matches. A restored contact value at a new contact revision also invalidates earlier review.
+
 ## Commercial actions
 
 | Action | Applicable status | Effect or restriction |

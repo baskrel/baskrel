@@ -1,9 +1,11 @@
 use crate::types::{
     ApprovalStatus, CustomerAccount, validate_approval_transition, validate_key, validate_limit,
 };
-use baskrel_access::{Actor, Operation, Permission, Protection};
+use baskrel_access::{Actor, Effect, Kind, Operation, Permission, Protection};
 use baskrel_mcp::{Arguments, Error as McpError, Input, Tool};
 use std::collections::BTreeSet;
+
+pub mod profile;
 
 /// Permissions for customer account MCP tools.
 ///
@@ -19,6 +21,23 @@ pub enum AccountPermission {
     AssignTier,
     BlockAccount,
     UnblockAccount,
+}
+
+impl AccountPermission {
+    /// Map existing rules to the adopted policy. Keep legacy Confirm overrides at adoption.
+    pub const fn effect(self, code: u32) -> Effect {
+        match self {
+            Self::Lookup
+            | Self::ListDirectory
+            | Self::SetApproval
+            | Self::AssignTier
+            | Self::BlockAccount
+            | Self::UnblockAccount => Effect {
+                code,
+                kind: Kind::Configurable,
+            },
+        }
+    }
 }
 
 impl Permission for AccountPermission {

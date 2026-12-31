@@ -62,6 +62,8 @@ where
 #[derive(sqlx::FromRow)]
 struct Authority {
     epoch: Vec<u8>,
+    policy_digest: Option<Vec<u8>>,
+    has_policy: bool,
     serial: i64,
     last_ms: i64,
     audit_capacity: i64,
@@ -75,18 +77,24 @@ struct Authority {
 pub(super) async fn load<C: StoredOperation>(
     tx: &mut Tx<'_>,
     store: u64,
-) -> Result<Snapshot<C>, Error>
+) -> Result<(Snapshot<C>, Option<baskrel_access::Policy>), Error>
 where
     C::Permission: StoredPermission,
 {
     let id = num(store)?;
     let head = sqlx::query_as::<_, Authority>(
-        "SELECT * FROM baskrel_access.authorities WHERE store=$1 FOR UPDATE",
+        "SELECT *, EXISTS (SELECT FROM baskrel_access.policies WHERE store=$1) AS has_policy
+         FROM baskrel_access.authorities WHERE store=$1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::Missing)?;
+    let policy = match (head.policy_digest, C::catalogue()) {
+        (None, None) if !head.has_policy => None,
+        (Some(digest), Some(catalogue)) => Some(policy::load(tx, id, catalogue, &digest).await?),
+        _ => return Err(Error::Invalid),
+    };
     let mut state = Snapshot {
         store,
         epoch: u128::from_be_bytes(head.epoch.try_into().map_err(|_| Error::Invalid)?),
@@ -163,7 +171,7 @@ where
     {
         state.attempts.insert(person.try_into()?, n.try_into()?);
     }
-    Ok(state)
+    Ok((state, policy))
 }
 
 /// Even rejected commands advance the clock floor, serial and throttle counters.

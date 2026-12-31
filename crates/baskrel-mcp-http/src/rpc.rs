@@ -17,8 +17,26 @@ pub enum Method {
 pub struct Rpc {
     id: Value,
     method: Method,
+    supports_form: bool,
+    answer: Option<(String, bool)>,
 }
 impl Rpc {
+    /// The JSON-RPC ID, preserving the distinction between integers and strings.
+    pub fn id(&self) -> &Value {
+        &self.id
+    }
+
+    pub fn supports_form(&self) -> bool {
+        self.supports_form
+    }
+
+    /// Untrusted state and decision. Recheck the binding and require a fresh RPC ID.
+    pub fn answer(&self) -> Option<(&str, bool)> {
+        self.answer
+            .as_ref()
+            .map(|(state, yes)| (state.as_str(), *yes))
+    }
+
     pub fn method(&self) -> &Method {
         &self.method
     }
@@ -49,13 +67,18 @@ impl<'de> Deserialize<'de> for Members<'de> {
     }
 }
 
+pub(super) fn members(raw: &RawValue) -> Option<BTreeMap<String, &RawValue>> {
+    let Members(fields) = serde_json::from_str(raw.get()).ok()?;
+    Some(fields)
+}
+
 fn check_nested(raw: &RawValue, depth: usize) -> Option<()> {
     if depth > 16 {
         return None;
     }
     match raw.get().as_bytes()[0] {
         b'{' => {
-            let Members(fields) = serde_json::from_str(raw.get()).ok()?;
+            let fields = members(raw)?;
             for value in fields.values() {
                 check_nested(value, depth + 1)?;
             }
@@ -72,23 +95,22 @@ fn check_nested(raw: &RawValue, depth: usize) -> Option<()> {
     Some(())
 }
 
-fn text(raw: &RawValue) -> Option<String> {
+pub(super) fn text(raw: &RawValue) -> Option<String> {
     serde_json::from_str(raw.get()).ok()
 }
 
-fn metadata(raw: &RawValue) -> Option<String> {
-    let Members(fields) = serde_json::from_str(raw.get()).ok()?;
+fn metadata(raw: &RawValue) -> Option<(String, bool)> {
     check_nested(raw, 0)?;
+    let fields = members(raw)?;
     let caps = fields.get("io.modelcontextprotocol/clientCapabilities")?;
-    if !caps.get().starts_with('{') {
-        return None;
-    }
+    let supports_form = elicitation::supports_form(caps)?;
     if let Some(info) = fields.get("io.modelcontextprotocol/clientInfo") {
-        let Members(parts) = serde_json::from_str(info.get()).ok()?;
+        let parts = members(info)?;
         text(parts.get("name")?)?;
         text(parts.get("version")?)?;
     }
-    text(fields.get("io.modelcontextprotocol/protocolVersion")?)
+    let version = text(fields.get("io.modelcontextprotocol/protocolVersion")?)?;
+    Some((version, supports_form))
 }
 
 fn matches_name(value: &str, expected: &str) -> bool {
@@ -115,8 +137,18 @@ fn valid_id(id: &Value) -> bool {
 }
 
 impl Incoming {
-    /// Parse after checking the bearer against the live staff authority.
+    /// Parse after checking the bearer against the live staff authority. Reject form replies.
     pub fn parse(self) -> Result<Rpc, Reply> {
+        self.parse_rpc(false)
+    }
+
+    /// Parse authenticated calls including form replies. Check [`Rpc::answer`]
+    /// before dispatch so a reply cannot start a new call.
+    pub fn parse_with_forms(self) -> Result<Rpc, Reply> {
+        self.parse_rpc(true)
+    }
+
+    fn parse_rpc(self, allow_forms: bool) -> Result<Rpc, Reply> {
         let malformed = || error(None, 400, -32600, "Invalid request");
         let Members(mut fields) = serde_json::from_slice(self.request.body()).map_err(|e| {
             if e.is_syntax() || e.is_eof() {
@@ -138,13 +170,35 @@ impl Incoming {
             return Err(invalid());
         }
         let Members(mut fields) = serde_json::from_str(params.get()).map_err(|_| params_error())?;
-        let version = fields
+        let (version, supports_form) = fields
             .remove("_meta")
             .and_then(metadata)
             .ok_or_else(params_error)?;
         let name = mirrored_name(self.request.headers(), &id, &method, &version, &mut fields)?;
+        let answer = if allow_forms
+            && method == "tools/call"
+            && let Some(responses) = fields.remove("inputResponses")
+        {
+            let state = fields
+                .remove("requestState")
+                .and_then(text)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(params_error)?;
+            let proceed = elicitation::decision(responses).ok_or_else(params_error)?;
+            if !supports_form {
+                return Err(elicitation::missing_form(&id));
+            }
+            Some((state, proceed))
+        } else {
+            None
+        };
         let method = resolve(&id, &method, name, fields)?;
-        Ok(Rpc { id, method })
+        Ok(Rpc {
+            id,
+            method,
+            supports_form,
+            answer,
+        })
     }
 }
 

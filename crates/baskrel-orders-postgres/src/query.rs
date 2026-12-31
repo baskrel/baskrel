@@ -13,6 +13,7 @@ const MAX_CURRENCY_BYTES: usize = 32;
 
 /// Filter orders by balance sign.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize))]
 pub enum BalanceFilter {
     /// Positive remaining balance (`balance_minor > 0`).
     Due,
@@ -34,6 +35,7 @@ impl BalanceFilter {
 
 /// Deterministic sort order for keyset-paginated order listings.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize))]
 pub enum OrderSort {
     /// Newest first: `(accepted_ms DESC, order_id DESC)`.
     #[default]
@@ -44,6 +46,7 @@ pub enum OrderSort {
 
 /// Keyset pagination cursor derived from the last returned [`OrderSummary`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize))]
 pub struct OrderCursor {
     pub accepted_ms: i64,
     pub order_id: i64,
@@ -51,6 +54,7 @@ pub struct OrderCursor {
 
 /// Exact or literal-prefix match on an order's human-facing `order_number`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize))]
 pub enum OrderNumberQuery {
     Exact(String),
     Prefix(String),
@@ -58,6 +62,7 @@ pub enum OrderNumberQuery {
 
 /// Store-scoped query parameters for [`list_orders`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(serde::Serialize))]
 pub struct OrderFilter {
     pub store_id: u64,
     pub status: Option<OrderStatus>,
@@ -139,6 +144,7 @@ const LIST_ORDERS_DESC_SQL: &str = "SELECT order_id, store_id, customer_id, orde
       AND ($10::bigint IS NULL OR order_id = $10)
       AND ($11::text IS NULL OR order_number = $11)
       AND ($12::text IS NULL OR order_number LIKE $12 ESCAPE '\\')
+      AND ($16::bigint[] IS NULL OR order_id = ANY($16))
       AND ($13::bigint IS NULL OR (accepted_ms, order_id) < ($13, $14))
     ORDER BY accepted_ms DESC, order_id DESC
     LIMIT $15";
@@ -166,6 +172,7 @@ const LIST_ORDERS_ASC_SQL: &str = "SELECT order_id, store_id, customer_id, order
       AND ($10::bigint IS NULL OR order_id = $10)
       AND ($11::text IS NULL OR order_number = $11)
       AND ($12::text IS NULL OR order_number LIKE $12 ESCAPE '\\')
+      AND ($16::bigint[] IS NULL OR order_id = ANY($16))
       AND ($13::bigint IS NULL OR (accepted_ms, order_id) > ($13, $14))
     ORDER BY accepted_ms ASC, order_id ASC
     LIMIT $15";
@@ -191,6 +198,25 @@ const GET_ORDER_SUMMARY_BY_NUMBER_SQL: &str =
 /// Fails closed with `Error::Invalid` if any legacy row (`summary_revision = -1`)
 /// has not yet been backfilled.
 pub async fn list_orders(tx: &mut Tx<'_>, filter: &OrderFilter) -> Result<OrderPage, Error> {
+    list(tx, filter, None).await
+}
+
+/// Apply the host's current assignment and location intersection before lookahead.
+/// An empty assignment is never a store-wide grant.
+#[cfg(feature = "mcp")]
+pub async fn list_scoped(
+    tx: &mut Tx<'_>,
+    filter: &OrderFilter,
+    allowed_ids: &[i64],
+) -> Result<OrderPage, Error> {
+    list(tx, filter, Some(allowed_ids)).await
+}
+
+async fn list(
+    tx: &mut Tx<'_>,
+    filter: &OrderFilter,
+    allowed_ids: Option<&[i64]>,
+) -> Result<OrderPage, Error> {
     let store_id = validate_positive_u64(filter.store_id)?;
     if !(1..=MAX_PAGE_LIMIT).contains(&filter.limit) {
         return Err(Error::Invalid);
@@ -267,6 +293,7 @@ pub async fn list_orders(tx: &mut Tx<'_>, filter: &OrderFilter) -> Result<OrderP
         .bind(cursor_ms)
         .bind(cursor_id)
         .bind(fetch_limit)
+        .bind(allowed_ids)
         .fetch_all(&mut **tx)
         .await?;
 
