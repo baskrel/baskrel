@@ -6,6 +6,7 @@ use std::fmt;
 use baskrel_jobs::ScheduleStatus;
 use sqlx::{PgPool, Postgres, Transaction};
 
+pub mod queries;
 pub mod runner;
 mod schedules;
 mod time;

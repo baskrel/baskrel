@@ -467,9 +467,14 @@ name = "baskrel-jobs-postgres"
 version = "0.45.0"
 dependencies = [
  "baskrel-access",
+ "baskrel-coupons",
+ "baskrel-coupons-postgres",
  "baskrel-jobs",
+ "baskrel-mail",
+ "baskrel-mail-postgres",
  "baskrel-mcp",
  "baskrel-postgres",
+ "baskrel-values",
  "serde",
  "serde_json",
  "sqlx",
