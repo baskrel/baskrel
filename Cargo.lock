@@ -455,6 +455,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "baskrel-jobs"
+version = "0.45.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "baskrel-mail"
 version = "0.45.0"
 dependencies = [

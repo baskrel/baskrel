@@ -102,3 +102,9 @@ Package names open the source in the [Core workspace](https://github.com/baskrel
 | [evidence-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-evidence-postgres) · [API](../api/baskrel_evidence_postgres/) | Append-only financial evidence. |
 | [reports](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-reports) · [API](../api/baskrel_reports/) | Report definitions over a single dataset at a fixed level of detail. |
 | [reports-postgres](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-reports-postgres) · [API](../api/baskrel_reports_postgres/) | Published report definitions with append-only history. |
+
+## Operations
+
+| Package | Responsibility |
+| --- | --- |
+| [jobs](https://github.com/baskrel/baskrel/tree/main/crates/baskrel-jobs) · [API](../api/baskrel_jobs/) | Schedule specs, identifier validation, exponential retry policies and outcome sanitization. |

@@ -110,6 +110,12 @@ It assumes the matching migrations have run. Drop the calls for adapters you do 
 
 The mail worker claims one message at a time with a lease, so another worker can take over an expired claim. The payment poller takes a lock for one account and currency, and a second poller returns an empty report. Read the [payment recovery guide](../selling/payment-recovery.md) before you apply poll results. Discard the database connection if the poller returns an error.
 
+## Schedule and retry defaults
+
+Core does not run a background scheduler or execute jobs on its own; the host application remains responsible for triggering passes on a timer, cron job, or scheduled invocation, persisting schedule state, and handling retries.
+
+The `baskrel-jobs` crate provides pure Rust schedule specifications (`Interval`, `Daily`, `Weekly`, `Once`), identifier validation, and `RetryPolicy` defaults (`max_attempts: 5`, `base_delay_ms: 30_000`, `max_delay_ms: 3_600_000`, `lease_duration_ms: 60_000`, with exponential doubling clamped to `max_delay_ms` and checked `i64` arithmetic). `baskrel_mail::RetryPolicy::default()` uses the same retry and lease defaults for the mail outbox worker.
+
 ## Watch the results
 
 There is no built-in screen or list of failed jobs. Record what each pass returns and alert on these.
