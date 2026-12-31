@@ -52,7 +52,11 @@ Your store can schedule a store-scoped check for unpaid orders. With a 30-minute
 
 ## Which orders are still open from last week?
 
-A store using Core’s PostgreSQL order adapter can list and filter its orders and counter sales by store, status, date range, customer ID, channel, balance state, pending payment flag, order ID or order number prefix with keyset pagination. To find open orders from last week, query the store’s open status over last week’s UTC millisecond boundaries and step through each page cursor until none remains. Orders store no buyer name, email or address in Core; join those from the store application by order or customer ID.
+A store using Core’s PostgreSQL order adapter can list and filter its orders and counter sales by store, status, date range, customer ID, channel, balance state, pending payment flag, order ID or order number prefix with keyset pagination. To find open orders from last week, query the store’s open status over last week’s UTC millisecond boundaries and step through each page cursor until none remains. Order headers (`orders`) keep no buyer name, email or address; Core can store contact details and billing/shipping address snapshots separately in scrubbable `order_contacts` (`save_order_contact`) and retrieve them by store and order ID with `load_order_contact` (or `load_order_contact_history` for confirmed staff edits).
+
+## Where should order 820 be delivered?
+
+Ask an authorized operator to read the order’s saved contact snapshot with `load_order_contact(tx, store_id, 820)` and inspect the optional `StoredOrderContact` record. When present, check its optional `shipping` address for the delivery address, recipient name and delivery phone, its optional `contact` details for the buyer’s email, name and phone, its `customer_id` for any linked account, and `scrubbed_at_ms` if personal data was later scrubbed. If staff corrected the address after acceptance under a confirmed `OrderContactCommand` permit (`update_order_contact`), `load_order_contact_history(tx, store_id, 820)` returns every revision in order while leaving the accepted accounting tables unchanged.
 
 ## Correct an order
 

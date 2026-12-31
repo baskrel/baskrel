@@ -584,6 +584,7 @@ dependencies = [
 name = "baskrel-orders-postgres"
 version = "0.45.0"
 dependencies = [
+ "baskrel-access",
  "baskrel-cart",
  "baskrel-inventory",
  "baskrel-inventory-postgres",

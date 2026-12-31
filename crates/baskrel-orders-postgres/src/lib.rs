@@ -12,6 +12,12 @@ mod increase;
 pub use increase::{IncreaseReceipt, increase, increase_selected};
 mod choices;
 pub use choices::{LineChoices, Purchase, line_history};
+mod contacts;
+pub use contacts::{
+    OrderContact, OrderContactCommand, OrderContactPermission, OrderContactReceipt,
+    OrderContactRevision, StoredOrderContact, load_order_contact, load_order_contact_history,
+    save_order_contact, update_order_contact,
+};
 mod metadata;
 pub use metadata::{
     LineMetadata, StockComponent, backfill_standalone_declaration, is_bundle_line,
@@ -62,6 +68,7 @@ pub enum Error {
     Invalid,
     Conflict,
     Stale,
+    Unauthorized,
     Order(baskrel_orders::Error),
     #[cfg(feature = "inventory")]
     Stock(baskrel_inventory_postgres::Error),

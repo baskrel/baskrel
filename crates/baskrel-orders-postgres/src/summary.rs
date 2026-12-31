@@ -5,7 +5,8 @@ use super::{Currency, Error, Tx, load_raw_with_header};
 use baskrel_orders::{Balance, Status, Summary};
 
 /// Opaque store scoping and lookup metadata recorded immutably on an order.
-/// Personal customer details (name, email, address) stay outside `OrderMeta`.
+/// Contact details and addresses are stored separately in scrubbable
+/// `baskrel_orders.order_contacts` via [`crate::save_order_contact`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderMeta {
     pub store_id: u64,
