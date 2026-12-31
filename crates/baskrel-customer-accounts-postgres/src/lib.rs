@@ -6,6 +6,7 @@
 
 use sqlx::{PgConnection, Postgres, Transaction};
 
+mod addresses;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 mod store;
@@ -13,6 +14,10 @@ mod types;
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
+pub use addresses::{
+    AddressInput, AddressKind, StoredAddress, default_address, delete_address, list_addresses,
+    load_address, save_address,
+};
 #[cfg(feature = "customer")]
 pub use store::block_account_and_revoke_delegations;
 pub use store::{

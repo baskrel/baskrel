@@ -333,6 +333,7 @@ dependencies = [
  "baskrel-mcp",
  "baskrel-oauth",
  "baskrel-postgres",
+ "baskrel-values",
  "http",
  "serde_json",
  "sha2",
