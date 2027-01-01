@@ -212,6 +212,7 @@ dependencies = [
 name = "baskrel-cart"
 version = "0.45.0"
 dependencies = [
+ "baskrel-catalog",
  "baskrel-pricing",
  "baskrel-tax",
  "baskrel-values",

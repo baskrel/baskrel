@@ -2,6 +2,55 @@
 
 A café buys tea in cases of 24 tins. Give it a lower unit price at five cases and a separate loyalty discount when qualifying spend reaches $120.00. These are two decisions in `baskrel-pricing`. A custom store supplies the offers and qualifying spend. The starter Storefront CSV supplies a regular price only for custom products.
 
+## Inspect a grouped price
+
+For an in-memory grouped configuration, validate the catalogue definitions with
+`PreparedGrouped`, expand the selection to get canonical pick indices, and
+pass those indices to `baskrel_cart::grouped::quote_units` with one price and
+tax treatment for each charge path. Give a leaf's commercial quantity per
+selected occurrence explicitly; its physical thousandths are separate stock
+demand. For two kits, `expand` takes 2,000 thousandths while `quote_units`
+takes 2 whole units. Fixed and base charges require `quantity_thousandths` of
+1,000 and a price and currency matching their definition.
+The quote returns each charge's unit number, canonical path, occurrence and
+cart assessment, plus the selected definitions and physical demand. A fixed
+node replaces its descendants' charges; a base-plus node adds a charge before
+its descendants. Dynamic nodes add no charge of their own.
+
+`quote_configured` also accepts selected percentage offers. List overlapping
+component, group and parent offers from the innermost to the outermost; every
+overlapping offer must allow stacking. Give each offer a distinct positive ID.
+The host chooses eligibility and must not submit the same offer twice.
+`Charge.discounts` retains each offer's exact basis and reduction.
+
+Choose settlement explicitly. With `QuoteOptions.settled` set to `None`, Core
+settles each discounted net line independently. For example, 3 cents less an
+exact 1.5-cent reduction settles as 2 cents net and 1 cent discount. Tax uses
+the exact 1.5-cent net basis. With `Some(total)`, Core instead reconciles a
+confirmed whole discount across charges, breaking equal residuals in charge
+order. It rejects the request unless the exact reductions add to that total.
+The tax rounding choice remains separate.
+
+For component evidence under a fixed price, pass a `FixedAllocation` for that
+charged node with one positive integer weight for each selected physical leaf
+path. Repeated occurrences each use the path's weight. Core splits the
+original settled net and each tax component using cumulative weighted shares,
+in canonical leaf order, including residual cents. Without a policy, a fixed
+node that generates a charge is rejected unless its return policy is
+whole-line or whole-unit. A fixed parent stops charge traversal, so descendant fixed policies
+are not checked by that traversal.
+
+Persist the canonical selection, selected definitions, offer revisions from
+the host, quote terms, discount evidence, rounding, charge IDs, and all
+`Allocation` records together with an accepted sale. An allocation records its
+unit, path, repeated occurrence, original settled assessment and whether it
+is a base, component or whole fixed charge. Reconcile the allocations to each
+charge. For part-only returns, retain base allocations; do not recalculate
+using current offers. The host must enforce the accepted return policies,
+track prior credits across unit and part returns, and prevent overlap or
+over-credit. This quote neither records an order nor performs a return. Check
+current offers, tax, stock and eligibility before a sale.
+
 ## Ask your assistant
 
 This needs [staff tools](../operations/staff-mcp.md) with the coupon tools registered by your host. They can save a company’s spend discount. No bundled tool edits quantity prices. Ask to see the change first. The original routine tool can save immediately. On an [adopted gateway](../../reference/operations/staff-tools.md#adopting-earlier-tools), both schedule routes share the current action tier.

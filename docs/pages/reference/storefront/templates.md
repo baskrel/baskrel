@@ -40,9 +40,11 @@ Keep the [form field names and methods](routes.md#form-submissions) intact. A vi
 
 ## Upcoming account preview
 
-When designing for [personal history](routes.md#upcoming-account-preview), show the order navigation only for signed-in shoppers with history enabled. Preserve the labels for the search, dates, status and channel when adapting the layout. Check that the number, date, channel, status and total remain visible on narrow screens.
+The [reviewed starter](../storefront.md#reviewed-version) does not include account history or guest tracking controls. A separate Storefront source revision implements them in `account-shop`; its [`account.html`](https://github.com/baskrel/baskrel-storefront/blob/650397786fe5f8d54e9930b426986fb4e908d2f2/templates/account.html) provides the history navigation and filters.
 
-For the [proposed purchase detail view](../../how-to/operations/accounts.md#show-personal-purchase-history), link the purchase number from the overview and full list. In `purchase.html`, keep the original quote separate from current totals and show only recorded events in the timeline. Escape historical labels, choices, tracking numbers and customer-visible notes as text. Check keyboard navigation and mobile layouts in embedded and live themes.
+When adapting [personal history](routes.md#upcoming-account-preview), show the order navigation only for signed-in shoppers with history enabled. Preserve the labels for the search, dates, status and channel. Check that the number, date, channel, status and total remain visible on narrow screens.
+
+For the separate revision's [purchase detail view](../../how-to/operations/accounts.md#show-personal-purchase-history), link the purchase number from the overview and full list. In [`purchase.html`](https://github.com/baskrel/baskrel-storefront/blob/650397786fe5f8d54e9930b426986fb4e908d2f2/templates/purchase.html), keep the original quote separate from current totals and show only recorded events in the timeline. Escape historical labels, choices, tracking numbers and customer-visible notes as text. Check keyboard navigation and mobile layouts in embedded and live themes.
 
 For [guest tracking #148](https://github.com/baskrel/baskrel/issues/148), ask for an email address and make the private link optional. Never populate these fields from an earlier receipt. The reviewed starter has no guest contact or tracking controls.
 

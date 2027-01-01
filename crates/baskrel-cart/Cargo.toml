@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+baskrel-catalog = { path = "../baskrel-catalog" }
 baskrel-values = { path = "../baskrel-values" }
 baskrel-pricing = { path = "../baskrel-pricing" }
 baskrel-tax = { path = "../baskrel-tax" }
