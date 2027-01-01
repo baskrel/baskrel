@@ -53,6 +53,7 @@ fn permission_name(permission: Permission) -> &'static str {
         Permission::Buy => "buy",
         Permission::ManageMembers => "manage_members",
         Permission::ViewInvoices => "view_invoices",
+        Permission::ViewCompanyOrders => "view_company_orders",
     }
 }
 
@@ -120,6 +121,53 @@ async fn setup() -> PgPool {
     let mut conn = pool.acquire().await.unwrap();
     migrate(&mut conn).await.unwrap();
     pool
+}
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn migration_preserves_grants_without_conferring_company_history() {
+    use Permission::*;
+    use sqlx::Connection;
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").unwrap();
+    let mut admin = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query("CREATE DATABASE company_upgrade")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap()
+        .database("company_upgrade");
+    let mut db = sqlx::PgConnection::connect_with(&options).await.unwrap();
+    let mut old = sqlx::migrate!();
+    old.dangerous_set_table_name("_baskrel_companies_migrations");
+    old.migrations = old.iter().take(1).cloned().collect();
+    old.run(&mut db).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    seed_company_with_manager(&mut tx, 1, 10, 100, 20, 99, 1000).await;
+    let legacy = [ApproveOrders, Buy, ManageMembers, ViewInvoices];
+    update_membership(&mut tx, 1, 100, 1, &legacy, open_period(), 99, NOW)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    migrate(&mut db).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let snapshot = load_company_snapshot(&mut tx, 1, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.memberships[0].permissions, legacy);
+    let all = [
+        ApproveOrders,
+        Buy,
+        ManageMembers,
+        ViewCompanyOrders,
+        ViewInvoices,
+    ];
+    let member = update_membership(&mut tx, 1, 100, 2, &all, open_period(), 99, NOW)
+        .await
+        .unwrap();
+    assert_eq!(member.permissions, all);
 }
 
 async fn begin_isolation(pool: &PgPool, level: &str) -> Transaction<'static, Postgres> {

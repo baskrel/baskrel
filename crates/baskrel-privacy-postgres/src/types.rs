@@ -171,8 +171,14 @@ pub struct PersonalDataExport {
     pub email: Option<String>,
     #[cfg(feature = "accounts")]
     pub account: Option<baskrel_customer_accounts_postgres::AccountPersonalData>,
+    #[cfg(feature = "accounts")]
+    #[serde(default)]
+    pub counter: Option<baskrel_customer_accounts_postgres::CounterPersonalData>,
     #[cfg(feature = "orders")]
     pub orders: Vec<baskrel_orders_postgres::OrderPersonalData>,
+    #[cfg(feature = "orders")]
+    #[serde(default)]
+    pub buyer_assignments: Vec<baskrel_orders_postgres::BuyerAssignment>,
     #[cfg(feature = "forms")]
     pub forms: Vec<baskrel_forms_postgres::FormPersonalData>,
     #[cfg(feature = "marketing")]
@@ -205,6 +211,8 @@ impl fmt::Debug for PersonalDataExport {
 /// PII-free report returned by [`crate::erase_personal_data`] and persisted in `erasure_audit`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ErasureReport {
+    #[serde(default)]
+    pub counter_entries_deleted: u64,
     pub request_key: String,
     pub replayed: bool,
     pub accounts_erased: u64,
@@ -231,6 +239,8 @@ pub struct ErasureReport {
 /// PII-free report returned by [`crate::enforce_retention`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RetentionSweepReport {
+    #[serde(default)]
+    pub counter_entries_deleted: u64,
     pub accounts_erased: u64,
     pub addresses_deleted: u64,
     pub orders_scrubbed: u64,

@@ -20,6 +20,20 @@ Prepare approval of account 11 with reason trade_verified for me to confirm.
 
 The original six tools handle review, tier assignment and blocking. Their legacy Confirm actions carry over as Passkey on adoption. In a new policy, applying an existing rule is configurable. Defining a tier changes access rules and always needs Passkey. Saved addresses use separate operations. Read [how customer accounts work](../../explanation/customers.md).
 
+## Link another verified account
+
+Can a customer shop at the counter before signing up? Yes. For the [counter directory](../selling/pos.md#choose-a-personal-buyer), use `create_customer` with a new ID, name and one contact. If your application keeps its own directory, call `record_customer(tx, store, customer_id)` instead. This records only the ID. Neither operation creates an account.
+
+1. Verify the shopper’s right to this specific customer record. For a counter customer, verify the contact and require independent receipt evidence or staff help. Never rely on a matching email or phone alone.
+2. Call `register_verified_account` with the same arguments as `register_account`. Use a fresh account ID and registration key for each additional account. Retry with the same operation and inputs. Ordinary registration, checkout signup and `accounts.register` create new customers only.
+3. Check `verify_session_revision` for the signed-in account. Blocking one account with `block_account_and_revoke_delegations` leaves the others and their grants intact. Do not revoke customer-wide company memberships for an account-only block.
+
+For a phone-only buyer, send an SMS challenge only on request during online enrollment. Bind it to the browser and exact destination. Have authorized staff verify the buyer independently, for example against private receipt evidence. Give the buyer a short-lived, single-use approval separately from the SMS. Bind it to the store, customer and contact. Recheck that directory entry during registration. Never let the browser choose a customer ID.
+
+Offer a passkey. Don’t let someone with a reassigned number bypass the independent check through login or recovery. Use the authenticated `BuyerSession` with `buyer_order` to retrieve a completed sale. Don’t scan purchases by contact or transfer guest receipts.
+
+Before applying accounts migration `0004_customers.sql` in the 0.45.0 minor upgrade, back up the database and review store joins and foreign keys that rely on one account per customer. The migration preserves existing links. Older binaries reject this migration. Restore the backup to roll back.
+
 ## Change one profile field
 
 Ask “Can I change the name on account 10 without changing the phone?” Enable the [profile tools](../../reference/operations/staff-tools.md#account-profiles-and-order-mail) alongside the original registry. Use `accounts.register` for a verified customer and active tier. Keep registration retries tied to the original key.
@@ -123,6 +137,46 @@ let default_delivery = default_address(tx, store, 11, AddressKind::Shipping).awa
 
 At checkout, copy the selected `StoredAddress.address` (`PostalAddress`) into an `OrderContact` and persist it with [`baskrel_orders_postgres::save_order_contact`](../selling/manual-order.md) (or your own snapshot table if you do not use `order_contacts`). Later edits or deletions of saved customer addresses only change `baskrel_customer_accounts.addresses` and never mutate snapshots stored on accepted orders. Both `AddressInput` and `StoredAddress` redact `label` and `address` in `Debug` output.
 
+## Find a personal order
+
+**Can a customer look up an order by number from a second verified account?** Yes, if both accounts identify the customer who currently holds the personal assignment in that store and `pending_counter` is false. Partial and aborted counter sales grant no access. After a transfer to another personal customer, the replacement customer's verified accounts gain access and the original buyer loses it. A company assignment gives neither buyer personal access. Erasure removes access.
+
+Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../../reference/transactions.md#acceptance-and-revisions) first. The server authenticates the shopper and builds `BuyerSession { store, account, revision }` from trusted session data. Never accept these fields from a lookup form.
+
+1. In a read-committed transaction call `accept_for_buyer(tx, id, &meta, &order, &lines, &labels, session, None)` for personal checkout. Keep the commercial `OrderMeta.customer_id` and audit actor unchanged. For a company purchase, verify the session revision first, use the verified customer ID as the membership person ID and pass `Some(purchase)` from [company checkout](companies.md) in that transaction. If your directory uses different person IDs, map them to customer IDs before recording memberships. Core rejects a different buyer or a purchase that no longer matches the locked membership and terms at database time, even on retry. Review changed terms again before checkout.
+2. Lock the account before company records and the order, then reserve stock. Propagate every error. Keep the original identity, choices and labels on retries. A second verified account can read a personal order but cannot replay the first account’s checkout.
+3. For each lookup start a fresh read-committed transaction and call `buyer_order(tx, session, PurchaseRef::Number("A12"))` or use `PurchaseRef::Id(820)`. Both acceptance and lookup lock the account and check current standing and revision. Return the `BuyerOrder` only after commit. Show the same not-found response for every `Ok(None)`. Never fall back to staff lookup.
+
+Guest, legacy, company and coupon-only orders stay out of personal lookup. Registering the original guest email does not claim a purchase. Use [guest tracking](../../reference/transactions.md#guest-tracking) separately. Personal lookup alone grants no assistant access; a separately consented [delegated history](buyer-agents.md#where-is-my-latest-order) can allow an assistant to read purchases. Review [buyer export and erasure](profile-retention.md#export-erase-and-retain-personal-data-across-adapters) before enabling this feature.
+
+## Choose a company
+
+**Where is my latest order for work?** Start with personal shopping. Offer a separate choice for each active membership. Use the store's customer ID as the company person ID. Run `baskrel_companies_postgres::migrate` before enabling company selection. Grant the server access to lock companies and memberships for shared reads.
+
+Pass `session.company(company_id, membership_id)` instead of `session` to `list_buyer_orders`, `buyer_order`, `buyer_status` and `buyer_detail`. Each operation checks the account, company standing and exact live membership. It shows only this buyer's purchases under that membership. Rejoining does not restore old orders. Expired pricing terms stop checkout, not history.
+
+Partition carts by membership. Discard cursors and invalidate old checkout forms on every switch. After locking the account, call `baskrel_companies_postgres::current_purchase` with the verified customer and company. Compare the whole result with the reviewed purchase, reprice and recalculate tax before payment. Pass the matching purchase to `accept_for_buyer` in that transaction. Never silently substitute personal pricing.
+
+## Correct the buyer on an order
+
+1. Under the store’s staff authority lock, check the order and the current assignment in `purchase_buyers`. Skip pending assignments: `correct_buyer` returns `Stale` when `pending_counter` is true. Verify the new customer independently. For a company, verify that the company and membership belong to that store and customer. Core takes these mappings from your server, not a browser or an email match.
+2. Require `BuyerPermission::Correct` and confirmation through `baskrel-access`. Bind `BuyerCorrection` to the store, order, positive command ID, expected **assignment** revision (starts at zero), target customer, `company` (`None` for personal or `Some((company_id, membership_id))`) and `CorrectionReason::WrongCustomer` or `WrongContext`. Recheck scope and eligibility at execution.
+3. In the same read-committed transaction, call `correct_buyer(tx, permit, now_ms)`. Revoke any links your application issued for that order before committing. Propagate errors. `true` means the assignment revision advanced by one. An exact retry by the same person with fresh confirmation returns `false` while the destination assignment is retained. Erasing that assignment or reusing the command ID with different terms makes the retry return `Conflict`. A stale revision, missing assignment or erased assignment rejects new corrections with `Stale`.
+
+After commit, new lookups check the replacement assignment. A correction changes neither the commercial customer nor charges, stock, payments or reports. Make financial adjustments separately. Never authorize from an old contact, export or audit record. Core cannot recall an in-flight response, a downloaded receipt or an application cache. Bind application links to the live assignment revision and require a non-erased assignment with `pending_counter = false` on every use. The order adapter does not manage external links.
+
+## Show personal purchase history
+
+**Where is my latest order?** For the [proposed Storefront account preview](../../reference/storefront/routes.md#upcoming-account-preview), test that **My account → Orders** with filters cleared starts with the latest personal purchase, even if it is no longer open. Check search by number or purchased name and filters for status, channel and date. Signing up after checkout must not add earlier guest purchases.
+
+To test [purchase details #150](https://github.com/baskrel/baskrel/issues/150), select the order number with the keyboard. Compare the original items with the current total. Read **Lifecycle**, **Balance** and **Fulfilment** separately. A completed order can still show a refund due after a return. Check **Timeline** for recorded changes, shipment quantities, tracking numbers and messages for the buyer. Don’t infer pickup or delivery from a payment. Use **Back to orders** to return to the list. Sign out, then check that reopening the detail URL reveals no purchase.
+
+In addition to the permissions for single-order lookup, grant the trusted history reader `SELECT` on `baskrel_orders.purchase_labels`. Every page references this table, even without a search term.
+
+For a custom store, start a fresh read-committed transaction with the authenticated session above. Call `list_buyer_orders(tx, session, &BuyerQuery::default(), None)` and commit before showing the first item. Show its number, channel, acceptance date, currency, gross total and lifecycle status. If the list is empty, say “No matching purchases.” An open order is not necessarily unpaid or ready for pickup.
+
+To find an older purchase, set `search` to part of the order number or the product name recorded at purchase. Combine this with a channel, date range or status. Keep `next_cursor` on the server for the next request. Start over when the shopper changes filters or accounts. Recheck the session on every page and never substitute a staff search. See the [personal query contract](../../reference/selling/order-actions.md#personal-purchase-history).
+
 ## Verify the blocked path
 
 From a Core checkout with [PostgreSQL server tools](../postgres.md), run the disposable tests.
@@ -130,6 +184,7 @@ From a Core checkout with [PostgreSQL server tools](../postgres.md), run the dis
 ```sh
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test accounts
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test addresses
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-orders-postgres --features buyers --test orders buyers
 ```
 
 The [signup test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/accounts.rs) checks both pending registration and a failed order callback, and the [addresses test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/addresses.rs) checks saved billing and shipping addresses, default switching, revision conflicts and that a cloned `PostalAddress` snapshot stays unchanged after editing or deleting the saved record. For earlier failures, compare the input and connection state with [field limits and account errors](../../reference/operations/account-states.md).

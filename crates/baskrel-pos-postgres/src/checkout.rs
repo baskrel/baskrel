@@ -3290,6 +3290,104 @@ where
     Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
     P: PosPermit,
 {
+    commit_inner(
+        tx,
+        req,
+        lines,
+        None,
+        coupon_usage,
+        gift_cards,
+        bundle_catalog,
+        manual_override_permit,
+    )
+    .await
+}
+
+/// Like [`commit_selected_sale`], with an explicit buyer. Company purchases
+/// require a reviewed tier purchase and full settlement in one checkout
+/// request, which can combine tenders. Consume a fresh checkout permit
+/// for this order and operator, including on retry.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_customer_sale<'t, C, U, Coupon, Cards, Bundles, P>(
+    tx: &mut Transaction<'t, Postgres>,
+    req: &CommitSaleRequest<'_, C, U>,
+    lines: &orders::LineChoices,
+    buyer: &crate::customers::CustomerMatch,
+    permit: impl PosPermit,
+    coupon_usage: &Coupon,
+    gift_cards: &Cards,
+    bundle_catalog: &Bundles,
+    manual_override_permit: Option<P>,
+) -> Result<SaleReceipt, Error>
+where
+    C: Currency,
+    U: Copy + Eq + From<i64> + Into<i64>,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>>
+        + TierScheduleStore<Transaction<'t, Postgres>>
+        + ?Sized,
+    Cards: GiftCardAllocator<Transaction<'t, Postgres>> + ?Sized,
+    Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
+    P: PosPermit,
+{
+    let (person, command) = crate::customers::checkout(permit)?;
+    if person != req.stamp.actor
+        || person != req.order.accepted().actor
+        || command.store != req.store
+        || command.register_id != req.register_id
+        || command.session_id != req.session_id
+        || command.order_id != Some(req.order_id as u64)
+    {
+        return Err(Error::Conflict);
+    }
+    let id = buyer.selected_id(tx, req.store).await?;
+    let check = async |tx: &mut Transaction<'_, Postgres>| {
+        if let Some(reviewed) = req.tier_purchase {
+            let PurchaseChoice::Company(company) = reviewed.scope().choice else {
+                return Err(Error::Conflict);
+            };
+            if buyer.company(tx, req.store, company).await? != *reviewed {
+                return Err(Error::Stale);
+            }
+        }
+        Ok::<_, Error>(())
+    };
+    check(tx).await?;
+    let receipt = commit_inner(
+        tx,
+        req,
+        lines,
+        Some(id),
+        coupon_usage,
+        gift_cards,
+        bundle_catalog,
+        manual_override_permit,
+    )
+    .await?;
+    check(tx).await?;
+    Ok(receipt)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_inner<'t, C, U, Coupon, Cards, Bundles, P>(
+    tx: &mut Transaction<'t, Postgres>,
+    req: &CommitSaleRequest<'_, C, U>,
+    lines: &orders::LineChoices,
+    counter_buyer: Option<i64>,
+    coupon_usage: &Coupon,
+    gift_cards: &Cards,
+    bundle_catalog: &Bundles,
+    manual_override_permit: Option<P>,
+) -> Result<SaleReceipt, Error>
+where
+    C: Currency,
+    U: Copy + Eq + From<i64> + Into<i64>,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>>
+        + TierScheduleStore<Transaction<'t, Postgres>>
+        + ?Sized,
+    Cards: GiftCardAllocator<Transaction<'t, Postgres>> + ?Sized,
+    Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
+    P: PosPermit,
+{
     require_read_committed(tx).await?;
     let actor = validate_common_stamp(req.base_command_id, req.stamp, req.request_key)?;
     let store_id = positive_i64(req.store)?;
@@ -3347,6 +3445,18 @@ where
         req.catalog,
         req.rounding,
     )?;
+    let company = match (counter_buyer, req.tier_purchase) {
+        (Some(_), Some(p)) => {
+            let scope = p.scope();
+            let (PurchaseChoice::Company(company), Some(member), true) =
+                (scope.choice, scope.membership, plan.is_fully_settled)
+            else {
+                return Err(Error::Conflict);
+            };
+            Some((positive_i64(company)?, positive_i64(member)?))
+        }
+        _ => None,
+    };
     let persisted_tenders = build_persisted_tenders(req.entries, &plan, req.catalog)?;
     let gc_items = sorted_gift_card_items(req.entries, &plan)?;
     let order_id_u64 = u64::try_from(req.order_id).map_err(|_| Error::Invalid)?;
@@ -3389,7 +3499,34 @@ where
     };
 
     // 1. Lock/accept order header first.
-    let created = orders::accept_selected(tx, req.order_id, &order_meta, req.order, lines).await?;
+    let created = match counter_buyer {
+        Some(id) => {
+            let labels: Vec<_> = req
+                .line_metadata
+                .iter()
+                .map(|line| orders::PurchaseLabel {
+                    line_id: line.line_id,
+                    name: line.description.clone(),
+                    variant: line.label.clone(),
+                })
+                .collect();
+            if labels.len() != lines.len() {
+                return Err(Error::Invalid);
+            }
+            orders::accept_counter_in(
+                tx,
+                req.order_id,
+                &order_meta,
+                req.order,
+                lines,
+                &labels,
+                id,
+                company,
+            )
+            .await?
+        }
+        None => orders::accept_selected(tx, req.order_id, &order_meta, req.order, lines).await?,
+    };
     let order_replayed = !created;
 
     // Pre-check register location and basket catalog variants/locations strictly BEFORE
@@ -3936,6 +4073,9 @@ where
         }
     }
 
+    if !order_replayed && sale_state == SaleState::Completed {
+        orders::settle_counter(tx, req.order_id).await?;
+    }
     Ok(SaleReceipt {
         order_id: req.order_id,
         state: sale_state,
@@ -4370,6 +4510,9 @@ where
         })?;
     }
 
+    if !expected_replayed {
+        orders::settle_counter(tx, req.order_id).await?;
+    }
     Ok(SaleReceipt {
         order_id: req.order_id,
         state: SaleState::Completed,

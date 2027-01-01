@@ -814,13 +814,18 @@ async fn substitution_replays_original_selection() {
         )
     };
     let lines = new_shirt("XL");
+    let labels = [orders::PurchaseLabel {
+        line_id: 2,
+        name: "Oxford".into(),
+        variant: Some("XL".into()),
+    }];
     let same = |line, _| map(line, 31);
     let same_key = transaction(&mut db, async |tx| {
         orders::substitute_selected(tx, id, Cash, key, 0, swap(), same, &lines).await
     })
     .await;
     let receipt = transaction(&mut db, async |tx| {
-        orders::substitute_selected(tx, id, Cash, key, 0, swap(), map, &lines).await
+        orders::substitute_described(tx, id, Cash, key, 0, swap(), map, &lines, &labels).await
     })
     .await
     .unwrap();
@@ -880,7 +885,13 @@ async fn substitution_replays_original_selection() {
     .await
     .unwrap();
     let after_return = transaction(&mut db, async |tx| {
-        let replay = orders::substitute_selected(tx, id, Cash, key, 0, swap(), map, &lines).await?;
+        let replay =
+            orders::substitute_described(tx, id, Cash, key, 0, swap(), map, &lines, &labels)
+                .await?;
+        assert_eq!(
+            orders::purchase_labels(tx, id, 3).await?,
+            [(1, labels[0].clone())]
+        );
         assert_eq!(
             replay,
             SubstitutionReceipt {
@@ -902,7 +913,7 @@ async fn substitution_replays_original_selection() {
     assert!(matches!(legacy, Err(Error::Conflict)));
     let remap = |line, variant| map(line, variant + 1);
     let changed_mapping = transaction(&mut db, async |tx| {
-        orders::substitute_selected(tx, id, Cash, key, 0, swap(), remap, &lines).await
+        orders::substitute_described(tx, id, Cash, key, 0, swap(), remap, &lines, &labels).await
     })
     .await;
     assert!(changed_mapping.is_err());

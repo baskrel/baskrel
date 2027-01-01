@@ -113,7 +113,8 @@ async fn request_exists(tx: &mut Tx<'_>, store: i64, request_id: i64) -> Result<
     .await?)
 }
 
-fn membership_active(membership: &StoredMembership, at_ms: i64) -> bool {
+/// Membership standing only. Does not grant a purchase or check pricing terms.
+pub fn membership_active(membership: &StoredMembership, at_ms: i64) -> bool {
     let valid_actor = membership.approval.actor.store == membership.store
         && membership.approval.actor.person != 0
         && membership.approval.actor.person != membership.buyer_person
@@ -283,8 +284,7 @@ pub async fn load_company(
 /// Bootstrap the first manager membership for a company with no prior
 /// memberships.
 ///
-/// Full suspension composes `baskrel_customer_accounts_postgres::block_account_and_revoke_delegations`
-/// and [`revoke_all_for_buyer`] in one `READ COMMITTED` transaction.
+/// For full suspension, follow [`revoke_all_for_buyer`] across all linked accounts.
 /// `bootstrap_initial_manager` and [`approve_request`] must **unconditionally**
 /// acquire the target **buyer**'s account lock and recheck buyer standing (not
 /// blocked / permitted) before inserting a membership; cancelling pending
@@ -581,8 +581,7 @@ pub async fn cancel_request(
 /// Approve a pending membership request under canonical lock order
 /// (`companies` -> `requests` -> `memberships`).
 ///
-/// Full suspension composes `baskrel_customer_accounts_postgres::block_account_and_revoke_delegations`
-/// and [`revoke_all_for_buyer`] in one `READ COMMITTED` transaction. Because
+/// For full suspension, follow [`revoke_all_for_buyer`] across all linked accounts. Because
 /// `approve_request` is invoked by a manager rather than the buyer, and because
 /// [`revoke_all_for_buyer`] leaves pending `requests` rows untouched,
 /// [`bootstrap_initial_manager`] and `approve_request` must **unconditionally**
@@ -910,9 +909,10 @@ pub async fn revoke_membership(
 /// unrevoked memberships in ascending `membership_id` order before bumping
 /// revisions and stamping `revoked_at_ms`.
 ///
-/// Full buyer suspension composes
-/// `baskrel_customer_accounts_postgres::block_account_and_revoke_delegations`
-/// and `revoke_all_for_buyer` in one `READ COMMITTED` transaction.
+/// For full buyer suspension, prevent enrollment and reactivation in the host.
+/// In one `READ COMMITTED` transaction, block all linked accounts in account ID
+/// order, revoke every account's grants with `baskrel_customer_postgres::revoke_account_grants`,
+/// then call `revoke_all_for_buyer`. Blocking one account leaves the others active.
 /// [`bootstrap_initial_manager`] and [`approve_request`] must
 /// **unconditionally** acquire the target **buyer**'s account lock and recheck
 /// buyer standing (not blocked / permitted) before inserting a membership.

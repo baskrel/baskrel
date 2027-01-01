@@ -605,3 +605,19 @@ fn invalid_client_challenges_do_not_share_an_http_authentication_realm() {
         error.response().headers()["www-authenticate"]
     );
 }
+
+#[test]
+fn history_requires_fresh_registration_even_for_existing_order_scopes() {
+    let id = registered().id;
+    let old = Server::customer(ISSUER, RESOURCE, [registered()], &["orders.read"]).unwrap();
+    let history = Server::customer_history(ISSUER, RESOURCE, [registered()]).unwrap();
+    assert_ne!(
+        old.customer_client_binding(id),
+        history.customer_client_binding(id)
+    );
+    assert!(!old.is_customer_history());
+    assert!(history.is_customer_history());
+    assert!(history.allows_customer_scope("orders.read"));
+    assert!(history.allows_customer_scope("company.orders.read"));
+    assert!(!history.allows_customer_scope("cart.read"));
+}
