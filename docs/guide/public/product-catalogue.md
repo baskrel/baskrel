@@ -46,6 +46,15 @@ A case of 24 costs $15. Two cases cost $30 and contain 48 pieces. Keeping the se
 
 For loose goods priced at $12 per kilogram, a 250 g purchase costs $3 before discounts and tax. A store can define the smallest increment it sells. Quantity pricing can choose a different price for a larger order.
 
+## How can I quote a kit with a base price?
+
+A grouped configuration can include a base charge and selected parts, each
+with its own tax treatment. The Rust grouped quote can inspect those charges
+and their physical demand. It does not apply discounts, reserve stock, save an
+order or allocate a fixed price for a component return. Check current prices,
+tax and availability before a sale. Do not use this quote alone to issue
+component credits.
+
 ## Which variants of product 41 are in stock?
 
 Ask to list every page of variants for product 41, then check each variant at location 4 for the store’s sales channel. Catalogue browsing and stock lookup need separate permissions. Single-product read access alone does not allow browsing. An unassigned location is unavailable. Missing stock is unknown. A blocked channel can show zero available even when goods are on hand.

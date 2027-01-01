@@ -2,6 +2,28 @@
 
 A café buys tea in cases of 24 tins. Give it a lower unit price at five cases and a separate loyalty discount when qualifying spend reaches $120.00. These are two decisions in `baskrel-pricing`. A custom store supplies the offers and qualifying spend. The starter Storefront CSV supplies a regular price only for custom products.
 
+## Inspect a grouped price
+
+For an in-memory grouped configuration, validate the catalogue definitions with
+`PreparedGrouped`, expand the selection to get canonical pick indices, and
+pass those indices to `baskrel_cart::grouped::quote_units` with one price and
+tax treatment for each charge path. Give a leaf's commercial quantity per
+selected occurrence explicitly; its physical thousandths are separate stock
+demand. For two kits, `expand` takes 2,000 thousandths while `quote_units`
+takes 2 whole units. Fixed and base charges require `quantity_thousandths` of
+1,000 and a price and currency matching their definition.
+The quote returns each charge's unit number, canonical path, occurrence and
+cart assessment, plus the selected definitions and physical demand. A fixed
+node replaces its descendants' charges; a base-plus node adds a charge before
+its descendants. Dynamic nodes add no charge of their own.
+
+This is a limited quote, not an order or return workflow. It does not apply
+discounts or allocate a fixed price to components. A fixed node that generates
+a charge is rejected unless its policy is whole-line; descendants beneath a
+fixed node are not checked by the charge traversal. Do not use its charges alone as a basis
+for component credits. The host must check current offers, tax, stock and
+eligibility before a sale and persist any accepted evidence separately.
+
 ## Ask your assistant
 
 This needs [staff tools](../operations/staff-mcp.md) with the coupon tools registered by your host. They can save a company’s spend discount. No bundled tool edits quantity prices. Ask to see the change first. The original routine tool can save immediately. On an [adopted gateway](../../reference/operations/staff-tools.md#adopting-earlier-tools), both schedule routes share the current action tier.
