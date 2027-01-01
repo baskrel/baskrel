@@ -899,8 +899,8 @@ async fn company_purchases_are_not_personal_and_retries_bind_membership() {
     let store = 13605;
     let mut db = setup(store).await;
     let a = session(store, 1);
-    let company = |id| {
-        let buyer = Buyer { store, person: 24 };
+    let company = |id, person| {
+        let buyer = Buyer { store, person };
         let validity = Period {
             from_ms: 1,
             until_ms: None,
@@ -953,7 +953,6 @@ async fn company_purchases_are_not_personal_and_retries_bind_membership() {
         })
         .await
     };
-    assert!(checkout(&mut db, Some(company(7))).await.unwrap());
     use baskrel_companies_postgres as companies;
     companies::migrate(&mut db).await.unwrap();
     transaction(&mut db, async |tx| {
@@ -968,7 +967,7 @@ async fn company_purchases_are_not_personal_and_retries_bind_membership() {
                     revision: 1,
                     validity: Period {
                         from_ms: 1,
-                        until_ms: Some(20),
+                        until_ms: None,
                     },
                 }),
             },
@@ -999,6 +998,18 @@ async fn company_purchases_are_not_personal_and_retries_bind_membership() {
     })
     .await
     .unwrap();
+    for denied in [company(7, 24), company(8, 21)] {
+        assert!(matches!(
+            checkout(&mut db, Some(denied)).await,
+            Err(Error::Unauthorized)
+        ));
+    }
+    assert!(checkout(&mut db, Some(company(7, 21))).await.unwrap());
+    assert!(!checkout(&mut db, Some(company(7, 21))).await.unwrap());
+    assert!(matches!(
+        checkout(&mut db, Some(company(8, 21))).await,
+        Err(Error::Unauthorized)
+    ));
     transaction(&mut db, async |tx| {
         let work = a.company(10, 7);
         assert_eq!(
@@ -1030,12 +1041,10 @@ async fn company_purchases_are_not_personal_and_retries_bind_membership() {
             .unwrap(),
         None
     );
-    for changed in [None, Some(company(8))] {
-        assert!(matches!(
-            checkout(&mut db, changed).await,
-            Err(Error::Conflict)
-        ));
-    }
+    assert!(matches!(
+        checkout(&mut db, None).await,
+        Err(Error::Conflict)
+    ));
 }
 
 #[tokio::test]

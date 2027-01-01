@@ -11,6 +11,11 @@ pub struct DelegatedHistory<'a> {
     token: &'a str,
 }
 
+struct HistoryAccess {
+    context: BuyerContext,
+    grant: Delegation,
+}
+
 fn denied(error: baskrel_customer_postgres::Error) -> Error {
     match error {
         baskrel_customer_postgres::Error::Storage(e) => Error::Database(e),
@@ -27,7 +32,7 @@ impl<'a> DelegatedHistory<'a> {
         }
     }
 
-    async fn authorize(&self, tx: &mut Tx<'_>) -> Result<(BuyerContext, Delegation), Error> {
+    async fn authorize(&self, tx: &mut Tx<'_>) -> Result<HistoryAccess, Error> {
         if !self.server.is_customer_history() {
             return Err(Error::Unauthorized);
         }
@@ -57,30 +62,25 @@ impl<'a> DelegatedHistory<'a> {
             ("company.orders.read", Some(c), Some(m)) => session.company_orders(c as u64, m as u64),
             _ => return Err(Error::Unauthorized),
         };
-        Ok((context, grant))
+        Ok(HistoryAccess { context, grant })
     }
 
-    async fn finish(
-        &self,
-        tx: &mut Tx<'_>,
-        context: BuyerContext,
-        grant: Delegation,
-    ) -> Result<(), Error> {
+    async fn recheck_authority(&self, tx: &mut Tx<'_>, access: HistoryAccess) -> Result<(), Error> {
         // A lock wait during projection may have outlasted either deadline.
-        context.authorize(tx).await?;
+        access.context.authorize(tx).await?;
         Authority::new(self.store as i64, self.server)
-            .lock_grant(tx, grant.id())
+            .lock_grant(tx, access.grant.id())
             .await
             .map_err(denied)?
-            .filter(|current| *current == grant)
+            .filter(|current| *current == access.grant)
             .ok_or(Error::Unauthorized)?;
         Ok(())
     }
 
     /// Check live authority before advertising the private tools.
     pub async fn discover(&self, tx: &mut Tx<'_>) -> Result<(), Error> {
-        let (context, grant) = self.authorize(tx).await?;
-        self.finish(tx, context, grant).await
+        let access = self.authorize(tx).await?;
+        self.recheck_authority(tx, access).await
     }
 
     pub async fn list(
@@ -89,9 +89,9 @@ impl<'a> DelegatedHistory<'a> {
         query: &BuyerQuery,
         after: Option<&BuyerCursor>,
     ) -> Result<BuyerPage, Error> {
-        let (context, grant) = self.authorize(tx).await?;
-        let page = crate::list_buyer_orders(tx, context, query, after).await?;
-        self.finish(tx, context, grant).await?;
+        let access = self.authorize(tx).await?;
+        let page = crate::list_buyer_orders(tx, access.context, query, after).await?;
+        self.recheck_authority(tx, access).await?;
         Ok(page)
     }
 
@@ -100,9 +100,9 @@ impl<'a> DelegatedHistory<'a> {
         tx: &mut Tx<'_>,
         key: PurchaseRef<'_>,
     ) -> Result<Option<BuyerStatus>, Error> {
-        let (context, grant) = self.authorize(tx).await?;
-        let status = crate::buyer_status(tx, context, key).await?;
-        self.finish(tx, context, grant).await?;
+        let access = self.authorize(tx).await?;
+        let status = crate::buyer_status(tx, access.context, key).await?;
+        self.recheck_authority(tx, access).await?;
         Ok(status)
     }
 
@@ -112,9 +112,9 @@ impl<'a> DelegatedHistory<'a> {
         key: PurchaseRef<'_>,
         currency: C,
     ) -> Result<Option<BuyerDetail<C>>, Error> {
-        let (context, grant) = self.authorize(tx).await?;
-        let detail = crate::buyer_detail(tx, context, key, currency).await?;
-        self.finish(tx, context, grant).await?;
+        let access = self.authorize(tx).await?;
+        let detail = crate::buyer_detail(tx, access.context, key, currency).await?;
+        self.recheck_authority(tx, access).await?;
         Ok(detail)
     }
 }

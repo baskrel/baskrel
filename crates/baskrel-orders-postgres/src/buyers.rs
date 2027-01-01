@@ -1,11 +1,38 @@
 use crate::{Currency, Error, LineChoices, OrderMeta, OrderStatus, PurchaseLabel, Tx, summary};
 use baskrel_companies::{Choice, Purchase};
+use baskrel_companies_postgres as companies;
 use baskrel_customer_accounts_postgres as accounts;
 use baskrel_orders::Order;
 
 #[cfg(feature = "assistant")]
 pub(crate) mod assistant;
 pub(crate) mod history;
+
+fn company_error(error: companies::Error) -> Error {
+    match error {
+        companies::Error::Storage(e) => Error::Database(e),
+        _ => Error::Unauthorized,
+    }
+}
+
+pub(crate) fn account_error(error: accounts::Error) -> Error {
+    match error {
+        accounts::Error::Storage(e) => Error::Database(e),
+        _ => Error::Unauthorized,
+    }
+}
+
+// The first five parameters are identical for pages, counts and single orders.
+macro_rules! visible_orders {
+    () => {
+        "FROM baskrel_orders.orders o
+    JOIN baskrel_orders.purchase_buyers b USING (order_id)
+    WHERE o.store_id=$1 AND b.company_id IS NOT DISTINCT FROM $3
+    AND (($5 AND b.company_id IS NOT NULL)
+         OR (b.customer_id=$2 AND b.membership_id IS NOT DISTINCT FROM $4))"
+    };
+}
+use visible_orders;
 
 /// A requested history partition, not authority. Company person IDs here
 /// are the store's customer IDs, never account IDs.
@@ -28,34 +55,23 @@ impl From<BuyerSession> for BuyerContext {
 
 impl BuyerContext {
     async fn authorize(self, tx: &mut Tx<'_>) -> Result<(i64, Option<i64>, Option<i64>), Error> {
-        use baskrel_companies_postgres as companies;
         let customer = self.session.customer(tx).await?;
         let Some((company, member)) = self.company else {
             return Ok((customer, None, None));
         };
-        let snapshot = companies::lock_company_snapshot(tx, self.session.store, company)
-            .await
-            .map_err(|e| match e {
-                companies::Error::Storage(e) => Error::Database(e),
-                _ => Error::Unauthorized,
-            })?
-            .ok_or(Error::Unauthorized)?;
-        let now: i64 =
-            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
-                .fetch_one(&mut **tx)
-                .await?;
-        if snapshot.company.company.standing != baskrel_companies::Standing::Active
-            || !snapshot.memberships.iter().any(|m| {
-                m.membership_id == member
-                    && m.buyer_person == customer as u64
-                    && companies::membership_active(m, now)
-                    && (!self.company_wide
-                        || m.permissions
-                            .contains(&baskrel_companies::Permission::ViewCompanyOrders))
-            })
-        {
-            return Err(Error::Unauthorized);
-        }
+        companies::verify_current_membership(
+            tx,
+            baskrel_companies::Buyer {
+                store: self.session.store,
+                person: customer as u64,
+            },
+            company,
+            member,
+            self.company_wide
+                .then_some(baskrel_companies::Permission::ViewCompanyOrders),
+        )
+        .await
+        .map_err(company_error)?;
         Ok((customer, Some(company as i64), Some(member as i64)))
     }
 }
@@ -90,17 +106,14 @@ impl BuyerSession {
         let account =
             accounts::verify_session_revision(tx, self.store, self.account, self.revision)
                 .await
-                .map_err(|error| match error {
-                    accounts::Error::Storage(e) => Error::Database(e),
-                    _ => Error::Unauthorized,
-                })?;
+                .map_err(account_error)?;
         summary::validate_positive_u64(account.customer_id)
     }
 }
 
 /// Accept reviewed lines for a verified customer. For company orders supply
-/// the result of company checkout for the server-mapped person in this same
-/// transaction. A personal order uses `None`.
+/// the reviewed purchase for the verified customer ID. Recheck it against
+/// locked company records at database time. A personal order uses `None`.
 #[allow(clippy::too_many_arguments)]
 pub async fn accept_for_buyer<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     tx: &mut Tx<'_>,
@@ -116,18 +129,27 @@ pub async fn accept_for_buyer<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>
         return Err(Error::Unauthorized);
     }
     let customer = session.customer(tx).await?;
-    let (company, membership) = match company.map(|purchase| purchase.scope()) {
+    let (company, membership) = match company {
         None => (None, None),
-        Some(scope) if scope.buyer.store == session.store => {
+        Some(reviewed) => {
+            let scope = reviewed.scope();
+            if scope.buyer.store != session.store || scope.buyer.person != customer as u64 {
+                return Err(Error::Unauthorized);
+            }
             let (Choice::Company(company), Some(member)) = (scope.choice, scope.membership) else {
                 return Err(Error::Invalid);
             };
+            let current = companies::current_purchase(tx, scope.buyer, company)
+                .await
+                .map_err(company_error)?;
+            if current != reviewed {
+                return Err(Error::Unauthorized);
+            }
             (
                 Some(summary::validate_positive_u64(company)?),
                 Some(summary::validate_positive_u64(member)?),
             )
         }
-        _ => return Err(Error::Unauthorized),
     };
     let buyer = crate::Attribution {
         customer_id: customer,
@@ -180,23 +202,21 @@ pub(crate) async fn authorized_summary(
         PurchaseRef::Id(id) => (Some(id), None),
         PurchaseRef::Number(number) => (None, Some(number)),
     };
-    let row: Option<summary::OrderHeaderRow> = sqlx::query_as(
-        "SELECT o.* FROM baskrel_orders.orders o
-         JOIN baskrel_orders.purchase_buyers b USING (order_id)
-         WHERE o.store_id=$1 AND b.company_id IS NOT DISTINCT FROM $5
-         AND (($7 AND b.company_id IS NOT NULL)
-              OR (b.customer_id=$2 AND b.membership_id IS NOT DISTINCT FROM $6))
-         AND (o.order_id=$3 OR o.order_number=$4)",
-    )
-    .bind(summary::validate_positive_u64(session.session.store)?)
-    .bind(customer)
-    .bind(id)
-    .bind(number)
-    .bind(company)
-    .bind(member)
-    .bind(session.company_wide)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let sql = concat!(
+        "SELECT o.* ",
+        visible_orders!(),
+        " AND (o.order_id=$6 OR o.order_number=$7)"
+    );
+    let row: Option<summary::OrderHeaderRow> = sqlx::query_as(sql)
+        .bind(summary::validate_positive_u64(session.session.store)?)
+        .bind(customer)
+        .bind(company)
+        .bind(member)
+        .bind(session.company_wide)
+        .bind(id)
+        .bind(number)
+        .fetch_optional(&mut **tx)
+        .await?;
     row.map(summary::OrderHeaderRow::into_summary).transpose()
 }
 

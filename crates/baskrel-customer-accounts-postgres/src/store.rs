@@ -380,6 +380,19 @@ pub async fn record_customer(tx: &mut Tx<'_>, store: u64, customer_id: u64) -> R
     Ok(())
 }
 
+/// Check the store's customer registry, including customers without accounts.
+/// This does not establish ownership or permission to act for the customer.
+pub async fn customer_exists(tx: &mut Tx<'_>, store: u64, customer_id: u64) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM baskrel_customer_accounts.customers
+                        WHERE store=$1 AND customer_id=$2)",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(to_positive_i64(customer_id)?)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 async fn insert_customer(tx: &mut Tx<'_>, store: i64, customer: i64) -> Result<bool, Error> {
     let result = sqlx::query(
         "INSERT INTO baskrel_customer_accounts.customers (store, customer_id)

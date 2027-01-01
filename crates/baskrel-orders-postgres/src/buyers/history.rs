@@ -1,4 +1,4 @@
-use super::{BuyerContext, BuyerOrder, Error, Tx, project, summary};
+use super::{BuyerContext, BuyerOrder, Error, Tx, project, summary, visible_orders};
 use sqlx::{FromRow, Row};
 
 /// All supplied filters must match within one purchase context.
@@ -74,44 +74,43 @@ pub async fn list_buyer_orders(
         return Err(Error::Invalid);
     }
     // Count and page share one statement snapshot, even on an empty continuation.
-    let rows = sqlx::query(
+    let sql = concat!(
         "WITH matches AS (
-         SELECT o.order_id,o.accepted_ms FROM baskrel_orders.orders o
-         JOIN baskrel_orders.purchase_buyers b USING (order_id)
-         WHERE o.store_id=$1 AND b.company_id IS NOT DISTINCT FROM $11
-         AND (($13 AND b.company_id IS NOT NULL)
-              OR (b.customer_id=$2 AND b.membership_id IS NOT DISTINCT FROM $12))
-         AND ($3::text IS NULL OR o.channel=$3)
-         AND ($4::text IS NULL OR o.status=$4)
-         AND o.accepted_ms >= $5 AND ($6::bigint IS NULL OR o.accepted_ms < $6)
-         AND ($7::text IS NULL OR strpos(lower(o.order_number),lower($7)) > 0
+         SELECT o.order_id,o.accepted_ms ",
+        visible_orders!(),
+        "
+         AND ($6::text IS NULL OR o.channel=$6)
+         AND ($7::text IS NULL OR o.status=$7)
+         AND o.accepted_ms >= $8 AND ($9::bigint IS NULL OR o.accepted_ms < $9)
+         AND ($10::text IS NULL OR strpos(lower(o.order_number),lower($10)) > 0
               OR EXISTS (SELECT FROM baskrel_orders.purchase_labels l
-                         WHERE l.order_id=o.order_id AND strpos(lower(l.name),lower($7)) > 0))
+                         WHERE l.order_id=o.order_id AND strpos(lower(l.name),lower($10)) > 0))
          ), page AS (
            SELECT order_id FROM matches
-           WHERE $8::bigint IS NULL OR (accepted_ms,order_id) < ($8,$9)
-           ORDER BY accepted_ms DESC, order_id DESC LIMIT $10
+           WHERE $11::bigint IS NULL OR (accepted_ms,order_id) < ($11,$12)
+           ORDER BY accepted_ms DESC, order_id DESC LIMIT $13
          )
          SELECT counts.total,o.* FROM (SELECT count(*) AS total FROM matches) counts
          LEFT JOIN page ON true
          LEFT JOIN baskrel_orders.orders o ON o.order_id=page.order_id
          ORDER BY o.accepted_ms DESC,o.order_id DESC",
-    )
-    .bind(summary::validate_positive_u64(session.session.store)?)
-    .bind(customer)
-    .bind(&query.channel)
-    .bind(query.status.map(summary::OrderStatus::as_str))
-    .bind(from)
-    .bind(query.accepted_to_ms)
-    .bind(&query.search)
-    .bind(after.map(|c| c.accepted_ms))
-    .bind(after.map(|c| c.order_id))
-    .bind(i64::from(query.limit) + 1)
-    .bind(company)
-    .bind(member)
-    .bind(session.company_wide)
-    .fetch_all(&mut **tx)
-    .await?;
+    );
+    let rows = sqlx::query(sql)
+        .bind(summary::validate_positive_u64(session.session.store)?)
+        .bind(customer)
+        .bind(company)
+        .bind(member)
+        .bind(session.company_wide)
+        .bind(&query.channel)
+        .bind(query.status.map(summary::OrderStatus::as_str))
+        .bind(from)
+        .bind(query.accepted_to_ms)
+        .bind(&query.search)
+        .bind(after.map(|c| c.accepted_ms))
+        .bind(after.map(|c| c.order_id))
+        .bind(i64::from(query.limit) + 1)
+        .fetch_all(&mut **tx)
+        .await?;
     let total = rows[0].try_get("total")?;
     let mut items = Vec::new();
     for row in rows.iter().take(query.limit as usize) {

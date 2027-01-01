@@ -75,16 +75,19 @@ pub async fn correct_buyer(
     if now_ms < 0 {
         return Err(Error::Invalid);
     }
+    if !baskrel_customer_accounts_postgres::customer_exists(tx, actor.store, c.customer_id)
+        .await
+        .map_err(crate::buyers::account_error)?
+    {
+        return Err(Error::Unauthorized);
+    }
     sqlx::query_scalar::<_, i64>(
         "SELECT order_id FROM baskrel_orders.orders
         WHERE order_id=$1 AND store_id=$2
-          AND EXISTS (SELECT 1 FROM baskrel_customer_accounts.customers
-                      WHERE store=$2 AND customer_id=$3)
         FOR UPDATE",
     )
     .bind(c.order_id)
     .bind(validate_positive_u64(actor.store)?)
-    .bind(customer)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::Unauthorized)?;

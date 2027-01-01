@@ -78,7 +78,7 @@ pub struct Tracking {
 }
 
 impl Guest {
-    async fn original(self, tx: &mut Tx<'_>) -> Result<Option<String>, Error> {
+    async fn lock_original_mailbox(self, tx: &mut Tx<'_>) -> Result<Option<String>, Error> {
         let locked = sqlx::query_scalar::<_, i64>(
             "SELECT order_id FROM baskrel_orders.orders
              WHERE order_id=$1 AND store_id=$2 AND channel='online' FOR UPDATE",
@@ -104,7 +104,7 @@ impl Guest {
         lifetime: Lifetime,
         now: impl FnOnce() -> i64,
     ) -> Result<Option<Delivery>, Error> {
-        let Some(destination) = self.original(tx).await? else {
+        let Some(destination) = self.lock_original_mailbox(tx).await? else {
             return Ok(None);
         };
         let link = Delivery::new(destination)?;
@@ -128,7 +128,7 @@ impl Guest {
         email: &str,
         now: impl FnOnce() -> i64,
     ) -> Result<Option<Delivery>, Error> {
-        let Some(destination) = self.original(tx).await? else {
+        let Some(destination) = self.lock_original_mailbox(tx).await? else {
             return Ok(None);
         };
         if !destination.eq_ignore_ascii_case(email.trim()) {
@@ -155,7 +155,7 @@ impl Guest {
         lifetime: Lifetime,
         now: impl FnOnce() -> i64,
     ) -> Result<Option<Delivery>, Error> {
-        let Some(destination) = self.original(tx).await? else {
+        let Some(destination) = self.lock_original_mailbox(tx).await? else {
             return Ok(None);
         };
         let now = now();
@@ -177,7 +177,7 @@ impl Guest {
         secret: &str,
         now: impl FnOnce() -> i64,
     ) -> Result<Option<Tracking>, Error> {
-        if secret.len() != 64 || self.original(tx).await?.is_none() {
+        if secret.len() != 64 || self.lock_original_mailbox(tx).await?.is_none() {
             return Ok(None);
         }
         let expires:Option<i64> = sqlx::query_scalar(
