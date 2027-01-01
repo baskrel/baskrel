@@ -56,7 +56,7 @@ use baskrel_sequences_postgres::{
 };
 use baskrel_tax::{Rate as TaxRate, RoundAt, Treatment};
 use baskrel_values::Quantity;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 
@@ -2513,6 +2513,7 @@ pub async fn replay(
 mod tests {
     use super::*;
     use crate::cluster::{Cluster, migrate_all};
+    use serde_json::Value;
     use std::path::Path;
     use std::time::Instant;
 

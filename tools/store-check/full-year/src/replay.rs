@@ -391,7 +391,6 @@ pub struct StepRecorder<'a> {
     effects: &'a Effects,
     secrets: Vec<String>,
     seen: &'a mut Seen,
-    results: Vec<(String, Value)>,
 }
 
 impl<'a> StepRecorder<'a> {
@@ -400,12 +399,7 @@ impl<'a> StepRecorder<'a> {
             effects,
             secrets: secrets.to_vec(),
             seen,
-            results: Vec::new(),
         }
-    }
-
-    pub fn results(&self) -> &[(String, Value)] {
-        &self.results
     }
 
     /// Execute one replay step, diffing all `baskrel_*` tables and full `EffectsCheckpoint`
@@ -415,7 +409,7 @@ impl<'a> StepRecorder<'a> {
         db: &mut PgConnection,
         step: &str,
         command: impl AsyncFnOnce(&mut PgConnection) -> Outcome<Value>,
-    ) -> Outcome<Option<Value>> {
+    ) -> Outcome<()> {
         self.run_inner(db, step, None, command).await
     }
 
@@ -428,7 +422,7 @@ impl<'a> StepRecorder<'a> {
         step: &str,
         expected: &ExpectedAccessAudit,
         command: impl AsyncFnOnce(&mut PgConnection) -> Outcome<Value>,
-    ) -> Outcome<Option<Value>> {
+    ) -> Outcome<()> {
         self.run_inner(db, step, Some(expected), command).await
     }
 
@@ -438,7 +432,7 @@ impl<'a> StepRecorder<'a> {
         step: &str,
         expected_audit: Option<&ExpectedAccessAudit>,
         command: impl AsyncFnOnce(&mut PgConnection) -> Outcome<Value>,
-    ) -> Outcome<Option<Value>> {
+    ) -> Outcome<()> {
         let before_rows = stored_rows(db).await?;
         let before_effects = EffectsCheckpoint::capture(self.effects);
         let outcome = command(db).await;
@@ -481,17 +475,15 @@ impl<'a> StepRecorder<'a> {
             record(self.seen, key, Value::Object(before_state))?;
         }
 
-        let (summary, ret) = match outcome {
-            Ok(value) => (value.clone(), Some(value)),
-            Err(error) => (json!({ "refused": sanitize_text(&error, &secrets) }), None),
+        let summary = match outcome {
+            Ok(value) => value,
+            Err(error) => json!({ "refused": sanitize_text(&error, &secrets) }),
         };
         record(
             self.seen,
             format!("{SHOP_PREFIX}replay_results/{step}"),
-            summary.clone(),
-        )?;
-        self.results.push((step.to_owned(), summary));
-        Ok(ret)
+            summary,
+        )
     }
 }
 
@@ -547,7 +539,7 @@ async fn run_replays(
             Self(text(err))
         }
     }
-    let _ = recorder
+    recorder
         .run(db, "inventory_capture_replay", async |db| {
             let receipt = transaction(db, async |tx| {
                 let receipt = transition_receipt(tx, &bo_res_key, InventoryAction::Capture)
@@ -567,8 +559,7 @@ async fn run_replays(
                 "replayed": receipt.replayed,
             }))
         })
-        .await?;
-    Ok(())
+        .await
 }
 
 async fn check_with_replays(
@@ -2241,6 +2232,55 @@ pub async fn run_probe(args: &[String]) -> Outcome<Seen> {
 pub(crate) mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL server tools; run through scripts/check-postgres.sh"]
+    async fn reversed_stock_changes_remain_visible_and_failed_snapshots_stop_recording() {
+        let cluster = Cluster::start().await.unwrap();
+        let mut db = cluster
+            .database("CREATE DATABASE retries", "retries")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE SCHEMA baskrel_test; CREATE TABLE baskrel_test.stock AS SELECT 2 AS units",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let effects = Effects::new(0);
+        let mut seen = Seen::new();
+        let mut recorder = StepRecorder::new(&effects, &[], &mut seen);
+        for (step, delta) in [("capture", -1), ("restore", 1)] {
+            recorder
+                .run(&mut db, step, async |db| {
+                    sqlx::query("UPDATE baskrel_test.stock SET units = units + $1")
+                        .bind(delta)
+                        .execute(db)
+                        .await
+                        .map_err(text)?;
+                    Ok(json!(true))
+                })
+                .await
+                .unwrap();
+        }
+        // An aborted transaction makes the after-snapshot unreadable.
+        let result = recorder
+            .run(&mut db, "broken", async |db| {
+                sqlx::raw_sql("BEGIN; SELECT 1 / 0")
+                    .execute(db)
+                    .await
+                    .map_err(text)?;
+                Ok(json!(true))
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(!seen.contains_key("boreal-pantry/replay_results/broken"));
+        for step in ["capture", "restore"] {
+            let key = format!("boreal-pantry/{step}_state");
+            assert_eq!(seen[&key]["db"][0]["symmetric_diff_rows"], 2);
+            assert_ne!(seen[&key], seen[&format!("replayed/{key}")]);
+        }
+    }
+
     fn clean_replay_value(shape: ReplayShape) -> Value {
         match shape {
             ReplayShape::BoolTrue => json!(true),
@@ -2431,6 +2471,18 @@ pub(crate) mod tests {
             errs.iter().any(|e| e.contains("unexpected_new_effects")),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn verify_report_rejects_a_fresh_capture_on_both_sides() {
+        let mut observations = clean_observations();
+        let key = "existing-data/boreal-pantry/replay_results/inventory_capture_replay";
+        observations.get_mut(key).unwrap()["replayed"] = json!(false);
+        let errors = verify_report(&observations, &observations).unwrap_err();
+        for side in ["old", "new"] {
+            let field = format!("{side}: {key}.replayed");
+            assert!(errors.iter().any(|error| error.starts_with(&field)));
+        }
     }
 
     #[test]
