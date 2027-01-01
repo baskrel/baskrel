@@ -352,7 +352,7 @@ impl StaffHost<StaffCommand, StaffSnapshot> for Store<'_> {
                 .await
                 .map(StaffCommand::Commerce),
             StaffCommand::Shop(c) => c
-                .receipt(tx, binding, self.scope(binding)?)
+                .receipt(tx, binding, self.scope(binding)?, self.key)
                 .await
                 .map(StaffCommand::Shop),
             StaffCommand::Policy(c) => c.receipt(binding).map(StaffCommand::Policy),

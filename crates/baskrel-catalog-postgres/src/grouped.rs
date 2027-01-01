@@ -59,12 +59,19 @@ fn map_error(err: sqlx::Error) -> Error {
 
 // Serialize graph validation and current graph reads per store. Callers hold the
 // transaction open while using these facts, so no grouped revision can change.
-async fn lock_graph(tx: &mut Tx<'_>, store: i64) -> Result<(), Error> {
+pub(crate) async fn lock_graph(tx: &mut Tx<'_>, store: i64) -> Result<(), Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('baskrel_catalog.grouped', $1))")
         .bind(store)
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// Lock grouped definitions for one store until the transaction ends.
+/// Acquire this before product or variant locks when composing operations.
+pub async fn lock_grouped_store(tx: &mut Tx<'_>, store: u64) -> Result<(), Error> {
+    require_read_committed(tx).await?;
+    lock_graph(tx, to_positive_i64(store)?).await
 }
 
 async fn graph(
@@ -153,6 +160,53 @@ async fn graph(
     Ok(values)
 }
 
+// A child edit can increase the depth or size of a graph rooted elsewhere.
+// Revalidate bounded reverse dependants while the store graph lock is held.
+async fn validate_ancestors(
+    tx: &mut Tx<'_>,
+    store: u64,
+    definition: &GroupedDefinition,
+) -> Result<(), Error> {
+    let mut pending = BTreeSet::from([definition.parent_variant_id]);
+    let mut seen = pending.clone();
+    while let Some(child) = pending.pop_first() {
+        let parents: Vec<i64> = sqlx::query_scalar(
+            "SELECT b.parent_variant_id FROM baskrel_catalog.bundles b
+             WHERE b.store=$1 AND b.grouped_definition IS NOT NULL
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(b.grouped_definition->'groups') AS g(value)
+                 CROSS JOIN LATERAL jsonb_array_elements(g.value->'choices') AS c(value)
+                 WHERE c.value->>'target'='Grouped' AND c.value->>'variant_id'=$2
+               )
+             ORDER BY b.parent_variant_id LIMIT 257",
+        )
+        .bind(to_positive_i64(store)?)
+        .bind(child.to_string())
+        .fetch_all(&mut **tx)
+        .await?;
+        for parent in parents {
+            if seen.insert(parent) {
+                if seen.len() > 256 {
+                    return Err(Error::TooComplex);
+                }
+                pending.insert(parent);
+            }
+        }
+    }
+    let mut visits = 0usize;
+    for ancestor in seen {
+        if ancestor == definition.parent_variant_id {
+            continue;
+        }
+        let checked = graph(tx, store, ancestor, Some(definition), false).await?;
+        visits = visits.checked_add(checked.len()).ok_or(Error::TooComplex)?;
+        if visits > 4096 {
+            return Err(Error::TooComplex);
+        }
+    }
+    Ok(())
+}
+
 /// Create or replace one grouped definition at its observed revision.
 ///
 /// All referenced grouped definitions must already exist in the same store.
@@ -182,6 +236,13 @@ pub async fn upsert_grouped(
         false,
     )
     .await?;
+    if expected_revision.is_some()
+        && load_grouped(tx, store, definition.parent_variant_id)
+            .await?
+            .is_none_or(|current| current.definition != *definition)
+    {
+        validate_ancestors(tx, store, definition).await?;
+    }
     let json = serde_json::to_string(definition).map_err(|_| Error::Invalid)?;
     let (expected, next) = next_revision_i64(expected_revision)?;
     let row = if let Some(expected) = expected {

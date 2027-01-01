@@ -48,6 +48,8 @@ A custom Core integration can check a partial grouped product with `PreparedGrou
 
 The PostgreSQL catalogue can save revisioned grouped definitions and read an active nested graph. A custom integration must still authorize staff changes and check current channel eligibility, prices and stock. Saving a definition does not sell or reserve its contents.
 
+A store can connect staff tools to inspect, propose changes to and pause a grouped offering. The host checks current permissions and scope; changes can require independent confirmation. A lost reply can be recovered with the original request key without repeating the change. The starter Storefront does not provide these grouped staff tools by itself.
+
 ## How do I build my first store and verify that my assistant reads live stock?
 
 If asked to test checkout, add one beanie to the cart in the running demo. Cart edits leave stock unchanged. Choose a pickup window and confirm a demo order. Repeat the stock check. A fresh sample now has two beanies on hand, one online and one for walk-ins.

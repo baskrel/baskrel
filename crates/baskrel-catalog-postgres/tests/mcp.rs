@@ -53,10 +53,241 @@ async fn connect() -> PgConnection {
     db
 }
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn grouped_read_enforces_scope_before_disclosing_definition() {
+    use baskrel_catalog::bundle::{
+        ChoiceTarget, GroupedChoice, GroupedDefinition, GroupedPricing, GroupedReturnPolicy,
+        SelectionGroup,
+    };
+    use baskrel_catalog_postgres::mcp::get_grouped;
+    use baskrel_catalog_postgres::{
+        ProductInput, ProductStatus, VariantInput, VariantStatus, upsert_grouped,
+    };
+    let mut db = connect().await;
+    let store = 842_102;
+    transaction(&mut db, async |tx| {
+        upsert_product(
+            tx,
+            store,
+            &ProductInput {
+                product_id: 1,
+                slug: "kit".into(),
+                title: "Kit".into(),
+                description: String::new(),
+                short_description: String::new(),
+                purchase_note: String::new(),
+                status: ProductStatus::Published,
+                tax_class: "standard".into(),
+            },
+            None,
+            1,
+            1000,
+        )
+        .await?;
+        for id in [10, 11] {
+            upsert_variant(
+                tx,
+                store,
+                &VariantInput {
+                    variant_id: id,
+                    product_id: 1,
+                    sku: format!("KIT-{id}"),
+                    description: String::new(),
+                    currency: *b"CAD",
+                    regular_price_minor: 500,
+                    sale_price_minor: None,
+                    shipping_class: "parcel".into(),
+                    selling_unit: "unit".into(),
+                    step_thousandths: 1000,
+                    pieces_per_unit: 1,
+                    min_thousandths: 1000,
+                    max_thousandths: None,
+                    status: VariantStatus::Active,
+                },
+                None,
+                1,
+                1000,
+            )
+            .await?;
+        }
+        let definition = GroupedDefinition {
+            parent_variant_id: 10,
+            min_slots: 1,
+            max_slots: 1,
+            pricing: GroupedPricing::Dynamic,
+            return_policy: GroupedReturnPolicy::WholeLine,
+            groups: vec![SelectionGroup {
+                id: 1,
+                min_slots: 1,
+                max_slots: 1,
+                choices: vec![GroupedChoice {
+                    variant_id: 11,
+                    max_count: 1,
+                    target: ChoiceTarget::Physical {
+                        location_id: 1,
+                        stock_variant_id: 11,
+                        quantity_thousandths: 1000,
+                    },
+                }],
+            }],
+        };
+        upsert_grouped(tx, store, &definition, true, None, 1, 1000).await?;
+        Ok::<_, baskrel_catalog_postgres::Error>(())
+    })
+    .await
+    .unwrap();
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, viewer, _, _) = setup_access(store);
+    let snapshot = CatalogSnapshot {
+        store,
+        ..CatalogSnapshot::default()
+    };
+    let mut tx = db.begin().await.unwrap();
+    let denied = registry
+        .begin(
+            staff(&mut access, viewer),
+            "catalog.get_grouped",
+            r#"{"parent_variant_id":10}"#,
+        )
+        .unwrap()
+        .complete_async(100, &snapshot, async |permit| {
+            get_grouped(&mut tx, permit, |_, _| false).await
+        })
+        .await;
+    assert!(matches!(denied, Err(McpError::Unavailable)));
+    let reply = registry
+        .begin(
+            staff(&mut access, viewer),
+            "catalog.get_grouped",
+            r#"{"parent_variant_id":10}"#,
+        )
+        .unwrap()
+        .complete_async(100, &snapshot, async |permit| {
+            get_grouped(&mut tx, permit, |_, _| true).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.result()["structuredContent"]["revision"], 1);
+    assert_eq!(reply.result()["structuredContent"]["active"], true);
+    tx.rollback().await.unwrap();
+
+    let stored = transaction(&mut db, async |tx| {
+        baskrel_catalog_postgres::load_grouped(tx, store, 10).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let args = json!({"definition_json": serde_json::to_string(&stored.definition).unwrap(), "expected_revision": "1"}).to_string();
+    let snapshot = CatalogSnapshot {
+        store,
+        grouped: Some(stored.clone()),
+        ..CatalogSnapshot::default()
+    };
+    let pending = registry
+        .begin(staff(&mut access, admin), "catalog.replace_grouped", &args)
+        .unwrap()
+        .complete(100, &snapshot, |_| panic!("confirmation required"))
+        .unwrap();
+    let challenge = pending.challenge().unwrap();
+    let request = Request::Perform(CatalogCommand {
+        store,
+        action: CatalogAction::ReplaceGrouped {
+            definition: stored.definition.clone(),
+            expected_revision: Some(1),
+        },
+    });
+    let Outcome::Permit(permit) = access
+        .confirm(admin, 100, challenge, &challenge, request)
+        .unwrap()
+    else {
+        panic!("no permit")
+    };
+    let mut tx = db.begin().await.unwrap();
+    let denied = baskrel_catalog_postgres::mcp::replace_grouped_authorized(
+        &mut tx,
+        permit,
+        1_001,
+        |_, _, _| false,
+    )
+    .await;
+    assert!(matches!(denied, Err(McpError::Unavailable)));
+    tx.rollback().await.unwrap();
+    let pending = registry
+        .begin(staff(&mut access, admin), "catalog.replace_grouped", &args)
+        .unwrap()
+        .complete(100, &snapshot, |_| panic!("confirmation required"))
+        .unwrap();
+    let challenge = pending.challenge().unwrap();
+    let request = Request::Perform(CatalogCommand {
+        store,
+        action: CatalogAction::ReplaceGrouped {
+            definition: stored.definition,
+            expected_revision: Some(1),
+        },
+    });
+    let Outcome::Permit(permit) = access
+        .confirm(admin, 100, challenge, &challenge, request)
+        .unwrap()
+    else {
+        panic!("no permit")
+    };
+    let mut tx = db.begin().await.unwrap();
+    let changed = baskrel_catalog_postgres::mcp::replace_grouped_authorized(
+        &mut tx,
+        permit,
+        1_001,
+        |_, _, _| true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed.revision, 2);
+    tx.commit().await.unwrap();
+    let snapshot = CatalogSnapshot {
+        store,
+        grouped: Some(changed),
+        ..CatalogSnapshot::default()
+    };
+    let pending = registry
+        .begin(
+            staff(&mut access, admin),
+            "catalog.pause_grouped",
+            r#"{"parent_variant_id":10,"expected_revision":"2"}"#,
+        )
+        .unwrap()
+        .complete(100, &snapshot, |_| panic!("confirmation required"))
+        .unwrap();
+    let challenge = pending.challenge().unwrap();
+    let request = Request::Perform(CatalogCommand {
+        store,
+        action: CatalogAction::PauseGrouped {
+            parent_variant_id: 10,
+            expected_revision: 2,
+        },
+    });
+    let Outcome::Permit(permit) = access
+        .confirm(admin, 100, challenge, &challenge, request)
+        .unwrap()
+    else {
+        panic!("no permit")
+    };
+    let mut tx = db.begin().await.unwrap();
+    let paused =
+        baskrel_catalog_postgres::mcp::pause_grouped_authorized(&mut tx, permit, 1_002, |_, _| {
+            true
+        })
+        .await
+        .unwrap();
+    assert!(!paused.active);
+    assert_eq!(paused.revision, 3);
+    tx.commit().await.unwrap();
+}
+
 fn setup_access(store: u64) -> (Directory, Session, Session, Session, Session) {
     let all_perms = [
         CatalogPermission::Read,
         CatalogPermission::ReplaceVariantChoices,
+        CatalogPermission::ReplaceGrouped,
         CatalogPermission::Browse,
         CatalogPermission::UpsertProduct,
         CatalogPermission::ArchiveProduct,
@@ -91,6 +322,120 @@ fn setup_access(store: u64) -> (Directory, Session, Session, Session, Session) {
     let none = sign_in(3, [].into());
     let editor = sign_in(4, [CatalogPermission::UpsertVariant].into());
     (access, admin, viewer, none, editor)
+}
+
+#[test]
+fn grouped_read_is_discoverable_only_with_read_grant() {
+    let store = 842_101;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, _, viewer, none, _) = setup_access(store);
+    let list = registry.list(staff(&mut access, viewer)).unwrap();
+    assert!(
+        list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "catalog.get_grouped")
+    );
+    assert!(matches!(
+        registry.begin(
+            staff(&mut access, none),
+            "catalog.get_grouped",
+            r#"{"parent_variant_id":10}"#
+        ),
+        Err(McpError::UnknownTool)
+    ));
+    let snapshot = CatalogSnapshot {
+        store,
+        ..CatalogSnapshot::default()
+    };
+    let reply = registry
+        .begin(
+            staff(&mut access, viewer),
+            "catalog.get_grouped",
+            r#"{"parent_variant_id":10}"#,
+        )
+        .unwrap()
+        .complete(100, &snapshot, |permit| {
+            let (_, command) = permit.into_parts();
+            assert!(matches!(
+                command.action,
+                CatalogAction::GetGrouped {
+                    parent_variant_id: 10
+                }
+            ));
+            Ok([("parent_variant_id", Field::Integer(10))].into())
+        })
+        .unwrap();
+    assert_eq!(reply.result()["structuredContent"]["parent_variant_id"], 10);
+}
+
+#[test]
+fn grouped_replacement_requires_confirmation() {
+    let store = 842_103;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, viewer, _, _) = setup_access(store);
+    let args = json!({
+        "definition_json": r#"{"parent_variant_id":10,"min_slots":1,"max_slots":1,"pricing":"Dynamic","return_policy":"WholeLine","groups":[{"id":1,"min_slots":1,"max_slots":1,"choices":[{"variant_id":11,"max_count":1,"target":{"Physical":{"location_id":1,"stock_variant_id":11,"quantity_thousandths":1000}}}]}]}"#,
+        "expected_revision": ""
+    }).to_string();
+    assert!(matches!(
+        registry.begin(staff(&mut access, viewer), "catalog.replace_grouped", &args),
+        Err(McpError::UnknownTool)
+    ));
+    let snapshot = CatalogSnapshot {
+        store,
+        ..CatalogSnapshot::default()
+    };
+    let reply = registry
+        .begin(staff(&mut access, admin), "catalog.replace_grouped", &args)
+        .unwrap()
+        .complete(100, &snapshot, |_| {
+            panic!("must not execute without confirmation")
+        })
+        .unwrap();
+    assert!(reply.challenge().is_some());
+}
+
+#[test]
+fn grouped_replacement_rejects_unrecognized_terms() {
+    let store = 842_105;
+    let registry = Registry::new(tools()).unwrap();
+    let (mut access, admin, _, _, _) = setup_access(store);
+    let args = json!({
+        "definition_json": r#"{"parent_variant_id":10,"min_slots":1,"max_slots":1,"pricing":"Dynamic","return_policy":"WholeLine","groups":[{"id":1,"min_slots":1,"max_slots":1,"choices":[{"variant_id":11,"max_count":1,"unexpected":"must not be ignored","target":{"Physical":{"location_id":1,"stock_variant_id":11,"quantity_thousandths":1000}}}]}]}"#,
+        "expected_revision": ""
+    }).to_string();
+    let snapshot = CatalogSnapshot {
+        store,
+        ..CatalogSnapshot::default()
+    };
+    assert!(matches!(
+        registry
+            .begin(staff(&mut access, admin), "catalog.replace_grouped", &args)
+            .unwrap()
+            .complete(100, &snapshot, |_| panic!(
+                "must not accept unrecognized terms"
+            )),
+        Err(McpError::InvalidArguments)
+    ));
+}
+
+#[test]
+fn grouped_pause_requires_read_scope_as_well_as_mutation_grant() {
+    let command = CatalogCommand {
+        store: 842_104,
+        action: CatalogAction::PauseGrouped {
+            parent_variant_id: 10,
+            expected_revision: 1,
+        },
+    };
+    let person = actor(842_104, 1, Profile::Admin);
+    assert!(!command.in_scope(person, &[CatalogPermission::DeactivateBundle].into()));
+    assert!(command.in_scope(
+        person,
+        &[CatalogPermission::DeactivateBundle, CatalogPermission::Read].into()
+    ));
 }
 
 #[tokio::test]
@@ -131,7 +476,11 @@ async fn mcp_discovery_crud_confirm_guards_and_denials() {
         .collect();
     assert_eq!(
         viewer_names,
-        vec!["catalog.get_product", "catalog.get_variant_choices"]
+        vec![
+            "catalog.get_grouped",
+            "catalog.get_product",
+            "catalog.get_variant_choices"
+        ]
     );
     assert!(
         registry.list(staff(&mut access, none)).unwrap()["tools"]

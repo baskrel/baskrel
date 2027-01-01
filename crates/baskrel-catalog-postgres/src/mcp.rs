@@ -7,7 +7,7 @@ use crate::products::{
 };
 use crate::variant_choices::{StoredVariantChoices, VariantChoices, verified_choices};
 use baskrel_access::{Actor, Authorized, Operation, Permission, Protection};
-use baskrel_catalog::bundle::{AllowedChild, BundleDefinition};
+use baskrel_catalog::bundle::{AllowedChild, BundleDefinition, GroupedDefinition, PreparedGrouped};
 use baskrel_catalog::choices::{Attribute, Prepared, Values, VariantChoice};
 use baskrel_catalog::gallery::{Edit, Gallery, Photo};
 use baskrel_catalog::options::{
@@ -44,6 +44,7 @@ pub enum CatalogPermission {
     /// Enumerate products and categories and inspect variants. Excludes stock.
     Browse,
     ReplaceVariantChoices,
+    ReplaceGrouped,
 }
 
 impl Permission for CatalogPermission {
@@ -61,6 +62,7 @@ impl Permission for CatalogPermission {
             | Self::ArchiveProduct
             | Self::ArchiveVariant
             | Self::DeactivateBundle
+            | Self::ReplaceGrouped
             | Self::DeactivateOptionGroup => Protection::Confirm,
         }
     }
@@ -85,6 +87,17 @@ pub enum CatalogAction {
     },
     GetVariantChoices {
         product_id: i64,
+    },
+    GetGrouped {
+        parent_variant_id: i64,
+    },
+    ReplaceGrouped {
+        definition: GroupedDefinition,
+        expected_revision: Option<u64>,
+    },
+    PauseGrouped {
+        parent_variant_id: i64,
+        expected_revision: u64,
     },
     ReplaceVariantChoices {
         choices: VariantChoices,
@@ -153,10 +166,12 @@ impl Operation for CatalogCommand {
             | CatalogAction::ListVariants { .. }
             | CatalogAction::GetVariant { .. }
             | CatalogAction::ListCategories => CatalogPermission::Browse,
-            CatalogAction::GetProduct { .. } | CatalogAction::GetVariantChoices { .. } => {
-                CatalogPermission::Read
-            }
+            CatalogAction::GetProduct { .. }
+            | CatalogAction::GetVariantChoices { .. }
+            | CatalogAction::GetGrouped { .. } => CatalogPermission::Read,
             CatalogAction::ReplaceVariantChoices { .. } => CatalogPermission::ReplaceVariantChoices,
+            CatalogAction::ReplaceGrouped { .. } => CatalogPermission::ReplaceGrouped,
+            CatalogAction::PauseGrouped { .. } => CatalogPermission::DeactivateBundle,
             CatalogAction::UpsertProduct { .. } => CatalogPermission::UpsertProduct,
             CatalogAction::ArchiveProduct { .. } => CatalogPermission::ArchiveProduct,
             CatalogAction::UpsertVariant { .. } => CatalogPermission::UpsertVariant,
@@ -176,6 +191,11 @@ impl Operation for CatalogCommand {
                 return self.store;
             }
             CatalogAction::GetVariant { variant_id } => *variant_id,
+            CatalogAction::GetGrouped { parent_variant_id } => *parent_variant_id,
+            CatalogAction::PauseGrouped {
+                parent_variant_id, ..
+            } => *parent_variant_id,
+            CatalogAction::ReplaceGrouped { definition, .. } => definition.parent_variant_id,
             CatalogAction::ListVariants { product_id }
             | CatalogAction::GetProduct { product_id }
             | CatalogAction::GetVariantChoices { product_id }
@@ -196,8 +216,12 @@ impl Operation for CatalogCommand {
         u64::try_from(id).unwrap_or(0)
     }
 
-    fn in_scope(&self, actor: Actor, _grants: &BTreeSet<Self::Permission>) -> bool {
+    fn in_scope(&self, actor: Actor, grants: &BTreeSet<Self::Permission>) -> bool {
         actor.store == self.store
+            && (!matches!(
+                self.action,
+                CatalogAction::ReplaceGrouped { .. } | CatalogAction::PauseGrouped { .. }
+            ) || grants.contains(&CatalogPermission::Read))
     }
 }
 
@@ -216,6 +240,9 @@ pub struct CatalogSnapshot {
     pub variant_choices: Option<StoredVariantChoices>,
     pub gallery: Option<StoredGallery>,
     pub bundle: Option<StoredBundle>,
+    /// Current parent and referenced child definitions from the locked store.
+    pub grouped: Option<crate::StoredGrouped>,
+    pub grouped_dependencies: Vec<crate::StoredGrouped>,
     pub option_group: Option<StoredOptionGroup>,
     pub fee_override: Option<StoredFeeOverride>,
 }
@@ -475,6 +502,132 @@ fn choice_field(value: impl Serialize) -> Result<Field<CatalogPermission>, McpEr
         source: "catalog",
         text,
     })
+}
+
+/// Read a grouped definition only when the host permits the complete projection.
+/// Recheck current authority under the host lock before providing the permit.
+pub async fn get_grouped(
+    tx: &mut crate::Tx<'_>,
+    permit: Authorized<CatalogCommand>,
+    allowed: impl FnOnce(Actor, &crate::StoredGrouped) -> bool,
+) -> Result<Output<CatalogPermission>, McpError> {
+    let (actor, cmd) = permit.into_parts();
+    let CatalogAction::GetGrouped { parent_variant_id } = cmd.action else {
+        return Err(McpError::InvalidArguments);
+    };
+    if actor.store != cmd.store {
+        return Err(McpError::Unavailable);
+    }
+    let stored = crate::load_grouped(tx, cmd.store, parent_variant_id)
+        .await
+        .map_err(|_| McpError::Unavailable)?
+        .ok_or(McpError::Unavailable)?;
+    if !allowed(actor, &stored) {
+        return Err(McpError::Unavailable);
+    }
+    Ok([
+        ("parent_variant_id", Field::Integer(parent_variant_id)),
+        (
+            "revision",
+            Field::Integer(i64::try_from(stored.revision).map_err(|_| McpError::Unavailable)?),
+        ),
+        ("active", Field::Flag(stored.active)),
+        ("definition_json", choice_field(stored.definition)?),
+    ]
+    .into())
+}
+
+/// Apply a permitted replacement while the host holds its current authority
+/// lock. The host must check the complete old and proposed projections and
+/// commit the command receipt with this transaction.
+pub async fn replace_grouped_authorized(
+    tx: &mut crate::Tx<'_>,
+    permit: Authorized<CatalogCommand>,
+    now_ms: i64,
+    allowed: impl FnOnce(Actor, Option<&crate::StoredGrouped>, &GroupedDefinition) -> bool,
+) -> Result<crate::StoredGrouped, McpError> {
+    let (actor, command) = permit.into_parts();
+    let CatalogAction::ReplaceGrouped {
+        definition,
+        expected_revision,
+    } = command.action
+    else {
+        return Err(McpError::InvalidArguments);
+    };
+    if actor.store != command.store {
+        return Err(McpError::Unavailable);
+    }
+    crate::require_read_committed(tx)
+        .await
+        .map_err(|_| McpError::Unavailable)?;
+    let store = crate::to_positive_i64(command.store).map_err(|_| McpError::Unavailable)?;
+    crate::grouped::lock_graph(tx, store)
+        .await
+        .map_err(|_| McpError::Unavailable)?;
+    let current = crate::load_grouped(tx, command.store, definition.parent_variant_id)
+        .await
+        .map_err(|_| McpError::Unavailable)?;
+    if current.as_ref().is_some_and(|item| !item.active)
+        || !allowed(actor, current.as_ref(), &definition)
+    {
+        return Err(McpError::Unavailable);
+    }
+    crate::upsert_grouped(
+        tx,
+        command.store,
+        &definition,
+        true,
+        expected_revision,
+        actor.person,
+        now_ms,
+    )
+    .await
+    .map_err(|_| McpError::Unavailable)
+}
+
+/// Pause the exact authorized revision while the host holds its authority lock.
+pub async fn pause_grouped_authorized(
+    tx: &mut crate::Tx<'_>,
+    permit: Authorized<CatalogCommand>,
+    now_ms: i64,
+    allowed: impl FnOnce(Actor, &crate::StoredGrouped) -> bool,
+) -> Result<crate::StoredGrouped, McpError> {
+    let (actor, command) = permit.into_parts();
+    let CatalogAction::PauseGrouped {
+        parent_variant_id,
+        expected_revision,
+    } = command.action
+    else {
+        return Err(McpError::InvalidArguments);
+    };
+    if actor.store != command.store {
+        return Err(McpError::Unavailable);
+    }
+    crate::require_read_committed(tx)
+        .await
+        .map_err(|_| McpError::Unavailable)?;
+    let store = crate::to_positive_i64(command.store).map_err(|_| McpError::Unavailable)?;
+    crate::grouped::lock_graph(tx, store)
+        .await
+        .map_err(|_| McpError::Unavailable)?;
+    let current = crate::load_grouped(tx, command.store, parent_variant_id)
+        .await
+        .map_err(|_| McpError::Unavailable)?
+        .ok_or(McpError::Unavailable)?;
+    if !current.active || current.revision != expected_revision || !allowed(actor, &current) {
+        return Err(McpError::Unavailable);
+    }
+    crate::upsert_grouped(
+        tx,
+        command.store,
+        &current.definition,
+        false,
+        Some(expected_revision),
+        actor.person,
+        now_ms,
+    )
+    .await
+    .map_err(|_| McpError::Unavailable)
 }
 
 /// Dispatch a permitted read under the host lock. Only allow a complete
@@ -898,6 +1051,81 @@ fn prepare_deactivate_bundle(
     })
 }
 
+fn prepare_replace_grouped(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let input = args.text("definition_json")?;
+    let definition: GroupedDefinition =
+        serde_json::from_str(input).map_err(|_| McpError::InvalidArguments)?;
+    let raw: serde_json::Value =
+        serde_json::from_str(input).map_err(|_| McpError::InvalidArguments)?;
+    if serde_json::to_value(&definition).map_err(|_| McpError::InvalidArguments)? != raw {
+        return Err(McpError::InvalidArguments);
+    }
+    let expected_revision = parse_optional_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        definition.parent_variant_id,
+        expected_revision,
+        snapshot
+            .grouped
+            .as_ref()
+            .map(|b| (b.store, b.definition.parent_variant_id, b.revision)),
+    )?;
+    if snapshot
+        .grouped_dependencies
+        .iter()
+        .any(|item| item.store != store)
+    {
+        return Err(McpError::InvalidArguments);
+    }
+    let mut definitions = vec![definition.clone()];
+    definitions.extend(
+        snapshot
+            .grouped_dependencies
+            .iter()
+            .map(|item| item.definition.clone()),
+    );
+    PreparedGrouped::new(definitions).map_err(|_| McpError::InvalidArguments)?;
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::ReplaceGrouped {
+            definition,
+            expected_revision,
+        },
+    })
+}
+
+fn prepare_pause_grouped(
+    snapshot: &CatalogSnapshot,
+    args: &Arguments,
+) -> Result<CatalogCommand, McpError> {
+    let store = ensure_store(snapshot)?;
+    let parent_variant_id = parse_positive_i64_arg(args, "parent_variant_id")?;
+    let expected_revision = parse_positive_u64(args.text("expected_revision")?)?;
+    check_expected_revision(
+        store,
+        parent_variant_id,
+        Some(expected_revision),
+        snapshot
+            .grouped
+            .as_ref()
+            .map(|b| (b.store, b.definition.parent_variant_id, b.revision)),
+    )?;
+    if snapshot.grouped.as_ref().is_none_or(|b| !b.active) {
+        return Err(McpError::InvalidArguments);
+    }
+    Ok(CatalogCommand {
+        store,
+        action: CatalogAction::PauseGrouped {
+            parent_variant_id,
+            expected_revision,
+        },
+    })
+}
+
 fn prepare_upsert_option_group(
     snapshot: &CatalogSnapshot,
     args: &Arguments,
@@ -1115,6 +1343,37 @@ pub fn tools() -> Vec<Tool<CatalogCommand, CatalogSnapshot>> {
             permission: CatalogPermission::Read,
             inputs: GET_PRODUCT_INPUTS,
             prepare: prepare_get_variant_choices,
+        },
+        Tool {
+            name: "catalog.get_grouped",
+            description: "Read a grouped definition and its revision within the authorized store.",
+            permission: CatalogPermission::Read,
+            inputs: &[Input::Positive("parent_variant_id")],
+            prepare: |snapshot, args| {
+                Ok(CatalogCommand {
+                    store: ensure_store(snapshot)?,
+                    action: CatalogAction::GetGrouped {
+                        parent_variant_id: parse_positive_i64_arg(args, "parent_variant_id")?,
+                    },
+                })
+            },
+        },
+        Tool {
+            name: "catalog.replace_grouped",
+            description: "Request confirmation to create or replace a grouped definition at its observed revision.",
+            permission: CatalogPermission::ReplaceGrouped,
+            inputs: &[
+                Input::Text("definition_json", 32_768),
+                Input::Text("expected_revision", 20),
+            ],
+            prepare: prepare_replace_grouped,
+        },
+        Tool {
+            name: "catalog.pause_grouped",
+            description: "Request confirmation to pause a grouped definition at its observed revision.",
+            permission: CatalogPermission::DeactivateBundle,
+            inputs: DEACTIVATE_BUNDLE_INPUTS,
+            prepare: prepare_pause_grouped,
         },
         Tool {
             name: "catalog.replace_variant_choices",

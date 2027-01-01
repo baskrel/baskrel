@@ -178,7 +178,7 @@ Each write takes an additional `expected_revision` text argument. The empty stri
 | `expected_revision`, `fee_minor` | 20 |
 | `edit_json` | 4,096 |
 | `variant_json` | 16,384 |
-| `bundle_json`, `group_json`, `choices_json` | 32,768 |
+| `bundle_json`, `group_json`, `choices_json`, `definition_json` | 32,768 |
 
 The decoded fields must also pass their own validation, including the UTF-8 byte limits above. In `variant_json`, supply `description` as a string and `currency` as an array of three byte values. Use lowercase `active` or `hidden` for routine variant writes and `published` or `hidden` for routine product writes.
 
@@ -190,6 +190,9 @@ The decoded fields must also pass their own validation, including the UTF-8 byte
 | `catalog.list_categories` | none | Routine |
 | `catalog.get_product` | `product_id` | Routine |
 | `catalog.get_variant_choices` | `product_id` | Routine |
+| `catalog.get_grouped` | `parent_variant_id` | Routine |
+| `catalog.replace_grouped` | `definition_json` | Confirm |
+| `catalog.pause_grouped` | `parent_variant_id` | Confirm |
 | `catalog.replace_variant_choices` | `product_id`, `choices_json` | Confirm |
 | `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class` | Routine |
 | `catalog.archive_product` | `product_id` | Confirm |
@@ -203,6 +206,8 @@ The decoded fields must also pass their own validation, including the UTF-8 byte
 | `catalog.upsert_fee_override` | `product_id`, `group_id`, `choice_id`, `fee_minor` | Routine |
 
 The `Read` grant permits `catalog.get_variant_choices` for an authorized product and all its assigned variants and fields. It returns `product_id`, `revision` and two untrusted strings. `choices_json` holds the definition and `groups_json` holds winning groups by variant ID. Each allows **32,768 characters**. A missing, unverified, restricted or oversized result gives `Unavailable` with no partial data. Route larger definitions through authorized Rust access. See [staff prompts](../prompts.md#manage-product-variations).
+
+`catalog.get_grouped` returns a scoped definition, revision and active flag. Replacement takes a complete `definition_json`; an empty revision creates and a positive revision replaces. Pause requires a positive revision. Both mutations need Read as well as their mutation grant, and the gateway needs a request key and preview flag. See [grouped staff operations](../../how-to/products/bundles.md#manage-a-grouped-offering-through-staff-mcp).
 
 [Choice replacement](../../how-to/products/staff-tools.md#review-a-choice-change) uses the revision of the [variant choices](#variant-choices). Supply an empty revision only for the first definition. The entire JSON object contains two arrays, `attributes` and `variants`. Duplicate keys, unknown fields and ambiguous assignments fail before approval.
 
