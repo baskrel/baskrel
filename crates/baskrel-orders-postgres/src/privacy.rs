@@ -697,17 +697,9 @@ pub async fn scrub_orders_older_than(
         return Err(Error::Invalid);
     }
 
+    // Only the payment hold checks depend on the optional payments schema.
     #[cfg(feature = "payments")]
-    let sql = "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
-                o.balance_minor, o.has_pending_capture, o.has_pending_refund,
-                true AS customer_id_matched
-         FROM baskrel_orders.orders o
-         WHERE o.store_id = $1
-           AND o.status IN ('completed', 'cancelled')
-           AND o.balance_minor = 0
-           AND NOT o.has_pending_capture
-           AND NOT o.has_pending_refund
-           AND NOT EXISTS (
+    let payment_filter = "           AND NOT EXISTS (
                SELECT 1 FROM baskrel_payments.authorizations a
                WHERE a.order_id = o.order_id AND a.status = 'open'
            )
@@ -715,34 +707,12 @@ pub async fn scrub_orders_older_than(
                SELECT 1 FROM baskrel_payments.authorization_operations ao
                WHERE ao.order_id = o.order_id AND ao.status = 'pending'
            )
-           AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < $2
-           AND (
-               EXISTS (
-                   SELECT 1 FROM baskrel_orders.order_contacts c
-                   WHERE c.order_id = o.order_id AND c.scrubbed_at_ms IS NULL
-               )
-               OR EXISTS (
-                   SELECT 1 FROM baskrel_orders.order_contact_revisions r
-                   WHERE r.order_id = o.order_id AND r.scrubbed_at_ms IS NULL
-               )
-               OR EXISTS (
-                   SELECT 1 FROM baskrel_orders.notes n
-                   WHERE n.order_id = o.order_id AND n.scrubbed_at_ms IS NULL
-               )
-               OR EXISTS (
-                   SELECT 1 FROM baskrel_orders.shipments s
-                   WHERE s.order_id = o.order_id AND s.scrubbed_at_ms IS NULL
-               )
-               OR EXISTS (
-                   SELECT 1 FROM baskrel_orders.payment_references p
-                   WHERE p.order_id = o.order_id AND p.scrubbed_at_ms IS NULL
-               )
-           )
-         ORDER BY o.order_id ASC
-         FOR UPDATE";
-
+";
     #[cfg(not(feature = "payments"))]
-    let sql = "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
+    let payment_filter = "";
+
+    let sql = format!(
+        "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
                 o.balance_minor, o.has_pending_capture, o.has_pending_refund,
                 true AS customer_id_matched
          FROM baskrel_orders.orders o
@@ -751,7 +721,7 @@ pub async fn scrub_orders_older_than(
            AND o.balance_minor = 0
            AND NOT o.has_pending_capture
            AND NOT o.has_pending_refund
-           AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < $2
+{payment_filter}           AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < $2
            AND (
                EXISTS (
                    SELECT 1 FROM baskrel_orders.order_contacts c
@@ -775,9 +745,11 @@ pub async fn scrub_orders_older_than(
                )
            )
          ORDER BY o.order_id ASC
-         FOR UPDATE";
+         FOR UPDATE"
+    );
 
-    let locked = sqlx::query_as::<_, LockedOrderRow>(sql)
+    // The only interpolated fragment is a compile-time constant; values remain bound.
+    let locked = sqlx::query_as::<_, LockedOrderRow>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(store_i)
         .bind(accounting_cutoff_ms)
         .fetch_all(&mut **tx)
