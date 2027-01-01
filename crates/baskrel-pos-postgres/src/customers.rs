@@ -47,6 +47,25 @@ pub struct CustomerMatch {
 }
 
 impl CustomerMatch {
+    /// Resolve the cashier's explicit company selection for a fresh quote.
+    pub async fn company(
+        &self,
+        tx: &mut Tx<'_>,
+        store: u64,
+        company: u64,
+    ) -> Result<baskrel_companies::Purchase, Error> {
+        let person = self.selected_id(tx, store).await? as u64;
+        baskrel_companies_postgres::current_purchase(
+            tx,
+            baskrel_companies::Buyer { store, person },
+            company,
+        )
+        .await
+        .map_err(|e| match e {
+            baskrel_companies_postgres::Error::Storage(e) => Error::Database(e),
+            _ => Error::Conflict,
+        })
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -73,13 +92,16 @@ pub(crate) async fn publish(
     tx: &mut Tx<'_>,
     order: i64,
     customer: Option<i64>,
+    company: Option<(i64, i64)>,
 ) -> Result<(), Error> {
     if let Some(id) = customer {
         sqlx::query(
-            "INSERT INTO baskrel_orders.purchase_buyers(order_id,customer_id) VALUES ($1,$2)",
+            "INSERT INTO baskrel_orders.purchase_buyers(order_id,customer_id,company_id,membership_id) VALUES ($1,$2,$3,$4)",
         )
         .bind(order)
         .bind(id)
+        .bind(company.map(|c|c.0))
+        .bind(company.map(|c|c.1))
         .execute(&mut **tx)
         .await?;
     }

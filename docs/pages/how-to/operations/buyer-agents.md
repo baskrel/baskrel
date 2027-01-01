@@ -9,7 +9,7 @@ Give a customer’s chosen assistant temporary read access to one buying context
 3. Derive the `Subject` from the authenticated customer. Supply positive account and customer IDs and the current account revision. Leave both company and membership absent for personal purchases. For [company purchases](companies.md), include both verified IDs.
 4. Show the client, exact account, selected basket and requested permissions privately. Grant only the subset the buyer approves. Supply approved scope names once each, sorted and separated by single spaces.
 
-For example, account 11, customer 101, revision 2 selects Workshop 7 under membership 71. The host maps customer 101 to [buyer person 24 in store 3](companies.md#partition-the-baskets). The subject's revision is the **account** revision. Membership 71 has its own revision and permissions, which the host checks separately. Granting `cart.read` should expose only that basket. Test a request for the same customer’s personal basket, another Workshop buyer’s basket and an invoice. Deny all three.
+For example, account 11, customer 101, revision 2 selects Workshop 7 under membership 71. The host uses customer 101 as [buyer person 101 in store 3](companies.md#partition-the-baskets). The subject's revision is the **account** revision. Membership 71 has its own revision and permissions, which the host checks separately. Granting `cart.read` should expose only that basket. Test a request for the same customer’s personal basket, another Workshop buyer’s basket and an invoice. Deny all three.
 
 ## Issue and exchange the grant
 

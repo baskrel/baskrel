@@ -12,8 +12,8 @@ Use trusted UTC milliseconds. The start of a `Period` is inclusive and its optio
 
 ## Partition the baskets
 
-1. Check [account standing](accounts.md#review-and-resume) and map the authenticated person to `Buyer { store: 3, person: 24 }`. Resolve this mapping on the server. For example, account 11 can identify customer 101, who maps to person 24 in store 3. Use person 24 for membership lookups and keep the account and customer IDs for account checks and delegation.
-2. Offer a deliberate personal choice and the buyer’s eligible companies. Call `list_memberships_for_buyer(tx, 3, 24)` for candidates. It returns revoked and future memberships too. Group them by company so a rejoining buyer sees one choice per company. Check each company with `purchase` before displaying private terms.
+1. Check [account standing](accounts.md#review-and-resume) and resolve the customer on the server. For example, account 11 identifies customer 101 in store 3. Use `Buyer { store: 3, person: 101 }` so [company history](accounts.md#choose-a-company) and counter checkout can find the membership. Keep the account ID separate.
+2. Offer a deliberate personal choice and the buyer’s eligible companies. Call `list_memberships_for_buyer(tx, 3, 101)` for candidates. It returns revoked and future memberships too. Group them by company so a rejoining buyer sees one choice per company. Check each company with `purchase` before displaying private terms.
 3. On every switch, call `purchase(tx, 3, buyer, choice, now_ms)` again. Use the complete `Purchase::scope()` as the private basket key. Retrieve that basket without copying the old basket or prices.
 
 For example, put different quantities of the same item in the three baskets. Switching back should recover the amounts below.
@@ -24,7 +24,7 @@ For example, put different quantities of the same item in the three baskets. Swi
 | Workshop | `Company(7)` | `Some(71)` | 12 |
 | Co-op | `Company(8)` | `Some(82)` | 6 |
 
-The scope includes the buyer and choice as well as the membership ID. A colleague in company 7 gets a different basket. If buyer 24 leaves and rejoins under membership 93, open a separate basket. Keep basket contents and private prices out of public listings and shared caches.
+The scope includes the buyer and choice as well as the membership ID. A colleague in company 7 gets a different basket. If buyer 101 leaves and rejoins under membership 93, open a separate basket. Keep basket contents and private prices out of public listings and shared caches.
 
 Use `Purchase::commercial()` to resolve the agreement and company and membership revisions. Personal purchases return `None`. Recalculate prices, discounts and fulfilment for the selected basket. For new quotes, set [`RoundAt::Subtotal`](../../reference/selling/tax-calculation.md) explicitly.
 
@@ -46,7 +46,7 @@ fn main() {
         standing: Standing::Active,
         terms: Some(terms),
     }];
-    let buyer = Buyer { store: 3, person: 24 };
+    let buyer = Buyer { store: 3, person: 101 };
     // No approved membership has been loaded.
     let directory = Directory::new(&workshop, &[], 1_000);
 

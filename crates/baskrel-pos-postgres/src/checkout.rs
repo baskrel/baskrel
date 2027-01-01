@@ -3306,7 +3306,8 @@ where
     .await
 }
 
-/// Like [`commit_selected_sale`], with an explicit personal buyer. Consume a
+/// Like [`commit_selected_sale`], with an explicit buyer. Company purchases
+/// require a reviewed tier purchase and settlement in one leg. Consume a
 /// fresh checkout permit for this order and operator, including on retry.
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_customer_sale<'t, C, U, Coupon, Cards, Bundles, P>(
@@ -3337,12 +3338,23 @@ where
         || command.register_id != req.register_id
         || command.session_id != req.session_id
         || command.order_id != Some(req.order_id as u64)
-        || req.tier_purchase.is_some()
     {
         return Err(Error::Conflict);
     }
     let id = buyer.selected_id(tx, req.store).await?;
-    commit_inner(
+    let check = async |tx: &mut Transaction<'_, Postgres>| {
+        if let Some(reviewed) = req.tier_purchase {
+            let PurchaseChoice::Company(company) = reviewed.scope().choice else {
+                return Err(Error::Conflict);
+            };
+            if buyer.company(tx, req.store, company).await? != *reviewed {
+                return Err(Error::Stale);
+            }
+        }
+        Ok::<_, Error>(())
+    };
+    check(tx).await?;
+    let receipt = commit_inner(
         tx,
         req,
         lines,
@@ -3352,7 +3364,9 @@ where
         bundle_catalog,
         manual_override_permit,
     )
-    .await
+    .await?;
+    check(tx).await?;
+    Ok(receipt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3433,6 +3447,18 @@ where
         req.catalog,
         req.rounding,
     )?;
+    let company = match (counter_buyer, req.tier_purchase) {
+        (Some(_), Some(p)) => {
+            let scope = p.scope();
+            let (PurchaseChoice::Company(company), Some(member), true) =
+                (scope.choice, scope.membership, plan.is_fully_settled)
+            else {
+                return Err(Error::Conflict);
+            };
+            Some((positive_i64(company)?, positive_i64(member)?))
+        }
+        _ => None,
+    };
     let persisted_tenders = build_persisted_tenders(req.entries, &plan, req.catalog)?;
     let gc_items = sorted_gift_card_items(req.entries, &plan)?;
     let order_id_u64 = u64::try_from(req.order_id).map_err(|_| Error::Invalid)?;
@@ -3477,7 +3503,8 @@ where
     // 1. Lock/accept order header first.
     let created = match counter_buyer {
         Some(id) => {
-            orders::accept_counter(tx, req.order_id, &order_meta, req.order, lines, id).await?
+            orders::accept_counter_in(tx, req.order_id, &order_meta, req.order, lines, id, company)
+                .await?
         }
         None => orders::accept_selected(tx, req.order_id, &order_meta, req.order, lines).await?,
     };
@@ -4030,7 +4057,7 @@ where
     }
 
     if !order_replayed && sale_state == SaleState::Completed {
-        crate::customers::publish(tx, req.order_id, counter_buyer).await?;
+        crate::customers::publish(tx, req.order_id, counter_buyer, company).await?;
     }
     Ok(SaleReceipt {
         order_id: req.order_id,
@@ -4467,7 +4494,7 @@ where
     }
 
     if !expected_replayed {
-        crate::customers::publish(tx, req.order_id, sale.counter_buyer).await?;
+        crate::customers::publish(tx, req.order_id, sale.counter_buyer, None).await?;
     }
     Ok(SaleReceipt {
         order_id: req.order_id,

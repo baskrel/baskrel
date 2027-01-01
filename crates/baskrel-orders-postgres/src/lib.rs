@@ -13,7 +13,9 @@ mod buyers;
 #[cfg(feature = "buyers")]
 pub use buyers::history::{BuyerCursor, BuyerPage, BuyerQuery, list_buyer_orders};
 #[cfg(feature = "buyers")]
-pub use buyers::{BuyerOrder, BuyerSession, PurchaseRef, accept_for_buyer, buyer_order};
+pub use buyers::{
+    BuyerContext, BuyerOrder, BuyerSession, PurchaseRef, accept_for_buyer, buyer_order,
+};
 #[cfg(feature = "buyers")]
 mod detail;
 #[cfg(feature = "buyers")]
@@ -206,14 +208,27 @@ pub async fn accept_counter<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     lines: &LineChoices,
     customer_id: i64,
 ) -> Result<bool, Error> {
+    accept_counter_in(tx, id, meta, order, lines, customer_id, None).await
+}
+
+/// As `accept_counter`, checking the selected company and membership on replay.
+pub async fn accept_counter_in<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+    customer_id: i64,
+    company: Option<(i64, i64)>,
+) -> Result<bool, Error> {
     if customer_id <= 0 {
         return Err(Error::Invalid);
     }
     let buyer = Attribution {
         customer_id,
         account_id: None,
-        company_id: None,
-        membership_id: None,
+        company_id: company.map(|c| c.0),
+        membership_id: company.map(|c| c.1),
     };
     accept_inner(tx, id, meta, order, lines, &[], Some(buyer)).await
 }

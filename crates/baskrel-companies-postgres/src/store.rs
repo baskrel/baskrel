@@ -113,7 +113,8 @@ async fn request_exists(tx: &mut Tx<'_>, store: i64, request_id: i64) -> Result<
     .await?)
 }
 
-fn membership_active(membership: &StoredMembership, at_ms: i64) -> bool {
+/// Membership standing only. Does not grant a purchase or check pricing terms.
+pub fn membership_active(membership: &StoredMembership, at_ms: i64) -> bool {
     let valid_actor = membership.approval.actor.store == membership.store
         && membership.approval.actor.person != 0
         && membership.approval.actor.person != membership.buyer_person

@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+baskrel-companies-postgres = { path = "../baskrel-companies-postgres" }
 baskrel-access = { path = "../baskrel-access" }
 baskrel-access-postgres = { path = "../baskrel-access-postgres" }
 baskrel-cart = { path = "../baskrel-cart" }

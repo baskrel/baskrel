@@ -82,7 +82,9 @@ If the shop offers receipt preferences, ask for print, email, both or neither. T
 
 Yes, if the shop uses the counter directory. An authorized cashier can look up your email or phone, see matching names and choose yours. You can also continue anonymously or have the cashier create a record with your name and one contact. No account, code or message is required at checkout.
 
-Only a completed sale appears in personal lookup. To see it online later, verify your right to that customer record separately. A shared phone number alone is not proof.
+Only a completed personal sale appears in personal lookup. To see it online later, verify your right to that customer record separately. A shared phone number alone is not proof.
+
+For work purchases, ask the cashier to select your company before payment. Check the revised total. A settled company sale appears only under the same active membership, never in personal lookup. Switch to that company online to see your own purchases. Expired pricing terms do not hide past orders, but leaving and rejoining does not restore the previous membership’s history.
 
 ## Can I sign up online with only a phone number?
 

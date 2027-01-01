@@ -143,11 +143,19 @@ At checkout, copy the selected `StoredAddress.address` (`PostalAddress`) into an
 
 Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../../reference/transactions.md#acceptance-and-revisions) first. The server authenticates the shopper and builds `BuyerSession { store, account, revision }` from trusted session data. Never accept these fields from a lookup form.
 
-1. In a read-committed transaction call `accept_for_buyer(tx, id, &meta, &order, &lines, &labels, session, None)` for personal checkout. Keep the commercial `OrderMeta.customer_id` and audit actor unchanged. For a company purchase, verify the session revision first, map the customer to the correct person on the server and pass `Some(purchase)` from [company checkout](companies.md) in that transaction. The host owns that mapping. Never reuse a purchase from another person or transaction.
+1. In a read-committed transaction call `accept_for_buyer(tx, id, &meta, &order, &lines, &labels, session, None)` for personal checkout. Keep the commercial `OrderMeta.customer_id` and audit actor unchanged. For a company purchase, verify the session revision first, use the verified customer ID as the membership person ID and pass `Some(purchase)` from [company checkout](companies.md) in that transaction. Never reuse a purchase from another person or transaction.
 2. Lock the account before company records and the order, then reserve stock. Propagate every error. Keep the original identity, choices and labels on retries. A second verified account can read a personal order but cannot replay the first account’s checkout.
 3. For each lookup start a fresh read-committed transaction and call `buyer_order(tx, session, PurchaseRef::Number("A12"))` or use `PurchaseRef::Id(820)`. Both acceptance and lookup lock the account and check current standing and revision. Return the `BuyerOrder` only after commit. Show the same not-found response for every `Ok(None)`. Never fall back to staff lookup.
 
 Guest, legacy, company and coupon-only orders stay out of personal lookup. Registering the original guest email does not claim a purchase. Use [guest tracking](../../reference/transactions.md#guest-tracking) separately. No assistant gains access. Review [buyer export and erasure](profile-retention.md#export-erase-and-retain-personal-data-across-adapters) before enabling this feature.
+
+## Choose a company
+
+**Where is my latest order for work?** Start with personal shopping. Offer a separate choice for each active membership. Use the store's customer ID as the company person ID. Run `baskrel_companies_postgres::migrate` before enabling company selection. Grant the server access to lock companies and memberships for shared reads.
+
+Pass `session.company(company_id, membership_id)` instead of `session` to `list_buyer_orders`, `buyer_order`, `buyer_status` and `buyer_detail`. Each operation checks the account, company standing and exact live membership. It shows only this buyer's purchases under that membership. Rejoining does not restore old orders. Expired pricing terms stop checkout, not history.
+
+Partition carts by membership. Discard cursors and invalidate old checkout forms on every switch. After locking the account, call `baskrel_companies_postgres::current_purchase` with the verified customer and company. Compare the whole result with the reviewed purchase, reprice and recalculate tax before payment. Pass the matching purchase to `accept_for_buyer` in that transaction. Never silently substitute personal pricing.
 
 ## Correct the buyer on an order
 

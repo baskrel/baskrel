@@ -778,6 +778,70 @@ async fn company_purchases_are_not_personal_and_retries_bind_membership() {
         .await
     };
     assert!(checkout(&mut db, Some(company(7))).await.unwrap());
+    use baskrel_companies_postgres as companies;
+    companies::migrate(&mut db).await.unwrap();
+    transaction(&mut db, async |tx| {
+        companies::upsert_company(
+            tx,
+            store,
+            companies::CompanyInput {
+                company_id: 10,
+                standing: Standing::Active,
+                terms: Some(Agreement {
+                    id: 9,
+                    revision: 1,
+                    validity: Period {
+                        from_ms: 1,
+                        until_ms: Some(20),
+                    },
+                }),
+            },
+            None,
+            25,
+            1,
+        )
+        .await?;
+        companies::bootstrap_initial_manager(
+            tx,
+            store,
+            companies::BootstrapManagerInput {
+                company_id: 10,
+                membership_id: 7,
+                buyer_person: 21,
+                validity: Period {
+                    from_ms: 1,
+                    until_ms: None,
+                },
+                permissions: vec![Permission::Buy],
+            },
+            25,
+            5,
+            1,
+        )
+        .await?;
+        Ok::<_, companies::Error>(())
+    })
+    .await
+    .unwrap();
+    transaction(&mut db, async |tx| {
+        let work = a.company(10, 7);
+        assert_eq!(
+            baskrel_orders_postgres::list_buyer_orders(tx, work, &Default::default(), None)
+                .await?
+                .total,
+            1
+        );
+        assert!(buyer_order(tx, work, Id(136007)).await?.is_some());
+        for denied in [session(store, 2).company(10, 7), a.company(10, 8)] {
+            assert!(matches!(
+                buyer_order(tx, denied, Id(136007)).await,
+                Err(Error::Unauthorized)
+            ));
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
     let personal = transaction(&mut db, async |tx| {
         baskrel_orders_postgres::list_buyer_orders(tx, a, &Default::default(), None).await
     })
