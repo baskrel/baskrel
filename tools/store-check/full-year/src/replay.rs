@@ -535,7 +535,7 @@ async fn run_replays(
 ) -> Outcome<()> {
     let mut recorder = StepRecorder::new(effects, &states.web.gift_card_claim_secrets, seen);
     let _ = web::replay(db, pool, scenario, &states.web, effects, &mut recorder).await?;
-    let _ = backoffice::replay(db, scenario, &states.backoffice, effects, &mut recorder).await?;
+    backoffice::replay(db, scenario, &states.backoffice, effects, &mut recorder).await?;
     let _ = pos::replay(db, scenario, &states.pos, effects, &mut recorder).await?;
 
     // Explicitly replay a captured reservation transition so capture-replay double
@@ -2410,6 +2410,20 @@ mod tests {
             errs.iter().any(|e| e.contains("unexpected_new_effects")),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn verify_report_names_a_monthly_digest_missing_on_both_sides() {
+        let mut missing = clean_observations();
+        let key = "existing-data/boreal-pantry/replay_results/bo/digest_monthly_2024-06";
+        missing.remove(key).unwrap();
+        let errors = verify_report(&missing, &missing).unwrap_err();
+        for side in ["old", "new"] {
+            assert!(
+                errors.contains(&format!("{side}: missing required replay result {key}")),
+                "{errors:?}"
+            );
+        }
     }
 
     #[test]
