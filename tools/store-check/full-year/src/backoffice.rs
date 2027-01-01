@@ -56,7 +56,7 @@ use baskrel_sequences_postgres::{
 };
 use baskrel_tax::{Rate as TaxRate, RoundAt, Treatment};
 use baskrel_values::Quantity;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 
@@ -2082,7 +2082,7 @@ pub async fn replay(
     state: &BackOfficeState,
     _effects: &Effects,
     recorder: &mut StepRecorder<'_>,
-) -> Outcome<Vec<(String, Value)>> {
+) -> Outcome<()> {
     let store = scenario.store_id;
     let store_i64 = i64::try_from(store).map_err(text)?;
     let owner = owner_actor(scenario);
@@ -2112,11 +2112,10 @@ pub async fn replay(
         return Err("replayed packing slip PDF SHA-256 diverged".to_owned());
     }
 
-    let mut results = Vec::new();
     for (idx, (name, config)) in sequence_configs().into_iter().enumerate() {
         let req_key = state.sequence_request_keys[idx].clone();
         let expected_fmt = state.allocated_numbers[idx].clone();
-        if let Some(val) = recorder
+        recorder
             .run(db, &format!("bo/sequence_{name}"), async |db| {
                 let mut tx = db.begin().await.map_err(text)?;
                 let created = init_seq(&mut tx, store_i64, name, &config)
@@ -2134,13 +2133,10 @@ pub async fn replay(
                 tx.commit().await.map_err(text)?;
                 Ok(json!({ "created": created, "replayed": alloc.replayed, "formatted": alloc.formatted }))
             })
-            .await?
-        {
-            results.push((format!("sequence.{name}"), val));
-        }
+            .await?;
     }
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "bo/order_accept_and_notes", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let inserted = accept_order(&mut tx, BO_ORDER_ID, &baskrel_orders_postgres::OrderMeta::for_store(1), &order_initial)
@@ -2169,14 +2165,11 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "inserted": inserted || notes_inserted }))
         })
-        .await?
-    {
-        results.push(("order.accept".into(), val));
-    }
+        .await?;
 
     let res_key = state.stock_reservation_key.clone();
     let bo_lease_exp = stock_expiry_ms(scenario);
-    if let Some(val) = recorder
+    recorder
         .run(db, "bo/inventory_adjust", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let res_replay = reserve_stock(
@@ -2218,12 +2211,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": res_replay.replayed && adj_receipt.replayed }))
         })
-        .await?
-    {
-        results.push(("inventory.adjust".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "bo/order_reduce", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let receipt = apply_order(
@@ -2252,13 +2242,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": receipt.replayed }))
         })
-        .await?
-    {
-        results.push(("order.reduce".into(), val));
-    }
+        .await?;
 
     let due = settled_order.totals().gross;
-    if let Some(val) = recorder
+    recorder
         .run(db, "bo/order_payment", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let receipt = apply_order(
@@ -2284,12 +2271,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": receipt.replayed }))
         })
-        .await?
-    {
-        results.push(("order.payment".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "bo/order_complete", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let receipt = apply_order(
@@ -2311,13 +2295,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": receipt.replayed }))
         })
-        .await?
-    {
-        results.push(("order.complete".into(), val));
-    }
+        .await?;
 
     let inv_pdf = docs.invoice_pdf;
-    if let Some(val) = recorder
+    recorder
         .run(db, "bo/mail_invoice_enqueue", async |db| {
             let invoice_msg = invoice_email_message(scenario, inv_pdf)?;
             let mut tx = db.begin().await.map_err(text)?;
@@ -2335,10 +2316,7 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": inv_retry.replayed }))
         })
-        .await?
-    {
-        results.push(("mail.invoice_enqueue".into(), val));
-    }
+        .await?;
 
     let product = find_truffle_product(scenario)?;
     let monthly_rates = ontario_rates(scenario)?;
@@ -2346,7 +2324,7 @@ pub async fn replay(
         let ord_id = monthly_order_id(idx);
         let at_ms = monthly_order_at_ms(month);
         let step_name = format!("bo/monthly_order_{month:02}");
-        if let Some(val) = recorder
+        recorder
             .run(db, &step_name, async |db| {
                 let q = quote_cart(
                     &[CartLine {
@@ -2424,10 +2402,7 @@ pub async fn replay(
                     "inserted": inserted,
                 }))
             })
-            .await?
-        {
-            results.push((format!("order.monthly_{month:02}"), val));
-        }
+            .await?;
     }
 
     let mut schedule_revs = BTreeMap::new();
@@ -2444,8 +2419,7 @@ pub async fn replay(
     for spec in digest_specs(scenario)? {
         let rev = schedule_revs[spec.digest_key];
         let step_name = format!("bo/digest_{}", spec.period.period_key().replace(':', "_"));
-        let period_key = spec.period.period_key().to_owned();
-        if let Some(val) = recorder
+        recorder
             .run(db, &step_name, async |db| {
                 let mut tx = db.begin().await.map_err(text)?;
                 let rows = query_completed_orders_in_period(
@@ -2469,14 +2443,11 @@ pub async fn replay(
                 tx.commit().await.map_err(text)?;
                 Ok(json!({ "replayed": receipt.replayed }))
             })
-            .await?
-        {
-            results.push((format!("digest.{period_key}"), val));
-        }
+            .await?;
     }
 
     let audit_rev = schedule_revs[DIGEST_KEY_AUDIT_DAILY];
-    if let Some(val) = recorder
+    recorder
         .run(db, "bo/digest_audit", async |db| {
             let audit_period = audit_digest_period()?;
             let audit_sha =
@@ -2499,12 +2470,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": audit_retry.replayed }))
         })
-        .await?
-    {
-        results.push(("digest.audit.daily:2024-12-31".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "bo/mail_process_outbox", async |db| {
             let outbox_report = process_outbox(
                 db,
@@ -2536,18 +2504,16 @@ pub async fn replay(
                 "lease_lost": outbox_report.lease_lost,
             }))
         })
-        .await?
-    {
-        results.push(("mail.process_outbox".into(), val));
-    }
+        .await?;
 
-    Ok(results)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cluster::{Cluster, migrate_all};
+    use serde_json::Value;
     use std::path::Path;
     use std::time::Instant;
 
@@ -2612,38 +2578,56 @@ mod tests {
 
         let mut replay_seen = Seen::new();
         let mut recorder = StepRecorder::new(&effects, &[], &mut replay_seen);
-        let retries = replay(&mut db, &scenario, &reconstructed, &effects, &mut recorder)
+        replay(&mut db, &scenario, &reconstructed, &effects, &mut recorder)
             .await
             .unwrap();
-        let retry_map: BTreeMap<_, _> = retries.into_iter().collect();
-        assert_eq!(retry_map["sequence.order"]["replayed"], true);
-        assert_eq!(retry_map["sequence.invoice"]["replayed"], true);
-        assert_eq!(retry_map["sequence.credit_note"]["replayed"], true);
-        assert_eq!(retry_map["order.accept"]["inserted"], false);
-        assert_eq!(retry_map["inventory.adjust"]["replayed"], true);
-        assert_eq!(retry_map["order.reduce"]["replayed"], true);
-        assert_eq!(retry_map["order.payment"]["replayed"], true);
-        assert_eq!(retry_map["order.complete"]["replayed"], true);
-        assert_eq!(retry_map["mail.invoice_enqueue"]["replayed"], true);
-        for month in BO_MONTHLY_ORDER_MONTHS {
-            assert_eq!(
-                retry_map[&format!("order.monthly_{month:02}")]["replayed"],
-                true
-            );
-            assert_eq!(
-                retry_map[&format!("order.monthly_{month:02}")]["inserted"],
-                false
+        let check = |step: &str, expected: Value| {
+            let key = format!("boreal-pantry/replay_results/bo/{step}");
+            assert_eq!(replay_seen.get(&key), Some(&expected), "{key}");
+        };
+        for (step, number) in [
+            ("sequence_order", "ORD-000001"),
+            ("sequence_invoice", "INV-000001"),
+            ("sequence_credit_note", "CN-000001"),
+        ] {
+            check(
+                step,
+                json!({"created": false, "replayed": true, "formatted": number}),
             );
         }
-        assert_eq!(retry_map["digest.daily:2024-02-29"]["replayed"], true);
-        assert_eq!(retry_map["digest.weekly:2024-W09"]["replayed"], true);
-        assert_eq!(retry_map["digest.daily:2024-03-10"]["replayed"], true);
-        assert_eq!(retry_map["digest.daily:2024-11-03"]["replayed"], true);
-        assert_eq!(retry_map["digest.monthly:2024-01"]["replayed"], true);
-        assert_eq!(retry_map["digest.monthly:2024-12"]["replayed"], true);
-        assert_eq!(retry_map["digest.audit.daily:2024-12-31"]["replayed"], true);
-        assert_eq!(retry_map["mail.process_outbox"]["claimed"], 0);
-        assert_eq!(retry_map["mail.process_outbox"]["sent"], 0);
+        check("order_accept_and_notes", json!({"inserted": false}));
+        for step in [
+            "inventory_adjust",
+            "order_reduce",
+            "order_payment",
+            "order_complete",
+            "mail_invoice_enqueue",
+            "digest_daily_2024-02-29",
+            "digest_weekly_2024-W09",
+            "digest_daily_2024-03-10",
+            "digest_daily_2024-11-03",
+            "digest_audit",
+        ] {
+            check(step, json!({"replayed": true}));
+        }
+        for month in BO_MONTHLY_ORDER_MONTHS {
+            check(
+                &format!("monthly_order_{month:02}"),
+                json!({"replayed": true, "inserted": false}),
+            );
+        }
+        for month in 1..=12 {
+            check(
+                &format!("digest_monthly_2024-{month:02}"),
+                json!({"replayed": true}),
+            );
+        }
+        check(
+            "mail_process_outbox",
+            json!({
+                "claimed": 0, "sent": 0, "suppressed": 0, "retried": 0, "dead_lettered": 0, "lease_lost": 0
+            }),
+        );
         assert!(
             !replay_seen.keys().any(|k| k.ends_with("_state")),
             "back-office replay mutated state: {:?}",

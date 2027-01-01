@@ -143,7 +143,7 @@ use baskrel_templates_postgres::{
 };
 use baskrel_values::{ExactAmount, Money, Quantity, UnitPrice};
 use http::Request as HttpRequest;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool};
 
@@ -6192,12 +6192,11 @@ pub async fn replay(
     state: &WebState,
     effects: &Effects,
     recorder: &mut StepRecorder<'_>,
-) -> Outcome<Vec<(String, Value)>> {
+) -> Outcome<()> {
     let store = scenario.store_id;
     let m = scenario.milestones;
     let actor = owner_actor(scenario);
     let loc = scenario.location_id;
-    let mut results = Vec::new();
 
     let oats = find_sku(scenario, "BP-OATS-1KG")?.clone();
     let truffle = find_sku(scenario, "BP-TRUFFLE-12")?.clone();
@@ -6220,7 +6219,7 @@ pub async fn replay(
     let gc_expires_at = (scenario.milestones.next_year_open / 1000) + 10 * 365 * 86_400;
 
     // 1. Guest order accept replay.
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/order_accept_guest", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let truf_tax = resolve_tax(
@@ -6270,12 +6269,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "inserted": inserted }))
         })
-        .await?
-    {
-        results.push(("order.accept.guest".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/order_reserve_guest", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, ORDER_GUEST_EXACT).await?;
@@ -6302,13 +6298,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": stock_res.replayed }))
         })
-        .await?
-    {
-        results.push(("order.reserve.guest".into(), val));
-    }
+        .await?;
 
     // 1b. Guest capture request, reconciliation, and completion retries (zero external dispatch).
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/order_guest_capture_request", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, ORDER_GUEST_EXACT).await?;
@@ -6360,12 +6353,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": req_cap.replayed }))
         })
-        .await?
-    {
-        results.push(("order.guest_capture_request".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/order_guest_reconcile", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, ORDER_GUEST_EXACT).await?;
@@ -6405,12 +6395,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": rec.replayed }))
         })
-        .await?
-    {
-        results.push(("order.guest_reconcile".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/order_guest_complete", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, ORDER_GUEST_EXACT).await?;
@@ -6436,13 +6423,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": comp.replayed }))
         })
-        .await?
-    {
-        results.push(("order.guest_complete".into(), val));
-    }
+        .await?;
 
     // 2. B2B order acceptance, reservation/capture replay, coupon reserve/commit, payment, and completion replay.
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/b2b_coupon_and_stock", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let approved_acct =
@@ -6567,13 +6551,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": agreed }))
         })
-        .await?
-    {
-        results.push(("b2b.coupon_and_stock".into(), val));
-    }
+        .await?;
 
     // 3. Multi-card issuance + mail enqueue + redemption replays.
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/gift_card_issue", async |db| {
             // Canonical lock order: order FIRST, then gift-card batch issuance (matches fresh).
             let mut tx = db.begin().await.map_err(text)?;
@@ -6682,12 +6663,9 @@ pub async fn replay(
                 "issued_count": balances.len(),
             }))
         })
-        .await?
-    {
-        results.push(("gift_cards.issue".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/gift_card_issue_payment", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, ORDER_GIFT_CARD_ISSUE).await?;
@@ -6722,12 +6700,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": pay_r.replayed }))
         })
-        .await?
-    {
-        results.push(("gift_cards.issue_payment".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/gift_card_issue_complete", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, ORDER_GIFT_CARD_ISSUE).await?;
@@ -6755,12 +6730,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": comp_r.replayed }))
         })
-        .await?
-    {
-        results.push(("gift_cards.issue_complete".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/gift_card_mail_enqueue", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let mut all_replayed = true;
@@ -6802,12 +6774,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": all_replayed }))
         })
-        .await?
-    {
-        results.push(("gift_cards.mail_enqueue".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/gift_card_multi_redeem", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let tax = resolve_tax(
@@ -6976,13 +6945,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": agreed }))
         })
-        .await?
-    {
-        results.push(("gift_cards.multi_redeem".into(), val));
-    }
+        .await?;
 
     // 4. Settled over-capture, uncertain capture, bundle return, returns/refund, and backorder replays.
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/over_capture_settled", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let ord = load_order::<Cad, i64>(&mut tx, ORDER_OVER_CAPTURE, Cad)
@@ -7114,13 +7080,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": agreed }))
         })
-        .await?
-    {
-        results.push(("order.over_capture_settled".into(), val));
-    }
+        .await?;
 
     let uncertain_id = state.uncertain_capture_order_id;
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/uncertain_capture_settled", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let ord = load_order::<Cad, i64>(&mut tx, uncertain_id, Cad)
@@ -7248,13 +7211,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": agreed }))
         })
-        .await?
-    {
-        results.push(("order.uncertain_capture_settled".into(), val));
-    }
+        .await?;
 
     let bundle_id = state.bundle_order_id;
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/bundle_reserve", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, bundle_id).await?;
@@ -7310,12 +7270,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": stock_res.replayed }))
         })
-        .await?
-    {
-        results.push(("order.bundle_reserve".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/order_return_bundle", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let bundle_ret = return_bundle_line::<Cad, i64>(
@@ -7362,13 +7319,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": bundle_ret.replayed }))
         })
-        .await?
-    {
-        results.push(("order.return_bundle".into(), val));
-    }
+        .await?;
 
     let opt_id = state.option_addon_order_id;
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/option_addon_reserve", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, opt_id).await?;
@@ -7395,13 +7349,10 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": stock_res.replayed }))
         })
-        .await?
-    {
-        results.push(("order.option_addon_reserve".into(), val));
-    }
+        .await?;
 
     let ret_id = state.returns_credit_order_id;
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/returns_credit_reserve", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             lock_order_row(&mut tx, ret_id).await?;
@@ -7444,12 +7395,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": stock_res.replayed }))
         })
-        .await?
-    {
-        results.push(("order.returns_credit_reserve".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/order_returns_and_refund_settled", async |db| {
             let base = m.dec_yearend - 86_400_000;
             let res_key = format!("web-res-{ret_id}");
@@ -7590,14 +7538,11 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": agreed }))
         })
-        .await?
-    {
-        results.push(("order.returns_and_refund".into(), val));
-    }
+        .await?;
 
     let bo1_key = state.backorder_request_key.clone();
     let bo2_key = state.backorder_second_request_key.clone();
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/backorder_deplete_reserve", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let dep_ord = load_order::<Cad, i64>(&mut tx, ORDER_BACKORDER_DEPLETE, Cad)
@@ -7635,12 +7580,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": stock_res.replayed }))
         })
-        .await?
-    {
-        results.push(("inventory.backorder.deplete_reserve".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/inventory_backorder_record", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let key = StockKey {
@@ -7701,14 +7643,11 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": agreed }))
         })
-        .await?
-    {
-        results.push(("inventory.backorder.record".into(), val));
-    }
+        .await?;
 
     // 5. Marketing trigger replays (abandoned cart, winback, unsubscribed winback, anniversary & cleanup).
     let cart_key = state.converted_cart_trigger_key.clone();
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/marketing_abandoned_cart", async |db| {
             let enqueue_ms = m.jun_midyear + 10_000;
             let mut tx = db.begin().await.map_err(text)?;
@@ -7758,13 +7697,10 @@ pub async fn replay(
                 "outcome_replayed": outcome_replayed,
             }))
         })
-        .await?
-    {
-        results.push(("marketing.abandoned_cart".into(), val));
-    }
+        .await?;
 
     let wb_key = state.winback_trigger_key.clone();
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/marketing_winback", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let r = run_winback_with_mail(
@@ -7811,13 +7747,10 @@ pub async fn replay(
                 "outcome_replayed": outcome_replayed,
             }))
         })
-        .await?
-    {
-        results.push(("marketing.winback".into(), val));
-    }
+        .await?;
 
     let unsub_key = state.unsubscribed_trigger_key.clone();
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/marketing_unsubscribed", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let r = run_winback_with_mail(
@@ -7864,13 +7797,10 @@ pub async fn replay(
                 "outcome_replayed": outcome_replayed,
             }))
         })
-        .await?
-    {
-        results.push(("marketing.unsubscribed".into(), val));
-    }
+        .await?;
 
     let ann_key = state.anniversary_trigger_key.clone();
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/marketing_anniversary_and_cleanup", async |db| {
             let mut tx = db.begin().await.map_err(text)?;
             let ann = run_anniversary_with_coupon_and_mail(
@@ -7930,13 +7860,10 @@ pub async fn replay(
                 "outcome_replayed": outcome_replayed,
             }))
         })
-        .await?
-    {
-        results.push(("marketing.anniversary_cleanup".into(), val));
-    }
+        .await?;
 
     // 6. Payment status reconciliation & mail worker polls outside DB tx.
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/payments_poll_pending", async |db| {
             let gateway = moneris_gateway(&effects.moneris)?;
             let (cands, attempt_report) = poll_pending_attempts(
@@ -7981,12 +7908,9 @@ pub async fn replay(
                 "auth_escalated": auth_report.escalated.len(),
             }))
         })
-        .await?
-    {
-        results.push(("payments.poll_pending".into(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/mail_process_outbox", async |db| {
             let ledger = PgConsentLedger::new(pool.clone());
             let retry_policy = RetryPolicy {
@@ -8014,14 +7938,11 @@ pub async fn replay(
                 "lease_lost": mail_report.lease_lost,
             }))
         })
-        .await?
-    {
-        results.push(("mail.process_outbox".into(), val));
-    }
+        .await?;
 
     // 7. Form submission retry proves idempotency-key deduplication.
     let form_key = state.form_idempotency_key.clone();
-    if let Some(val) = recorder
+    recorder
         .run(db, "web/forms_submit_retry", async |db| {
             let inquiry = sample_contact_inquiry(scenario)?;
             let guard = HoneypotAndTimingGuard {
@@ -8061,12 +7982,9 @@ pub async fn replay(
             tx.commit().await.map_err(text)?;
             Ok(json!({ "replayed": form_retry.replayed }))
         })
-        .await?
-    {
-        results.push(("forms.submit_retry".into(), val));
-    }
+        .await?;
 
-    Ok(results)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -8122,37 +8040,28 @@ mod tests {
             .await
             .unwrap();
 
-        let moneris_before = effects.moneris.snapshot();
-        let mail_before = effects.mail.snapshot();
+        let checkpoint = crate::invariants::EffectsCheckpoint::capture(&effects);
+        let moneris_before = &checkpoint.moneris;
+        let mail_before = &checkpoint.mail;
 
         let mut replay_seen = Seen::new();
         let mut recorder =
             StepRecorder::new(&effects, &state.gift_card_claim_secrets, &mut replay_seen);
-        let retries = replay(&mut db, &pool, &scenario, &state, &effects, &mut recorder)
+        replay(&mut db, &pool, &scenario, &state, &effects, &mut recorder)
             .await
             .unwrap();
-        let retry_map: BTreeMap<_, _> = retries.into_iter().collect();
-        assert_eq!(retry_map["order.accept.guest"]["inserted"], false);
-        assert_eq!(retry_map["b2b.coupon_and_stock"]["replayed"], true);
-        assert_eq!(retry_map["gift_cards.issue"]["replayed"], true);
-        assert_eq!(retry_map["gift_cards.issue"]["order_inserted"], false);
-        assert_eq!(retry_map["gift_cards.issue"]["balances_checked"], true);
-        assert_eq!(retry_map["gift_cards.issue"]["issued_count"], 2);
-        assert_eq!(retry_map["gift_cards.mail_enqueue"]["replayed"], true);
-        assert_eq!(retry_map["gift_cards.multi_redeem"]["replayed"], true);
-        assert_eq!(retry_map["order.over_capture_settled"]["replayed"], true);
-        assert_eq!(
-            retry_map["order.uncertain_capture_settled"]["replayed"],
-            true
-        );
-        assert_eq!(retry_map["order.return_bundle"]["replayed"], true);
-        assert_eq!(retry_map["order.returns_and_refund"]["replayed"], true);
-        assert_eq!(retry_map["inventory.backorder.record"]["replayed"], true);
-        assert_eq!(retry_map["marketing.abandoned_cart"]["replayed"], true);
-        assert_eq!(retry_map["marketing.winback"]["replayed"], true);
-        assert_eq!(retry_map["marketing.unsubscribed"]["replayed"], true);
-        assert_eq!(retry_map["marketing.anniversary_cleanup"]["replayed"], true);
-        assert_eq!(retry_map["forms.submit_retry"]["replayed"], true);
+        const GUEST: &str = "boreal-pantry/replay_results/web/order_accept_guest";
+        const RESERVE: &str = "boreal-pantry/replay_results/web/order_reserve_guest";
+        assert_eq!(replay_seen[GUEST], json!({"inserted": false}));
+        assert_eq!(replay_seen[RESERVE], json!({"replayed": true}));
+        let report = crate::replay::tests::clean_observations();
+        for (key, expected) in &report {
+            if let Some(step) = key.strip_prefix("new-data/")
+                && step.starts_with("boreal-pantry/replay_results/web/")
+            {
+                assert_eq!(&replay_seen[step], expected, "{step}");
+            }
+        }
         assert!(
             mail_before.transport_attempts > mail_before.unique_deliveries,
             "form mail lost-ack retry must exercise deduplication"
@@ -8180,22 +8089,54 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let moneris_after = effects.moneris.snapshot();
-        let mail_after = effects.mail.snapshot();
-        assert_eq!(
-            moneris_after.unique_charges, moneris_before.unique_charges,
-            "replay must not trigger extra Moneris charges"
-        );
-        assert_eq!(
-            mail_after.unique_deliveries, mail_before.unique_deliveries,
-            "replay must not trigger extra mail deliveries"
-        );
+        assert!(checkpoint == crate::invariants::EffectsCheckpoint::capture(&effects));
 
         let mut after = Seen::new();
         observe(&mut db, &pool, &scenario, &state, &effects, &mut after)
             .await
             .unwrap();
         assert_eq!(before, after, "observations changed across replay");
+
+        // Reuse the accepted order ID with a different quote. Register the adapter's
+        // conflict message as sensitive so the real refusal exercises redaction.
+        let mut changed = scenario.clone();
+        changed
+            .products
+            .iter_mut()
+            .find(|p| p.sku == "BP-TRUFFLE-12")
+            .unwrap()
+            .unit_price_minor += 1;
+        let mut secrets = state.gift_card_claim_secrets.clone();
+        secrets.push("Conflict".into());
+        let mut refused = Seen::new();
+        let mut recorder = StepRecorder::new(&effects, &secrets, &mut refused);
+        replay(&mut db, &pool, &changed, &state, &effects, &mut recorder)
+            .await
+            .unwrap();
+        assert_eq!(refused[GUEST], json!({"refused": "[redacted]"}));
+        assert_eq!(refused[RESERVE], json!({"replayed": true}));
+        assert!(!refused.keys().any(|key| key.ends_with("_state")));
+        assert!(checkpoint == crate::invariants::EffectsCheckpoint::capture(&effects));
+        let mut after_refusal = Seen::new();
+        observe(
+            &mut db,
+            &pool,
+            &scenario,
+            &state,
+            &effects,
+            &mut after_refusal,
+        )
+        .await
+        .unwrap();
+        assert!(before == after_refusal);
+
+        crate::replay::tests::assert_refusal_distinct_from_omission(
+            GUEST,
+            &refused[GUEST],
+            secrets
+                .iter()
+                .chain(&mail_before.recorded_secret_substrings),
+        );
 
         // Checkout-signup Pending account persisted while order rejected.
         assert_eq!(before["customer/pending_signup/status"], "pending");
