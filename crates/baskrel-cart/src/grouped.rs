@@ -54,6 +54,8 @@ pub struct Allocation {
     pub path: Vec<usize>,
     pub occurrence: Vec<u32>,
     pub kind: AllocationKind,
+    /// Settled share, already reflected in the net amount.
+    pub discount: Money<[u8; 3]>,
     pub original: baskrel_tax::Assessment<[u8; 3]>,
 }
 
@@ -533,7 +535,19 @@ pub(crate) fn allocate_charges(
                             })
                         })
                         .collect::<Result<Vec<_>, Error>>()?;
+                    let discount = charge.quoted.discount;
+                    if discount.minor < 0 || discount.currency != credit.net.currency {
+                        return Err(Error::Terms);
+                    }
+                    // i64 × u64 plus half a u64 fits in i128, as in Assessment::credit.
+                    let divisor = i128::from(total);
+                    let cumulative = |n: u64| {
+                        (i128::from(discount.minor) * i128::from(n) + divisor / 2) / divisor
+                    };
+                    let share = i64::try_from(cumulative(through) - cumulative(previous))
+                        .map_err(|_| Error::Terms)?;
                     result.push(Allocation {
+                        discount: Money::from_minor(share, discount.currency),
                         charge_id: charge.quoted.id,
                         unit: charge.unit,
                         path,
@@ -556,6 +570,7 @@ pub(crate) fn allocate_charges(
                     return Err(Error::Unsupported);
                 }
                 result.push(Allocation {
+                    discount: charge.quoted.discount,
                     charge_id: charge.quoted.id,
                     unit: charge.unit,
                     path: charge.path.clone(),

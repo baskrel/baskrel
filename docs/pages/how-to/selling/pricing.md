@@ -34,7 +34,7 @@ The tax rounding choice remains separate.
 For component evidence under a fixed price, pass a `FixedAllocation` for that
 charged node with one positive integer weight for each selected physical leaf
 path. Repeated occurrences each use the path's weight. Core splits the
-original settled net and each tax component using cumulative weighted shares,
+original settled discount, net and each tax component using cumulative weighted shares,
 in canonical leaf order, including residual cents. Without a policy, a fixed
 node that generates a charge is rejected unless its return policy is
 whole-line or whole-unit. A fixed parent stops charge traversal, so descendant fixed policies
@@ -43,9 +43,9 @@ are not checked by that traversal.
 Persist the canonical selection, selected definitions, offer revisions from
 the host, quote terms, discount evidence, rounding, charge IDs, and all
 `Allocation` records together with an accepted sale. An allocation records its
-unit, path, repeated occurrence, original settled assessment and whether it
+unit, path, repeated occurrence, `Allocation::discount`, original settled assessment and whether it
 is a base, component or whole fixed charge. Reconcile the allocations to each
-charge. For part-only returns, retain base allocations; do not recalculate
+charge. Unlike exact offer reductions, discount shares sum to the settled charge discount already reflected in net. Do not deduct it twice. For part-only returns, retain base allocations; do not recalculate
 using current offers. The host must enforce the accepted return policies,
 track prior credits across unit and part returns, and prevent overlap or
 over-credit. This quote neither records an order nor performs a return. Check

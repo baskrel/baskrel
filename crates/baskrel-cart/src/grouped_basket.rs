@@ -644,16 +644,6 @@ impl Basket {
                     return Err(Error::Invalid);
                 }
                 quote.charges[0].quoted.assessment = unit_assessment.clone();
-                let mut allocations = crate::grouped::allocate_charges(
-                    catalog,
-                    &quote.selection,
-                    &quote.charges,
-                    &one.terms.allocations,
-                )
-                .map_err(Error::Quote)?;
-                for allocation in &mut allocations {
-                    allocation.unit = unit;
-                }
                 let mut charge = quote.charges.remove(0);
                 charge.unit = unit;
                 let base = charge
@@ -666,6 +656,16 @@ impl Basket {
                 charge.quoted.discount = base.checked_sub(unit_assessment.net).map_err(|e| {
                     Error::Quote(crate::grouped::Error::Cart(crate::Error::Arithmetic(e)))
                 })?;
+                let mut allocations = crate::grouped::allocate_charges(
+                    catalog,
+                    &quote.selection,
+                    std::slice::from_ref(&charge),
+                    &one.terms.allocations,
+                )
+                .map_err(Error::Quote)?;
+                for allocation in &mut allocations {
+                    allocation.unit = unit;
+                }
                 units.push(SharedUnit {
                     line_id: item.id,
                     unit,

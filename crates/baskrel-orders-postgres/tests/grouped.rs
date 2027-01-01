@@ -282,8 +282,37 @@ async fn shared_discount_and_tax_residuals_reload() {
         let mut second = sale(3).items.remove(0);
         second.id = 2;
         input.items.push(second);
+        let mut child = input.definitions[0].clone();
+        child.parent_variant_id = 5;
+        child.pricing = GroupedPricing::Dynamic;
+        child.max_slots = 2;
+        child.groups[0].max_slots = 2;
+        for choice in &mut child.groups[0].choices {
+            choice.max_count = 2;
+        }
+        input.definitions[0].groups[0].choices = vec![GroupedChoice {
+            variant_id: 5,
+            max_count: 1,
+            target: ChoiceTarget::Grouped,
+        }];
+        input.definitions[0].return_policy = GroupedReturnPolicy::Component;
+        input.definitions.push(child);
+        input.eligible.insert(5);
         for item in &mut input.items {
+            let mut nested = item.selection.clone();
+            nested.parent_variant_id = 5;
+            nested.picks[0].count = 2;
+            item.selection.picks[0].variant_id = 5;
+            item.selection.picks[0].nested = Some(Box::new(nested));
             let mut t = terms(price);
+            t.revisions.push((5, 1));
+            t.allocations.push(baskrel_cart::grouped::FixedAllocation {
+                path: vec![],
+                weights: vec![baskrel_cart::grouped::LeafWeight {
+                    path: vec![0, 0],
+                    weight: 1,
+                }],
+            });
             t.discounts.push(Discount {
                 id: 8,
                 scope: DiscountScope::Parent(vec![]),
@@ -324,6 +353,37 @@ async fn shared_discount_and_tax_residuals_reload() {
         assert_eq!(h.sale, input);
         let u = &h.receipt.shared[0].units;
         assert_eq!(u.len(), 2);
+        for unit in u {
+            let d = unit.charge.quoted.discount.minor;
+            assert_eq!(
+                unit.allocations
+                    .iter()
+                    .map(|a| a.discount.minor)
+                    .collect::<Vec<_>>(),
+                [(d + 1) / 2, d / 2]
+            );
+            let mut sums = [0; 4];
+            for a in &unit.allocations {
+                for (sum, v) in sums.iter_mut().zip([
+                    a.discount.minor,
+                    a.original.net.minor,
+                    a.original.tax.minor,
+                    a.original.gross.minor,
+                ]) {
+                    assert!(v >= 0);
+                    *sum += v;
+                }
+            }
+            assert_eq!(
+                sums,
+                [
+                    d,
+                    unit.assessment.net.minor,
+                    unit.assessment.tax.minor,
+                    unit.assessment.gross.minor
+                ]
+            );
+        }
         assert_eq!(
             u.iter()
                 .map(|x| x.charge.quoted.discount.minor)
