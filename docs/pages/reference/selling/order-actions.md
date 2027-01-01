@@ -65,6 +65,8 @@ A pending payment prevents another payment and completion. It can coexist with a
 
 ## Loading and listing orders
 
+For a signed-in shopper, use [`buyer_order` with a verified session](../../how-to/operations/accounts.md#find-a-personal-order). The store-scoped operations below do not check buyer access. In particular, `customer_id` can come from a coupon and is not proof of ownership.
+
 Use `Order::summary()` to derive the pure domain header summary (status, totals, captured, refunded, net captured, balance, pending payment flags, timestamps and line count).
 
 The PostgreSQL adapter loads one full order by ID with `load` (which locks the row, replays revisions and—for backfilled rows with `summary_revision >= 0`—verifies the stored projection against `Order::summary()`, skipping projection verification on legacy `summary_revision = -1` rows until backfilled). To browse orders and counter sales without replaying history, use the store-scoped read-model functions:

@@ -8,11 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+buyers = ["dep:baskrel-customer-accounts-postgres", "dep:baskrel-companies"]
 mcp = ["dep:baskrel-mcp", "dep:baskrel-order-workflow", "dep:hex", "dep:hmac", "dep:sha2"]
 inventory = ["dep:baskrel-inventory-postgres", "dep:baskrel-inventory"]
 payments = ["dep:baskrel-payments", "dep:baskrel-payments-postgres", "dep:baskrel-postgres"]
 
 [dependencies]
+baskrel-customer-accounts-postgres = { path = "../baskrel-customer-accounts-postgres", optional = true }
+baskrel-companies = { path = "../baskrel-companies", optional = true }
 baskrel-order-workflow = { path = "../baskrel-order-workflow", optional = true }
 baskrel-mcp = { path = "../baskrel-mcp", optional = true }
 hex = { version = "0.4", optional = true }

@@ -623,6 +623,8 @@ dependencies = [
  "baskrel-access",
  "baskrel-access-postgres",
  "baskrel-cart",
+ "baskrel-companies",
+ "baskrel-customer-accounts-postgres",
  "baskrel-inventory",
  "baskrel-inventory-postgres",
  "baskrel-mail",

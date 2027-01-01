@@ -4,6 +4,10 @@
 
 use baskrel_orders::{Order, Stamp};
 use sqlx::{PgConnection, Postgres, Transaction};
+#[cfg(feature = "buyers")]
+mod buyers;
+#[cfg(feature = "buyers")]
+pub use buyers::{BuyerOrder, BuyerSession, PurchaseRef, accept_for_buyer, buyer_order};
 #[cfg(feature = "inventory")]
 mod cancellation;
 #[cfg(feature = "inventory")]
@@ -167,6 +171,26 @@ pub async fn accept_described<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>
     lines: &LineChoices,
     labels: &[PurchaseLabel],
 ) -> Result<bool, Error> {
+    accept_inner(tx, id, meta, order, lines, labels, None).await
+}
+
+#[derive(PartialEq, sqlx::FromRow)]
+struct Attribution {
+    customer_id: i64,
+    account_id: Option<i64>,
+    company_id: Option<i64>,
+    membership_id: Option<i64>,
+}
+
+async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+    labels: &[PurchaseLabel],
+    buyer: Option<Attribution>,
+) -> Result<bool, Error> {
     if id <= 0 || !order.history().is_empty() {
         return Err(Error::Invalid);
     }
@@ -235,11 +259,34 @@ pub async fn accept_described<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>
         }
         choices::check_replay(tx, id, 0, lines).await?;
         labels::record(tx, id, 0, lines, labels, true).await?;
+        let original: Option<Attribution> = sqlx::query_as(
+            "SELECT customer_id, account_id, company_id, membership_id
+             FROM baskrel_orders.purchase_buyers WHERE order_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if original != buyer {
+            return Err(Error::Conflict);
+        }
         return Ok(false);
     }
     quote::save(tx, id, 0, order.original()).await?;
     choices::save(tx, id, 0, lines).await?;
     labels::record(tx, id, 0, lines, labels, false).await?;
+    if let Some(buyer) = buyer {
+        sqlx::query(
+            "INSERT INTO baskrel_orders.purchase_buyers
+            (order_id, customer_id, account_id, company_id, membership_id) VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(id)
+        .bind(buyer.customer_id)
+        .bind(buyer.account_id)
+        .bind(buyer.company_id)
+        .bind(buyer.membership_id)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(true)
 }
 

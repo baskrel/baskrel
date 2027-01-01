@@ -133,6 +133,18 @@ let default_delivery = default_address(tx, store, 11, AddressKind::Shipping).awa
 
 At checkout, copy the selected `StoredAddress.address` (`PostalAddress`) into an `OrderContact` and persist it with [`baskrel_orders_postgres::save_order_contact`](../selling/manual-order.md) (or your own snapshot table if you do not use `order_contacts`). Later edits or deletions of saved customer addresses only change `baskrel_customer_accounts.addresses` and never mutate snapshots stored on accepted orders. Both `AddressInput` and `StoredAddress` redact `label` and `address` in `Debug` output.
 
+## Find a personal order
+
+**Can a customer look up an order by number from a second verified account?** Yes, if both accounts identify the same customer in the same store and the order was accepted as their personal purchase.
+
+Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../../reference/transactions.md#acceptance-and-revisions) first. The server authenticates the shopper and builds `BuyerSession { store, account, revision }` from trusted session data. Never accept these fields from a lookup form.
+
+1. In a read-committed transaction call `accept_for_buyer(tx, id, &meta, &order, &lines, &labels, session, None)` for personal checkout. Keep the commercial `OrderMeta.customer_id` and audit actor unchanged. For a company purchase, verify the session revision first, map the customer to the correct person on the server and pass `Some(purchase)` from [company checkout](companies.md) in that transaction. The host owns that mapping. Never reuse a purchase from another person or transaction.
+2. Lock the account before company records and the order, then reserve stock. Propagate every error. Keep the original identity, choices and labels on retries. A second verified account can read a personal order but cannot replay the first account’s checkout.
+3. For each lookup start a fresh read-committed transaction and call `buyer_order(tx, session, PurchaseRef::Number("A12"))` or use `PurchaseRef::Id(820)`. Both acceptance and lookup lock the account and check current standing and revision. Return the `BuyerOrder` only after commit. Show the same not-found response for every `Ok(None)`. Never fall back to staff lookup.
+
+Guest, legacy, company and coupon-only orders stay out of personal lookup. No assistant gains access. Treat the new buyer associations as private data: the existing order export and erasure helpers do not cover them. Review retention and access removal before enabling this feature.
+
 ## Verify the blocked path
 
 From a Core checkout with [PostgreSQL server tools](../postgres.md), run the disposable tests.
@@ -140,6 +152,7 @@ From a Core checkout with [PostgreSQL server tools](../postgres.md), run the dis
 ```sh
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test accounts
 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-customer-accounts-postgres --all-features --test addresses
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-orders-postgres --features buyers --test orders buyers
 ```
 
 The [signup test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/accounts.rs) checks both pending registration and a failed order callback, and the [addresses test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-customer-accounts-postgres/tests/addresses.rs) checks saved billing and shipping addresses, default switching, revision conflicts and that a cloned `PostalAddress` snapshot stays unchanged after editing or deleting the saved record. For earlier failures, compare the input and connection state with [field limits and account errors](../../reference/operations/account-states.md).

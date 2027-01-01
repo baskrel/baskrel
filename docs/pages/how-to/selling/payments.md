@@ -198,7 +198,7 @@ The function returns `Ok(())` for a recorded decline too, so reload the order. A
 
 A bank transfer, a cheque or cash on delivery involves no gateway. The store defines each method, checkout saves the buyer’s choice, and staff record the money when it arrives. The order stays open with a balance due until then. A saved method is never proof of payment.
 
-Enable the `payments` feature of `baskrel-orders-postgres`. Run its migrations through `0022_purchase_labels.sql` and all `baskrel-payments-postgres` migrations. Roles that retry order acceptance or additions need SELECT on `baskrel_orders.purchase_labels` even without labels. Grant INSERT to roles that save labels.
+Enable the `payments` feature of `baskrel-orders-postgres`. Run its migrations through `0023_purchase_buyers.sql` and all `baskrel-payments-postgres` migrations. Roles that retry order acceptance or additions need SELECT on `baskrel_orders.purchase_labels` even without labels. Grant INSERT to roles that save labels. Acceptance retries also need SELECT on `baskrel_orders.purchase_buyers`, including for guest purchases.
 
 Roles that list orders or run the unpaid-order check need SELECT on `baskrel_orders.offline_methods`. A role that saves the choice also needs INSERT and UPDATE, and DELETE to clear it. A role that records references needs SELECT and INSERT on `baskrel_orders.payment_references`, and SELECT on `baskrel_payments.events` and `baskrel_payments.attempts`.
 

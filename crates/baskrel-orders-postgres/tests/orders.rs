@@ -1794,3 +1794,7 @@ T39,,,standard,taxable,20,,base,50000,false,1
 
 #[path = "orders/shipments.rs"]
 mod shipments;
+
+#[cfg(feature = "buyers")]
+#[path = "orders/buyers.rs"]
+mod buyers;
