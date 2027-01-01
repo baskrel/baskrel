@@ -258,7 +258,9 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | `line_promises` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `immediate`, `deferred`, `obligation` |
 | `line_choices` | `order_id`, `revision`, `line_id`, `purchase` |
 | `purchase_labels` | `order_id`, `revision`, `line_id`, `name`, `variant` |
-| `purchase_buyers` | `order_id` (one original buyer per order), `customer_id`, `account_id`, `company_id`, `membership_id`. The order supplies the store. No legacy backfill. |
+| `purchase_buyers` | One live assignment per `order_id`, `revision` starting at zero, nullable `customer_id`, `account_id`, `company_id`, `membership_id`. A null customer marks erasure. The order supplies the store. No legacy backfill. |
+| `buyer_corrections` | Restricted previous assignments keyed by order and revision, with command ID, staff actor, reason code and recording time. |
+| `buyer_assignments` | Restricted view of past and live assignment identifiers. Revision zero binds acceptance retries. Never grant purchase access from this view. |
 | `line_metadata` | `order_id`, `revision`, `line_id`, `description`, `sku`, `label` |
 | `line_stock_components` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `quantity_thousandths` |
 | `notes` | `order_id`, `note_id`, `visibility`, `actor`, `recorded_ms`, `body`, `scrubbed_at_ms` |
