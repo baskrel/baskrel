@@ -68,6 +68,10 @@ If your shop offers personal purchase history, sign in and check the first purch
 
 A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase it accepted for them. Another verified account for the same customer in that shop can see it too. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.
 
+## Is my order ready for pickup, and what do I still owe?
+
+In a shop with personal order lookup, ask for your order by number. Check the shop’s pickup messages or the quantities and tracking details for each parcel. Payment alone does not mean an order is ready. The receipt can show the original items, discounts, delivery and tax alongside substitutions, returns and payments. A completed purchase can still have a refund due.
+
 ## Which assigned orders are still open from last week?
 
 Ask the staff assistant to list open orders assigned to you from last week. Check the date boundaries and follow each page cursor. Customer, currency or payment filters require access to those fields. For one order, use its exact number or internal ID. Never assume they match.

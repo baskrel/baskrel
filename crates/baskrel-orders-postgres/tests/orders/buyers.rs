@@ -1,9 +1,273 @@
 use super::*;
 mod history;
 use baskrel_customer_accounts_postgres as accounts;
+use baskrel_orders_postgres as pg;
 use baskrel_orders_postgres::{
     BuyerSession, OrderMeta, PurchaseRef::*, accept_for_buyer, buyer_order,
 };
+
+#[cfg(feature = "payments")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn paid_completed_purchase_can_still_need_a_refund() {
+    use baskrel_orders::payments::{Attempt, Kind, Outcome, Payment, Resolution};
+    let buyer = session(14003, 1);
+    let mut db = setup(buyer.store).await;
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let id = 140003;
+    let money = |n| Money::from_minor(n, Cash::A);
+    transaction(&mut db, async |tx| {
+        accept_for_buyer(
+            tx,
+            id,
+            &OrderMeta::for_store(buyer.store),
+            &basket(1000),
+            &LineChoices::from([(10, None), (11, None)]),
+            &[],
+            buyer,
+            None,
+        )
+        .await?;
+        let attempt = Attempt {
+            id: 140003,
+            account: "private-account".into(),
+            amount: money(1444),
+        };
+        pg::apply(
+            tx,
+            id,
+            Cash::A,
+            command(1, 0, Action::RequestCapture(attempt.clone())),
+        )
+        .await?;
+        let pending = pg::buyer_status(tx, buyer, Id(id)).await?.unwrap();
+        assert!(pending.pending_capture);
+        assert_eq!(pending.captured_minor, 0);
+        pg::reconcile::<_, i64>(
+            tx,
+            id,
+            2,
+            stamp(12),
+            Resolution {
+                attempt,
+                occurred_ms: 12,
+                outcome: Outcome::Captured {
+                    reference: "private-reference".into(),
+                },
+            },
+        )
+        .await?;
+        pg::apply(tx, id, Cash::A, command(3, 2, Action::Complete)).await?;
+        pg::apply(
+            tx,
+            id,
+            Cash::A,
+            command(
+                4,
+                3,
+                Action::Return {
+                    line_id: 11,
+                    quantity: Quantity::from_thousandths(500, 3),
+                },
+            ),
+        )
+        .await?;
+        let owing = pg::buyer_status(tx, buyer, Id(id)).await?.unwrap();
+        assert_eq!(owing.order.status, pg::OrderStatus::Completed);
+        assert_eq!(owing.order.balance_minor, -525);
+        assert_eq!(owing.refunded_minor, 0);
+        pg::apply(
+            tx,
+            id,
+            Cash::A,
+            command(
+                5,
+                4,
+                Action::Payment(Payment {
+                    id: 140004,
+                    kind: Kind::Refund { capture_id: 140003 },
+                    amount: money(525),
+                }),
+            ),
+        )
+        .await?;
+        let detail = pg::buyer_detail(tx, buyer, Id(id), Cash::A).await?.unwrap();
+        assert!(!format!("{detail:?}").contains("private-"));
+        assert_eq!(detail.status.order.balance_minor, 0);
+        assert_eq!(detail.status.refunded_minor, 525);
+        assert_eq!(detail.original.lines[1].assessment.tax, money(50));
+        assert_eq!(detail.changes[3].credits[0].amount.tax, money(-25));
+        use pg::BuyerChange::*;
+        assert_eq!(
+            detail
+                .changes
+                .into_iter()
+                .map(|r| r.change)
+                .collect::<Vec<_>>(),
+            [
+                CaptureRequested(money(1444)),
+                Paid(money(1444)),
+                Completed,
+                Returned,
+                Refunded(money(525))
+            ]
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn detail_preserves_sale_and_substitution_before_cancellation() {
+    let buyer = session(14002, 1);
+    let mut db = setup(buyer.store).await;
+    let id = 140002;
+    let money = |n| Money::from_minor(n, Cash::A);
+    let product = |id, price| Line {
+        id,
+        kind: Kind::Product {
+            unit_price: money(price).per(3i64),
+            quantity: Quantity::from_thousandths(1000, 3),
+            eligible: true,
+        },
+        treatment: Treatment::ZeroRated,
+    };
+    let shipping = Line {
+        id: 20,
+        kind: Kind::Shipping(money(80)),
+        treatment: Treatment::ZeroRated,
+    };
+    let order = Order::new(
+        quote(
+            &[product(10, 1000), shipping],
+            Promotion::Fixed(money(100)),
+            RoundAt::Line,
+        )
+        .unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+    let label = |line_id, name: &str| pg::PurchaseLabel {
+        line_id,
+        name: name.into(),
+        variant: Some("Loose".into()),
+    };
+    transaction(&mut db, async |tx| {
+        accept_for_buyer(
+            tx,
+            id,
+            &OrderMeta::for_store(buyer.store),
+            &order,
+            &LineChoices::from([(10, None)]),
+            &[label(10, "Tea")],
+            buyer,
+            None,
+        )
+        .await?;
+        let change = Action::Add {
+            quote: Box::new(quote(&[product(11, 800)], Promotion::None, RoundAt::Line).unwrap()),
+            replace: Some((10, Quantity::from_thousandths(1000, 3))),
+            reason: Reason::OutOfStock,
+        };
+        pg::apply_described(
+            tx,
+            id,
+            Cash::A,
+            command(1, 0, change),
+            &LineChoices::from([(11, None)]),
+            &[label(11, "Mint")],
+        )
+        .await?;
+        pg::apply(
+            tx,
+            id,
+            Cash::A,
+            command(2, 1, Action::Cancel(Reason::CustomerRequest)),
+        )
+        .await?;
+        let detail = pg::buyer_detail(tx, buyer, Id(id), Cash::A).await?.unwrap();
+        assert_eq!(detail.original.totals, order.original().totals);
+        assert_eq!(detail.original.fixed_coupon, Some(money(100)));
+        assert_eq!(detail.original.lines[0].discount, money(100));
+        assert_eq!(detail.original.lines[0].label, Some(label(10, "Tea")));
+        assert_eq!(detail.original.totals.shipping, money(80));
+        assert_eq!(detail.changes.len(), 2);
+        let pg::BuyerChange::Substituted(replacement) = &detail.changes[0].change else {
+            panic!()
+        };
+        assert_eq!(replacement.lines[0].label, Some(label(11, "Mint")));
+        assert_eq!(detail.changes[0].credits[0].amount.gross, money(-900));
+        assert_eq!(detail.changes[0].totals.gross, money(880));
+        assert_eq!(detail.changes[1].change, pg::BuyerChange::Cancelled);
+        assert_eq!(detail.status.order.gross_minor, 0);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn status_shows_only_recorded_dispatch_and_customer_pickup_updates() {
+    use baskrel_orders::{NoteVisibility::*, OrderNote};
+    let buyer = session(14001, 1);
+    let mut db = setup(buyer.store).await;
+    let id = 140001;
+    transaction(&mut db, async |tx| {
+        accept_for_buyer(
+            tx,
+            id,
+            &OrderMeta::for_store(buyer.store),
+            &basket(1000),
+            &LineChoices::from([(10, None), (11, None)]),
+            &[],
+            buyer,
+            None,
+        )
+        .await?;
+        let initial = pg::buyer_status(tx, buyer, Id(id)).await?.unwrap();
+        assert!(initial.notes.is_empty() && initial.parcels.is_empty());
+        assert_eq!(initial.order.balance_minor, 1444);
+        for (n, visibility, body) in [
+            (1, Internal, "supplier margin"),
+            (2, CustomerVisible, "Tea ready for pickup"),
+        ] {
+            pg::append_note(tx, id, &OrderNote::new(n, visibility, stamp(20), body)?).await?;
+        }
+        pg::record_shipment(
+            tx,
+            id,
+            Cash::A,
+            &pg::Shipment {
+                id: 1,
+                expected: 0,
+                stamp: stamp(21),
+                carrier: "Parcel".into(),
+                tracking_number: "ABC".into(),
+                items: [(11, Quantity::from_thousandths(500, 3))].into(),
+            },
+        )
+        .await?;
+        let status = pg::buyer_status(tx, buyer, Id(id)).await?.unwrap();
+        assert_eq!(status.notes, vec![(20, "Tea ready for pickup".into())]);
+        assert_eq!(status.parcels.len(), 1);
+        assert_eq!(status.parcels[0].tracking_number.as_deref(), Some("ABC"));
+        assert_eq!(status.parcels[0].items[&11].thousandths, 500);
+        assert_eq!(status.order.status, pg::OrderStatus::Open);
+        assert_eq!(
+            pg::buyer_detail(tx, buyer, Id(id), Cash::A)
+                .await?
+                .unwrap()
+                .status,
+            status
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
 
 fn session(store: u64, account: u64) -> BuyerSession {
     BuyerSession {
@@ -294,6 +558,16 @@ async fn buyers_see_only_their_own_personal_purchases() {
         {
             for key in [Id(foreign), Number(number), Id(136099), Number("missing")] {
                 assert_eq!(buyer_order(tx, viewer, key).await?, None);
+                assert!(
+                    baskrel_orders_postgres::buyer_detail(tx, viewer, key, Cash::A)
+                        .await?
+                        .is_none()
+                );
+                assert!(
+                    baskrel_orders_postgres::buyer_status(tx, viewer, key)
+                        .await?
+                        .is_none()
+                );
             }
         }
         assert_eq!(

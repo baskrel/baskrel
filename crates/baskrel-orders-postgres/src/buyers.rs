@@ -92,6 +92,16 @@ pub async fn buyer_order(
     session: BuyerSession,
     reference: PurchaseRef<'_>,
 ) -> Result<Option<BuyerOrder>, Error> {
+    Ok(authorized_summary(tx, session, reference)
+        .await?
+        .map(project))
+}
+
+pub(crate) async fn authorized_summary(
+    tx: &mut Tx<'_>,
+    session: BuyerSession,
+    reference: PurchaseRef<'_>,
+) -> Result<Option<summary::OrderSummary>, Error> {
     let customer = session.customer(tx).await?;
     let (id, number) = match reference {
         PurchaseRef::Id(id) => (Some(id), None),
@@ -109,13 +119,10 @@ pub async fn buyer_order(
     .bind(number)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some(order) = row.map(summary::OrderHeaderRow::into_summary).transpose()? else {
-        return Ok(None);
-    };
-    Ok(Some(personal_summary(order)))
+    row.map(summary::OrderHeaderRow::into_summary).transpose()
 }
 
-fn personal_summary(order: crate::OrderSummary) -> BuyerOrder {
+pub(crate) fn project(order: summary::OrderSummary) -> BuyerOrder {
     BuyerOrder {
         order_id: order.order_id,
         order_number: order.order_number,

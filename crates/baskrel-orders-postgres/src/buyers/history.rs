@@ -1,4 +1,4 @@
-use super::{BuyerOrder, BuyerSession, Error, Tx, personal_summary, summary};
+use super::{BuyerOrder, BuyerSession, Error, Tx, project, summary};
 use sqlx::{FromRow, Row};
 
 /// Personal history only. All supplied filters must match.
@@ -110,7 +110,7 @@ pub async fn list_buyer_orders(
     let mut items = Vec::new();
     for row in rows.iter().take(query.limit as usize) {
         if row.try_get::<Option<i64>, _>("order_id")?.is_some() {
-            items.push(personal_summary(
+            items.push(project(
                 summary::OrderHeaderRow::from_row(row)?.into_summary()?,
             ));
         }
