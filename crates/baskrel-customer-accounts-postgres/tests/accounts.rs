@@ -95,6 +95,153 @@ fn reg(
 
 #[tokio::test]
 #[ignore = "uses disposable PostgreSQL"]
+async fn pre_enrollment_requires_a_verified_link_in_the_same_store() {
+    use baskrel_customer_accounts_postgres::{record_customer, register_verified_account};
+    let mut db = connect().await;
+    let store = 13501;
+    seed_tier(&mut db, store, "retail", false, true).await;
+    seed_field(&mut db, store, "phone", false, 32, true).await;
+    let shared = [("phone", "555-0100")];
+    let input = reg(10, 20, "first", "retail", &shared);
+    transaction(&mut db, async |tx| {
+        record_customer(tx, store, 20).await?;
+        record_customer(tx, store, 20).await?;
+        assert!(load_account_by_customer(tx, store, 20).await?.is_none());
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        register_for_checkout(&mut db, store, &input, 1, T0).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        transaction(&mut db, async |tx| {
+            register_verified_account(tx, store + 1, &input, 1, T0).await
+        })
+        .await,
+        Err(Error::Missing)
+    ));
+    transaction(&mut db, async |tx| {
+        assert!(load_account_by_customer(tx, store, 20).await?.is_none());
+        register_verified_account(tx, store, &input, 1, T0).await?;
+        let unrelated =
+            register_account(tx, store, &reg(12, 22, "other", "retail", &shared), 1, T0).await?;
+        assert_eq!(unrelated.account.customer_id, 22);
+        assert_eq!(
+            load_account_by_customer(tx, store, 20)
+                .await?
+                .unwrap()
+                .account_id,
+            10
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        register_for_checkout(&mut db, store, &input, 1, T0).await,
+        Err(Error::Conflict)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
+async fn upgrade_preserves_links_and_rejects_conflicting_enrollments() {
+    use baskrel_customer_accounts_postgres::register_verified_account;
+    let mut admin = connect().await;
+    sqlx::query("CREATE DATABASE baskrel_accounts_upgrade")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let url = std::env::var("BASKREL_TEST_DATABASE_URL").unwrap();
+    let mut db = PgConnection::connect(&url.replace("/postgres?", "/baskrel_accounts_upgrade?"))
+        .await
+        .unwrap();
+    let mut old = sqlx::migrate!();
+    old.migrations.to_mut().retain(|m| m.version <= 3);
+    old.dangerous_set_table_name("_baskrel_customer_accounts_migrations");
+    old.run(&mut db).await.unwrap();
+    let store = 13502;
+    seed_tier(&mut db, store, "retail", false, true).await;
+    sqlx::query(
+        "INSERT INTO baskrel_customer_accounts.accounts
+        (store, account_id, customer_id, request_key, request_fingerprint, tier_key,
+         approval_status, blocked, revision, profile_json, created_at_ms, updated_at_ms, updated_by)
+         VALUES ($1, 10, 20, 'old', $2, 'retail', 'exempt', false, 3, '{}', $3, $3, 1)",
+    )
+    .bind(store as i64)
+    .bind([1u8; 32].as_slice())
+    .bind(T0)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    migrate(&mut db).await.unwrap();
+    let input = reg(11, 20, "second", "retail", &[]);
+    transaction(&mut db, async |tx| {
+        let original = verify_session_revision(tx, store, 10, 3).await?;
+        assert_eq!(original.customer_id, 20);
+        let second = register_verified_account(tx, store, &input, 1, T0).await?;
+        assert_eq!(second.account.customer_id, 20);
+        assert!(
+            register_verified_account(tx, store, &input, 1, T0)
+                .await?
+                .replayed
+        );
+        assert!(matches!(
+            load_account_by_customer(tx, store, 20).await,
+            Err(Error::Conflict)
+        ));
+        use baskrel_customer_accounts_postgres::list_accounts_by_customer;
+        let first = list_accounts_by_customer(tx, store, 20, None, 1).await?;
+        assert_eq!(first, vec![original]);
+        assert_eq!(
+            list_accounts_by_customer(tx, store, 20, Some(10), 5).await?,
+            vec![second.account]
+        );
+        assert!(
+            list_accounts_by_customer(tx, store + 1, 20, None, 5)
+                .await?
+                .is_empty()
+        );
+        use baskrel_customer_accounts_postgres::export_account_personal_data;
+        assert!(matches!(
+            export_account_personal_data(tx, store, None, Some(20)).await,
+            Err(Error::Invalid)
+        ));
+        let data = export_account_personal_data(tx, store, Some(11), Some(20))
+            .await?
+            .unwrap();
+        assert_eq!(data.account.account_id, 11);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    for changed in [
+        reg(12, 20, "second", "retail", &[]),
+        reg(11, 21, "second", "retail", &[]),
+        reg(10, 20, "third", "retail", &[]),
+    ] {
+        assert!(matches!(
+            transaction(&mut db, async |tx| {
+                register_verified_account(tx, store, &changed, 1, T0).await
+            })
+            .await,
+            Err(Error::Conflict)
+        ));
+    }
+    transaction(&mut db, async |tx| {
+        use baskrel_customer_accounts_postgres::erase_account_personal_data;
+        let report = erase_account_personal_data(tx, store, Some(11), Some(20), 1, T0 + 1).await?;
+        assert_eq!(report.accounts_erased, 1);
+        verify_session_revision(tx, store, 10, 3).await
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "uses disposable PostgreSQL"]
 async fn schema_has_no_password_or_session_columns_triggers_procs_or_cross_schema_fks() {
     let mut db = connect().await;
 
@@ -1144,6 +1291,20 @@ async fn block_account_atomically_revokes_oauth_grants_and_company_memberships()
     .unwrap()
     .account;
 
+    let sibling = transaction(&mut db, async |tx| {
+        baskrel_customer_accounts_postgres::register_verified_account(
+            tx,
+            store,
+            &reg(78, customer_id, "del-78", "retail", &[]),
+            1,
+            T0,
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .account;
+
     // Seed company, bootstrap manager, and approve membership for customer_id.
     transaction(&mut db, async |tx| {
         upsert_company(
@@ -1247,6 +1408,17 @@ async fn block_account_atomically_revokes_oauth_grants_and_company_memberships()
         .issue(&mut tx, subject, &auth, "orders.read", 1)
         .await
         .unwrap();
+    let personal = Subject {
+        account: sibling.account_id as i64,
+        customer: customer_id as i64,
+        revision: sibling.revision as i64,
+        company: None,
+        membership: None,
+    };
+    authority
+        .issue(&mut tx, personal, &auth, "orders.read", 2)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let basic = STANDARD.encode(format!("agent:{}", URL.encode([2; 32])));
     let token_req = Request::post("/token")
@@ -1341,6 +1513,15 @@ async fn block_account_atomically_revokes_oauth_grants_and_company_memberships()
     assert_eq!(revoked_memberships.len(), 1);
 
     let mut tx = pool.begin().await.unwrap();
+    assert!(matches!(
+        verify_session_revision(&mut tx, store, account_id, account.revision).await,
+        Err(Error::Conflict)
+    ));
+    let current = verify_session_revision(&mut tx, store, sibling.account_id, sibling.revision)
+        .await
+        .unwrap();
+    assert_eq!(current.customer_id, customer_id);
+    assert_eq!(authority.active(&mut tx, personal).await.unwrap().len(), 1);
     assert!(
         authority
             .lock(&mut tx, &issued.token)

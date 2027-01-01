@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+baskrel-companies-postgres = { path = "../baskrel-companies-postgres" }
 baskrel-access = { path = "../baskrel-access" }
 baskrel-access-postgres = { path = "../baskrel-access-postgres" }
 baskrel-cart = { path = "../baskrel-cart" }
@@ -31,6 +32,9 @@ sha2 = "0.11"
 sqlx.workspace = true
 
 [dev-dependencies]
+baskrel-privacy-postgres = { path = "../baskrel-privacy-postgres", features = ["accounts", "orders"] }
+baskrel-customer-accounts-postgres = { path = "../baskrel-customer-accounts-postgres" }
+baskrel-orders-postgres = { path = "../baskrel-orders-postgres", features = ["buyers"] }
 baskrel-access = { path = "../baskrel-access", features = ["persistence"] }
 baskrel-catalog-postgres = { path = "../baskrel-catalog-postgres" }
 baskrel-coupons-postgres = { path = "../baskrel-coupons-postgres" }

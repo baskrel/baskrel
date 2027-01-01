@@ -133,6 +133,8 @@ Created by `baskrel-customer-accounts-postgres`.
 | --- | --- |
 | `tier_defs` | `store`, `tier_key`, `approval_required`, `active`, `revision`, `updated_by`, `updated_at_ms` |
 | `profile_field_defs` | `store`, `field_key`, `required`, `max_len`, `active`, `revision`, `updated_by`, `updated_at_ms` |
+| `customers` | `store`, `customer_id` |
+| `counter_directory` | `store`, `customer_id`, `display_name`, `contact` (shared lookup key, not a credential), `receipt_print`, `receipt_email` (both null until saved), `updated_ms` |
 | `accounts` | `store`, `account_id`, `customer_id`, `request_key`, `request_fingerprint`, `tier_key`, `approval_status`, `blocked`, `blocked_reason_code`, `revision`, `profile_json`, `created_at_ms`, `updated_at_ms`, `updated_by`, `erased_at_ms` |
 | `account_events` | `id`, `store`, `account_id`, `revision`, `kind`, `from_status`, `to_status`, `from_tier`, `to_tier`, `reason_code`, `actor`, `at_ms` |
 | `addresses` | `store`, `address_id`, `account_id`, `kind`, `label`, `is_default`, `recipient_name`, `company`, `line1`, `line2`, `city`, `region`, `postal_code`, `country`, `phone`, `revision`, `created_at_ms`, `updated_at_ms`, `updated_by` |
@@ -255,6 +257,11 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | `promise_claims` | `order_id`, `request_key`, `channel`, `expires_ms` |
 | `line_promises` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `immediate`, `deferred`, `obligation` |
 | `line_choices` | `order_id`, `revision`, `line_id`, `purchase` |
+| `purchase_labels` | `order_id`, `revision`, `line_id`, `name`, `variant` |
+| `purchase_buyers` | One assignment per `order_id`, `pending_counter` (no access while true), `revision` starting at zero, nullable `customer_id`, `account_id`, `company_id`, `membership_id`. A null customer marks erasure. The order supplies the store. No legacy backfill. |
+| `buyer_corrections` | Restricted previous assignments keyed by order and revision, with command ID, staff actor, reason code and recording time. |
+| `guest_tracking` | One opt-in per order. Stores SHA-256 digests and deadlines, never a raw link or a second email. Revocation clears both digests. |
+| `buyer_assignments` | Restricted view of past and live assignment identifiers. Revision zero binds acceptance retries. Never grant purchase access from this view. |
 | `line_metadata` | `order_id`, `revision`, `line_id`, `description`, `sku`, `label` |
 | `line_stock_components` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `quantity_thousandths` |
 | `notes` | `order_id`, `note_id`, `visibility`, `actor`, `recorded_ms`, `body`, `scrubbed_at_ms` |
@@ -300,7 +307,7 @@ Created by `baskrel-payments-postgres`.
 
 ## baskrel_pos
 
-Created by `baskrel-pos-postgres`. Migration 0003 adds nullable JSONB columns. `basket_lines.selection` stores a configured line’s complete values, product and revision. For configured basket retries, `sales.basket_terms` stores either coupon inputs (eligible line IDs in order, plain product and variant IDs, categories, sale flags and customer roles) or the manual override target, amount and authorizer. It stays null without a coupon or manual override. Receipt text and override reasons stay out of this column. Restrict access to these fields. Read receipt choices from `baskrel_orders.line_choices`.
+Created by `baskrel-pos-postgres`. Migration 0003 adds nullable JSONB columns. `basket_lines.selection` stores a configured line’s complete values, product and revision. For configured basket retries, `sales.basket_terms` stores either coupon inputs (eligible line IDs in order, plain product and variant IDs, categories, sale flags and customer roles) or the manual override target, amount and authorizer. It stays null without a coupon or manual override. Receipt text and override reasons stay out of this column. Restrict access to these fields. Read product choices for the receipt from `baskrel_orders.line_choices`. Through migration 0007, receipt decisions remain in POS, preferences live in the customer directory and buyer assignments live in orders.
 
 | Table | Columns |
 | --- | --- |
@@ -311,6 +318,7 @@ Created by `baskrel-pos-postgres`. Migration 0003 adds nullable JSONB columns. `
 | `baskets` | `store_id`, `basket_id`, `register_id`, `status`, `revision`, `coupon_id`, `manual_override_json`, `customer_id`, `customer_roles` |
 | `basket_lines` | `store_id`, `basket_id`, `line_index`, `line_id`, `description`, `quantity_units`, `line_kind`, `product_id`, `variant_id`, `sku`, `label`, `unit_price_minor`, `tax_class`, `categories_json`, `on_sale`, `eligible`, `discountable`, `returnable`, `unit_id`, `selection` |
 | `sales` | `store_id`, `order_id`, `register_id`, `opened_session_id`, `completed_session_id`, `basket_id`, `basket_revision`, `customer_id`, `currency`, `state`, `channel`, `stock_reservation_key`, `shortfall_keys_json`, `coupon_id`, `coupon_request_key`, `gift_card_request_key`, `order_gross_minor`, `cash_rounding_delta_minor`, `created_at_ms`, `settled_at_ms`, `request_key`, `complete_request_key`, `abort_request_key`, `basket_terms` |
+| `receipt_decisions` | `store_id`, `order_id` (one decision per sale, including no receipt) |
 | `sale_legs` | `store_id`, `request_key`, `order_id`, `session_id`, `register_id`, `leg_kind`, `cash_rounding_increment_minor`, `rounding_delta_minor`, `cash_applied_minor`, `cash_collected_minor`, `change_minor`, `tenders_json`, `recorded_at_ms` |
 | `return_receipts` | `store_id`, `request_key`, `order_id`, `order_revision`, `final_order_revision`, `order_command_id`, `session_id`, `register_id`, `line_id`, `quantity_thousandths`, `disposition`, `refund_amount_minor`, `refund_allocations_json`, `variance_ids_json`, `variance_reason`, `post_close`, `at_ms` |
 | `abort_receipts` | `store_id`, `request_key`, `order_id`, `session_id`, `register_id`, `order_revision`, `final_order_revision`, `reason`, `refunds_json`, `variance_ids_json`, `variance_reason`, `post_close`, `at_ms` |

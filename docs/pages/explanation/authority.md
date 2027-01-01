@@ -9,12 +9,12 @@ In a Core integration, these relationships have independent lifetimes. The appli
 | Example record | Question it answers |
 | --- | --- |
 | Account 11, customer 101 | Can this customer sign in and act under the account’s current standing? |
-| Buyer 24, membership 71 in company 7 | Which purchases can Lee make for the workshop, and for how long? |
+| Buyer 101, membership 71 in company 7 | Which purchases can Lee make for the workshop, and for how long? |
 | A grant for a particular shopping assistant | Which private records did Lee agree to share with this client in this buying context? |
 | Staff session with the returns profile | Which staff actions can Lee propose or perform during this session? |
 | Confirmation of a specific return | Which version of the proposed action did Lee review? |
 
-The numbers are illustrative. The store owns the mapping between buyer, account and staff identities. A company manager’s approval admits a buyer to a company. Customer consent gives a client limited access to selected information. A staff confirmation authorizes the terms of a particular operation. Each decision has a different subject and purpose.
+The numbers are illustrative. For company history and counter checkout, the membership person ID must match the store’s customer ID. Account and staff IDs remain separate. A company manager’s approval admits a buyer to a company. Customer consent gives a client limited access to selected information. A staff confirmation authorizes the terms of a particular operation. Each decision has a different subject and purpose.
 
 ## Why an assistant loses access mid-conversation
 
@@ -24,7 +24,7 @@ The [customer delegation adapter](https://github.com/baskrel/baskrel/blob/main/c
 
 ## Why suspension needs a wider check
 
-A blocked customer account changes the picture. Its revision lets the store reject an old login through `verify_session_revision`. The [full suspension workflow](../how-to/operations/company-approval.md) also closes account delegations and revokes existing memberships. Coordinating those writes prevents another worker from relying on a partially applied suspension.
+A blocked account’s revision lets the store reject an old login through `verify_session_revision`. Other accounts for the same customer keep their own standing and grants. [Full suspension](../how-to/operations/company-approval.md#remove-access) requires the store to prevent new enrollment, block every linked account, revoke each account’s delegations and revoke the buyer’s memberships. Coordinating those writes prevents another worker from relying on a partially applied suspension.
 
 An invitation waiting for approval can survive this change. The manager reviewing it may still have a valid login and permission to admit buyers. The **invited buyer’s** account standing is the additional fact that determines whether admission can proceed. Checking only the manager would miss the suspension.
 

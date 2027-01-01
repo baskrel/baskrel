@@ -14,9 +14,9 @@ Include `ManageMembers` explicitly. The bootstrap input accepts a list of permis
 
 ## Invite a purchaser
 
-1. In store 3, call `create_request` for company 7 and buyer person 24 with request ID 71, `Channel::PrivateInvite` and only `Permission::Buy`. For a buyer-initiated request use `ConfidentialRequest`. Set a future request expiry separately from membership validity. A decision due before noon can grant access starting tomorrow.
+1. In store 3, call `create_request` for company 7 and buyer person 101 with request ID 71, `Channel::PrivateInvite` and only `Permission::Buy`. For a buyer-initiated request use `ConfidentialRequest`. Set a future request expiry separately from membership validity. A decision due before noon can grant access starting tomorrow.
 2. Use `load_request` and `load_company_snapshot` for a private review. Confirm the stored request is still `Pending`. Build the domain `Proposal` from its stored fields, including the store and buyer person ID, and pass that proposal to `Request::new`. Show the exact buyer, company, channel, request ID, expiry, validity and permissions. Use the stored permission order. The adapter sorts by permission name and removes duplicates.
-3. Have a current manager other than buyer 24 review the proposal. Use the snapshot’s `with_directory` and `Request::review` to obtain the `Challenge`. Bind the human decision to the full proposal, actor, manager membership ID and revision, and company revision. Retain the challenge and decision privately.
+3. Have a current manager other than buyer 101 review the proposal. Use the snapshot’s `with_directory` and `Request::review` to obtain the `Challenge`. Bind the human decision to the full proposal, actor, manager membership ID and revision, and company revision. Retain the challenge and decision privately.
 4. In the approval transaction, recheck the target account first. Call `approve_request` with request ID 71, the reviewed request and company revisions, the authenticated manager’s person ID, a verifier and current time. The adapter rebuilds the challenge under locks. Implement `HumanVerifier::consume` to verify a fresh matching decision once and return a unique positive evidence ID. A session or a client flag cannot serve as proof.
 5. Commit. Request 71 moves from `Pending` at revision 1 to `Approved` at revision 2 and creates membership 71 at revision 1. Use the membership revision for any later membership edit. The two records share an ID and have independent revisions. Once active, verify that `authorize` permits buying and denies both managing members and viewing invoices. [Check current terms](companies.md#record-the-agreement) before offering company prices.
 
@@ -27,7 +27,7 @@ use baskrel_companies::{Channel, Period, Permission};
 use baskrel_companies_postgres::{CreateRequestInput, Error, StoredRequest, create_request};
 use sqlx::{Postgres, Transaction};
 
-/// Invite buyer 24 to purchase for company 7. This grants no access yet.
+/// Invite buyer 101 to purchase for company 7. This grants no access yet.
 pub async fn invite(
     tx: &mut Transaction<'_, Postgres>,
     operator: u64,
@@ -36,7 +36,7 @@ pub async fn invite(
     let input = CreateRequestInput {
         request_id: 71,
         company_id: 7,
-        buyer_person: 24,
+        buyer_person: 101,
         channel: Channel::PrivateInvite,
         validity: Period { from_ms: now_ms, until_ms: None },
         expires_ms: now_ms + 86_400_000,
@@ -60,7 +60,11 @@ To change an unrevoked membership, authorize the change in the host and call `up
 
 **One company.** Authorize the removal. If [buyer assistants](buyer-agents.md) are enabled, call `revoke_membership_grants` for the exact store, company and membership before `revoke_membership` in the same transaction. Supply the current membership revision. Verify that the old company purchase fails checkout and that personal access is unaffected. Cancel obsolete invitations separately.
 
-**Full suspension.** With customer accounts and delegation installed, enable the account adapter’s `customer` feature. In one `READ COMMITTED` transaction, call `block_account_and_revoke_delegations` and then `revoke_all_for_buyer` with the mapped **person ID**. Without delegation, use `block_account` before revoking memberships. Keep the lock order of accounts, grants, companies and memberships. Roll back the entire operation on error.
+**Full suspension.** Prevent enrollment and reactivation for this customer in the host while suspended. Serialize that decision with enrollment. Blocking one account does not block the others. In one `READ COMMITTED` transaction:
+
+1. Page through `list_accounts_by_customer` and call `block_account` for each unblocked account in ascending account ID order. Do not block an already blocked or erased account again.
+2. With delegation installed, call `revoke_account_grants` for every linked account, including blocked ones. For a single active account the account adapter’s `customer` feature provides `block_account_and_revoke_delegations` to combine these two steps.
+3. Call `revoke_all_for_buyer` with the mapped **person ID**. Keep the lock order of accounts, grants, companies and memberships. Roll back the entire operation on error.
 
 A repeat `revoke_membership` on an already revoked membership returns `Conflict`. Reload the record to confirm the first removal. `revoke_all_for_buyer` returns only the memberships changed by this call, including future ones that had no revocation time.
 

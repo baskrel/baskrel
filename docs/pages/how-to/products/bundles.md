@@ -6,7 +6,7 @@ Use a **custom Core integration** with Pick-N bundle rules when the customer cho
 
 ## Define a nested grouped product in Rust
 
-The in-memory `baskrel_catalog::bundle` API also accepts multiple selection groups and nested grouped products. This definition API does not save, price, check availability or sell them. Existing Pick-N database and sale APIs remain unchanged. Do not use these definitions for checkout until your integration supplies those missing steps.
+The in-memory `baskrel_catalog::bundle` API also accepts multiple selection groups and nested grouped products. It can assess availability from host-supplied facts, but does not save, price, reserve or sell them. Existing Pick-N database and sale APIs remain unchanged. Do not use these definitions for checkout until your integration supplies those missing steps.
 
 1. Create a `GroupedDefinition` for each parent variant. Give each group a positive ID unique within that parent, inclusive slot bounds and choices with positive repeat limits. Set the parent bounds across its immediate groups. An optional group has a zero minimum. Slots and configured products are whole units.
 2. Use `ChoiceTarget::Grouped` to reference another definition by its parent variant ID. For a physical leaf, supply the location, physical stock variant and positive thousandths consumed per slot. Different choices may share a physical stock key.
@@ -17,6 +17,18 @@ The in-memory `baskrel_catalog::bundle` API also accepts multiple selection grou
 `PreparedGrouped::from_pick_n` and `GroupedSelection::from_pick_n` adapt an existing three-byte-currency Pick-N definition and selection. They do not change stored data. The grouped API limits a graph to 256 definitions, 4,096 group/choice entries and 32 levels; a selection is limited to 4,096 nodes and picks. Duplicate rows for the same choice and nested composition are rejected rather than combined. Distinct nested compositions of the same choice remain distinct and share that choice's repeat limit.
 
 An ordinary independent item can still be added as a normal cart line. Expansion calculates demand, not a stock promise. Check eligibility, competing demand, price, tax and accepted terms in the host; reserve stock in the order transaction.
+
+## Check a mix against current stock
+
+Ask: “Can this partial mix be completed, and how many copies of the finished mix can I buy?”
+
+1. Gather current channel-eligible parent and choice variant IDs, physical stock remaining after holds, and other basket demand. Pass these as `GroupedStockFacts`. Stock keys are `(location_id, stock_variant_id)` and quantities are thousandths. Missing stock keys mean zero; demand exceeding stock leaves zero for that key.
+2. Pass the partial `GroupedSelection` to `PreparedGrouped::can_complete`. Existing picks are lower bounds, including nested picks. `Ok(true)` means at least one completion fits these facts; it does not return or reserve that completion. `Ok(false)` means none fits. Handle `GroupedCapacityError::LimitExceeded` as indeterminate, not as sold out. Invalid input and arithmetic failures are errors too.
+3. For a **complete** selection, call `maximum_identical`. `GroupedMaximum::Finite(n)` counts whole identical products after combining shared physical stock keys; `Unbounded` means the recipe has no physical stock demand, not that policy allows unlimited sales. Check commercial and order limits separately.
+
+Completion search is deterministic and limited to 50,000 states, 128 additions, 256 selection nodes and picks, and 4,096 stock or demand entries per map. Large or complex requests can return `LimitExceeded` even when a completion exists. Nested picks with a count greater than one share the same eventual child recipe. Repeat a grouped choice in separate picks to express distinct child recipes.
+
+These are read-only estimates for the supplied snapshot. The host owns current eligibility, inventory, other demand and transaction boundaries. Recheck and reserve under the store's normal locking rules before accepting a sale. The decisions do not change prices, tax, orders, report views or columns.
 
 ## Ask your assistant
 

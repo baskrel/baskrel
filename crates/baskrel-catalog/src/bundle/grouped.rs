@@ -3,6 +3,8 @@ use super::{BundleDefinition, BundleSelection, validate_definition};
 use crate::CatalogError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+mod capacity;
+pub use capacity::*;
 
 /// Price treatment to be interpreted by the host's pricing engine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

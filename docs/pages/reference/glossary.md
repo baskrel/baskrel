@@ -70,6 +70,12 @@ Short meanings for words these guides use in a particular way.
 
 ## Access
 
+**Account.** A store sign-in identity linked to a customer, with its own standing and revision. Several verified accounts can refer to the same customer.
+
+**Buyer assignment.** The recorded personal or company purchase attribution used to determine who can read an order. Current authority and any pending counter selection still matter.
+
+**Customer.** A store-local identity for a shopper, which can exist before an account. A verified account can be linked to that customer; a matching contact alone does not prove the link.
+
 **Grant.** Permission for a person or assistant to do a particular thing.
 
 **OAuth.** A standard way to let an application act for someone without sharing a password.

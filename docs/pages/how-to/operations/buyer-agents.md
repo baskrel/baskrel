@@ -1,6 +1,16 @@
 # Let a shopping assistant read a private basket
 
-Give a customer’s chosen assistant temporary read access to one buying context. This custom Core integration requires a confidential client, a private consent page, tools and record filters. The starter Storefront does not supply this customer delegation flow. Keep order acceptance and payment under separate human control.
+Give a customer’s chosen assistant temporary read access to one buying context. This custom Core integration requires a confidential client, a private consent page, tools and record filters. The public stock tool does not supply private basket access. Keep order acceptance and payment under separate human control.
+
+## Where is my latest order?
+
+Enable `assistant` on `baskrel-orders-postgres`. It enables `buyers`, but not `payments`. Enable `payments` separately when using `DelegatedHistory::detail` on orders with payment history: detail replays the order through `load`. Run the orders, account and delegation migrations, plus the company migrations for work purchases. Use `Server::customer_history(issuer, resource, clients)` and the [customer code flow](customer-oauth.md) with a dedicated registration. An ordinary customer server cannot grant history, even if it already uses the same scope names.
+
+1. Show the account, client and selected context. Ask separately for `orders.read` (my purchases here) or `company.orders.read` (all purchases for this company). Verify current membership and, for all buyers, `ViewCompanyOrders`. Issue and exchange one scope per grant as below. List and revoke grants independently, even after membership loss.
+2. Construct `DelegatedHistory::new(store, &server, token)` with the trusted store. Use a fresh transaction for every operation, including `discover` before advertising tools. Roll back errors and commit before returning results. Keep tokens, searches and results private.
+3. Call `list` with `BuyerQuery { limit: 1, ..Default::default() }` and no cursor. Do not filter to open orders. For search, set `search` to the number or recorded product name. Keep continuations server-side. If the page is empty, report no matching purchases in this context. Otherwise, take the first item and pass `PurchaseRef::Id(first.order_id)` to `status`. Report lifecycle, balance and recorded pickup or shipment progress separately. Use `detail` for the receipt and changes. Treat foreign and missing purchases alike. Never infer collection from payment.
+
+These tools cannot place, change or pay for orders. Disconnect the grant and check that discovery and reads fail while a separately approved context still works.
 
 ## Choose a narrow scope
 
@@ -9,7 +19,7 @@ Give a customer’s chosen assistant temporary read access to one buying context
 3. Derive the `Subject` from the authenticated customer. Supply positive account and customer IDs and the current account revision. Leave both company and membership absent for personal purchases. For [company purchases](companies.md), include both verified IDs.
 4. Show the client, exact account, selected basket and requested permissions privately. Grant only the subset the buyer approves. Supply approved scope names once each, sorted and separated by single spaces.
 
-For example, account 11, customer 101, revision 2 selects Workshop 7 under membership 71. The host maps customer 101 to [buyer person 24 in store 3](companies.md#partition-the-baskets). The subject's revision is the **account** revision. Membership 71 has its own revision and permissions, which the host checks separately. Granting `cart.read` should expose only that basket. Test a request for the same customer’s personal basket, another Workshop buyer’s basket and an invoice. Deny all three.
+For example, account 11, customer 101, revision 2 selects Workshop 7 under membership 71. The host uses customer 101 as [buyer person 101 in store 3](companies.md#partition-the-baskets). The subject's revision is the **account** revision. Membership 71 has its own revision and permissions, which the host checks separately. Granting `cart.read` should expose only that basket. Test a request for the same customer’s personal basket, another Workshop buyer’s basket and an invoice. Deny all three.
 
 ## Issue and exchange the grant
 

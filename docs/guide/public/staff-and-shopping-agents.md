@@ -8,6 +8,10 @@ A customer could ask, “Which pack sizes fit my budget?” The store can offer 
 
 When the customer is ready to buy, the assistant can hand the selection to the store through a short-lived browser link. The shopper signs in and reviews the purchase there. Payment details stay out of the conversation.
 
+## Can a customer have multiple verified accounts?
+
+Yes, if your store supports verified enrollment. A shop can record a customer before signup. The store must verify each new account’s right to that customer record. A shared phone number or email is not enough. Staff signup creates a new customer, not a link to an existing one. Blocking an account leaves the customer’s other accounts and their assistant grants active unless separately revoked.
+
 ## Work under a staff profile with a passkey
 
 Connect the store’s authenticated staff assistant and sign in with one assigned profile. Ask which tools are available. A grant lets you work on particular records or fields. The owner’s approval policy determines what happens next. A new store starts every configurable action at Routine. Your existing store can have stricter settings.

@@ -33,3 +33,15 @@ A confirmation includes the cart revision and pickup window. An exact repeat of 
 Record the receipt number and compare the SKU’s live count before taking another action. The development shop has no order-history dashboard or refund button. For real adjustments the store must implement [order corrections](../selling/edits.md) and [refund handling](../selling/refunds.md).
 
 To reproduce a conflict safely, use the [two-browser lesson](../../tutorials/last-unit.md).
+
+## Check the upcoming Core checkout
+
+In a shop that enables [guest tracking](../../reference/transactions.md#guest-tracking), use a fictional guest email and a local delivery double. Opt in, then open the delivered link in another browser. Expect just that order’s items, totals and progress, not the original session receipt. Registering later does not claim the purchase. Declining tracking must still show the immediate receipt.
+
+The [reviewed version](../../reference/storefront.md#reviewed-version) uses the browser session alone. In the upcoming checkout you can still order as a guest. Retry a guest confirmation as a guest in the original session. If your shop supplies a signed-in buyer, retries and receipt views must also match the original store, account and account revision. Switching accounts does not transfer the receipt.
+
+To add [staff-assisted counter enrollment](../operations/accounts.md#link-another-verified-account) to a custom shop, supply a counter directory and independent approval after checkout. Test email and SMS verification with fictional contacts and a local inbox. Offer a passkey for later sign-in. Don’t allow contact-only recovery for these accounts.
+
+Proposed retry test for the [guest checkout plan](https://github.com/baskrel/baskrel/issues/66): in a fresh PostgreSQL sample preview, open the same checkout in two tabs. Order one beanie, then submit the unchanged form in the other tab with the same pickup window and guest email, such as `guest@example.test`. Repeat that email even when tracking is unavailable. If the shop offers tracking, repeat your original tracking choice too. Both submissions should show the same receipt number and leave two beanies on hand. Payment and pickup are simulated. [Restart and check stock](../storage.md) again: two should remain, but the old browser receipt should no longer open.
+
+If saving fails, the cart stays intact. Check whether the order committed before retrying. If the shop could not verify a signed-in buyer, resolve that problem rather than resubmitting as a guest.

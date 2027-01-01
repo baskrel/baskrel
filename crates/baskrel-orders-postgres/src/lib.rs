@@ -4,15 +4,37 @@
 
 use baskrel_orders::{Order, Stamp};
 use sqlx::{PgConnection, Postgres, Transaction};
+#[cfg(feature = "buyers")]
+mod corrections;
+#[cfg(feature = "buyers")]
+pub use corrections::{BuyerCorrection, BuyerPermission, CorrectionReason, correct_buyer};
+#[cfg(feature = "buyers")]
+mod buyers;
+#[cfg(feature = "assistant")]
+pub use buyers::assistant::DelegatedHistory;
+#[cfg(feature = "buyers")]
+pub use buyers::history::{BuyerCursor, BuyerPage, BuyerQuery, list_buyer_orders};
+#[cfg(feature = "buyers")]
+pub use buyers::{
+    BuyerContext, BuyerOrder, BuyerSession, PurchaseRef, accept_for_buyer, buyer_order,
+};
+#[cfg(feature = "buyers")]
+mod detail;
+#[cfg(feature = "buyers")]
+pub use detail::*;
 #[cfg(feature = "inventory")]
 mod cancellation;
 #[cfg(feature = "inventory")]
 mod increase;
 #[cfg(feature = "inventory")]
-pub use increase::{IncreaseReceipt, increase, increase_selected};
+pub use increase::{IncreaseReceipt, increase, increase_described, increase_selected};
 mod choices;
 pub use choices::{LineChoices, Purchase, line_history};
+mod labels;
+pub use labels::{PurchaseLabel, purchase_labels};
 mod contacts;
+#[cfg(feature = "buyers")]
+pub mod guest;
 pub use contacts::{
     OrderContact, OrderContactCommand, OrderContactPermission, OrderContactReceipt,
     OrderContactRevision, StoredOrderContact, load_order_contact, load_order_contact_history,
@@ -36,6 +58,7 @@ pub use offline::{
     record_payment_reference,
 };
 mod privacy;
+pub use privacy::{BuyerAssignment, export_buyer_assignments};
 pub use privacy::{
     ExportedOrderNote, ExportedPaymentReference, ExportedShipment, OrderErasureReport,
     OrderPersonalData, OrderRetentionReason, RetainedOrder, erase_order_personal_data,
@@ -71,13 +94,15 @@ pub use query::{
     BalanceFilter, OrderCursor, OrderFilter, OrderNumberQuery, OrderPage, OrderSort,
     get_order_summary, get_order_summary_by_number, list_orders,
 };
-pub use revisions::{Command, Receipt, apply, apply_selected};
+pub use revisions::{Command, Receipt, apply, apply_described, apply_selected};
 #[cfg(feature = "payments")]
 pub use revisions::{
     reconcile, reconcile_refund, request_authorize, request_capture_from_authorization,
 };
 #[cfg(feature = "inventory")]
-pub use substitution::{SubstitutionReceipt, substitute, substitute_selected};
+pub use substitution::{
+    SubstitutionReceipt, substitute, substitute_described, substitute_selected,
+};
 pub use summary::{OrderMeta, OrderStatus, OrderSummary, rebuild_order_summary};
 
 #[derive(Debug)]
@@ -150,6 +175,76 @@ pub async fn accept_selected<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     order: &Order<C, U>,
     lines: &LineChoices,
 ) -> Result<bool, Error> {
+    accept_described(tx, id, meta, order, lines, &[]).await
+}
+
+/// Accept reviewed choices and known merchandise labels in the same transaction.
+/// A retry must provide exactly the original labels, in any order.
+pub async fn accept_described<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+    labels: &[PurchaseLabel],
+) -> Result<bool, Error> {
+    accept_inner(tx, id, meta, order, lines, labels, None).await
+}
+
+#[derive(PartialEq, sqlx::FromRow)]
+struct Attribution {
+    customer_id: i64,
+    account_id: Option<i64>,
+    company_id: Option<i64>,
+    membership_id: Option<i64>,
+}
+
+/// Accept a POS order without granting history. Require the original
+/// selection on replay, including partial and aborted sales.
+pub async fn accept_counter<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+    customer_id: i64,
+) -> Result<bool, Error> {
+    accept_counter_in(tx, id, meta, order, lines, &[], customer_id, None).await
+}
+
+/// As `accept_counter`, checking the selected company and membership on replay.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_counter_in<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+    labels: &[PurchaseLabel],
+    customer_id: i64,
+    company: Option<(i64, i64)>,
+) -> Result<bool, Error> {
+    if customer_id <= 0 {
+        return Err(Error::Invalid);
+    }
+    let buyer = Attribution {
+        customer_id,
+        account_id: None,
+        company_id: company.map(|c| c.0),
+        membership_id: company.map(|c| c.1),
+    };
+    accept_inner(tx, id, meta, order, lines, labels, Some(buyer)).await
+}
+
+async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+    labels: &[PurchaseLabel],
+    buyer: Option<Attribution>,
+) -> Result<bool, Error> {
     if id <= 0 || !order.history().is_empty() {
         return Err(Error::Invalid);
     }
@@ -217,11 +312,82 @@ pub async fn accept_selected<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
             return Err(Error::Conflict);
         }
         choices::check_replay(tx, id, 0, lines).await?;
+        labels::record(tx, id, 0, lines, labels, true).await?;
+        let original: Option<Attribution> = sqlx::query_as(
+            "SELECT COALESCE(customer_id, 0) AS customer_id, account_id, company_id, membership_id
+             FROM baskrel_orders.buyer_assignments WHERE order_id=$1 AND revision=0",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if original != buyer {
+            return Err(Error::Conflict);
+        }
         return Ok(false);
     }
     quote::save(tx, id, 0, order.original()).await?;
     choices::save(tx, id, 0, lines).await?;
+    labels::record(tx, id, 0, lines, labels, false).await?;
+    // Counter sales may still abort. POS publishes those buyers at completion.
+    if let Some(buyer) = buyer {
+        sqlx::query(
+            "INSERT INTO baskrel_orders.purchase_buyers
+            (order_id, customer_id, account_id, company_id, membership_id, pending_counter)
+            VALUES ($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(id)
+        .bind(buyer.customer_id)
+        .bind(buyer.account_id)
+        .bind(buyer.company_id)
+        .bind(buyer.membership_id)
+        .bind(buyer.account_id.is_none())
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(true)
+}
+
+/// After POS settlement, while holding the order lock, release only a
+/// still-live selection. Never reconstruct a buyer from the payment request.
+pub async fn settle_counter(tx: &mut Tx<'_>, id: i64) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE baskrel_orders.purchase_buyers b SET pending_counter=false
+        FROM baskrel_orders.orders o WHERE b.order_id=$1 AND o.order_id=b.order_id
+        AND o.completed_ms IS NOT NULL AND b.pending_counter AND b.customer_id IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Preview the original uncorrected selection for a POS receipt. Lock the
+/// directory entry first, then recheck with `lock` before releasing data.
+pub async fn counter_recipient(
+    tx: &mut Tx<'_>,
+    store: i64,
+    id: i64,
+    lock: bool,
+) -> Result<Option<i64>, Error> {
+    if lock {
+        sqlx::query(
+            "SELECT FROM baskrel_orders.orders WHERE store_id=$1 AND order_id=$2 FOR SHARE",
+        )
+        .bind(store)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT b.customer_id FROM baskrel_orders.purchase_buyers b
+        JOIN baskrel_orders.orders o USING(order_id)
+        WHERE o.store_id=$1 AND b.order_id=$2 AND b.revision=0 AND b.account_id IS NULL
+        AND NOT b.pending_counter AND b.customer_id IS NOT NULL",
+    )
+    .bind(store)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?)
 }
 
 async fn original_optional<C: Currency, U: Copy + Eq + From<i64>>(

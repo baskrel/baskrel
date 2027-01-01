@@ -60,6 +60,46 @@ A lost connection after payment can leave a shopper unsure whether to try again.
 
 Your store can schedule a store-scoped check for unpaid orders. With a 30-minute limit, an order accepted at 10:00 becomes eligible at 10:30. The store chooses which orders the policy covers. The check skips partial payments, unresolved payment attempts, open authorizations and orders waiting for a bank transfer or other offline method. Cancellation releases the remaining stock hold. An expired hold stays expired.
 
+## Where is my latest order?
+
+If your shop offers personal purchase history, sign in and check the first purchase in the list. Verified online and counter purchases appear newest first. Filter by channel, date or order status, or search by number or the product name recorded when you bought it. A renamed or discontinued product can still match its old name. Staff order search is separate.
+
+The reviewed Storefront starter does not include **My account → Orders** or **Connected assistants**. In shops with an Orders page, clear filters even if the active orders overview is empty. The public stock assistant cannot look up purchases. If the shop offers **Connected assistants**, approve read access for your personal purchases or your own purchases at one company. Company reviewers can approve a separate connection for all buyers at that company. Disconnect either connection without affecting the other.
+
+Ask “Where is my latest order?” The assistant can list the newest purchase and check its status. Compare the balance with pickup updates or parcel tracking. An open or paid order does not mean it is ready for pickup. This access cannot change an order or make a payment.
+
+## Why does my completed order show a refund due?
+
+If your shop offers purchase details, open the order number in **My account → Orders**. Compare the original items with the timeline. A return after completion can lower the total. **Refund due** is money the shop still owes you. **Refunded** counts only confirmed refunds. Check the quantities in each shipment separately. A tracking number does not mean every item has shipped.
+
+## Can I look up a personal order by number?
+
+A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase currently assigned to them personally. After a transfer to another personal customer, the replacement customer’s verified accounts gain access and the former buyer loses it. A company assignment gives neither buyer personal access. Erasing the assignment removes access. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.
+
+## Can I choose an emailed receipt at the counter?
+
+If the shop offers receipt preferences, ask for print, email, both or neither. The cashier asks unless you have a saved choice. You can override it for one purchase or ask to save a new choice on your customer record. Anonymous shoppers can give an email address for one receipt. Without an email destination you can still pay. These choices never change marketing consent.
+
+## Can the cashier add a counter sale to my history?
+
+Yes, if the shop uses the counter directory. An authorized cashier can look up your email or phone, see matching names and choose yours. You can also continue anonymously or have the cashier create a record with your name and one contact. No account, code or message is required at checkout.
+
+Only a completed personal sale appears in personal lookup. To see it online later, verify your right to that customer record separately. A shared phone number alone is not proof.
+
+For work purchases, ask the cashier to select your company before payment. Check the revised total. Switch to that company online to see your own purchases under the same active membership, never in personal lookup. Expired pricing terms do not hide past orders, but leaving and rejoining does not restore the previous membership’s history.
+
+**Who can review our company’s orders?** Only a current member with explicit `ViewCompanyOrders` permission can review orders across buyers in an active company. This includes former buyers’ company purchases, not their personal orders or purchases for another company.
+
+## Can I sign up online with only a phone number?
+
+If the shop offers counter enrollment, ask staff for help after the sale. Verify the number by SMS and provide independent proof from your receipt or have staff verify your identity separately. Keep the approval private. If it expires, ask for a new one. Add a passkey for later sign-in. You don’t need an email address or a code at the register.
+
+This gives you access only to purchases assigned to your customer record. It won’t combine records that share a number or claim guest orders.
+
+## Is my order ready for pickup, and what do I still owe?
+
+In a shop with personal order lookup, ask for your order by number. Check the shop’s pickup messages or the quantities and tracking details for each parcel. Payment alone does not mean an order is ready. The receipt can show the original items, discounts, delivery and tax alongside substitutions, returns and payments. A completed purchase can still have a refund due.
+
 ## Which assigned orders are still open from last week?
 
 Ask the staff assistant to list open orders assigned to you from last week. Check the date boundaries and follow each page cursor. Customer, currency or payment filters require access to those fields. For one order, use its exact number or internal ID. Never assume they match.
@@ -86,9 +126,17 @@ Ask to advance the current fulfilment stage. Closing the order requires a separa
 
 Check the order balance, then ask separately for payment history. Preview the amount, currency and tender. A hold reserves funds. Capture the reviewed final amount against the right authorization, or void the entire unused hold. For a manual payment, record only money the store has verified it received. Include the transfer or cheque reference, but no bank account details. A warning appears if the store has already used that reference. Sign each operation separately with a passkey on the store site. Keep card details out of chat.
 
+## How do I track a guest order?
+
+If the shop offers tracking, request a private link at checkout. Anyone with it can see that purchase’s original items, totals, payment progress and shipment count. Never paste it into chat. The link normally lasts 30 days. For a replacement, use the order number and original email to request verification. Only the latest verification message works, for 15 minutes. Confirming it invalidates the old tracking link. Signing up later does not add this purchase to your account.
+
 ## Which orders are waiting for a bank transfer?
 
 Ask for open orders with the bank transfer method and a balance due. You need access to balances. The saved method shows how the buyer said they would pay, not that the money arrived. These orders are not cancelled automatically, so review old ones and cancel them if the money never comes. The method and its instructions come from the store.
+
+## How do I correct the buyer on an order?
+
+Ask an authorized staff member to verify the customer and whether the purchase was personal or for a company. A store using Core’s buyer corrections can confirm the change with a reason and revoke affected links. After a transfer to a different buyer, the former buyer loses personal access on the next lookup, but the store cannot recall copies already delivered. The correction does not change prices, tax, payments or stock. An address edit alone never transfers access.
 
 ## Does a credit refund the card?
 

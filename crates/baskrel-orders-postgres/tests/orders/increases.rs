@@ -337,9 +337,25 @@ async fn increase_pairs_choices_and_allocation_with_the_increment() {
     let key = "selected-increase";
     let mut db = pair(id, key).await;
     let lines = new_shirt("M");
+    let labels = [orders::PurchaseLabel {
+        line_id: 2,
+        name: "Tee".into(),
+        variant: Some("M".into()),
+    }];
     for replay in [false, true] {
         let receipt = transaction(&mut db, async |tx| {
-            orders::increase_selected(tx, id, Cash, key, 0, add(31, 650), mapping(id), &lines).await
+            orders::increase_described(
+                tx,
+                id,
+                Cash,
+                key,
+                0,
+                add(31, 650),
+                mapping(id),
+                &lines,
+                &labels,
+            )
+            .await
         })
         .await
         .unwrap();
@@ -370,6 +386,10 @@ async fn increase_pairs_choices_and_allocation_with_the_increment() {
     let legacy = transaction(&mut db, async |tx| increase(tx, id, key).await).await;
     assert!(matches!(legacy, Err(Error::Conflict)));
     transaction(&mut db, async |tx| {
+        assert_eq!(
+            orders::purchase_labels(tx, id, 1).await?,
+            [(1, labels[0].clone())]
+        );
         assert_eq!(
             orders::line_history(tx, id, 1).await?,
             [(1, 2, lines[&2].clone().unwrap())]

@@ -72,6 +72,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Checkout | A demo pickup checkout, or [checkout shared by several workers](../how-to/selling/checkout.md) | Starter, Core |
 | Payment gateways | A [gateway interface](../how-to/selling/gateway.md) and a [Moneris adapter for Canada](../how-to/selling/moneris.md). There’s no Stripe or PayPal adapter. | Core |
 | Order statuses | [Separate status, balance and fulfilment](../explanation/order-status.md) | Core |
+| Guest order tracking | [Expiring link for one purchase](transactions.md#guest-tracking), not a public number and email lookup | Core |
 | Order notes | [Staff and customer notes](../how-to/selling/notes.md) | Core |
 | Editing an order | [Quantity changes and substitutions](../how-to/selling/edits.md) | Core |
 | Refunds | [Partial refunds](../how-to/selling/refunds.md) | Core |
@@ -90,7 +91,8 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | WooCommerce | Baskrel | Provided by |
 | --- | --- | --- |
 | Customer accounts | [Account approval and profiles](../how-to/operations/accounts.md). You supply customer sign-in. | Core |
-| Customer order history | Core’s `baskrel_orders_postgres::list_orders` filters a store’s orders by optional opaque `customer_id` (`OrderMeta`); buyer pages, guest email tracking and starter Storefront account history remain separate. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Core (query) / Store |
+| In-store purchases | [Cashier selection](../how-to/selling/pos.md#choose-a-personal-buyer) requires no sign-in by the shopper at the register. Completed personal sales appear in personal lookup. A settled [company sale](../how-to/selling/pos.md#sell-to-a-company) requires the exact active membership in the buyer’s own history. Active members with `ViewCompanyOrders` can review it through `session.company_orders` for that active company even after the buyer leaves. | Core |
+| Customer order history | [Personal history](../how-to/operations/accounts.md#show-personal-purchase-history) uses `list_buyer_orders` for search and pagination and `buyer_order` for one purchase with a verified `BuyerSession`. [Company history](../how-to/operations/accounts.md#choose-a-company) checks the buyer’s current membership. Different buyers can share `OrderMeta.customer_id`, so `list_orders` is a commercial filter, not authorization. Active orders and searchable history are proposed for the [PostgreSQL account preview](storefront/routes.md#upcoming-account-preview), not available in the reviewed starter. | Core / Store |
 | Billing and shipping addresses | [Saved customer billing and shipping addresses](../how-to/operations/accounts.md#save-billing-and-shipping-addresses) in `baskrel-customer-accounts-postgres` (at most one default per account and kind) and [per-order contact details and billing/shipping snapshots](selling/order-actions.md#contact-details-and-addresses) in `baskrel-orders-postgres`. Your application renders address book screens and copies chosen addresses onto orders at checkout. | Core |
 | B2B accounts | [Company baskets and membership](../how-to/operations/companies.md) | Core |
 | Staff approval settings | [Set Routine, Ask or Passkey for one action](../how-to/operations/staff-mcp.md#choose-the-approval-for-an-action). Refunds and security changes always need Passkey. | Core |
