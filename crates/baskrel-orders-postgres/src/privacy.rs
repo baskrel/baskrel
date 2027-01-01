@@ -699,26 +699,36 @@ pub async fn scrub_orders_older_than(
         return Err(Error::Invalid);
     }
 
-    #[cfg(feature = "payments")]
-    let sql = "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
                 o.balance_minor, o.has_pending_capture, o.has_pending_refund,
                 true AS customer_id_matched
          FROM baskrel_orders.orders o
-         WHERE o.store_id = $1
-           AND o.status IN ('completed', 'cancelled')
+         WHERE o.store_id = ",
+    );
+    query.push_bind(store_i);
+    query.push(
+        " AND o.status IN ('completed', 'cancelled')
            AND o.balance_minor = 0
            AND NOT o.has_pending_capture
-           AND NOT o.has_pending_refund
-           AND NOT EXISTS (
+           AND NOT o.has_pending_refund",
+    );
+    #[cfg(feature = "payments")]
+    query.push(
+        " AND NOT EXISTS (
                SELECT 1 FROM baskrel_payments.authorizations a
                WHERE a.order_id = o.order_id AND a.status = 'open'
            )
            AND NOT EXISTS (
                SELECT 1 FROM baskrel_payments.authorization_operations ao
                WHERE ao.order_id = o.order_id AND ao.status = 'pending'
-           )
-           AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < $2
-           AND (
+           )",
+    );
+    query
+        .push(" AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < ")
+        .push_bind(accounting_cutoff_ms);
+    query.push(
+        " AND (
                EXISTS (
                    SELECT 1 FROM baskrel_orders.order_contacts c
                    WHERE c.order_id = o.order_id AND c.scrubbed_at_ms IS NULL
@@ -741,47 +751,11 @@ pub async fn scrub_orders_older_than(
                )
            )
          ORDER BY o.order_id ASC
-         FOR UPDATE";
+         FOR UPDATE",
+    );
 
-    #[cfg(not(feature = "payments"))]
-    let sql = "SELECT o.order_id, o.status, o.updated_ms, o.completed_ms, o.cancelled_ms,
-                o.balance_minor, o.has_pending_capture, o.has_pending_refund,
-                true AS customer_id_matched
-         FROM baskrel_orders.orders o
-         WHERE o.store_id = $1
-           AND o.status IN ('completed', 'cancelled')
-           AND o.balance_minor = 0
-           AND NOT o.has_pending_capture
-           AND NOT o.has_pending_refund
-           AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < $2
-           AND (
-               EXISTS (
-                   SELECT 1 FROM baskrel_orders.order_contacts c
-                   WHERE c.order_id = o.order_id AND c.scrubbed_at_ms IS NULL
-               )
-               OR EXISTS (
-                   SELECT 1 FROM baskrel_orders.order_contact_revisions r
-                   WHERE r.order_id = o.order_id AND r.scrubbed_at_ms IS NULL
-               )
-               OR EXISTS (
-                   SELECT 1 FROM baskrel_orders.notes n
-                   WHERE n.order_id = o.order_id AND n.scrubbed_at_ms IS NULL
-               )
-               OR EXISTS (
-                   SELECT 1 FROM baskrel_orders.shipments s
-                   WHERE s.order_id = o.order_id AND s.scrubbed_at_ms IS NULL
-               )
-               OR EXISTS (
-                   SELECT 1 FROM baskrel_orders.payment_references p
-                   WHERE p.order_id = o.order_id AND p.scrubbed_at_ms IS NULL
-               )
-           )
-         ORDER BY o.order_id ASC
-         FOR UPDATE";
-
-    let locked = sqlx::query_as::<_, LockedOrderRow>(sql)
-        .bind(store_i)
-        .bind(accounting_cutoff_ms)
+    let locked = query
+        .build_query_as::<LockedOrderRow>()
         .fetch_all(&mut **tx)
         .await?;
 
