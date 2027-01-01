@@ -365,6 +365,9 @@ async fn competing_company_corrections_preserve_settlement_and_stock() {
     .await
     .unwrap();
 }
+#[cfg(feature = "assistant")]
+#[path = "assistant.rs"]
+mod assistant;
 mod history;
 use baskrel_customer_accounts_postgres as accounts;
 use baskrel_orders_postgres as pg;
@@ -865,7 +868,11 @@ async fn review_company_orders_requires_a_live_explicit_grant_on_every_read() {
     })
     .await
     .unwrap();
+    #[cfg(feature = "assistant")]
+    assistant::company_grants(&mut db, store).await;
     grant(&mut db, 2, &legacy).await;
+    #[cfg(feature = "assistant")]
+    assistant::lost_authority(&mut db, store).await;
     transaction(&mut db, async |tx| {
         assert!(matches!(
             list_buyer_orders(tx, review, &query, Some(&cursor)).await,

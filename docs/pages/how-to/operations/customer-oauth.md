@@ -4,6 +4,8 @@ Let a customer approve a shopping assistant in their browser, then return to the
 
 This requires a custom Core integration. Your store hosts the HTTPS routes, signs customers in, verifies consent and checks ownership. `baskrel-oauth` validates requests and builds HTTP responses. `baskrel-customer-postgres` stores grants and one-use handoffs. The starter Storefront does not host these routes.
 
+The scope names in this basket example do not enable [purchase history](buyer-agents.md#where-is-my-latest-order). That requires a dedicated registration and fresh consent.
+
 ## Register a confidential client
 
 Run `baskrel_customer_postgres::migrate` with a migration pool. Create a dedicated `Server::customer` and pass it to `Authority::new` with the store ID. Use a separate issuer, resource and client credentials from [staff OAuth](staff-oauth.md).

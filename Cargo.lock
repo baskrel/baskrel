@@ -620,17 +620,20 @@ dependencies = [
 name = "baskrel-orders-postgres"
 version = "0.45.0"
 dependencies = [
+ "base64 0.23.1",
  "baskrel-access",
  "baskrel-access-postgres",
  "baskrel-cart",
  "baskrel-companies",
  "baskrel-companies-postgres",
  "baskrel-customer-accounts-postgres",
+ "baskrel-customer-postgres",
  "baskrel-inventory",
  "baskrel-inventory-postgres",
  "baskrel-mail",
  "baskrel-mail-postgres",
  "baskrel-mcp",
+ "baskrel-oauth",
  "baskrel-order-workflow",
  "baskrel-orders",
  "baskrel-payments",
@@ -643,6 +646,7 @@ dependencies = [
  "getrandom",
  "hex",
  "hmac",
+ "http",
  "serde",
  "serde_json",
  "sha2",

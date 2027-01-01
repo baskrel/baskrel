@@ -64,7 +64,9 @@ Your store can schedule a store-scoped check for unpaid orders. With a 30-minute
 
 If your shop offers personal purchase history, sign in and check the first purchase in the list. Verified online and counter purchases appear newest first. Filter by channel, date or order status, or search by number or the product name recorded when you bought it. A renamed or discontinued product can still match its old name. Staff order search is separate.
 
-The reviewed Storefront starter has no account history, and the stock assistant cannot look up purchases. The proposed **My account → Orders** page should show the latest purchase with filters cleared, even if the active orders overview is empty. An open order does not mean it is ready for pickup.
+The reviewed Storefront starter does not include **My account → Orders** or **Connected assistants**. In shops with an Orders page, clear filters even if the active orders overview is empty. The public stock assistant cannot look up purchases. If the shop offers **Connected assistants**, approve read access for your personal purchases or your own purchases at one company. Company reviewers can approve a separate connection for all buyers at that company. Disconnect either connection without affecting the other.
+
+Ask “Where is my latest order?” The assistant can list the newest purchase and check its status. Compare the balance with pickup updates or parcel tracking. An open or paid order does not mean it is ready for pickup. This access cannot change an order or make a payment.
 
 ## Why does my completed order show a refund due?
 

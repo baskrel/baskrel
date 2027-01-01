@@ -10,6 +10,8 @@ mod corrections;
 pub use corrections::{BuyerCorrection, BuyerPermission, CorrectionReason, correct_buyer};
 #[cfg(feature = "buyers")]
 mod buyers;
+#[cfg(feature = "assistant")]
+pub use buyers::assistant::DelegatedHistory;
 #[cfg(feature = "buyers")]
 pub use buyers::history::{BuyerCursor, BuyerPage, BuyerQuery, list_buyer_orders};
 #[cfg(feature = "buyers")]

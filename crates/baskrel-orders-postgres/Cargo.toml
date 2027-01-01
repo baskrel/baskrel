@@ -8,12 +8,15 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+assistant = ["buyers", "dep:baskrel-customer-postgres", "dep:baskrel-oauth"]
 buyers = ["dep:baskrel-customer-accounts-postgres", "dep:baskrel-companies", "dep:baskrel-companies-postgres", "dep:getrandom", "dep:sha2", "dep:hex"]
 mcp = ["dep:baskrel-mcp", "dep:baskrel-order-workflow", "dep:hex", "dep:hmac", "dep:sha2"]
 inventory = ["dep:baskrel-inventory-postgres", "dep:baskrel-inventory"]
 payments = ["dep:baskrel-payments", "dep:baskrel-payments-postgres", "dep:baskrel-postgres"]
 
 [dependencies]
+baskrel-customer-postgres = { path = "../baskrel-customer-postgres", optional = true }
+baskrel-oauth = { path = "../baskrel-oauth", optional = true }
 baskrel-companies-postgres = { path = "../baskrel-companies-postgres", optional = true }
 getrandom = { version = "0.4", optional = true }
 baskrel-customer-accounts-postgres = { path = "../baskrel-customer-accounts-postgres", optional = true }
@@ -39,6 +42,8 @@ baskrel-values = { path = "../baskrel-values", features = ["serde"] }
 baskrel-pricing = { path = "../baskrel-pricing" }
 
 [dev-dependencies]
+http = "1"
+base64 = "0.23"
 baskrel-access-postgres = { path = "../baskrel-access-postgres" }
 baskrel-tax-postgres = { path = "../baskrel-tax-postgres" }
 getrandom = "0.4"

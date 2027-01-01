@@ -3,6 +3,8 @@ use baskrel_companies::{Choice, Purchase};
 use baskrel_customer_accounts_postgres as accounts;
 use baskrel_orders::Order;
 
+#[cfg(feature = "assistant")]
+pub(crate) mod assistant;
 pub(crate) mod history;
 
 /// A requested history partition, not authority. Company person IDs here
