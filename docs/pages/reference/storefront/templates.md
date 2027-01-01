@@ -37,3 +37,7 @@ Templates can use MiniJinja’s built-in filters, such as `sort`, `selectattr` a
 - `{{ search.q | urlencode }}` preserves a query in URL parameters. Keep ordinary HTML escaping for customer-visible text.
 
 Keep the [form field names and methods](routes.md#form-submissions) intact. A visible disabled button helps a shopper, but the server makes the final stock decision. See [edit the theme](../../how-to/theme.md).
+
+## Upcoming account preview
+
+The [optional account routes](routes.md#upcoming-account-preview) are not in the [reviewed version](../storefront.md#reviewed-version). [Issue #145](https://github.com/baskrel/baskrel/issues/145) calls for both embedded and live themes to offer My account when enabled and a registration invitation on the guest receipt. Neither a template field nor a submitted customer ID proves identity. The application must derive the buyer from the session.
