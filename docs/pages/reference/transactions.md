@@ -15,13 +15,13 @@ A failed commit or rollback returns a database error. The helper never retries. 
 
 ## Order adapter features
 
-The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/Cargo.toml) has two optional features. Each selected adapter has its own embedded migrations.
+The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/Cargo.toml) has optional `inventory`, `payments` and `mcp` features. The table covers inventory and payments. The separate `mcp` feature exposes staff tools. Each selected adapter has its own embedded migrations.
 
 | Feature selection | Available operations |
 | --- | --- |
-| Neither | `accept`, `accept_selected`, `line_history`, `load`, `apply`, `apply_selected` and `rebuild_order_summary` for orders without payment history or coupled inventory changes, plus `list_orders`, `load_offline_method`, `get_order_summary` and `get_order_summary_by_number` (which read backfilled summary rows even when those orders have payment history). |
-| `inventory` | Adds [`reserve_reviewed` and `load_promises`](../how-to/products/backorders.md#keep-the-reviewed-split-by-line), `increase`, `increase_selected`, `substitute`, `substitute_selected`, `cancel`, `return_line` and `return_bundle_line`. |
-| `payments` | Adds `request_authorize`, `request_capture_from_authorization`, `reconcile` and `reconcile_refund`, plus [`choose_offline_method`, `clear_offline_method`, `record_payment_reference`, `payment_reference_used` and `list_payment_references`](../how-to/selling/payments.md#take-a-bank-transfer-or-cheque). Required when `load`, `apply`, `apply_selected` or `rebuild_order_summary` replays payment revisions. |
+| Neither | `accept`, `accept_selected`, `accept_described`, `PurchaseLabel`, `purchase_labels`, `line_history`, `load`, `apply`, `apply_selected`, `apply_described` and `rebuild_order_summary` for orders without payment history or coupled inventory changes, plus `list_orders`, `load_offline_method`, `get_order_summary` and `get_order_summary_by_number` (which read backfilled summary rows even when those orders have payment history). |
+| `inventory` | Adds [`reserve_reviewed` and `load_promises`](../how-to/products/backorders.md#keep-the-reviewed-split-by-line), `increase`, `increase_selected`, `increase_described`, `substitute`, `substitute_selected`, `substitute_described`, `cancel`, `return_line` and `return_bundle_line`. |
+| `payments` | Adds `request_authorize`, `request_capture_from_authorization`, `reconcile` and `reconcile_refund`, plus [`choose_offline_method`, `clear_offline_method`, `record_payment_reference`, `payment_reference_used` and `list_payment_references`](../how-to/selling/payments.md#take-a-bank-transfer-or-cheque). Required for any operation that replays payment revisions, including `load`, `apply`, `apply_selected`, `apply_described`, coupled inventory changes and `rebuild_order_summary`. |
 | `inventory` and `payments` together | Also adds `unpaid_candidates` and `cancel_if_unpaid` for [timed cancellation](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). |
 
 ## Acceptance and revisions
@@ -32,13 +32,19 @@ Use `accept_selected(tx, id, &meta, &order, &lines)` when a buyer selects option
 
 Retry acceptance with the original `OrderMeta`, choices and labels, even if the catalogue changes. Swapping equal-price sizes, omitting a saved choice through `accept` or attaching choices to a previously plain line on retry returns `Error::Conflict`.
 
+**What did the buyer order before a product was renamed?** After applying orders migration `0022_purchase_labels.sql`, use `accept_described` or `apply_described` instead of the corresponding `_selected` operation. With inventory, use `increase_described` or `substitute_described` for stock changes. Pass the same arguments plus a final `&[PurchaseLabel]`. For each known merchandise name on the new quote, supply its `line_id`, reviewed `name` and optional `variant` text. Use only trusted buyer-facing catalogue text, never notes or personal data. Propagate errors to roll back the transaction. Retry with exactly the same labels in any order.
+
+After authorizing the order, read `purchase_labels(tx, id, through)` in the same transaction as `load`. Match `(revision, label.line_id)` to the original quote at zero or the `Action::Add` quote at that revision for quantities, discounts, tax and totals. Results follow quote order through the inclusive revision. Reductions, returns and refunds do not rewrite those terms. If a label is absent, including on legacy orders, show “Name unavailable” rather than today’s catalogue name.
+
 For an authorized receipt or pick list, `line_history(tx, id, through)` returns configured purchases through that revision, ordered by creation revision and quote position. A plain order starts with no entries. If an edit adds a configured line at revision 1, history through revision 0 stays empty and history through revision 1 includes the new purchase.
 
 For `accept`, `accept_selected` and `Action::Add`, a retry must supply every saved tax code unchanged. Changing or omitting one returns `Error::Conflict`. Where a component has no saved code, the adapter ignores an incoming code and leaves the snapshot unnamed. All other quote terms must match.
 
 `load(tx, id, currency)` locks the order, reads the original quote and replays revisions. For backfilled rows (`summary_revision >= 0`), it verifies the stored projection columns against `Order::summary()` and fails closed with `Error::Invalid` on drift. For a pre-0.45 legacy row (`summary_revision = -1`), `load` still replays the order and skips projection verification until that row is backfilled. The currency must match its stored code.
 
-After migrating an existing pre-0.45 database (`0015_order_read_model.sql`), legacy rows carry `summary_revision = -1` until backfilled once via `rebuild_order_summary::<_, i64>(tx, id, currency, Some(&meta))` (with the `payments` feature enabled for stores with payment history). While any legacy row remains at `summary_revision = -1` anywhere in `baskrel_orders.orders`, all summary queries (`list_orders`, `get_order_summary`, `get_order_summary_by_number`) and unpaid sweeps (`unpaid_candidates`, `cancel_if_unpaid`) fail closed globally with `Error::Invalid`. On a per-order basis, `accept` and `accept_selected` retries, `request_authorize` and live revision mutations (`apply`, `apply_selected`, `reconcile`, `reconcile_refund`, `request_capture_from_authorization`, `cancel`, `increase`, `increase_selected`, `substitute`, `substitute_selected`, `return_line`, `return_bundle_line`) check that target order and fail closed with `Error::Invalid` before checking replays if its `summary_revision` is `-1`.
+After migrating an existing pre-0.45 database (`0015_order_read_model.sql`), legacy rows carry `summary_revision = -1` until backfilled once via `rebuild_order_summary::<_, i64>(tx, id, currency, Some(&meta))` (with the `payments` feature enabled for stores with payment history). While any legacy row remains at `summary_revision = -1` anywhere in `baskrel_orders.orders`, all summary queries (`list_orders`, `get_order_summary`, `get_order_summary_by_number`) and unpaid sweeps (`unpaid_candidates`, `cancel_if_unpaid`) fail closed globally with `Error::Invalid`.
+
+For a single order with `summary_revision = -1`, acceptance retries (`accept`, `accept_selected`, `accept_described`), `request_authorize` and live revision mutations (`apply`, `apply_selected`, `apply_described`, `reconcile`, `reconcile_refund`, `request_capture_from_authorization`, `cancel`, `increase`, `increase_selected`, `increase_described`, `substitute`, `substitute_selected`, `substitute_described`, `return_line`, `return_bundle_line`) fail with `Error::Invalid` before checking replays.
 
 `apply(tx, id, currency, command)` checks a [command](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/src/revisions.rs) against that order and updates the header projection atomically in the same row update as `revision`. The command contains `id`, `expected`, `stamp` and `action`.
 
@@ -47,8 +53,9 @@ For `Action::Add`, pass only the new quote’s classifications to `apply_selecte
 | Condition | Result |
 | --- | --- |
 | New command, current revision and valid action that advances history | Receipt with the new revision and `replayed: false`. |
-| Prior command ID, same actor, expected revision, action and choices | Original revision and `replayed: true`. The first recording time remains in history. |
-| Prior command ID with conflicting terms | `Error::Conflict`. |
+| Prior command ID, same actor, expected revision and action, with matching choices and purchase labels for `Action::Add` | Original revision and `replayed: true`. The first recording time remains in history. |
+| Label validation finds a blank name or supplied variant, embedded NUL, duplicate line ID or line outside the supplied choices | `Error::Invalid` before comparing saved labels. |
+| Prior command ID with conflicting terms, including a valid purchase label set that differs from the saved set | `Error::Conflict`. |
 | New command ID with an outdated expected revision | `Error::Stale`. |
 
 For example, a retry of command 41 that moved revision 2 to 3 still returns revision 3 when the order has reached revision 6. A new command based on revision 2 at that point is stale.
