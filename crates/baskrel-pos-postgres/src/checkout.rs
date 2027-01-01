@@ -573,6 +573,7 @@ impl BasketTerms {
 
 #[derive(sqlx::FromRow)]
 struct SaleDbRow {
+    counter_buyer: Option<i64>,
     register_id: i64,
     opened_session_id: i64,
     completed_session_id: Option<i64>,
@@ -595,6 +596,7 @@ struct SaleDbRow {
 }
 
 struct SaleRow {
+    counter_buyer: Option<i64>,
     register_id: i64,
     opened_session_id: i64,
     completed_session_id: Option<i64>,
@@ -622,7 +624,7 @@ async fn lock_sale_row<'t>(
     order_id: i64,
 ) -> Result<Option<SaleRow>, Error> {
     let row: Option<SaleDbRow> = sqlx::query_as(
-        "SELECT register_id, opened_session_id, completed_session_id,
+        "SELECT counter_buyer, register_id, opened_session_id, completed_session_id,
                 basket_id, basket_revision, basket_terms::text, customer_id,
                 currency, state, channel, stock_reservation_key,
                 shortfall_keys_json::text AS shortfall_keys_json, coupon_id,
@@ -642,6 +644,7 @@ async fn lock_sale_row<'t>(
     let shortfall_keys: Vec<(u64, String)> =
         serde_json::from_str(&t.shortfall_keys_json).map_err(|_| Error::Invalid)?;
     Ok(Some(SaleRow {
+        counter_buyer: t.counter_buyer,
         register_id: t.register_id,
         opened_session_id: t.opened_session_id,
         completed_session_id: t.completed_session_id,
@@ -3290,6 +3293,89 @@ where
     Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
     P: PosPermit,
 {
+    commit_inner(
+        tx,
+        req,
+        lines,
+        None,
+        coupon_usage,
+        gift_cards,
+        bundle_catalog,
+        manual_override_permit,
+    )
+    .await
+}
+
+/// Like [`commit_selected_sale`], with an explicit personal buyer. Consume a
+/// fresh checkout permit for this order and operator, including on retry.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_customer_sale<'t, C, U, Coupon, Cards, Bundles, P>(
+    tx: &mut Transaction<'t, Postgres>,
+    req: &CommitSaleRequest<'_, C, U>,
+    lines: &orders::LineChoices,
+    buyer: &crate::customers::CustomerMatch,
+    permit: impl PosPermit,
+    coupon_usage: &Coupon,
+    gift_cards: &Cards,
+    bundle_catalog: &Bundles,
+    manual_override_permit: Option<P>,
+) -> Result<SaleReceipt, Error>
+where
+    C: Currency,
+    U: Copy + Eq + From<i64> + Into<i64>,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>>
+        + TierScheduleStore<Transaction<'t, Postgres>>
+        + ?Sized,
+    Cards: GiftCardAllocator<Transaction<'t, Postgres>> + ?Sized,
+    Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
+    P: PosPermit,
+{
+    let (person, command) = crate::customers::checkout(permit)?;
+    if person != req.stamp.actor
+        || person != req.order.accepted().actor
+        || command.store != req.store
+        || command.register_id != req.register_id
+        || command.session_id != req.session_id
+        || command.order_id != Some(req.order_id as u64)
+        || req.tier_purchase.is_some()
+    {
+        return Err(Error::Conflict);
+    }
+    let id = buyer.selected_id(tx, req.store).await?;
+    commit_inner(
+        tx,
+        req,
+        lines,
+        Some(id),
+        coupon_usage,
+        gift_cards,
+        bundle_catalog,
+        manual_override_permit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_inner<'t, C, U, Coupon, Cards, Bundles, P>(
+    tx: &mut Transaction<'t, Postgres>,
+    req: &CommitSaleRequest<'_, C, U>,
+    lines: &orders::LineChoices,
+    counter_buyer: Option<i64>,
+    coupon_usage: &Coupon,
+    gift_cards: &Cards,
+    bundle_catalog: &Bundles,
+    manual_override_permit: Option<P>,
+) -> Result<SaleReceipt, Error>
+where
+    C: Currency,
+    U: Copy + Eq + From<i64> + Into<i64>,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>>
+        + TierScheduleStore<Transaction<'t, Postgres>>
+        + ?Sized,
+    Cards: GiftCardAllocator<Transaction<'t, Postgres>> + ?Sized,
+    Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
+    P: PosPermit,
+{
     require_read_committed(tx).await?;
     let actor = validate_common_stamp(req.base_command_id, req.stamp, req.request_key)?;
     let store_id = positive_i64(req.store)?;
@@ -3389,7 +3475,12 @@ where
     };
 
     // 1. Lock/accept order header first.
-    let created = orders::accept_selected(tx, req.order_id, &order_meta, req.order, lines).await?;
+    let created = match counter_buyer {
+        Some(id) => {
+            orders::accept_counter(tx, req.order_id, &order_meta, req.order, lines, id).await?
+        }
+        None => orders::accept_selected(tx, req.order_id, &order_meta, req.order, lines).await?,
+    };
     let order_replayed = !created;
 
     // Pre-check register location and basket catalog variants/locations strictly BEFORE
@@ -3598,6 +3689,7 @@ where
             || sale.basket_id != expected_basket_id
             || sale.basket_revision != expected_basket_rev_i64
             || sale.customer_id != expected_customer_id
+            || sale.counter_buyer != counter_buyer
             || sale.channel != req.channel
             || sale.coupon_id != expected_coupon_id
             || sale.stock_reservation_key != prepared_stock.reservation_key
@@ -3793,13 +3885,13 @@ where
               currency, state, channel, stock_reservation_key, shortfall_keys_json,
               coupon_id, coupon_request_key, gift_card_request_key,
               order_gross_minor, cash_rounding_delta_minor, created_at_ms, settled_at_ms,
-              request_key, complete_request_key, basket_terms)
+              request_key, complete_request_key, basket_terms, counter_buyer)
              VALUES ($1, $2, $3, $4, $5,
                      $6, $7, $8,
                      $9, $10, $11, $12, $13::text::jsonb,
                      $14, $15, $16,
                      $17, $18, $19, $20,
-                     $21, NULL, $22::text::jsonb)",
+                     $21, NULL, $22::text::jsonb, $23)",
         )
         .bind(store_id)
         .bind(req.order_id)
@@ -3831,6 +3923,7 @@ where
                 .transpose()
                 .map_err(|_| Error::Invalid)?,
         )
+        .bind(counter_buyer)
         .execute(&mut **tx)
         .await
         .map_err(|err| {
@@ -3936,6 +4029,9 @@ where
         }
     }
 
+    if !order_replayed && sale_state == SaleState::Completed {
+        crate::customers::publish(tx, req.order_id, counter_buyer).await?;
+    }
     Ok(SaleReceipt {
         order_id: req.order_id,
         state: sale_state,
@@ -4370,6 +4466,9 @@ where
         })?;
     }
 
+    if !expected_replayed {
+        crate::customers::publish(tx, req.order_id, sale.counter_buyer).await?;
+    }
     Ok(SaleReceipt {
         order_id: req.order_id,
         state: SaleState::Completed,

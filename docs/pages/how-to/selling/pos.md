@@ -33,8 +33,18 @@ A scan alone cannot identify which size the customer wants when two sizes share 
 The register's `BarcodeLookup::lookup(store, code)` is synchronous. Your application can supply the resolved `CatalogLookupItem` from memory or keep its existing mapping.
 
 - **Price on the spot.** Use a `Custom` line for a repair fee or an item that isn't in the catalogue.
-- **Named customer.** Call `set_customer` on the basket.
+- **Commercial customer ID.** Call `set_customer` on the basket. This does not grant access to the sale.
 - **Discount.** Call `set_coupon` for one coupon, or `set_manual_override` for a staff discount.
+
+## Choose a personal buyer
+
+Can two customers share a phone number? Yes. Show matching names and let the cashier choose or continue anonymously. Do not select a match automatically, even if only one name appears.
+
+1. Apply accounts migration `0005_counter_directory.sql`, orders migrations through `0024_buyer_corrections.sql` and POS migration `0004_counter_buyer.sql` before using this path. Grant settlement writers `INSERT` on `baskrel_orders.purchase_buyers` and `SELECT` on `baskrel_orders.buyer_assignments` for retries. Review [privacy coverage](../operations/profile-retention.md) first.
+2. Authorize `PosPermission::Checkout` under current store authority for each operation. Pass a fresh `PosPermit` to `baskrel_pos_postgres::customers::lookup_customers(tx, permit, contact)`. Use `Contact::Email` (case-insensitive ASCII) or `Contact::Phone` (`+` and 7–15 digits, no leading zero). Only counter directory entries match, not account profiles or order contacts. Keep each `CustomerMatch` on the server and display only its escaped `name()`.
+3. For a new customer, allocate a fresh store-local ID on the server. Call `create_customer(tx, permit, id, name, contact)` instead of `record_customer`. Retry with the same ID and details. This creates a customer and directory entry, not an account. It sends no challenge, receipt or marketing message.
+4. For an explicit choice call `checkout::commit_customer_sale(tx, &request, &lines, &chosen, permit, coupons, cards, bundles, override_permit)` in `baskrel_pos_postgres`. Bind the checkout permit to the store, register, session and order ID. Use the authorized cashier as the actor for both stamps. Supply the reviewed line choices below, even for plain items. Do not supply a company tier purchase. For anonymous checkout use `commit_sale` or `commit_selected_sale` instead.
+5. Keep the same choice on first-leg retries. A partial payment saves the choice, but only completion grants access. An abort grants none. A customer can use [personal lookup](../operations/accounts.md#find-a-personal-order) through an independently verified account, including one enrolled later. Never treat the lookup contact as proof of identity.
 
 ## Check the amount and change
 
@@ -130,9 +140,11 @@ settled true
 
 ## Commit or recover the sale
 
-Use `commit_sale` for plain baskets. For a sale with choices, including one without a saved basket, use `commit_selected_sale`. Both take a `READ COMMITTED` transaction. Include the reviewed order, a nonblank `channel` (trimmed to 1–64 bytes with no control characters, required even for sales without stock lines), optional `order_number`, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key, `channel` and `order_number` unchanged on retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
+For a [selected buyer](#choose-a-personal-buyer), use `commit_customer_sale` for both plain and configured baskets. For anonymous checkout use `commit_sale` for plain baskets and `commit_selected_sale` for configured items, including sales without a saved basket.
 
-If any line has a configured selection, `commit_selected_sale` requires a positive whole number of units on every product and custom line. It rejects shipping and fee lines. These checks apply to the entire order, even without a saved basket.
+All three take a `READ COMMITTED` transaction. Include the reviewed order, a nonblank `channel` (trimmed to 1–64 bytes with no control characters, required even for sales without stock lines), optional `order_number`, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key, `channel` and `order_number` unchanged on retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
+
+If any line has a configured selection, `commit_selected_sale` and `commit_customer_sale` require a positive whole number of units on every product and custom line. They reject shipping and fee lines. These checks apply to the entire order, even without a saved basket.
 
 For a new sale, have the host check the catalogue in the same transaction. With the PostgreSQL catalogue, pass the saved values and whole quantities in thousandths to `review_items`. Check current prices, tax, channel and eligibility against the reviewed terms. Build `baskrel_orders_postgres::LineChoices` by line ID. Supply `Some(Purchase)` with the checked selection, variant, SKU and ordered display labels for each configured product. Use `None` for plain products, custom lines and bundle parents. Map each selected line to its own quantity of that same physical variant at the register location. Reject alternate stock IDs and pack conversions for these lines.
 

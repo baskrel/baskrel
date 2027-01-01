@@ -68,6 +68,12 @@ If your shop offers personal purchase history, sign in and check the first purch
 
 A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase currently assigned to them personally. After a transfer to another personal customer, the replacement customer’s verified accounts gain access and the former buyer loses it. A company assignment gives neither buyer personal access. Erasing the assignment removes access. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.
 
+## Can the cashier add a counter sale to my history?
+
+Yes, if the shop uses the counter directory. An authorized cashier can look up your email or phone, see matching names and choose yours. You can also continue anonymously or have the cashier create a record with your name and one contact. No account, code or message is required at checkout.
+
+Only a completed sale appears in personal lookup. To see it online later, verify your right to that customer record separately. A shared phone number alone is not proof.
+
 ## Is my order ready for pickup, and what do I still owe?
 
 In a shop with personal order lookup, ask for your order by number. Check the shop’s pickup messages or the quantities and tracking details for each parcel. Payment alone does not mean an order is ready. The receipt can show the original items, discounts, delivery and tax alongside substitutions, returns and payments. A completed purchase can still have a refund due.
