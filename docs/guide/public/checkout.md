@@ -66,6 +66,10 @@ If your shop offers personal purchase history, sign in and check the first purch
 
 The reviewed Storefront starter has no account history, and the stock assistant cannot look up purchases. The proposed **My account → Orders** page should show the latest purchase with filters cleared, even if the active orders overview is empty. An open order does not mean it is ready for pickup.
 
+## Why does my completed order show a refund due?
+
+If your shop offers purchase details, open the order number in **My account → Orders**. Compare the original items with the timeline. A return after completion can lower the total. **Refund due** is money the shop still owes you. **Refunded** counts only confirmed refunds. Check the quantities in each shipment separately. A tracking number does not mean every item has shipped.
+
 ## Can I look up a personal order by number?
 
 A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase currently assigned to them personally. After a transfer to another personal customer, the replacement customer’s verified accounts gain access and the former buyer loses it. A company assignment gives neither buyer personal access. Erasing the assignment removes access. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.

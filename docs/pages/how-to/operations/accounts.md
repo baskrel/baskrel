@@ -143,7 +143,7 @@ At checkout, copy the selected `StoredAddress.address` (`PostalAddress`) into an
 
 Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../../reference/transactions.md#acceptance-and-revisions) first. The server authenticates the shopper and builds `BuyerSession { store, account, revision }` from trusted session data. Never accept these fields from a lookup form.
 
-1. In a read-committed transaction call `accept_for_buyer(tx, id, &meta, &order, &lines, &labels, session, None)` for personal checkout. Keep the commercial `OrderMeta.customer_id` and audit actor unchanged. For a company purchase, verify the session revision first, map the customer to the correct person on the server and pass `Some(purchase)` from [company checkout](companies.md) in that transaction. The host owns that mapping. Never reuse a purchase from another person or transaction.
+1. In a read-committed transaction call `accept_for_buyer(tx, id, &meta, &order, &lines, &labels, session, None)` for personal checkout. Keep the commercial `OrderMeta.customer_id` and audit actor unchanged. For a company purchase, verify the session revision first, use the verified customer ID as the membership person ID and pass `Some(purchase)` from [company checkout](companies.md) in that transaction. Never reuse a purchase from another person or transaction.
 2. Lock the account before company records and the order, then reserve stock. Propagate every error. Keep the original identity, choices and labels on retries. A second verified account can read a personal order but cannot replay the first account’s checkout.
 3. For each lookup start a fresh read-committed transaction and call `buyer_order(tx, session, PurchaseRef::Number("A12"))` or use `PurchaseRef::Id(820)`. Both acceptance and lookup lock the account and check current standing and revision. Return the `BuyerOrder` only after commit. Show the same not-found response for every `Ok(None)`. Never fall back to staff lookup.
 
@@ -168,6 +168,8 @@ After commit, new lookups check the replacement assignment. A correction changes
 ## Show personal purchase history
 
 **Where is my latest order?** For the [proposed Storefront account preview](../../reference/storefront/routes.md#upcoming-account-preview), test that **My account → Orders** with filters cleared starts with the latest personal purchase, even if it is no longer open. Check search by number or purchased name and filters for status, channel and date. Signing up after checkout must not add earlier guest purchases.
+
+To test [purchase details #150](https://github.com/baskrel/baskrel/issues/150), select the order number with the keyboard. Compare the original items with the current total. Read **Lifecycle**, **Balance** and **Fulfilment** separately. A completed order can still show a refund due after a return. Check **Timeline** for recorded changes, shipment quantities, tracking numbers and messages for the buyer. Don’t infer pickup or delivery from a payment. Use **Back to orders** to return to the list. Sign out, then check that reopening the detail URL reveals no purchase.
 
 In addition to the permissions for single-order lookup, grant the trusted history reader `SELECT` on `baskrel_orders.purchase_labels`. Every page references this table, even without a search term.
 

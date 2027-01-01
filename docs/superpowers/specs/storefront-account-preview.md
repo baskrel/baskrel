@@ -16,6 +16,23 @@
 - List personal purchases newest first, five per page. Search by purchased name or order number and filter by status, channel and date. Convert inclusive UTC end dates to the next midnight before calling Core’s exclusive upper bound. Keep the continuation on the server and recheck the browser and account for each page.
 - Verify that both themes show the same fields on desktop and mobile and that clearing filters restores the latest purchase. Never expose these records through the starter stock connector.
 
+## Purchase details preview (#150)
+
+[Build purchase details and timeline UI](https://github.com/baskrel/baskrel/issues/150) extends the proposed personal history above. Its acceptance criteria are:
+
+> - [ ] Show historical product labels, variants, quantities, financial breakdown, separate lifecycle, balance and fulfilment, applicable tracking and customer notes.
+> - [ ] Render only recorded events. Exercise substitutions, returns, cancellation, partial delivery and a completed order with a refund due.
+> - [ ] Verify escaped imported content, no sensitive fields and identical responses for missing and foreign URLs, including after logout or account change.
+> - [ ] Exercise embedded and live themes, keyboard navigation and mobile layouts. Document the customer journey.
+
+### Proposed detail contract for testing
+
+- In `account-shop`, link the displayed number in both lists to `GET /account/orders/{id}` using the row’s order ID. Call Core’s `buyer_detail` with the current verified buying context and CAD, not a staff lookup or the latest session receipt. Commit before rendering. Set `Cache-Control: no-store`. Expect the same empty 404 for missing and foreign orders, after logout and after switching to another buyer.
+- With [company shopping #151](https://github.com/baskrel/baskrel/issues/151), switch between personal shopping and two active memberships. Only links from the selected history should open. Expiring the pricing agreement should preserve history. Revoking membership should deny the next detail request.
+- In `templates/purchase.html`, show **Lifecycle**, **Balance** and **Fulfilment** separately. Compare **Original purchase** with **Current totals**. A return after completion can leave a **Refund due**. Do not count it as **Refunded** until confirmed.
+- Start **Timeline** with acceptance. Merge recorded changes, shipments and customer-visible notes in time order. Show quantities per line and retained tracking numbers. Never infer delivery or collection. Escape all imported text. Keep private evidence and internal messages out of the page.
+- In embedded and live themes, use the keyboard to open the number and follow **Back to orders** to the unfiltered list. Check desktop and narrow mobile layouts with two fictional buyers.
+
 ## Sign-in and registration (#145)
 
 Requirements from [Storefront accounts #145](https://github.com/baskrel/baskrel/issues/145), quoted here to distinguish the proposal from the reviewed guest release:
