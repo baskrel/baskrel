@@ -60,7 +60,11 @@ To change an unrevoked membership, authorize the change in the host and call `up
 
 **One company.** Authorize the removal. If [buyer assistants](buyer-agents.md) are enabled, call `revoke_membership_grants` for the exact store, company and membership before `revoke_membership` in the same transaction. Supply the current membership revision. Verify that the old company purchase fails checkout and that personal access is unaffected. Cancel obsolete invitations separately.
 
-**Full suspension.** With customer accounts and delegation installed, enable the account adapter’s `customer` feature. In one `READ COMMITTED` transaction, call `block_account_and_revoke_delegations` and then `revoke_all_for_buyer` with the mapped **person ID**. Without delegation, use `block_account` before revoking memberships. Keep the lock order of accounts, grants, companies and memberships. Roll back the entire operation on error.
+**Full suspension.** Prevent enrollment and reactivation for this customer in the host while suspended. Serialize that decision with enrollment. Blocking one account does not block the others. In one `READ COMMITTED` transaction:
+
+1. Page through `list_accounts_by_customer` and call `block_account` for each unblocked account in ascending account ID order. Do not block an already blocked or erased account again.
+2. With delegation installed, call `revoke_account_grants` for every linked account, including blocked ones. For a single active account the account adapter’s `customer` feature provides `block_account_and_revoke_delegations` to combine these two steps.
+3. Call `revoke_all_for_buyer` with the mapped **person ID**. Keep the lock order of accounts, grants, companies and memberships. Roll back the entire operation on error.
 
 A repeat `revoke_membership` on an already revoked membership returns `Conflict`. Reload the record to confirm the first removal. `revoke_all_for_buyer` returns only the memberships changed by this call, including future ones that had no revocation time.
 

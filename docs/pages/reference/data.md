@@ -133,6 +133,7 @@ Created by `baskrel-customer-accounts-postgres`.
 | --- | --- |
 | `tier_defs` | `store`, `tier_key`, `approval_required`, `active`, `revision`, `updated_by`, `updated_at_ms` |
 | `profile_field_defs` | `store`, `field_key`, `required`, `max_len`, `active`, `revision`, `updated_by`, `updated_at_ms` |
+| `customers` | `store`, `customer_id` |
 | `accounts` | `store`, `account_id`, `customer_id`, `request_key`, `request_fingerprint`, `tier_key`, `approval_status`, `blocked`, `blocked_reason_code`, `revision`, `profile_json`, `created_at_ms`, `updated_at_ms`, `updated_by`, `erased_at_ms` |
 | `account_events` | `id`, `store`, `account_id`, `revision`, `kind`, `from_status`, `to_status`, `from_tier`, `to_tier`, `reason_code`, `actor`, `at_ms` |
 | `addresses` | `store`, `address_id`, `account_id`, `kind`, `label`, `is_default`, `recipient_name`, `company`, `line1`, `line2`, `city`, `region`, `postal_code`, `country`, `phone`, `revision`, `created_at_ms`, `updated_at_ms`, `updated_by` |

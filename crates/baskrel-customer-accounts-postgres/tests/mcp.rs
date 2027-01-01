@@ -664,6 +664,21 @@ async fn profile_edits_preserve_hidden_fields_and_standing_rules() {
             .unwrap();
         assert!(matches!(receipt["replayed"], Field::Flag(replayed) if replayed == expected));
     }
+    baskrel_customer_accounts_postgres::register_verified_account(
+        &mut tx,
+        store,
+        &RegistrationInput {
+            account_id: 12,
+            customer_id: 100,
+            request_key: "second".into(),
+            tier_key: "retail".into(),
+            profile: Default::default(),
+        },
+        1,
+        100,
+    )
+    .await
+    .unwrap();
     assert!(
         host.prepare(&mut tx, "accounts.register", &preview)
             .await

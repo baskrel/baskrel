@@ -27,8 +27,9 @@ pub use privacy::{
 pub use store::block_account_and_revoke_delegations;
 pub use store::{
     assign_tier, block_account, checkout_signup_and_guard, enforce_login_standing,
-    list_account_events, list_accounts, load_account, load_account_by_customer, register_account,
-    register_for_checkout, set_approval_status, unblock_account, update_profile,
+    list_account_events, list_accounts, list_accounts_by_customer, load_account,
+    load_account_by_customer, record_customer, register_account, register_for_checkout,
+    register_verified_account, set_approval_status, unblock_account, update_profile,
     upsert_profile_field_def, upsert_tier_def, verify_session_revision,
 };
 pub use types::{

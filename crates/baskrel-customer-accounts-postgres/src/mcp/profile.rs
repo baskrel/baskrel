@@ -103,7 +103,7 @@ pub fn tools() -> Vec<Tool<ProfileCommand, ProfileSnapshot>> {
     vec![
         Tool {
             name: "accounts.register",
-            description: "Register the scoped customer under an active tier. Supply an object of profile field strings in profile_json.",
+            description: "Register a new customer under an active tier, not another account for an existing customer. Supply an object of profile field strings in profile_json.",
             permission: Register,
             inputs: &[
                 Input::Text("customer_id", 19),
@@ -379,12 +379,12 @@ impl Proposal {
                     return Err(Error::Unavailable);
                 }
                 let registration = self.registration(account_id)?;
-                let fingerprint = compute_request_fingerprint(actor.store, &registration);
+                let fingerprint = compute_request_fingerprint(actor.store, &registration, false);
                 let matches: Vec<bool> = sqlx::query_scalar(
                     "SELECT account_id = $2 AND customer_id = $3 AND request_key = $4
                             AND request_fingerprint = $5 AND erased_at_ms IS NULL
                      FROM baskrel_customer_accounts.accounts
-                     WHERE store = $1 AND (account_id = $2 OR customer_id = $3 OR request_key = $4)
+                     WHERE store = $1 AND (account_id = $2 OR request_key = $4)
                      ORDER BY account_id FOR UPDATE",
                 )
                 .bind(store)
@@ -399,6 +399,17 @@ impl Proposal {
                     [true] => return Ok(Locked::Replay { account_id }),
                     [] => {}
                     _ => return Err(Error::Unavailable),
+                }
+                // Staff signup is not proof of entitlement to an existing customer.
+                if sqlx::query("SELECT FROM baskrel_customer_accounts.customers WHERE store = $1 AND customer_id = $2")
+                    .bind(store)
+                    .bind(customer as i64)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(|_| Error::Unavailable)?
+                    .is_some()
+                {
+                    return Err(Error::Unavailable);
                 }
                 let tier = lock_active_tier_for_share(tx, store, tier)
                     .await

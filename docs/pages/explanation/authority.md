@@ -24,7 +24,7 @@ The [customer delegation adapter](https://github.com/baskrel/baskrel/blob/main/c
 
 ## Why suspension needs a wider check
 
-A blocked customer account changes the picture. Its revision lets the store reject an old login through `verify_session_revision`. The [full suspension workflow](../how-to/operations/company-approval.md) also closes account delegations and revokes existing memberships. Coordinating those writes prevents another worker from relying on a partially applied suspension.
+A blocked account’s revision lets the store reject an old login through `verify_session_revision`. Other accounts for the same customer keep their own standing and grants. [Full suspension](../how-to/operations/company-approval.md#remove-access) requires the store to prevent new enrollment, block every linked account, revoke each account’s delegations and revoke the buyer’s memberships. Coordinating those writes prevents another worker from relying on a partially applied suspension.
 
 An invitation waiting for approval can survive this change. The manager reviewing it may still have a valid login and permission to admit buyers. The **invited buyer’s** account standing is the additional fact that determines whether admission can proceed. Checking only the manager would miss the suspension.
 

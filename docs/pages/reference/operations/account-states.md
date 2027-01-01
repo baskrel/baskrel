@@ -30,13 +30,13 @@
 
 Once an account has `erased_at_ms = Some(...)`, it cannot be resurrected: `register_account` replays, `update_profile`, `set_approval_status`, `assign_tier`, `block_account`, `unblock_account`, `save_address` and `delete_address` all return `Error::Invalid`, and MCP mutation tool preparation rejects erased accounts with `InvalidArguments`.
 
-For example, moving a disapproved trade buyer to retail leaves them disapproved. Unblocking that buyer still leaves sign-in denied. With the `customer` feature, `block_account_and_revoke_delegations` returns the blocked account and revoked grant count. [Revoke company memberships](../../how-to/operations/company-approval.md#remove-access) separately in the same transaction for full suspension.
+For example, moving a disapproved trade buyer to retail leaves them disapproved. Unblocking that buyer still leaves sign-in denied. With the `customer` feature, `block_account_and_revoke_delegations` returns the blocked account and revoked grant count. [Full suspension](../../how-to/operations/company-approval.md#remove-access) must cover all linked accounts, grants and company memberships.
 
 ## Registration and profile input
 
 | Input | Accepted values |
 | --- | --- |
-| Store, account, customer, actor, expected revision | Positive integers fitting PostgreSQL `bigint`. Account ID, customer ID and registration key are each unique within the store. |
+| Store, account, customer, actor, expected revision | Positive integers fitting PostgreSQL `bigint`. Account ID and registration key are unique within the store. Several accounts can link to one customer. |
 | Account timestamps | Positive milliseconds. Account edits cannot predate account creation. |
 | Tier, field and reason keys | 1–64 ASCII bytes. Start with a lowercase letter or digit. Remaining characters may also include `.`, `_` and `-`. |
 | Registration request key | 1–128 bytes. No leading or trailing whitespace or control characters. |
@@ -45,11 +45,13 @@ For example, moving a disapproved trade buyer to retail leaves them disapproved.
 
 `ProfileFieldDefInput` has `field_key`, `active`, `required` and `max_len`. There is no per-tier or per-view visibility setting. Account and registration debug output omits profile values. Load and list results contain the full profile.
 
-The registration fingerprint covers store, account ID, customer ID, request key, tier key and all submitted profile pairs. A matching retry on an active account returns the **current account** with `replayed = true` before checking current tier and field definitions, and a changed fingerprint under that key gives `Conflict`. Once an account has been erased (`erased_at_ms.is_some()`), `request_fingerprint` is cleared to `[0u8; 32]` and any `register_account` replay under its request key returns `Error::Invalid`.
+The registration fingerprint covers the operation, store, account ID, customer ID, request key, tier key and all submitted profile pairs. A matching retry on an active account returns the **current account** with `replayed = true` before checking current tier and field definitions. Switching between `register_account` and `register_verified_account` with the same key returns `Conflict`, even with identical inputs. Changing any other fingerprint input under that key also gives `Conflict`. Once an account has been erased (`erased_at_ms.is_some()`), `request_fingerprint` is cleared to `[0u8; 32]` and replaying either operation under its request key returns `Error::Invalid`.
 
 ## Directory and staff access
 
-`load_account` and `load_account_by_customer` return an optional account within one store. `list_accounts` accepts optional approval and blocked filters. `Some(false)` selects only unblocked rows, `Some(true)` only blocked rows and `None` both. Results are ordered by ascending account ID, strictly after the supplied ID. The limit is 1–500.
+`load_account` looks up one account within a store. `load_account_by_customer` returns `None` for no account and `Conflict` for several. Use `list_accounts_by_customer` to page through all linked profiles, including blocked and erased accounts. For privacy export or erasure, pass the specific account ID. A customer ID alone returns `Invalid` if ambiguous.
+
+`list_accounts` accepts optional approval and blocked filters. `Some(false)` selects only unblocked rows, `Some(true)` only blocked rows and `None` both. Both lists sort by ascending account ID, strictly after the supplied ID. The limit is 1–500.
 
 In the original `mcp` registry, `Lookup` and `ListDirectory` require routine access. `SetApproval`, `AssignTier`, `BlockAccount` and `UnblockAccount` require confirmation tied to the expected revision. The host authorizes direct adapter calls and filters returned records. See [staff tools](../../how-to/operations/staff-mcp.md).
 

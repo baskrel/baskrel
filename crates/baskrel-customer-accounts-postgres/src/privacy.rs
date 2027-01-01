@@ -68,7 +68,7 @@ async fn find_matching_account(
                ($2::bigint IS NOT NULL AND account_id = $2)
                OR ($3::bigint IS NOT NULL AND customer_id = $3)
            )
-         ORDER BY account_id ASC
+         ORDER BY (account_id = $2) DESC, account_id ASC LIMIT $4
          FOR UPDATE"
     } else {
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
@@ -81,33 +81,29 @@ async fn find_matching_account(
                ($2::bigint IS NOT NULL AND account_id = $2)
                OR ($3::bigint IS NOT NULL AND customer_id = $3)
            )
-         ORDER BY account_id ASC"
+         ORDER BY (account_id = $2) DESC, account_id ASC LIMIT $4"
     };
     let rows = sqlx::query_as::<_, AccountRow>(sql)
         .bind(store_i)
         .bind(account_i)
         .bind(customer_i)
+        // Lock only the requested account. A customer-only lookup must detect ambiguity.
+        .bind(if account_i.is_some() { 1_i64 } else { 2 })
         .fetch_all(&mut **tx)
         .await?;
 
-    match rows.len() {
-        0 => Ok(None),
-        1 => {
-            let row = rows.into_iter().next().ok_or(Error::Invalid)?;
-            if let Some(aid) = account_i
-                && row.account_id != aid
-            {
-                return Err(Error::Invalid);
-            }
-            if let Some(cid) = customer_i
-                && row.customer_id != cid
-            {
-                return Err(Error::Invalid);
-            }
-            Ok(Some(CustomerAccount::try_from(row)?))
-        }
-        _ => Err(Error::Invalid),
+    if account_i.is_none() && rows.len() > 1 {
+        return Err(Error::Invalid);
     }
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    if account_i.is_some_and(|id| row.account_id != id)
+        || customer_i.is_some_and(|id| row.customer_id != id)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(CustomerAccount::try_from(row)?))
 }
 
 async fn erase_locked_account(
@@ -179,7 +175,7 @@ async fn erase_locked_account(
 ///
 /// Requires at least one positive identifier (`account_id` or `customer_id`). When both are
 /// supplied, verifies that they resolve to the same account and returns `Err(Error::Invalid)`
-/// otherwise.
+/// otherwise. A customer alone must identify at most one account.
 pub async fn export_account_personal_data(
     tx: &mut Tx<'_>,
     store: u64,
