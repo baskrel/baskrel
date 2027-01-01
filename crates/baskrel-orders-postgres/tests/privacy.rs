@@ -95,6 +95,139 @@ fn sample_contact(email: &str, line1: &str) -> OrderContact {
     }
 }
 
+#[cfg(feature = "buyers")]
+#[tokio::test]
+#[ignore]
+async fn guest_access_is_one_purchase_until_the_exclusive_deadline() {
+    use baskrel_orders_postgres::guest::*;
+    let mut db = connect_fresh().await;
+    let (guest, proof, link) = transaction::<_, Error>(&mut db, async |tx| {
+        let id = 87500481;
+        let store = 875004;
+        let meta = OrderMeta {
+            channel: Some("online".into()),
+            ..OrderMeta::for_store(store)
+        };
+        accept(tx, id, &meta, &sample_order(1000)).await?;
+        save_order_contact(
+            tx,
+            id,
+            1,
+            &sample_contact("first@example.org", "123 Example"),
+            17,
+            1000,
+        )
+        .await?;
+        let guest = Guest { store, id };
+        let link = guest.issue(tx, Default::default(), || 1000).await?.unwrap();
+        assert_eq!(link.destination(), "first@example.org");
+        assert_eq!(format!("{link:?}"), "[redacted]");
+        let view = guest
+            .track(tx, link.secret(), || 2_592_000_999)
+            .await?
+            .unwrap();
+        assert_eq!((view.gross_minor, view.items[0].thousandths), (2100, 2000));
+        assert!(!format!("{view:?}").contains("Example"));
+        assert!(
+            guest
+                .track(tx, link.secret(), || 2_592_001_000)
+                .await?
+                .is_none()
+        );
+        assert!(
+            Guest { id: id + 1, store }
+                .track(tx, link.secret(), || 1000)
+                .await?
+                .is_none()
+        );
+        assert!(
+            guest
+                .track(tx, "first@example.org", || 1000)
+                .await?
+                .is_none()
+        );
+        let edited = sample_contact("changed@example.org", "456 Example");
+        let permit = mint_confirmed_permit(
+            store,
+            17,
+            OrderContactCommand::new(store, id, 0, 2, &edited, None).unwrap(),
+        );
+        update_order_contact(tx, id, 0, 2, &edited, None, permit, 2000).await?;
+        assert!(
+            guest
+                .challenge(tx, "changed@example.org", || 3000)
+                .await?
+                .is_none()
+        );
+        let proof = guest
+            .challenge(tx, "first@example.org", || 3000)
+            .await?
+            .unwrap();
+        assert_eq!(proof.destination(), "first@example.org");
+        assert!(
+            guest
+                .replace(tx, link.secret(), Default::default(), || 4000)
+                .await?
+                .is_none()
+        );
+        assert!(guest.track(tx, link.secret(), || 4000).await?.is_some());
+        Ok((guest, proof, link))
+    })
+    .await
+    .unwrap();
+    let mut db2 = connect_fresh().await;
+    let rotate = async |conn: &mut PgConnection| {
+        transaction::<_, Error>(conn, async |tx| {
+            guest
+                .replace(tx, proof.secret(), Lifetime(1.try_into().unwrap()), || 5000)
+                .await
+        })
+        .await
+        .unwrap()
+    };
+    let (a, b) = tokio::join!(rotate(&mut db), rotate(&mut db2));
+    assert_ne!(a.is_some(), b.is_some());
+    let new = a.or(b).unwrap();
+    transaction::<_, Error>(&mut db, async |tx| {
+        assert!(guest.track(tx, link.secret(), || 6000).await?.is_none());
+        assert!(guest.track(tx, new.secret(), || 6000).await?.is_some());
+        assert!(
+            guest
+                .track(tx, new.secret(), || 86_405_000)
+                .await?
+                .is_none()
+        );
+        let proof = guest
+            .challenge(tx, "first@example.org", || 6000)
+            .await?
+            .unwrap();
+        erase_order_personal_data(tx, guest.store, None, Some("first@example.org"), 0, 7000)
+            .await?;
+        assert!(guest.track(tx, new.secret(), || 7001).await?.is_none());
+        assert!(
+            guest
+                .replace(tx, proof.secret(), Default::default(), || 7001)
+                .await?
+                .is_none()
+        );
+        assert!(
+            guest
+                .challenge(tx, "first@example.org", || 7001)
+                .await?
+                .is_none()
+        );
+        assert!(
+            guest
+                .issue(tx, Default::default(), || 7001)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 fn parcel(at_ms: i64, tracking_number: &str) -> Shipment {
     Shipment {
         id: 1,

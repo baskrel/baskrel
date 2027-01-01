@@ -29,6 +29,8 @@ pub use choices::{LineChoices, Purchase, line_history};
 mod labels;
 pub use labels::{PurchaseLabel, purchase_labels};
 mod contacts;
+#[cfg(feature = "buyers")]
+pub mod guest;
 pub use contacts::{
     OrderContact, OrderContactCommand, OrderContactPermission, OrderContactReceipt,
     OrderContactRevision, StoredOrderContact, load_order_contact, load_order_contact_history,

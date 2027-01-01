@@ -104,6 +104,10 @@ Ask to advance the current fulfilment stage. Closing the order requires a separa
 
 Check the order balance, then ask separately for payment history. Preview the amount, currency and tender. A hold reserves funds. Capture the reviewed final amount against the right authorization, or void the entire unused hold. For a manual payment, record only money the store has verified it received. Include the transfer or cheque reference, but no bank account details. A warning appears if the store has already used that reference. Sign each operation separately with a passkey on the store site. Keep card details out of chat.
 
+## How do I track a guest order?
+
+If the shop offers tracking, request a private link at checkout. Anyone with it can see that purchase’s original items, totals, payment progress and shipment count. Never paste it into chat. The link normally lasts 30 days. For a replacement, use the order number and original email to request verification. Only the latest verification message works, for 15 minutes. Confirming it invalidates the old tracking link. Signing up later does not add this purchase to your account.
+
 ## Which orders are waiting for a bank transfer?
 
 Ask for open orders with the bank transfer method and a balance due. You need access to balances. The saved method shows how the buyer said they would pay, not that the money arrived. These orders are not cancelled automatically, so review old ones and cancel them if the money never comes. The method and its instructions come from the store.

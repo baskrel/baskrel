@@ -260,6 +260,7 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | `purchase_labels` | `order_id`, `revision`, `line_id`, `name`, `variant` |
 | `purchase_buyers` | One live assignment per `order_id`, `revision` starting at zero, nullable `customer_id`, `account_id`, `company_id`, `membership_id`. A null customer marks erasure. The order supplies the store. No legacy backfill. |
 | `buyer_corrections` | Restricted previous assignments keyed by order and revision, with command ID, staff actor, reason code and recording time. |
+| `guest_tracking` | One opt-in per order. Stores SHA-256 digests and deadlines, never a raw link or a second email. Revocation clears both digests. |
 | `buyer_assignments` | Restricted view of past and live assignment identifiers. Revision zero binds acceptance retries. Never grant purchase access from this view. |
 | `line_metadata` | `order_id`, `revision`, `line_id`, `description`, `sku`, `label` |
 | `line_stock_components` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `quantity_thousandths` |

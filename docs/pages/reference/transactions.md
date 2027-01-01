@@ -13,6 +13,14 @@ A local order command can change several records in one PostgreSQL transaction. 
 
 A failed commit or rollback returns a database error. The helper never retries. A lost acknowledgment leaves the outcome uncertain. A local retry requires current authorization and the original command identity.
 
+## Guest tracking
+
+Enable `buyers` in `baskrel-orders-postgres` and migrate orders through `0025_guest_tracking.sql` after `0024`. Grant checkout `INSERT` and recovery `UPDATE` on `baskrel_orders.guest_tracking`. Both and the reader need `SELECT` on that table, `order_contact_revisions`, `purchase_buyers` and `orders`, plus permission to lock the order (`UPDATE` on at least one order column). The reader also needs `SELECT` on `quote_lines`, `purchase_labels` and `shipments`. Include the [privacy grants](../how-to/operations/profile-retention.md).
+
+1. Accept a new unassigned `online` purchase and call `save_order_contact` with the guest email. Only for an opt-in, call `guest::Guest { store, id }.issue` in that same transaction. Pass `Lifetime::default()` (30 days) or a positive number of days in `Lifetime`, and a trusted Unix millisecond clock. Never issue from a public lookup.
+2. After commit, send the secret only to `Delivery::destination()`. Keep secrets out of request URLs, logs, analytics and caches. Pass the secret to `track` for each read. At the deadline, access ends. Return the same unavailable result for missing and unauthorized purchases.
+3. Rate-limit recovery. Call `challenge` with the supplied email, acknowledge every outcome identically and deliver only to the original address. An edit never redirects recovery. Only the latest proof works, for 15 minutes. `replace` consumes it under the order lock and returns a fresh delivery. After commit, the old link and competing uses of that proof fail. A lost delivery requires fresh verification.
+
 ## Order adapter features
 
 The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/Cargo.toml) has optional `inventory`, `payments`, `buyers` and `mcp` features. The table covers inventory and payments. The separate `mcp` feature exposes staff tools. Enable `buyers` for [personal order lookup](../how-to/operations/accounts.md#find-a-personal-order). Each selected adapter has its own embedded migrations.

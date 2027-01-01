@@ -1,5 +1,7 @@
 # What an order’s status tells you
 
+A [private guest link](../reference/transactions.md#guest-tracking) shows the original items, current totals and balance, payments and refunds, sale status and number of recorded shipments. A shipment count does not mean every item shipped or a pickup is ready. The link excludes contacts, addresses, references and all notes.
+
 A customer calls to ask about an order. It’s paid for, half packed and marked `Open`. Someone used to WooCommerce might look for **Processing** and wonder what went wrong. Nothing did. Baskrel answers three separate questions where WooCommerce uses one status.
 
 | Question | Where Core keeps the answer | Possible answers |

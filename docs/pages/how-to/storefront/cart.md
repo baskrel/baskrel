@@ -36,6 +36,8 @@ To reproduce a conflict safely, use the [two-browser lesson](../../tutorials/las
 
 ## Check the upcoming Core checkout
 
+In a shop that enables [guest tracking](../../reference/transactions.md#guest-tracking), use a fictional guest email and a local delivery double. Opt in, then open the delivered link in another browser. Expect just that order’s items, totals and progress, not the original session receipt. Registering later does not claim the purchase. Declining tracking must still show the immediate receipt.
+
 The [reviewed version](../../reference/storefront.md#reviewed-version) uses the browser session alone. In the upcoming checkout you can still order as a guest. Retry a guest confirmation as a guest in the original session. If your shop supplies a signed-in buyer, retries and receipt views must also match the original store, account and account revision. Switching accounts does not transfer the receipt.
 
 In a fresh PostgreSQL sample, open the same checkout in two tabs. Order one beanie, then submit the unchanged form in the other tab with the same pickup window. Expect the same receipt number and two beanies on hand. Payment and pickup are simulated. [Restart and check stock](../storage.md) again: two should remain, but the old browser receipt should no longer open.
