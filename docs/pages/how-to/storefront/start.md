@@ -5,6 +5,12 @@
 - **Plan a real shop.** [Go from demo to a real shop in five steps](launch.md). The starter is a local preview and takes no payment.
 - **Build with Core.** [Add Core to an existing Rust store](../integrate.md) or [build a small app that pauses backorders](../../tutorials/rust-app.md). You can skip the Storefront setup.
 
+## Plan a personal history test
+
+The reviewed starter has no account history. For the [upcoming account preview](../../reference/storefront/routes.md#upcoming-account-preview), prepare an isolated PostgreSQL shop with a product in stock for pickup. Use fictional data only. Follow the setup instructions in the matching Storefront README, not the guest demo commands below.
+
+Use the printed origin. In two separate browsers, register different shoppers using the local test inbox and place a pickup order as each. Check **My account → Orders**. Each buyer should see only their own [personal purchases](../operations/accounts.md#show-personal-purchase-history), even after restarting and signing back in. Check that a guest can still buy without signing in.
+
 ## Ask your assistant
 
 Once a sample shop is running, this needs the [read-only stock connector](stock-agent.md).

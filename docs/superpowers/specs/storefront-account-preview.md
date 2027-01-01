@@ -1,5 +1,23 @@
 # Optional Storefront accounts: review scope
 
+## Personal history preview (#149)
+
+[Build My account and purchase history](https://github.com/baskrel/baskrel/issues/149) extends the account preview, not the published guest starter. Its acceptance criteria are:
+
+> - [ ] Place orders in two independent browser sessions. Each viewer sees only their own history, including after restart. Foreign references behave like missing ones.
+> - [ ] Render active orders first on the overview and newest first in history. Show number, date, channel, status and total in desktop lists and mobile cards.
+> - [ ] Exercise accessible filters, search, pagination, empty results, stale sessions and private caching. Verify theme support, disabled features and headless behavior.
+> - [ ] Keep guest shopping available. Update Storefront setup, customer guides and the WooCommerce feature map.
+
+### Proposed Storefront contract for testing
+
+- `account-shop` uses a separate local PostgreSQL cluster. Start with an in-stock product in a browser project, use the printed origin, and register two fictional buyers through the local inbox. Keep `account-demo` disposable, with profile and passkey flows but no purchase history. Both modes retain guest checkout.
+- `GET /account` shows sign-in or a signed-in overview with up to five open orders, Profile and sign-out. In `account-shop`, **Orders** opens `GET /account/orders`. In `account-demo`, the history route should return 404.
+- List personal purchases newest first, five per page. Search by purchased name or order number and filter by status, channel and date. Convert inclusive UTC end dates to the next midnight before calling Core’s exclusive upper bound. Keep the continuation on the server and recheck the browser and account for each page.
+- Verify that both themes show the same fields on desktop and mobile and that clearing filters restores the latest purchase. Never expose these records through the starter stock connector.
+
+## Sign-in and registration (#145)
+
 Requirements from [Storefront accounts #145](https://github.com/baskrel/baskrel/issues/145), quoted here to distinguish the proposal from the reviewed guest release:
 
 > ## Parent

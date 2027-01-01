@@ -159,9 +159,11 @@ After commit, new lookups check the replacement assignment. A correction changes
 
 ## Show personal purchase history
 
+**Where is my latest order?** For the [proposed Storefront account preview](../../reference/storefront/routes.md#upcoming-account-preview), test that **My account → Orders** with filters cleared starts with the latest personal purchase, even if it is no longer open. Check search by number or purchased name and filters for status, channel and date. Signing up after checkout must not add earlier guest purchases.
+
 In addition to the permissions for single-order lookup, grant the trusted history reader `SELECT` on `baskrel_orders.purchase_labels`. Every page references this table, even without a search term.
 
-**Where is my latest order?** Start a fresh read-committed transaction with the authenticated session above. Call `list_buyer_orders(tx, session, &BuyerQuery::default(), None)` and commit before showing the first item. Show its number, channel, acceptance date, currency, gross total and lifecycle status. If the list is empty, say “No matching purchases.” An open order is not necessarily unpaid or ready for pickup.
+For a custom store, start a fresh read-committed transaction with the authenticated session above. Call `list_buyer_orders(tx, session, &BuyerQuery::default(), None)` and commit before showing the first item. Show its number, channel, acceptance date, currency, gross total and lifecycle status. If the list is empty, say “No matching purchases.” An open order is not necessarily unpaid or ready for pickup.
 
 To find an older purchase, set `search` to part of the order number or the product name recorded at purchase. Combine this with a channel, date range or status. Keep `next_cursor` on the server for the next request. Start over when the shopper changes filters or accounts. Recheck the session on every page and never substitute a staff search. See the [personal query contract](../../reference/selling/order-actions.md#personal-purchase-history).
 

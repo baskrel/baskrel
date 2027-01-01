@@ -57,6 +57,8 @@ Malformed requests can also fail during framework parsing before a shop action r
 
 ## Upcoming account preview
 
-These routes are proposed in [#145](https://github.com/baskrel/baskrel/issues/145), **not** in the [reviewed version](../storefront.md#reviewed-version). Ordinary previews and headless shops keep their existing routes.
+The [history proposal #149](https://github.com/baskrel/baskrel/issues/149) targets the PostgreSQL `account-shop` preview, not the disposable `account-demo`. The proposed `GET /account` overview prioritizes active orders. `GET /account/orders` should list personal purchases newest first, with search by number or product name, filters by date, status and channel, and pagination. Recheck the session on each page and prevent caching of private results. See [personal purchase history](../../how-to/operations/accounts.md#show-personal-purchase-history).
+
+The account routes are **not** in the [reviewed version](../storefront.md#reviewed-version). Ordinary previews and headless shops keep their existing routes.
 
 [The customer history plan](https://github.com/baskrel/baskrel/issues/66) calls for optional My account navigation and order history. [Account preview #145](https://github.com/baskrel/baskrel/issues/145) covers registration, email verification, passkey enrolment, sign-in, recovery, profile and sign-out. Guest checkout must remain available. Signing up after checkout must not transfer earlier guest orders. See [customer identity](../../explanation/customers.md) and [planned template changes](templates.md#upcoming-account-preview). Use the reviewed routes above until a new Storefront revision is published.
