@@ -42,6 +42,10 @@ Start with the Baskrel Storefront template above for a working shop. For the und
 
 Yes. From a Baskrel Core checkout, run `cargo +stable run --locked -p baskrel-catalog --example channel_availability` with stable Rust installed through rustup. The example uses a fictional travel mug. It shows why the last unit can be available at the register while online sales are on hold. You can run it without a database, credentials or AI subscription. The guide tools only search documentation. A developer must connect a store application to work with real orders.
 
+## Can a customer complete a grouped product with the remaining stock?
+
+A custom Core integration can check a partial grouped product with `PreparedGrouped::can_complete`, using current channel eligibility and stock after holds and other basket demand. For a finished mix, `maximum_identical` checks how many copies fit the supplied physical stock. A search limit is indeterminate, not sold out. These checks do not reserve stock; the store must recheck and reserve before accepting a sale. The starter Storefront does not provide a grouped-product picker.
+
 ## How do I build my first store and verify that my assistant reads live stock?
 
 If asked to test checkout, add one beanie to the cart in the running demo. Cart edits leave stock unchanged. Choose a pickup window and confirm a demo order. Repeat the stock check. A fresh sample now has two beanies on hand, one online and one for walk-ins.

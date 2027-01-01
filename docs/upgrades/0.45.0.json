@@ -7,6 +7,7 @@
   "api": {
     "added": [
       "baskrel-catalog: grouped product definition, selection, validation and measured expansion APIs in bundle, including Pick-N adapters; these do not price, reserve stock or persist sales",
+      "baskrel-catalog: GroupedStockFacts, GroupedCapacityError, GroupedMaximum and PreparedGrouped::{can_complete, maximum_identical} decide bounded grouped availability from host-supplied eligibility, remaining stock and other demand",
       "baskrel-seo: Error::Schema (#[non_exhaustive])",
       "baskrel-seo: Error::Social (#[non_exhaustive])",
       "baskrel-seo: Error::Settings (#[non_exhaustive])",
@@ -518,6 +519,7 @@
   },
   "actions": [
     "For the opt-in in-memory grouped product API, validate definitions and selections before use, retain the canonical composition and accepted terms separately, and aggregate shared stock keys with checked arithmetic. It does not calculate prices or tax, reserve stock, write orders or change report views or columns. Existing Pick-N operations and stored history remain unchanged. No migration or configuration is required.",
+    "For grouped capacity decisions, supply current channel eligibility, stock after holds and other basket demand. Treat LimitExceeded as indeterminate, not unavailable; Unbounded means no physical demand, not permission to sell without limit. Recheck and reserve in the host transaction. The decisions do not change prices, tax, stock balances, orders, report views or columns; no migration is added.",
     "Back up the database before applying migrations and rehearse the upgrade on a disposable copy.",
     "Update all baskrel dependencies to the same 0.45.0 commit, refresh Cargo.lock, and commit both.",
     "Update any exhaustive struct literals for baskrel_seo::editorial::RobotsDirective (use RobotsDirective::index_follow() or ..RobotsDirective::default()) and EditorialOverride (use ..EditorialOverride::for_path(path)), and add fallback arms for new baskrel_seo::Error variants (Schema, Social, Settings) if matched explicitly.",
