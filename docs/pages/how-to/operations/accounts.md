@@ -22,7 +22,7 @@ The original six tools handle review, tier assignment and blocking. Their legacy
 
 ## Link another verified account
 
-Can a customer shop at the counter before signing up? Call `record_customer(tx, store, customer_id)` with a stable store-local ID. This records only the ID. Keep names and contact details in the application. Repeating the call does not create an account.
+Can a customer shop at the counter before signing up? Yes. For the [counter directory](../selling/pos.md#choose-a-personal-buyer), use `create_customer` with a new ID, name and one contact. If your application keeps its own directory, call `record_customer(tx, store, customer_id)` instead. This records only the ID. Neither operation creates an account.
 
 1. Verify the shopper’s right to this specific customer record. For a counter customer, verify the contact and require independent receipt evidence or staff help. Never rely on a matching email or phone alone.
 2. Call `register_verified_account` with the same arguments as `register_account`. Use a fresh account ID and registration key for each additional account. Retry with the same operation and inputs. Ordinary registration, checkout signup and `accounts.register` create new customers only.
@@ -144,6 +144,14 @@ Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../.
 3. For each lookup start a fresh read-committed transaction and call `buyer_order(tx, session, PurchaseRef::Number("A12"))` or use `PurchaseRef::Id(820)`. Both acceptance and lookup lock the account and check current standing and revision. Return the `BuyerOrder` only after commit. Show the same not-found response for every `Ok(None)`. Never fall back to staff lookup.
 
 Guest, legacy, company and coupon-only orders stay out of personal lookup. No assistant gains access. Treat the new buyer associations as private data: the existing order export and erasure helpers do not cover them. Review retention and access removal before enabling this feature.
+
+## Show personal purchase history
+
+In addition to the permissions for single-order lookup, grant the trusted history reader `SELECT` on `baskrel_orders.purchase_labels`. Every page references this table, even without a search term.
+
+**Where is my latest order?** Start a fresh read-committed transaction with the authenticated session above. Call `list_buyer_orders(tx, session, &BuyerQuery::default(), None)` and commit before showing the first item. Show its number, channel, acceptance date, currency, gross total and lifecycle status. If the list is empty, say “No matching purchases.” An open order is not necessarily unpaid or ready for pickup.
+
+To find an older purchase, set `search` to part of the order number or the product name recorded at purchase. Combine this with a channel, date range or status. Keep `next_cursor` on the server for the next request. Start over when the shopper changes filters or accounts. Recheck the session on every page and never substitute a staff search. See the [personal query contract](../../reference/selling/order-actions.md#personal-purchase-history).
 
 ## Verify the blocked path
 

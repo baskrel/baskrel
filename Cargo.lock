@@ -734,6 +734,7 @@ dependencies = [
  "baskrel-companies",
  "baskrel-coupons",
  "baskrel-coupons-postgres",
+ "baskrel-customer-accounts-postgres",
  "baskrel-evidence-postgres",
  "baskrel-gift-cards-postgres",
  "baskrel-inventory",

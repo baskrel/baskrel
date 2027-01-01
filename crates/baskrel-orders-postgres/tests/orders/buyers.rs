@@ -1,4 +1,5 @@
 use super::*;
+mod history;
 use baskrel_customer_accounts_postgres as accounts;
 use baskrel_orders_postgres as pg;
 use baskrel_orders_postgres::{
@@ -411,6 +412,12 @@ async fn company_purchases_are_not_personal_and_retries_bind_membership() {
         .await
     };
     assert!(checkout(&mut db, Some(company(7))).await.unwrap());
+    let personal = transaction(&mut db, async |tx| {
+        baskrel_orders_postgres::list_buyer_orders(tx, a, &Default::default(), None).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(personal.total, 0);
     assert_eq!(
         transaction(&mut db, async |tx| buyer_order(tx, a, Id(136007)).await)
             .await

@@ -3,8 +3,10 @@ use baskrel_companies::{Choice, Purchase};
 use baskrel_customer_accounts_postgres as accounts;
 use baskrel_orders::Order;
 
+pub(crate) mod history;
+
 /// From a server-authenticated session, never from the order request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuyerSession {
     pub store: u64,
     pub account: u64,
