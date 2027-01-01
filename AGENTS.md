@@ -31,3 +31,17 @@ python3 -I -B scripts/check-release.py --base origin/main
 ```
 
 Then run the [workspace checks](README.md#verify-changes).
+
+## Agent skills
+
+### Issue tracker
+
+Track specs, issues and dependencies in GitHub Issues for `baskrel/baskrel`. See [issue tracker](docs/agents/issue-tracker.md).
+
+### Triage labels
+
+Use separate workflow and scope labels. See [triage labels](docs/agents/triage-labels.md).
+
+### Domain docs
+
+Before exploring Core, read the single-context glossary and relevant decisions. See [domain docs](docs/agents/domain.md).
