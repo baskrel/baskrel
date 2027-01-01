@@ -17,12 +17,39 @@ cart assessment, plus the selected definitions and physical demand. A fixed
 node replaces its descendants' charges; a base-plus node adds a charge before
 its descendants. Dynamic nodes add no charge of their own.
 
-This is a limited quote, not an order or return workflow. It does not apply
-discounts or allocate a fixed price to components. A fixed node that generates
-a charge is rejected unless its policy is whole-line; descendants beneath a
-fixed node are not checked by the charge traversal. Do not use its charges alone as a basis
-for component credits. The host must check current offers, tax, stock and
-eligibility before a sale and persist any accepted evidence separately.
+`quote_configured` also accepts selected percentage offers. List overlapping
+component, group and parent offers from the innermost to the outermost; every
+overlapping offer must allow stacking. Give each offer a distinct positive ID.
+The host chooses eligibility and must not submit the same offer twice.
+`Charge.discounts` retains each offer's exact basis and reduction.
+
+Choose settlement explicitly. With `QuoteOptions.settled` set to `None`, Core
+settles each discounted net line independently. For example, 3 cents less an
+exact 1.5-cent reduction settles as 2 cents net and 1 cent discount. Tax uses
+the exact 1.5-cent net basis. With `Some(total)`, Core instead reconciles a
+confirmed whole discount across charges, breaking equal residuals in charge
+order. It rejects the request unless the exact reductions add to that total.
+The tax rounding choice remains separate.
+
+For component evidence under a fixed price, pass a `FixedAllocation` for that
+charged node with one positive integer weight for each selected physical leaf
+path. Repeated occurrences each use the path's weight. Core splits the
+original settled net and each tax component using cumulative weighted shares,
+in canonical leaf order, including residual cents. Without a policy, a fixed
+node that generates a charge is rejected unless its return policy is
+whole-line. A fixed parent stops charge traversal, so descendant fixed policies
+are not checked by that traversal.
+
+Persist the canonical selection, selected definitions, offer revisions from
+the host, quote terms, discount evidence, rounding, charge IDs, and all
+`Allocation` records together with an accepted sale. An allocation records its
+unit, path, repeated occurrence, original settled assessment and whether it
+is a base, component or whole fixed charge. Reconcile the allocations to each
+charge. For part-only returns, retain base allocations; do not recalculate
+using current offers. The host must enforce the accepted return policies,
+track prior credits across unit and part returns, and prevent overlap or
+over-credit. This quote neither records an order nor performs a return. Check
+current offers, tax, stock and eligibility before a sale.
 
 ## Ask your assistant
 

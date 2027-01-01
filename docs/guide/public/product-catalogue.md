@@ -49,11 +49,12 @@ For loose goods priced at $12 per kilogram, a 250 g purchase costs $3 before dis
 ## How can I quote a kit with a base price?
 
 A grouped configuration can include a base charge and selected parts, each
-with its own tax treatment. The Rust grouped quote can inspect those charges
-and their physical demand. It does not apply discounts, reserve stock, save an
-order or allocate a fixed price for a component return. Check current prices,
-tax and availability before a sale. Do not use this quote alone to issue
-component credits.
+with its own tax treatment. The Rust grouped quote can apply selected
+percentage discounts and expose original settled component allocations. A
+fixed charge needs explicit leaf weights for component allocations. The host
+must save the accepted evidence and control return policies and prior credits.
+The quote does not reserve stock, save an order or execute a return. Check
+current prices, tax and availability before a sale.
 
 ## Which variants of product 41 are in stock?
 
