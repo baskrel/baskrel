@@ -625,6 +625,7 @@ dependencies = [
  "baskrel-access",
  "baskrel-access-postgres",
  "baskrel-cart",
+ "baskrel-catalog",
  "baskrel-companies",
  "baskrel-companies-postgres",
  "baskrel-customer-accounts-postgres",
@@ -1079,6 +1080,7 @@ dependencies = [
  "baskrel-pricing",
  "baskrel-values",
  "num-bigint",
+ "serde",
 ]
 
 [[package]]

@@ -15,6 +15,7 @@ inventory = ["dep:baskrel-inventory-postgres", "dep:baskrel-inventory"]
 payments = ["dep:baskrel-payments", "dep:baskrel-payments-postgres", "dep:baskrel-postgres"]
 
 [dependencies]
+baskrel-catalog = { path = "../baskrel-catalog" }
 baskrel-customer-postgres = { path = "../baskrel-customer-postgres", optional = true }
 baskrel-oauth = { path = "../baskrel-oauth", optional = true }
 baskrel-companies-postgres = { path = "../baskrel-companies-postgres", optional = true }

@@ -64,6 +64,7 @@ impl<C: Eq> Money<C> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Quantity<U> {
     pub thousandths: i64,
     pub unit: U,
@@ -105,6 +106,7 @@ pub enum Rounding {
 
 /// A price for one whole unit (1,000 thousandths).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct UnitPrice<C, U> {
     pub price: Money<C>,
     pub unit: U,

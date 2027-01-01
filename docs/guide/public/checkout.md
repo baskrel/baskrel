@@ -146,6 +146,12 @@ No. Preview reducing a paid CAD 45.00 order to CAD 30.00. That creates CAD 15.00
 
 Ask for a cancellation preview. Unpaid cancellation requires an eligible open order with no prior payment, no open authorization and no unresolved attempt. Any previous payment, even fully refunded, or a live hold on funds or pending attempt requires the separate committed cancellation permission and a passkey. If a new hold appears, stop and review again. On order 820, cancelling with CAD 20.00 collected leaves CAD 20.00 refundable. Cancellation neither voids a payment authorization nor sends a refund.
 
+## How do I reload grouped order history after a catalogue change?
+
+A custom Core checkout can save each kit’s original selections, prices, tax, discounts, stock mapping and return policy with the order. Two recipes can share one fixed financial line. Use the saved unit allocations for the split and count the charge only once. Do not rebuild a packing list from current offers or aggregate stock totals.
+
+The order adapter’s accept_grouped operation records the approved basket in the caller’s transaction. The host must check current terms and secure stock for a new sale. For a lost reply, verify access and retry the original request before looking up new offers. An exact retry does not write another order. A changed recipe conflicts even at the same price. Use grouped_history to read the original evidence. Older purchases without it keep their existing order history. This does not issue returns or refunds.
+
 ## Correct an order
 
 Ask to preview a quantity change or substitution before editing. Check the line, new quote, stock, tax and revised balance. For a shipping or fee credit, select the original charge separately. Follow the owner’s approval policy. Use cancellation for the last item. An edit leaves a history of what changed.

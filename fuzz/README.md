@@ -39,3 +39,26 @@ iterations with the same seed and length bound. For a local campaign replace
 `cargo +nightly fuzz run -s none grouped_catalogue PATH`, using the artifact
 path printed by libFuzzer. Minimize the failure and retain a deterministic
 regression test. Keep generated corpora and build artifacts out of Git.
+
+## Grouped pricing and allocations
+
+`grouped_pricing` drives the public cart and basket receipt with eight bytes,
+two slots and one to three units per recipe. It checks fixed, sum and base-plus
+prices, rejects disallowed stacking, and compares half-price and quarter-price
+contributions with independent integer examples. It checks tax on the exact
+basis, shared fixed lines, weighted component allocations and rounding cents.
+It does not need PostgreSQL. The order tests separately check persisted
+receipts (seed 1641) and replay sequences (seed 164) on a disposable cluster.
+
+```sh
+cargo +stable test --locked -p baskrel-cart --test grouped_pricing
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-orders-postgres --test grouped
+cargo +nightly fuzz run -s none grouped_pricing -- -runs=10000 -seed=1642027 -max_len=8 -len_control=0
+```
+
+The ordinary test runs 384 cases with seed 1642027. Relevant pull requests run
+the nightly smoke command above. Scheduled and manual runs use `-runs=1000000`
+with the same seed. Replay an artifact with
+`cargo +nightly fuzz run -s none grouped_pricing PATH`. Replace `PATH` with
+the reported file. Keep the minimized case as an ordinary regression test,
+not a committed corpus.

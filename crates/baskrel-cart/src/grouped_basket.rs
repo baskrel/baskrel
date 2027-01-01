@@ -5,13 +5,13 @@ use baskrel_tax::{Rate, RoundAt, Treatment};
 use baskrel_values::Money;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct SharedFixedLine {
     pub assessment: baskrel_tax::Assessment<[u8; 3]>,
     pub units: Vec<SharedUnit>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct SharedUnit {
     pub line_id: u64,
     pub unit: u32,
@@ -24,7 +24,7 @@ pub struct SharedUnit {
     pub demand: Vec<baskrel_catalog::bundle::GroupedLeaf>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LooseDemand {
     pub variant_id: i64,
     pub location_id: i64,
@@ -32,7 +32,7 @@ pub struct LooseDemand {
     pub quantity_thousandths: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LooseItem {
     pub id: u64,
     pub demand: LooseDemand,
@@ -57,7 +57,7 @@ pub struct Receipt {
     pub gross: Money<[u8; 3]>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OwnedTreatment {
     Taxable(Vec<Rate>),
     ZeroRated,
@@ -76,7 +76,7 @@ impl OwnedTreatment {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChargeInput {
     pub path: Vec<usize>,
     pub price: Money<[u8; 3]>,
@@ -85,7 +85,7 @@ pub struct ChargeInput {
     pub offer_revision: Option<(u64, u64)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AcceptedTerms {
     pub revisions: Vec<(i64, u64)>,
     pub charges: Vec<ChargeInput>,
@@ -109,7 +109,7 @@ impl AcceptedTerms {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GroupedItem {
     pub id: u64,
     pub selection: GroupedSelection,

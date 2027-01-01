@@ -3,6 +3,7 @@ use super::{ArithmeticError, Money, Quantity, Rounding, UnitPrice, settle};
 /// Signed minor units with ten fractional digits. Six input decimals plus
 /// four rate decimals preserve a basis-point reduction without early rounding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ExactAmount<C> {
     scaled: i128,
     pub currency: C,

@@ -15,6 +15,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "baskrel-cart"
+version = "0.45.0"
+dependencies = [
+ "baskrel-catalog",
+ "baskrel-pricing",
+ "baskrel-tax",
+ "baskrel-values",
+ "serde",
+]
+
+[[package]]
 name = "baskrel-catalog"
 version = "0.45.0"
 dependencies = [
@@ -27,6 +38,7 @@ dependencies = [
 name = "baskrel-fuzz"
 version = "0.0.0"
 dependencies = [
+ "baskrel-cart",
  "baskrel-catalog",
  "baskrel-tax",
  "baskrel-values",
@@ -46,11 +58,15 @@ version = "0.45.0"
 dependencies = [
  "baskrel-values",
  "num-bigint",
+ "serde",
 ]
 
 [[package]]
 name = "baskrel-values"
 version = "0.45.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "cc"

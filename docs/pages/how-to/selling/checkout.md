@@ -2,6 +2,8 @@
 
 Use `baskrel-checkout-postgres` to share a private review between application workers. This applies to a custom Core checkout where a buyer might submit the same review twice. To try a single local pickup instead, [place a sample order](../../tutorials/pickup.md).
 
+For configured kits, [save grouped order history](grouped-history.md) in the same transaction as acceptance.
+
 ## Save the terms the buyer reviewed
 
 1. After authenticating the buyer, [quote the cart](carts.md). Store the buyer scope, selections, price and tax revisions, delivery choice, gross amount and an absolute acceptance deadline in your own versioned payload. Keep payment credentials out of it.

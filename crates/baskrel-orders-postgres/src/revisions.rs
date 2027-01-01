@@ -795,6 +795,25 @@ async fn apply_locked_selected<C: Currency, U: Copy + Eq + Into<i64>>(
     if order.history().len() != command.expected {
         return Err(Error::Stale);
     }
+    if let Action::Reduce { line_id, .. }
+    | Action::Return { line_id, .. }
+    | Action::Add {
+        replace: Some((line_id, _)),
+        ..
+    } = command.action
+    {
+        let grouped: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM baskrel_orders.grouped_lines
+             WHERE order_id=$1 AND line_id=$2::text::numeric)",
+        )
+        .bind(id)
+        .bind(line_id.to_string())
+        .fetch_one(&mut **tx)
+        .await?;
+        if grouped {
+            return Err(Error::Invalid);
+        }
+    }
     order.apply(command.expected, command.stamp, command.action)?;
     if order.history().len() == command.expected {
         return Err(Error::Conflict);

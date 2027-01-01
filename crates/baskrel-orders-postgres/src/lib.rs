@@ -33,6 +33,7 @@ pub use choices::{LineChoices, Purchase, line_history};
 mod labels;
 pub use labels::{PurchaseLabel, purchase_labels};
 mod contacts;
+pub mod grouped;
 #[cfg(feature = "buyers")]
 pub mod guest;
 pub use contacts::{
@@ -188,7 +189,7 @@ pub async fn accept_described<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>
     lines: &LineChoices,
     labels: &[PurchaseLabel],
 ) -> Result<bool, Error> {
-    accept_inner(tx, id, meta, order, lines, labels, None).await
+    accept_inner(tx, id, meta, order, lines, labels, None, None).await
 }
 
 #[derive(PartialEq, sqlx::FromRow)]
@@ -233,9 +234,10 @@ pub async fn accept_counter_in<C: Currency, U: Copy + Eq + Into<i64> + From<i64>
         company_id: company.map(|c| c.0),
         membership_id: company.map(|c| c.1),
     };
-    accept_inner(tx, id, meta, order, lines, labels, Some(buyer)).await
+    accept_inner(tx, id, meta, order, lines, labels, Some(buyer), None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
@@ -244,6 +246,7 @@ async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     lines: &LineChoices,
     labels: &[PurchaseLabel],
     buyer: Option<Attribution>,
+    grouped: Option<(String, String)>,
 ) -> Result<bool, Error> {
     if id <= 0 || !order.history().is_empty() {
         return Err(Error::Invalid);
@@ -311,6 +314,15 @@ async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
         {
             return Err(Error::Conflict);
         }
+        let saved: Option<(String, String)> = sqlx::query_as(
+            "SELECT inputs,settlement FROM baskrel_orders.grouped_sales WHERE order_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if saved != grouped || (grouped.is_some() && previous.original() != order.original()) {
+            return Err(Error::Conflict);
+        }
         choices::check_replay(tx, id, 0, lines).await?;
         labels::record(tx, id, 0, lines, labels, true).await?;
         let original: Option<Attribution> = sqlx::query_as(
@@ -328,6 +340,25 @@ async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     quote::save(tx, id, 0, order.original()).await?;
     choices::save(tx, id, 0, lines).await?;
     labels::record(tx, id, 0, lines, labels, false).await?;
+    if let Some((inputs, evidence)) = grouped {
+        sqlx::query(
+            "INSERT INTO baskrel_orders.grouped_sales(order_id,format,inputs,settlement)
+             VALUES($1,1,$2,$3)",
+        )
+        .bind(id)
+        .bind(inputs)
+        .bind(evidence)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO baskrel_orders.grouped_lines(order_id,line_id)
+             SELECT order_id,line_id FROM baskrel_orders.quote_lines
+             WHERE order_id=$1 AND revision=0 AND kind='custom'",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    }
     // Counter sales may still abort. POS publishes those buyers at completion.
     if let Some(buyer) = buyer {
         sqlx::query(

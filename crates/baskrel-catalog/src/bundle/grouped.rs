@@ -78,7 +78,7 @@ pub struct GroupPick {
 }
 
 /// A physical leaf. Paths identify the groups and choices from root to leaf.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GroupedLeaf {
     pub path: Vec<(i64, i64)>,
     /// Pick indices in the canonical selection, one per level.

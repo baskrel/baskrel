@@ -129,6 +129,7 @@ nav = [
       { "Fix a shipping problem" = "how-to/selling/shipping-troubleshoot.md" },
       { "Save and reprice a cart" = "how-to/selling/carts.md" },
       { "Accept checkout once" = "how-to/selling/checkout.md" },
+      { "Save grouped order history" = "how-to/selling/grouped-history.md" },
       { "Test an order" = "how-to/selling/test-orders.md" },
       { "Create an order for a customer" = "how-to/selling/manual-order.md" },
     ] },

@@ -18,7 +18,7 @@ pub struct ChargeTerms<'a> {
 }
 
 /// A selected percentage promotion. Overlap requires consent from both offers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Discount {
     pub id: u64,
     pub scope: DiscountScope,
@@ -26,7 +26,7 @@ pub struct Discount {
     pub allow_stack: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DiscountScope {
     Component(Vec<usize>),
     Group { parent: Vec<usize>, group_id: i64 },
@@ -34,20 +34,20 @@ pub enum DiscountScope {
 }
 
 /// Explicit positive relative weights for each selected leaf under a fixed node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FixedAllocation {
     pub path: Vec<usize>,
     pub weights: Vec<LeafWeight>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LeafWeight {
     pub path: Vec<usize>,
     pub weight: u64,
 }
 
 /// Original settled allocation. This is evidence, not a return action.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Allocation {
     pub charge_id: u64,
     pub unit: u32,
@@ -57,7 +57,7 @@ pub struct Allocation {
     pub original: baskrel_tax::Assessment<[u8; 3]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum AllocationKind {
     Base,
     Component,
@@ -65,7 +65,7 @@ pub enum AllocationKind {
 }
 
 /// Charges and totals, calculated by the ordinary cart quote.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct GroupedQuote {
     pub selection: GroupedSelection,
     pub units: u32,
@@ -81,7 +81,7 @@ pub struct GroupedQuote {
 }
 
 /// A charge associated with one occurrence in the canonical selection.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Charge {
     pub unit: u32,
     pub path: Vec<usize>,
@@ -91,7 +91,7 @@ pub struct Charge {
 }
 
 /// Exact basis and reduction for one applied offer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DiscountApplication {
     pub id: u64,
     pub basis: ExactAmount<[u8; 3]>,

@@ -38,7 +38,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | On-sale product lists | None. [Tracked](https://github.com/baskrel/baskrel/issues/82) | Not included |
 | Automatic related products | None. [Tracked](https://github.com/baskrel/baskrel/issues/30) | Not included |
 | Sorting by popularity | None. [Tracked](https://github.com/baskrel/baskrel/issues/27) | Not included |
-| Grouped products | Core can store revisioned grouped definitions, manage them through staff tools, and [quote prices, selected discounts and original allocations](../how-to/selling/pricing.md#inspect-a-grouped-price). Grouped checkout and actual component returns are not included. Storefront does not import or sell grouped products. | Core (partial) |
+| Grouped products | Core can manage revisioned definitions through staff tools, [quote prices, discounts and allocations](../how-to/selling/pricing.md#inspect-a-grouped-price) and [accept a grouped order, retry it and reload its history](../how-to/selling/grouped-history.md). The host must check current terms and secure stock. Component returns are not included. Storefront does not import grouped products or support grouped checkout. | Core (partial) |
 | External products | None. Link out from your storefront templates. | Not included |
 | Low-stock alerts | [Thresholds and queued alerts](../how-to/products/counts.md#set-a-low-stock-threshold). The application delivers staff notices. | Core |
 | Back-in-stock notices | None. Not planned for Core. | Not included |
