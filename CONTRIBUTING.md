@@ -12,6 +12,8 @@ For a pull request, fork [baskrel/baskrel](https://github.com/baskrel/baskrel), 
 
 Keep Cargo registry publishing disabled. Source contributions should exclude build artifacts and bundled third-party code.
 
+For grouped catalogue or credit arithmetic changes, see the isolated [fuzz checks](fuzz/README.md) for bounded runs and failure replay.
+
 ## Keep Storefront instructions current
 
 Use [Start here](docs/pages/how-to/storefront/start.md) for setup choices and the [CLI reference](docs/pages/reference/storefront.md) for defaults. Link to those pages from shorter guides. When a workflow changes, review the Storefront README and agent instructions, the landing page, the public MCP guide and the affected tutorials together.
