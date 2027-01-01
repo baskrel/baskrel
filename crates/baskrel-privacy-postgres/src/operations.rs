@@ -142,6 +142,11 @@ pub async fn export_personal_data(
         account,
         #[cfg(feature = "orders")]
         orders,
+        #[cfg(feature = "orders")]
+        buyer_assignments: match resolved_customer_id {
+            Some(id) => baskrel_orders_postgres::export_buyer_assignments(tx, store, id).await?,
+            None => Vec::new(),
+        },
         #[cfg(feature = "forms")]
         forms,
         #[cfg(feature = "marketing")]

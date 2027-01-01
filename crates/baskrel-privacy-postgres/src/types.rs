@@ -173,6 +173,9 @@ pub struct PersonalDataExport {
     pub account: Option<baskrel_customer_accounts_postgres::AccountPersonalData>,
     #[cfg(feature = "orders")]
     pub orders: Vec<baskrel_orders_postgres::OrderPersonalData>,
+    #[cfg(feature = "orders")]
+    #[serde(default)]
+    pub buyer_assignments: Vec<baskrel_orders_postgres::BuyerAssignment>,
     #[cfg(feature = "forms")]
     pub forms: Vec<baskrel_forms_postgres::FormPersonalData>,
     #[cfg(feature = "marketing")]

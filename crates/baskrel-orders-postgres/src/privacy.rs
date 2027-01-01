@@ -1,5 +1,5 @@
 //! Personal data export, accounting-safe erasure, and retention sweeps for order contacts,
-//! contact edit history, order notes, shipment tracking numbers, and manual payment references. Immutable accounting rows (`orders`, `quotes`,
+//! buyer assignments, contact edit history, order notes, shipment tracking numbers, and manual payment references. Immutable accounting rows (`orders`, `quotes`,
 //! `revisions`, `payments`) are never mutated.
 
 use std::fmt;
@@ -17,6 +17,60 @@ use crate::summary::{OrderStatus, ensure_no_unbackfilled_orders, validate_positi
 use crate::{Error, Tx};
 
 pub(crate) const REDACTED: &str = "[redacted]";
+
+/// Restricted subject export. Never use this history to authorize purchases.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+pub struct BuyerAssignment {
+    pub order_id: i64,
+    pub revision: i64,
+    pub current: bool,
+    pub account_id: Option<i64>,
+    pub company_id: Option<i64>,
+    pub membership_id: Option<i64>,
+}
+
+/// Export only this customer's assignments, never another buyer's contact or evidence.
+pub async fn export_buyer_assignments(
+    tx: &mut Tx<'_>,
+    store: u64,
+    customer: u64,
+) -> Result<Vec<BuyerAssignment>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT a.order_id,a.revision,a.revision=b.revision AS current,
+        a.account_id,a.company_id,a.membership_id
+        FROM baskrel_orders.buyer_assignments a
+        JOIN baskrel_orders.orders o USING(order_id)
+        JOIN baskrel_orders.purchase_buyers b USING(order_id)
+        WHERE o.store_id=$1 AND a.customer_id=$2 ORDER BY a.order_id,a.revision",
+    )
+    .bind(validate_positive_u64(store)?)
+    .bind(validate_positive_u64(customer)?)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+// Only a retention sweep may erase every assignment on the locked order.
+async fn scrub_assignments(tx: &mut Tx<'_>, id: i64, customer: Option<i64>) -> Result<bool, Error> {
+    let live = sqlx::query(
+        "UPDATE baskrel_orders.purchase_buyers
+        SET customer_id=NULL,account_id=NULL,company_id=NULL,membership_id=NULL
+        WHERE order_id=$1 AND customer_id=COALESCE($2,customer_id)",
+    )
+    .bind(id)
+    .bind(customer)
+    .execute(&mut **tx)
+    .await?;
+    let history = sqlx::query(
+        "UPDATE baskrel_orders.buyer_corrections
+        SET customer_id=NULL,account_id=NULL,company_id=NULL,membership_id=NULL
+        WHERE order_id=$1 AND customer_id=COALESCE($2,customer_id)",
+    )
+    .bind(id)
+    .bind(customer)
+    .execute(&mut **tx)
+    .await?;
+    Ok(live.rows_affected() + history.rows_affected() > 0)
+}
 
 mod note_visibility_serde {
     use super::*;
@@ -583,6 +637,9 @@ pub async fn export_order_personal_data(
 /// `shipments.tracking_number`, and `payment_references.reference`) for eligible
 /// closed, settled orders outside the accounting retention window (`closed_ms < accounting_cutoff_ms`).
 ///
+/// A customer ID immediately clears that customer's live and historical buyer assignment
+/// identifiers, even on retained orders. Email alone never clears assignments. With no email,
+/// assignment-only matches count toward `orders_scrubbed` but not `retained_orders`.
 /// Immutable accounting tables (`orders`, `quotes`, `revisions`, `payments`) are never mutated.
 /// Open, unsettled, pending-payment (including open authorizations and pending authorization
 /// operations when `payments` is enabled), or in-window orders are explicitly reported in
@@ -611,6 +668,8 @@ pub async fn erase_order_personal_data(
          WHERE o.store_id = $1
            AND (
                ($2::bigint IS NOT NULL AND o.customer_id = $2)
+               OR EXISTS (SELECT 1 FROM baskrel_orders.buyer_assignments a
+                          WHERE a.order_id=o.order_id AND a.customer_id=$2)
                OR (
                    $3::text IS NOT NULL
                    AND (
@@ -640,6 +699,17 @@ pub async fn erase_order_personal_data(
 
     let mut report = OrderErasureReport::default();
     for row in locked {
+        // Revoke independently of financial retention. An assignment alone
+        // never authorizes changes to contact details, notes or references.
+        let before = report.orders_scrubbed;
+        if let Some(customer) = customer_i
+            && scrub_assignments(tx, row.order_id, Some(customer)).await?
+        {
+            report.orders_scrubbed += 1;
+        }
+        if !row.customer_id_matched && email_lower.is_none() {
+            continue;
+        }
         if let Some(reason) = retention_reason(tx, &row, accounting_cutoff_ms).await? {
             report.retained_orders.push(RetainedOrder {
                 order_id: row.order_id,
@@ -673,11 +743,13 @@ pub async fn erase_order_personal_data(
             scrub_superseded_revisions(tx, row.order_id, matched_email, now_ms, &mut report)
                 .await?;
         }
+        report.orders_scrubbed = report.orders_scrubbed.min(before + 1);
     }
     Ok(report)
 }
 
-/// Retention sweep: scrub unscrubbed contacts, contact revisions, notes, tracking numbers,
+/// Retention sweep: scrub live and historical buyer assignment identifiers,
+/// unscrubbed contacts, contact revisions, notes, tracking numbers,
 /// and manual payment references for all closed,
 /// settled orders in `store_id` with `closed_ms < accounting_cutoff_ms`.
 ///
@@ -717,6 +789,9 @@ pub async fn scrub_orders_older_than(
            )
            AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < $2
            AND (
+               EXISTS (SELECT 1 FROM baskrel_orders.buyer_assignments a
+                       WHERE a.order_id=o.order_id AND a.customer_id IS NOT NULL)
+               OR
                EXISTS (
                    SELECT 1 FROM baskrel_orders.order_contacts c
                    WHERE c.order_id = o.order_id AND c.scrubbed_at_ms IS NULL
@@ -753,6 +828,9 @@ pub async fn scrub_orders_older_than(
            AND NOT o.has_pending_refund
            AND COALESCE(o.completed_ms, o.cancelled_ms, o.updated_ms) < $2
            AND (
+               EXISTS (SELECT 1 FROM baskrel_orders.buyer_assignments a
+                       WHERE a.order_id=o.order_id AND a.customer_id IS NOT NULL)
+               OR
                EXISTS (
                    SELECT 1 FROM baskrel_orders.order_contacts c
                    WHERE c.order_id = o.order_id AND c.scrubbed_at_ms IS NULL
@@ -789,7 +867,12 @@ pub async fn scrub_orders_older_than(
             .await?
             .is_none()
         {
+            let before = report.orders_scrubbed;
             scrub_locked_order(tx, store_i, row.order_id, now_ms, &mut report).await?;
+            if scrub_assignments(tx, row.order_id, None).await? && before == report.orders_scrubbed
+            {
+                report.orders_scrubbed += 1;
+            }
         }
     }
     Ok(report)

@@ -1,4 +1,370 @@
 use super::*;
+use baskrel_access::{Access, Actor, Challenge, Outcome, Profile, Request, Verifier};
+use baskrel_orders_postgres::{
+    BuyerCorrection, BuyerPermission, CorrectionReason, correct_buyer, get_order_summary,
+};
+
+struct Verified;
+impl Verifier for Verified {
+    type Proof = ();
+    fn verify(&self, _: Challenge, _: &()) -> bool {
+        true
+    }
+}
+
+fn permit(command: BuyerCorrection) -> baskrel_access::Authorized<BuyerCorrection> {
+    let store = command.store_id;
+    let mut access = Access::bootstrap(store, 7, [BuyerPermission::Correct], 14, Verified);
+    let session = access
+        .sign_in(
+            Actor {
+                store,
+                person: 7,
+                profile: Profile::Admin,
+                client: 1,
+            },
+            100,
+            10000,
+        )
+        .unwrap();
+    let request = Request::Perform(command);
+    let challenge = access.propose(session, 101, 5000, request.clone()).unwrap();
+    match access
+        .confirm(session, 102, challenge, &(), request)
+        .unwrap()
+    {
+        Outcome::Permit(permit) => permit,
+        _ => panic!(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn correction_moves_only_visibility_after_commit_and_binds_replay() {
+    let store = 14101;
+    let id = 141001;
+    let mut writer = setup(store).await;
+    let mut reader = db().await;
+    let sell = async |db: &mut PgConnection, buyer| {
+        transaction(db, async |tx| {
+            accept_for_buyer(
+                tx,
+                id,
+                &OrderMeta::for_store(store),
+                &basket(1000),
+                &LineChoices::from([(10, None), (11, None)]),
+                &[],
+                buyer,
+                None,
+            )
+            .await
+        })
+        .await
+    };
+    let a = session(store, 1);
+    let b = session(store, 2);
+    assert!(sell(&mut writer, a).await.unwrap());
+    let command = BuyerCorrection {
+        store_id: store,
+        order_id: id,
+        command_id: 1,
+        expected_revision: 0,
+        customer_id: 22,
+        company: None,
+        reason: CorrectionReason::WrongCustomer,
+    };
+    let mut denied = Access::bootstrap(store, 7, [], 15, Verified);
+    let staff = denied
+        .sign_in(
+            Actor {
+                store,
+                person: 7,
+                profile: Profile::Admin,
+                client: 1,
+            },
+            100,
+            10000,
+        )
+        .unwrap();
+    assert!(
+        denied
+            .propose(staff, 101, 5000, Request::Perform(command))
+            .is_err()
+    );
+    let read = async |db: &mut PgConnection, buyer| {
+        transaction(db, async |tx| buyer_order(tx, buyer, Id(id)).await)
+            .await
+            .unwrap()
+    };
+    let original = read(&mut reader, a).await.unwrap();
+    let summary = transaction(&mut reader, async |tx| {
+        get_order_summary(tx, store, id).await
+    })
+    .await
+    .unwrap();
+    transaction(&mut writer, async |tx| {
+        assert!(correct_buyer(tx, permit(command), 123).await?);
+        assert!(read(&mut reader, a).await.is_some());
+        assert!(read(&mut reader, b).await.is_none());
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(read(&mut reader, a).await, None);
+    assert_eq!(read(&mut reader, b).await, Some(original));
+    let visible = async |db: &mut PgConnection, viewer, expected: bool| {
+        transaction(db, async |tx| {
+            let page = pg::list_buyer_orders(tx, viewer, &pg::BuyerQuery::default(), None).await?;
+            assert_eq!(page.total, i64::from(expected));
+            assert_eq!(
+                pg::buyer_status(tx, viewer, Id(id)).await?.is_some(),
+                expected
+            );
+            assert_eq!(
+                pg::buyer_detail(tx, viewer, Id(id), Cash::A)
+                    .await?
+                    .is_some(),
+                expected
+            );
+            Ok::<_, Error>(())
+        })
+        .await
+        .unwrap()
+    };
+    visible(&mut reader, a, false).await;
+    visible(&mut reader, b, true).await;
+    assert!(!sell(&mut writer, a).await.unwrap());
+    assert!(matches!(sell(&mut writer, b).await, Err(Error::Conflict)));
+    let correct = async |db: &mut PgConnection, c| {
+        transaction(db, async |tx| correct_buyer(tx, permit(c), 124).await).await
+    };
+    assert!(!correct(&mut writer, command).await.unwrap());
+    assert!(matches!(
+        correct(
+            &mut writer,
+            BuyerCorrection {
+                command_id: 3,
+                expected_revision: 1,
+                customer_id: 999,
+                ..command
+            }
+        )
+        .await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        correct(
+            &mut writer,
+            BuyerCorrection {
+                customer_id: 21,
+                ..command
+            }
+        )
+        .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        correct(
+            &mut writer,
+            BuyerCorrection {
+                command_id: 2,
+                ..command
+            }
+        )
+        .await,
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        correct(
+            &mut writer,
+            BuyerCorrection {
+                store_id: 14102,
+                ..command
+            }
+        )
+        .await,
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        transaction(&mut reader, async |tx| get_order_summary(tx, store, id)
+            .await)
+        .await
+        .unwrap(),
+        summary
+    );
+    use baskrel_orders_postgres::{erase_order_personal_data, export_buyer_assignments};
+    transaction(&mut writer, async |tx| {
+        let past = export_buyer_assignments(tx, store, 21).await?;
+        assert_eq!(past.len(), 1);
+        assert_eq!(
+            (past[0].revision, past[0].account_id, past[0].current),
+            (0, Some(1), false)
+        );
+        let current = export_buyer_assignments(tx, store, 22).await?;
+        assert_eq!((current[0].revision, current[0].current), (1, true));
+        erase_order_personal_data(tx, store, Some(21), None, 0, 150).await?;
+        assert!(export_buyer_assignments(tx, store, 21).await?.is_empty());
+        assert!(buyer_order(tx, b, Id(id)).await?.is_some());
+        erase_order_personal_data(tx, store, Some(22), None, 0, 151).await?;
+        assert!(export_buyer_assignments(tx, store, 22).await?.is_empty());
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(read(&mut reader, b).await, None);
+    visible(&mut reader, b, false).await;
+    assert!(matches!(sell(&mut writer, a).await, Err(Error::Conflict)));
+    assert!(matches!(
+        correct(
+            &mut writer,
+            BuyerCorrection {
+                command_id: 2,
+                expected_revision: 1,
+                ..command
+            }
+        )
+        .await,
+        Err(Error::Stale)
+    ));
+}
+
+#[cfg(all(feature = "payments", feature = "inventory"))]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn competing_company_corrections_preserve_settlement_and_stock() {
+    use baskrel_inventory_postgres as stock;
+    use baskrel_orders::payments::{Kind, Payment};
+    use baskrel_orders_postgres::{
+        Promise, export_buyer_assignments, reserve_reviewed, scrub_orders_older_than,
+    };
+    let store = 14102;
+    let id = 141002;
+    let mut first = setup(store).await;
+    let mut second = db().await;
+    stock::migrate(&mut first).await.unwrap();
+    baskrel_payments_postgres::migrate(&mut first)
+        .await
+        .unwrap();
+    let key = stock::Key {
+        location: 14102,
+        variant: 3,
+    };
+    transaction(&mut first, async |tx| {
+        stock::load_opening(tx, &[Quantity::from_thousandths(2000, key)]).await
+    })
+    .await
+    .unwrap();
+    let before = transaction(&mut first, async |tx| {
+        accept_for_buyer(
+            tx,
+            id,
+            &OrderMeta::for_store(store),
+            &basket(1000),
+            &LineChoices::from([(10, None), (11, None)]),
+            &[],
+            session(store, 1),
+            None,
+        )
+        .await?;
+        reserve_reviewed(
+            tx,
+            id,
+            "assignment-sale",
+            "web",
+            i64::MAX,
+            &[(10, 375), (11, 1000)].map(|(line_id, now)| Promise {
+                line_id,
+                key,
+                now,
+                later: 0,
+                obligation: None,
+            }),
+        )
+        .await?;
+        apply(
+            tx,
+            id,
+            Cash::A,
+            command(
+                1,
+                0,
+                Action::Payment(Payment {
+                    id: 141002,
+                    kind: Kind::Capture,
+                    amount: Money::from_minor(1444, Cash::A),
+                }),
+            ),
+        )
+        .await?;
+        apply(tx, id, Cash::A, command(2, 1, Action::Complete)).await?;
+        get_order_summary(tx, store, id).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (before.gross_minor, before.tax_minor, before.captured_minor),
+        (1444, 69, 1444)
+    );
+    let change = async |conn: &mut PgConnection, command_id| {
+        transaction(conn, async |tx| {
+            correct_buyer(
+                tx,
+                permit(BuyerCorrection {
+                    store_id: store,
+                    order_id: id,
+                    command_id,
+                    expected_revision: 0,
+                    customer_id: 22,
+                    company: Some((10, command_id as u64)),
+                    reason: CorrectionReason::WrongContext,
+                }),
+                123,
+            )
+            .await
+        })
+        .await
+    };
+    let results = tokio::join!(change(&mut first, 1), change(&mut second, 2));
+    assert!(matches!(
+        results,
+        (Ok(true), Err(Error::Stale)) | (Err(Error::Stale), Ok(true))
+    ));
+    transaction(&mut first, async |tx| {
+        for account in [1, 2] {
+            assert_eq!(
+                buyer_order(tx, session(store, account), Id(id)).await?,
+                None
+            );
+        }
+        assert_eq!(
+            export_buyer_assignments(tx, store, 22).await?[0].company_id,
+            Some(10)
+        );
+        assert_eq!(
+            scrub_orders_older_than(tx, store, 10000, 10001)
+                .await?
+                .orders_scrubbed,
+            1
+        );
+        for customer in [21, 22] {
+            assert!(
+                export_buyer_assignments(tx, store, customer)
+                    .await?
+                    .is_empty()
+            );
+        }
+        assert_eq!(get_order_summary(tx, store, id).await?.unwrap(), before);
+        let held = stock::reservation_snapshot(tx, "assignment-sale")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.demand, [Quantity::from_thousandths(1375, key)]);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
 mod history;
 use baskrel_customer_accounts_postgres as accounts;
 use baskrel_orders_postgres as pg;
