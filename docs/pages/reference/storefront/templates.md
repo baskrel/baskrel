@@ -40,4 +40,6 @@ Keep the [form field names and methods](routes.md#form-submissions) intact. A vi
 
 ## Upcoming account preview
 
+For [guest tracking #148](https://github.com/baskrel/baskrel/issues/148), ask for an email address and make the private link optional. Never populate these fields from an earlier receipt. The reviewed starter has no guest contact or tracking controls.
+
 The [optional account routes](routes.md#upcoming-account-preview) are not in the [reviewed version](../storefront.md#reviewed-version). [Customer history #66](https://github.com/baskrel/baskrel/issues/66) calls for My account navigation. [Account preview #145](https://github.com/baskrel/baskrel/issues/145) calls for registration after guest checkout and testing both embedded and live themes. Offer registration on the guest receipt when accounts are enabled. Neither a template field nor a submitted customer ID proves identity. The application must derive the buyer from the session.
