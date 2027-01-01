@@ -64,6 +64,12 @@ Your store can schedule a store-scoped check for unpaid orders. With a 30-minute
 
 A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase it accepted for them. Another verified account for the same customer in that shop can see it too. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.
 
+## Can the cashier add a counter sale to my history?
+
+Yes, if the shop uses the counter directory. An authorized cashier can look up your email or phone, see matching names and choose yours. You can also continue anonymously or have the cashier create a record with your name and one contact. No account, code or message is required at checkout.
+
+Only a completed sale appears in personal lookup. To see it online later, verify your right to that customer record separately. A shared phone number alone is not proof.
+
 ## Which assigned orders are still open from last week?
 
 Ask the staff assistant to list open orders assigned to you from last week. Check the date boundaries and follow each page cursor. Customer, currency or payment filters require access to those fields. For one order, use its exact number or internal ID. Never assume they match.

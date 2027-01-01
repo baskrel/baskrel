@@ -182,6 +182,29 @@ struct Attribution {
     membership_id: Option<i64>,
 }
 
+/// Accept a POS order without granting history. On a completed replay, require
+/// the original counter buyer. POS checks the first-leg selection separately
+/// (including partial and aborted sales) and publishes it only at settlement.
+pub async fn accept_counter<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+    customer_id: i64,
+) -> Result<bool, Error> {
+    if customer_id <= 0 {
+        return Err(Error::Invalid);
+    }
+    let buyer = Attribution {
+        customer_id,
+        account_id: None,
+        company_id: None,
+        membership_id: None,
+    };
+    accept_inner(tx, id, meta, order, lines, &[], Some(buyer)).await
+}
+
 async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
@@ -266,7 +289,8 @@ async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
-        if original != buyer {
+        let expected = buyer.filter(|b| b.account_id.is_some() || header.completed_ms.is_some());
+        if original != expected {
             return Err(Error::Conflict);
         }
         return Ok(false);
@@ -274,7 +298,8 @@ async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     quote::save(tx, id, 0, order.original()).await?;
     choices::save(tx, id, 0, lines).await?;
     labels::record(tx, id, 0, lines, labels, false).await?;
-    if let Some(buyer) = buyer {
+    // Counter sales may still abort. POS publishes those buyers at completion.
+    if let Some(buyer) = buyer.filter(|b| b.account_id.is_some()) {
         sqlx::query(
             "INSERT INTO baskrel_orders.purchase_buyers
             (order_id, customer_id, account_id, company_id, membership_id) VALUES ($1,$2,$3,$4,$5)",

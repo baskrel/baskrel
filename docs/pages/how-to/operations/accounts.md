@@ -22,7 +22,7 @@ The original six tools handle review, tier assignment and blocking. Their legacy
 
 ## Link another verified account
 
-Can a customer shop at the counter before signing up? Call `record_customer(tx, store, customer_id)` with a stable store-local ID. This records only the ID. Keep names and contact details in the application. Repeating the call does not create an account.
+Can a customer shop at the counter before signing up? Yes. For the [counter directory](../selling/pos.md#choose-a-personal-buyer), use `create_customer` with a new ID, name and one contact. If your application keeps its own directory, call `record_customer(tx, store, customer_id)` instead. This records only the ID. Neither operation creates an account.
 
 1. Verify the shopper’s right to this specific customer record. For a counter customer, verify the contact and require independent receipt evidence or staff help. Never rely on a matching email or phone alone.
 2. Call `register_verified_account` with the same arguments as `register_account`. Use a fresh account ID and registration key for each additional account. Retry with the same operation and inputs. Ordinary registration, checkout signup and `accounts.register` create new customers only.

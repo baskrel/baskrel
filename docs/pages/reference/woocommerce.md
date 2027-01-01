@@ -90,6 +90,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | WooCommerce | Baskrel | Provided by |
 | --- | --- | --- |
 | Customer accounts | [Account approval and profiles](../how-to/operations/accounts.md). You supply customer sign-in. | Core |
+| In-store purchases | [Cashier selection](../how-to/selling/pos.md#choose-a-personal-buyer) adds a completed counter sale to personal lookup without requiring sign-in at the register. | Core |
 | Customer order history | [Personal order lookup](../how-to/operations/accounts.md#find-a-personal-order) uses `buyer_order` with a verified `BuyerSession`. Different buyers can share `OrderMeta.customer_id`, so `list_orders` is a commercial filter, not authorization. The starter Storefront has no account history. [Tracked](https://github.com/baskrel/baskrel/issues/66) | Core (single order) / Store |
 | Billing and shipping addresses | [Saved customer billing and shipping addresses](../how-to/operations/accounts.md#save-billing-and-shipping-addresses) in `baskrel-customer-accounts-postgres` (at most one default per account and kind) and [per-order contact details and billing/shipping snapshots](selling/order-actions.md#contact-details-and-addresses) in `baskrel-orders-postgres`. Your application renders address book screens and copies chosen addresses onto orders at checkout. | Core |
 | B2B accounts | [Company baskets and membership](../how-to/operations/companies.md) | Core |

@@ -87,6 +87,8 @@ Purchase labels are retained catalogue text. Never include personal data in them
 
 If you enable [personal order lookup](accounts.md#find-a-personal-order), plan separately for `purchase_buyers`. These export, erasure and retention operations do not cover those identifiers. Blocking one account does not remove access through another verified account for the same customer.
 
+Before enabling the [counter directory](../selling/pos.md#choose-a-personal-buyer), include `baskrel_customer_accounts.counter_directory` (names and contacts) and `baskrel_pos.sales.counter_buyer` (including partial and aborted sales) in your own export, erasure and retention process. Core’s existing operations omit both. Reconcile open sales before erasure so later settlement cannot restore an erased link.
+
 ### Configure a store retention policy
 
 Before running `enforce_retention`—and before running `erase_personal_data` when the `orders` feature is enabled—save a store retention policy with `save_retention_policy` inside a `READ COMMITTED` transaction (`Error::Isolation` otherwise). `order_pii_retention_days` is required (`1..=36500`); optional domain windows accept `1..=36500` or `None`. Pass `None` for initial creation and `Some(revision)` for optimistic updates.
