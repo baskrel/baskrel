@@ -4,6 +4,20 @@ A customer orders two identical boxes. Each box contains three pieces, with up t
 
 Use a **custom Core integration** with Pick-N bundle rules when the customer chooses the contents. The **starter Storefront** import does not create a picker or bundle definitions. A [selling unit](variants.md) is simpler when every box always draws twelve pieces from one SKU.
 
+## Define a nested grouped product in Rust
+
+The in-memory `baskrel_catalog::bundle` API also accepts multiple selection groups and nested grouped products. This definition API does not save, price, check availability or sell them. Existing Pick-N database and sale APIs remain unchanged. Do not use these definitions for checkout until your integration supplies those missing steps.
+
+1. Create a `GroupedDefinition` for each parent variant. Give each group a positive ID unique within that parent, inclusive slot bounds and choices with positive repeat limits. Set the parent bounds across its immediate groups. An optional group has a zero minimum. Slots and configured products are whole units.
+2. Use `ChoiceTarget::Grouped` to reference another definition by its parent variant ID. For a physical leaf, supply the location, physical stock variant and positive thousandths consumed per slot. Different choices may share a physical stock key.
+3. Choose `GroupedPricing::Fixed`, `Dynamic` or `BasePlus` and a `GroupedReturnPolicy`. These record intended terms only: they do not calculate prices or authorize returns. Persist the accepted terms and revision separately from composition.
+4. Call `PreparedGrouped::new` with the complete definition graph. It rejects missing references, cycles, impossible bounds and excessive definitions or depth. Call `expand` with a complete `GroupedSelection` and a positive whole product quantity in thousandths. Each pick is a per-unit count; nested picks include their own selection.
+5. Keep `ExpandedGrouped::selection` as the canonical composition identity. It includes parent, group, choice, count and recursive selection, but not product quantity, price or revision. Use each leaf's `path` and `selection_path` to retain the original composition; indices refer to the canonical picks at each level. Leaves sharing a stock key remain separate. Aggregate them with checked arithmetic before stock operations.
+
+`PreparedGrouped::from_pick_n` and `GroupedSelection::from_pick_n` adapt an existing three-byte-currency Pick-N definition and selection. They do not change stored data. The grouped API limits a graph to 256 definitions, 4,096 group/choice entries and 32 levels; a selection is limited to 4,096 nodes and picks. Duplicate rows for the same choice and nested composition are rejected rather than combined. Distinct nested compositions of the same choice remain distinct and share that choice's repeat limit.
+
+An ordinary independent item can still be added as a normal cart line. Expansion calculates demand, not a stock promise. Check eligibility, competing demand, price, tax and accepted terms in the host; reserve stock in the order transaction.
+
 ## Ask your assistant
 
 With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can prepare a pause for a bundle. Pausing needs a person's confirmation.
