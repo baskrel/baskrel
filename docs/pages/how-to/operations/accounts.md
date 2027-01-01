@@ -161,6 +161,8 @@ After commit, new lookups check the replacement assignment. A correction changes
 
 **Where is my latest order?** For the [proposed Storefront account preview](../../reference/storefront/routes.md#upcoming-account-preview), test that **My account → Orders** with filters cleared starts with the latest personal purchase, even if it is no longer open. Check search by number or purchased name and filters for status, channel and date. Signing up after checkout must not add earlier guest purchases.
 
+To test [purchase details #150](https://github.com/baskrel/baskrel/issues/150), select the order number with the keyboard. Compare the original items with the current total. Read **Lifecycle**, **Balance** and **Fulfilment** separately. A completed order can still show a refund due after a return. Check **Timeline** for recorded changes, shipment quantities, tracking numbers and messages for the buyer. Don’t infer pickup or delivery from a payment. Use **Back to orders** to return to the list. Sign out, then check that reopening the detail URL reveals no purchase.
+
 In addition to the permissions for single-order lookup, grant the trusted history reader `SELECT` on `baskrel_orders.purchase_labels`. Every page references this table, even without a search term.
 
 For a custom store, start a fresh read-committed transaction with the authenticated session above. Call `list_buyer_orders(tx, session, &BuyerQuery::default(), None)` and commit before showing the first item. Show its number, channel, acceptance date, currency, gross total and lifecycle status. If the list is empty, say “No matching purchases.” An open order is not necessarily unpaid or ready for pickup.
