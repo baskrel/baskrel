@@ -8,6 +8,10 @@ use sqlx::{PgConnection, Postgres, Transaction};
 mod buyers;
 #[cfg(feature = "buyers")]
 pub use buyers::{BuyerOrder, BuyerSession, PurchaseRef, accept_for_buyer, buyer_order};
+#[cfg(feature = "buyers")]
+mod detail;
+#[cfg(feature = "buyers")]
+pub use detail::*;
 #[cfg(feature = "inventory")]
 mod cancellation;
 #[cfg(feature = "inventory")]
