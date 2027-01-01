@@ -401,6 +401,18 @@ async fn retention_reason(
     Ok(None)
 }
 
+async fn revoke_tracking(tx: &mut Tx<'_>, id: i64) -> Result<bool, Error> {
+    let result = sqlx::query(
+        "UPDATE baskrel_orders.guest_tracking
+         SET access_hash=NULL, proof_hash=NULL, proof_expires_ms=NULL
+         WHERE order_id=$1 AND access_hash IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() != 0)
+}
+
 async fn scrub_locked_order(
     tx: &mut Tx<'_>,
     store_i: i64,
@@ -640,6 +652,9 @@ pub async fn export_order_personal_data(
 /// A customer ID immediately clears that customer's live and historical buyer assignment
 /// identifiers, even on retained orders. Email alone never clears assignments. With no email,
 /// assignment-only matches count toward `orders_scrubbed` but not `retained_orders`.
+/// Every match, including a superseded email, revokes guest access and pending
+/// verification before retention checks. Revocation alone increments `orders_scrubbed`
+/// even when the same order appears in `retained_orders`.
 /// Immutable accounting tables (`orders`, `quotes`, `revisions`, `payments`) are never mutated.
 /// Open, unsettled, pending-payment (including open authorizations and pending authorization
 /// operations when `payments` is enabled), or in-window orders are explicitly reported in
@@ -702,9 +717,12 @@ pub async fn erase_order_personal_data(
         // Revoke independently of financial retention. An assignment alone
         // never authorizes changes to contact details, notes or references.
         let before = report.orders_scrubbed;
-        if let Some(customer) = customer_i
-            && scrub_assignments(tx, row.order_id, Some(customer)).await?
-        {
+        let assignment = if let Some(customer) = customer_i {
+            scrub_assignments(tx, row.order_id, Some(customer)).await?
+        } else {
+            false
+        };
+        if revoke_tracking(tx, row.order_id).await? || assignment {
             report.orders_scrubbed += 1;
         }
         if !row.customer_id_matched && email_lower.is_none() {
@@ -868,6 +886,7 @@ pub async fn scrub_orders_older_than(
             .is_none()
         {
             let before = report.orders_scrubbed;
+            revoke_tracking(tx, row.order_id).await?;
             scrub_locked_order(tx, store_i, row.order_id, now_ms, &mut report).await?;
             if scrub_assignments(tx, row.order_id, None).await? && before == report.orders_scrubbed
             {

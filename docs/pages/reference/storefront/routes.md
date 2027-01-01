@@ -41,6 +41,8 @@ The [reviewed version](../storefront.md#reviewed-version) uses the browser sessi
 
 Only PostgreSQL-backed checkout verifies the supplied account and revision with Core when accepting a new order. Verification failure returns 503 rather than accepting a guest order. Memory previews remain disposable. Headless mode adds no checkout or receipt routes.
 
+[Guest tracking #148](https://github.com/baskrel/baskrel/issues/148) is separate from session receipts. The reviewed starter has no tracking routes. When adding [Core guest tracking](../transactions.md#guest-tracking), submit the private code in a POST body, not a URL path or query. Only a successful verification at the original mailbox can replace the link. A request with an order number and email must never return order details. Never record private links or request bodies.
+
 ## Application errors
 
 | Status | Meaning |

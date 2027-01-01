@@ -72,6 +72,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Checkout | A demo pickup checkout, or [checkout shared by several workers](../how-to/selling/checkout.md) | Starter, Core |
 | Payment gateways | A [gateway interface](../how-to/selling/gateway.md) and a [Moneris adapter for Canada](../how-to/selling/moneris.md). There’s no Stripe or PayPal adapter. | Core |
 | Order statuses | [Separate status, balance and fulfilment](../explanation/order-status.md) | Core |
+| Guest order tracking | [Expiring link for one purchase](transactions.md#guest-tracking), not a public number and email lookup | Core |
 | Order notes | [Staff and customer notes](../how-to/selling/notes.md) | Core |
 | Editing an order | [Quantity changes and substitutions](../how-to/selling/edits.md) | Core |
 | Refunds | [Partial refunds](../how-to/selling/refunds.md) | Core |
