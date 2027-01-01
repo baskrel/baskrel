@@ -55,6 +55,8 @@ Find `on_hand`, `online` and `walk_ins`. The shop has three beanies. Two are ava
 
 Return to the cart, select **Checkout**, choose **Afternoon** and verify the total.
 
+The [reviewed starter](../reference/storefront.md#reviewed-version) skips email. If you’re testing a PostgreSQL preview of the [guest checkout plan](https://github.com/baskrel/baskrel/issues/66), email is required even when tracking is unavailable. Use a fictional address such as `guest@example.test` for this exercise.
+
 ![Checkout with the Afternoon window selected](../images/pickup.png)
 
 Select **Place demo order**. Look for **Order confirmed** and your pickup window. The shop simulates pickup and takes no payment.

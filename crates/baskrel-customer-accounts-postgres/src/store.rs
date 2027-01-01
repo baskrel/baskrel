@@ -372,12 +372,69 @@ pub async fn upsert_profile_field_def(
     }
 }
 
+/// Record a store-local customer ID without enrolling an account. Repeating this is harmless.
+/// The application keeps contact details separately; matching them never authorizes a link.
+pub async fn record_customer(tx: &mut Tx<'_>, store: u64, customer_id: u64) -> Result<(), Error> {
+    require_read_committed(tx).await?;
+    insert_customer(tx, to_positive_i64(store)?, to_positive_i64(customer_id)?).await?;
+    Ok(())
+}
+
+/// Check the store's customer registry, including customers without accounts.
+/// This does not establish ownership or permission to act for the customer.
+pub async fn customer_exists(tx: &mut Tx<'_>, store: u64, customer_id: u64) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM baskrel_customer_accounts.customers
+                        WHERE store=$1 AND customer_id=$2)",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(to_positive_i64(customer_id)?)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+async fn insert_customer(tx: &mut Tx<'_>, store: i64, customer: i64) -> Result<bool, Error> {
+    let result = sqlx::query(
+        "INSERT INTO baskrel_customer_accounts.customers (store, customer_id)
+         VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(store)
+    .bind(customer)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Create a new customer and account together. Never claims a previously recorded customer.
 pub async fn register_account(
     tx: &mut Tx<'_>,
     store: u64,
     input: &RegistrationInput,
     actor: u64,
     now_ms: i64,
+) -> Result<RegisterReceipt, Error> {
+    register(tx, store, input, actor, now_ms, false).await
+}
+
+/// Enrol an account for an existing customer. Call only after the trusted application
+/// verifies entitlement to this specific store and customer, not merely a matching contact.
+pub async fn register_verified_account(
+    tx: &mut Tx<'_>,
+    store: u64,
+    input: &RegistrationInput,
+    actor: u64,
+    now_ms: i64,
+) -> Result<RegisterReceipt, Error> {
+    register(tx, store, input, actor, now_ms, true).await
+}
+
+async fn register(
+    tx: &mut Tx<'_>,
+    store: u64,
+    input: &RegistrationInput,
+    actor: u64,
+    now_ms: i64,
+    existing_customer: bool,
 ) -> Result<RegisterReceipt, Error> {
     require_read_committed(&mut *tx).await?;
     let store_i = to_positive_i64(store)?;
@@ -388,9 +445,29 @@ pub async fn register_account(
     let actor_i = to_positive_i64(actor)?;
     validate_timestamp(now_ms)?;
 
-    let fingerprint = compute_request_fingerprint(store, input);
+    let fingerprint = compute_request_fingerprint(store, input, existing_customer);
     if let Some(existing) = lock_account_by_request_key(tx, store_i, request_key).await? {
         return check_replay(existing, &fingerprint);
+    }
+
+    if existing_customer {
+        sqlx::query(
+            "SELECT FROM baskrel_customer_accounts.customers
+             WHERE store = $1 AND customer_id = $2",
+        )
+        .bind(store_i)
+        .bind(customer_i)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::Missing)?;
+    } else if !insert_customer(tx, store_i, customer_i).await? {
+        // A concurrent registration may have committed while we waited.
+        return check_replay(
+            lock_account_by_request_key(tx, store_i, request_key)
+                .await?
+                .ok_or(Error::Conflict)?,
+            &fingerprint,
+        );
     }
 
     let tier = lock_active_tier_for_share(tx, store_i, tier_key).await?;
@@ -815,8 +892,9 @@ pub async fn update_profile(
 /// Mark an account as blocked and increment its revision.
 ///
 /// Blocking only updates `baskrel_customer_accounts.accounts` and appends an
-/// event. For full buyer suspension across adapters, run
-/// [`block_account_and_revoke_delegations`] together with
+/// event. For full buyer suspension, prevent enrollment and reactivation in the
+/// host. Block all linked accounts in account ID order, revoke every account's
+/// grants with `baskrel_customer_postgres::revoke_account_grants`, then call
 /// `baskrel_companies_postgres::revoke_all_for_buyer` inside the same
 /// `READ COMMITTED` transaction (canonical lock order: `accounts FOR UPDATE` ->
 /// `grants FOR UPDATE` -> `companies` -> `memberships`).
@@ -968,7 +1046,7 @@ pub async fn unblock_account(
     CustomerAccount::try_from(row)
 }
 
-/// Atomically block an account and revoke all open customer OAuth delegations.
+/// Atomically block an account and revoke that account's open customer OAuth delegations.
 ///
 /// Acquires locks in canonical `accounts FOR UPDATE` -> `grants FOR UPDATE`
 /// order. Delegated read and token-exchange callers must follow the
@@ -976,8 +1054,9 @@ pub async fn unblock_account(
 /// `baskrel_customer_postgres::Authority::{peek_token_subject, peek_code_subject}`
 /// to avoid lock-order deadlocks.
 ///
-/// For full buyer suspension when `baskrel-companies-postgres` is adopted, run
-/// `block_account_and_revoke_delegations` **and**
+/// For full buyer suspension, prevent enrollment and reactivation in the host and block every
+/// linked account in account ID order before revoking grants for each account.
+/// With `baskrel-companies-postgres`, then call
 /// `baskrel_companies_postgres::revoke_all_for_buyer` in the same
 /// `READ COMMITTED` transaction (`accounts` -> `grants` -> `companies` ->
 /// `memberships`). `bootstrap_initial_manager` and `approve_request` must
@@ -1037,26 +1116,50 @@ pub async fn load_account(
     row.map(CustomerAccount::try_from).transpose()
 }
 
+/// Returns `Conflict` rather than picking an arbitrary account when several are linked.
 pub async fn load_account_by_customer(
     tx: &mut Tx<'_>,
     store: u64,
     customer_id: u64,
 ) -> Result<Option<CustomerAccount>, Error> {
+    let mut rows = list_accounts_by_customer(tx, store, customer_id, None, 2).await?;
+    if rows.len() > 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(rows.pop())
+}
+
+/// List all linked profiles, including blocked and erased accounts. Not an authorization check.
+pub async fn list_accounts_by_customer(
+    tx: &mut Tx<'_>,
+    store: u64,
+    customer_id: u64,
+    after_account_id: Option<u64>,
+    limit: u32,
+) -> Result<Vec<CustomerAccount>, Error> {
     let store_i = to_positive_i64(store)?;
     let customer_i = to_positive_i64(customer_id)?;
-    let row = sqlx::query_as::<_, AccountRow>(
+    let rows = sqlx::query_as::<_, AccountRow>(
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
                 approval_status, blocked, blocked_reason_code, revision,
                 profile_json::text AS profile_json,
                 created_at_ms, updated_at_ms, updated_by, erased_at_ms
          FROM baskrel_customer_accounts.accounts
-         WHERE store = $1 AND customer_id = $2",
+         WHERE store = $1 AND customer_id = $2 AND account_id > $3
+         ORDER BY account_id LIMIT $4",
     )
     .bind(store_i)
     .bind(customer_i)
-    .fetch_optional(&mut **tx)
+    .bind(
+        after_account_id
+            .map(to_positive_i64)
+            .transpose()?
+            .unwrap_or(0),
+    )
+    .bind(validate_limit(limit)?)
+    .fetch_all(&mut **tx)
     .await?;
-    row.map(CustomerAccount::try_from).transpose()
+    rows.into_iter().map(CustomerAccount::try_from).collect()
 }
 
 pub async fn list_accounts(

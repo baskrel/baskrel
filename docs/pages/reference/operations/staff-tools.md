@@ -87,6 +87,8 @@ Register `Storage::Isolated { store }.registry()` from the tax adapter only with
 
 ### Account profiles and order mail
 
+`accounts.register` creates an account for a new customer or replays that registration. To enroll an existing customer, use the store’s [verified enrollment flow](../../how-to/operations/accounts.md#link-another-verified-account).
+
 | Tool | Inputs | Grants |
 | --- | --- | --- |
 | `accounts.register` | `customer_id`, `tier_key`, `profile_json`, write | `Register` |

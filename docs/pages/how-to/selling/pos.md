@@ -16,6 +16,8 @@ If something is refused, [work from the symptom](pos-troubleshoot.md).
 
 ## Open the register
 
+Before deploying any POS writer, including anonymous checkout, back up the database, stop older writers and run `baskrel_pos_postgres::migrate` through `0007_directory_preferences.sql` on a dedicated connection. Also migrate orders through `0026_pending_counter.sql`. Even anonymous settlements need `SELECT` and `UPDATE` on `purchase_buyers`. Private preview stores with saved selections or preferences must first follow the 0.45.0 upgrade note.
+
 1. Register the physical device with `register_device` using a stable store, register ID, stock location and currency.
 2. Call `open_session` with the local business day, server timestamp, operator, session ID and unique request key. Enter the opening float now or record a single `FloatOpen` movement before counting the drawer.
 3. Record the operator shift with `record_shift_start`. A shift records attribution. Verify the operator’s current authority separately.
@@ -33,8 +35,22 @@ A scan alone cannot identify which size the customer wants when two sizes share 
 The register's `BarcodeLookup::lookup(store, code)` is synchronous. Your application can supply the resolved `CatalogLookupItem` from memory or keep its existing mapping.
 
 - **Price on the spot.** Use a `Custom` line for a repair fee or an item that isn't in the catalogue.
-- **Named customer.** Call `set_customer` on the basket.
+- **Commercial customer ID.** Call `set_customer` on the basket. This does not grant access to the sale.
 - **Discount.** Call `set_coupon` for one coupon, or `set_manual_override` for a staff discount.
+
+## Choose a personal buyer
+
+Can two customers share a phone number? Yes. Show matching names and let the cashier choose or continue anonymously. Do not select a match automatically, even if only one name appears.
+
+1. Verify accounts migration `0006_counter_privacy.sql`, orders migrations through `0026_pending_counter.sql` and POS migrations through `0007_directory_preferences.sql` before using this path. Grant checkout `SELECT, UPDATE` on `baskrel_customer_accounts.counter_directory`, `SELECT, INSERT` on `purchase_labels`, `SELECT, INSERT, UPDATE` on `baskrel_orders.purchase_buyers` and `SELECT` on `baskrel_orders.buyer_assignments` for retries. Review [privacy coverage](../operations/profile-retention.md) first.
+2. Authorize `PosPermission::Checkout` under current store authority for each operation. Pass a fresh `PosPermit` to `baskrel_pos_postgres::customers::lookup_customers(tx, permit, contact)`. Use `Contact::Email` (case-insensitive ASCII) or `Contact::Phone` (`+` and 7–15 digits, no leading zero). Only counter directory entries match, not account profiles or order contacts. Keep each `CustomerMatch` on the server and display only its escaped `name()`.
+3. For a new customer, allocate a fresh store-local ID on the server. Call `create_customer(tx, permit, id, name, contact)` instead of `record_customer`. Retry with the same ID and details. This creates a customer and directory entry, not an account. It sends no challenge, receipt or marketing message.
+4. For an explicit choice call `checkout::commit_customer_sale(tx, &request, &lines, &chosen, permit, coupons, cards, bundles, override_permit)` in `baskrel_pos_postgres`. Bind the checkout permit to the store, register, session and order ID. Use the authorized cashier as the actor for both stamps. Supply the reviewed line choices below, even for plain items. Include one `line_metadata` entry per line. Put the public product name in `description` and optional variant text in `label`. Never include personal data or staff notes. The first payment saves this text for purchase details and name search. A changed or missing label fails on retry. Leave `tier_purchase` empty for personal shopping. For anonymous checkout use `commit_sale` or `commit_selected_sale` instead.
+5. Keep the same choice on first-leg retries. A partial payment saves the choice, but only completion grants access. An abort grants none. A customer can use [personal lookup](../operations/accounts.md#find-a-personal-order) through an independently verified account, including one enrolled later. Never treat the lookup contact as proof of identity.
+
+### Sell to a company
+
+After [company setup](../operations/accounts.md#choose-a-company), ask the customer which company to use. Resolve `chosen.company(tx, store, company_id)` on the server. Use the selected customer on the saved basket. Refresh the tier quote and tax treatment, show the new total and pass the reviewed purchase as `tier_purchase`. Settle the full amount in one checkout request. You can combine tenders, such as cash and card, in that request. `commit_customer_sale` rejects an outstanding balance on a company sale and rechecks membership, company and agreement revisions. Roll back on any error and ask for a fresh review.
 
 ## Check the amount and change
 
@@ -130,9 +146,11 @@ settled true
 
 ## Commit or recover the sale
 
-Use `commit_sale` for plain baskets. For a sale with choices, including one without a saved basket, use `commit_selected_sale`. Both take a `READ COMMITTED` transaction. Include the reviewed order, a nonblank `channel` (trimmed to 1–64 bytes with no control characters, required even for sales without stock lines), optional `order_number`, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key, `channel` and `order_number` unchanged on retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
+For a [selected buyer](#choose-a-personal-buyer), use `commit_customer_sale` for both plain and configured baskets. For anonymous checkout use `commit_sale` for plain baskets and `commit_selected_sale` for configured items, including sales without a saved basket.
 
-If any line has a configured selection, `commit_selected_sale` requires a positive whole number of units on every product and custom line. It rejects shipping and fee lines. These checks apply to the entire order, even without a saved basket.
+All three take a `READ COMMITTED` transaction. Include the reviewed order, a nonblank `channel` (trimmed to 1–64 bytes with no control characters, required even for sales without stock lines), optional `order_number`, current register and basket identities, trusted stock mappings, confirmed tenders and any coupon or gift allocations. Keep the same request key, `channel` and `order_number` unchanged on retries. A database rollback cannot reverse an external terminal charge. Reconcile that reference before collecting again.
+
+If any line has a configured selection, `commit_selected_sale` and `commit_customer_sale` require a positive whole number of units on every product and custom line. They reject shipping and fee lines. These checks apply to the entire order, even without a saved basket.
 
 For a new sale, have the host check the catalogue in the same transaction. With the PostgreSQL catalogue, pass the saved values and whole quantities in thousandths to `review_items`. Check current prices, tax, channel and eligibility against the reviewed terms. Build `baskrel_orders_postgres::LineChoices` by line ID. Supply `Some(Purchase)` with the checked selection, variant, SKU and ordered display labels for each configured product. Use `None` for plain products, custom lines and bundle parents. Map each selected line to its own quantity of that same physical variant at the register location. Reject alternate stock IDs and pack conversions for these lines.
 
@@ -143,6 +161,16 @@ After a lost response, recheck authority and check for the original sale before 
 - If abandoning a partial sale, call `abort_partial_sale`. Obtain a confirmed `ProcessReturn` permit with `AbortPaid` terms when refunding captured tender. Verify all releases and refunds.
 
 ## Give the customer a receipt
+
+After [migrating the register](#open-the-register), use `baskrel_pos_postgres::receipts` to offer receipt preferences. For a selected buyer, call `preference(tx, permit, &chosen)` with a fresh checkout permit. Ask anonymous customers and anyone without a preference. Offer print, email, both or neither. A `Choice` with both flags false means neither, not “ask again”.
+
+- Use `Request::Saved(choice)` for the displayed preference. If it has changed, roll back the receipt transaction, refresh and ask again.
+- Use `Request::Once(choice, address)` for an explicit override or anonymous request. Supply a single customer-confirmed mailbox for one purchase or `None` to use the selected buyer’s directory email if available.
+- Use `Request::Remember(choice)` only when the selected customer asks to save the choice. This uses the directory contact, not a one-time address. Confirm the destination, particularly for shared contacts. Never treat a receipt request as marketing consent.
+
+After settlement, call `prepare(tx, permit, request)` in a separate `READ COMMITTED` transaction with a fresh checkout permit bound to the store, register, completing session and order. Never call it for a partial or aborted sale. On `Some(delivery)`, enqueue only the requested print job and returned email destination in your application outbox **in that transaction**. If `missing_email` is true, tell the cashier, keep any print job and finish without email. Do not substitute a different address. Roll back on error. Retry the same request after a lost reply. `None` means a decision already committed: enqueue nothing.
+
+Only the application worker contacts providers after commit. Deduplicate by store, order and channel and reconcile uncertain outcomes before retrying. Protect queued addresses and follow the [privacy steps](../operations/profile-retention.md). Receipt readers need `SELECT` on sales, orders and purchase buyers, order locking rights, `INSERT` on `receipt_decisions` and, for selected buyers, `SELECT, UPDATE` on `counter_directory`. After correction or erasure, do not rely on a saved destination.
 
 [Render a thermal receipt](../operations/receipts.md) from the committed sale. For configured lines, read `baskrel_orders_postgres::line_history` through the receipt revision. Match the original SKU and display labels by line ID and creation revision. Use that same line ID for returns. To email it, put the rendered HTML in a message's `html_body` and [queue the message](../operations/mail.md). Core does not send it on its own.
 

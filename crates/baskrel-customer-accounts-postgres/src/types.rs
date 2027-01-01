@@ -548,9 +548,17 @@ pub(crate) fn decode_profile_json(raw: &str) -> Result<BTreeMap<String, String>,
     Ok(profile)
 }
 
-pub(crate) fn compute_request_fingerprint(store: u64, input: &RegistrationInput) -> [u8; 32] {
+pub(crate) fn compute_request_fingerprint(
+    store: u64,
+    input: &RegistrationInput,
+    existing_customer: bool,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"baskrel.customer_accounts.register.v1\0");
+    if existing_customer {
+        hasher.update(b"baskrel.customer_accounts.register_verified.v1\0");
+    } else {
+        hasher.update(b"baskrel.customer_accounts.register.v1\0");
+    }
     hasher.update(store.to_be_bytes());
     hasher.update(input.account_id.to_be_bytes());
     hasher.update(input.customer_id.to_be_bytes());

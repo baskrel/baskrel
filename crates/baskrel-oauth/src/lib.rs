@@ -29,6 +29,7 @@ pub struct Server {
     clients: BTreeMap<String, Client>,
     ids: BTreeMap<u64, String>,
     policy: Policy,
+    history: bool,
 }
 
 /// Validated authorization parameters only. The website must verify consent separately.
@@ -167,6 +168,7 @@ impl Server {
             clients: BTreeMap::new(),
             ids: BTreeMap::new(),
             policy: Policy::Staff,
+            history: false,
         };
         for client in clients {
             client.validate()?;
@@ -191,6 +193,27 @@ impl Server {
         Ok(server)
     }
 
+    /// Dedicated history endpoint. Legacy registrations, even those using
+    /// the same scope names, cannot authorize purchase reads.
+    pub fn customer_history(
+        issuer: &str,
+        resource: &str,
+        clients: impl IntoIterator<Item = Client>,
+    ) -> Result<Self, Error> {
+        let mut server = Self::customer(
+            issuer,
+            resource,
+            clients,
+            &["orders.read", "company.orders.read"],
+        )?;
+        server.history = true;
+        Ok(server)
+    }
+
+    pub fn is_customer_history(&self) -> bool {
+        self.history
+    }
+
     /// Recheck a stored canonical customer permission set against current policy.
     /// This check alone grants no access to a particular account or record.
     pub fn allows_customer_scope(&self, scope: &str) -> bool {
@@ -206,7 +229,11 @@ impl Server {
         }
         let client = self.clients.get(self.ids.get(&id)?)?;
         let mut digest = Sha256::new()
-            .chain_update(b"baskrel.customer.client.v1")
+            .chain_update(if self.history {
+                "baskrel.customer.history.v1"
+            } else {
+                "baskrel.customer.client.v1"
+            })
             .chain_update(id.to_be_bytes())
             .chain_update(client.secret_hash);
         for field in [&self.issuer, &self.resource, &client.name, &client.redirect] {

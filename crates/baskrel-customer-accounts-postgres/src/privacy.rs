@@ -15,6 +15,65 @@ use crate::types::{
 const PERSONAL_DATA_ERASED_REASON: &str = "personal_data_erased";
 const ERASED_REQUEST_FINGERPRINT: [u8; 32] = [0u8; 32];
 
+/// Counter lookup details and optional remembered choices. Never log them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CounterPersonalData {
+    pub display_name: String,
+    pub contact: String,
+    pub receipt_print: Option<bool>,
+    pub receipt_email: Option<bool>,
+    pub updated_ms: i64,
+}
+
+/// Address the verified customer, never a potentially shared contact.
+pub async fn export_counter_data(
+    tx: &mut Tx<'_>,
+    store: u64,
+    customer: u64,
+) -> Result<Option<CounterPersonalData>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT display_name,contact,receipt_print,receipt_email,updated_ms
+        FROM baskrel_customer_accounts.counter_directory WHERE store=$1 AND customer_id=$2",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(to_positive_i64(customer)?)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Delete the directory entry, preserving the customer ID against creation retries.
+pub async fn erase_counter_data(tx: &mut Tx<'_>, store: u64, customer: u64) -> Result<u64, Error> {
+    require_read_committed(tx).await?;
+    Ok(sqlx::query(
+        "DELETE FROM baskrel_customer_accounts.counter_directory
+        WHERE store=$1 AND customer_id=$2",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(to_positive_i64(customer)?)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+/// Age from creation or the last remembered choice, not account activity.
+pub async fn erase_counter_data_older_than(
+    tx: &mut Tx<'_>,
+    store: u64,
+    cutoff_ms: i64,
+) -> Result<u64, Error> {
+    require_read_committed(tx).await?;
+    validate_timestamp(cutoff_ms)?;
+    Ok(sqlx::query(
+        "DELETE FROM baskrel_customer_accounts.counter_directory
+        WHERE store=$1 AND updated_ms < $2",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(cutoff_ms)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
 /// Exported customer account record and saved billing/shipping addresses with redacted `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountPersonalData {
@@ -68,7 +127,7 @@ async fn find_matching_account(
                ($2::bigint IS NOT NULL AND account_id = $2)
                OR ($3::bigint IS NOT NULL AND customer_id = $3)
            )
-         ORDER BY account_id ASC
+         ORDER BY (account_id = $2) DESC, account_id ASC LIMIT $4
          FOR UPDATE"
     } else {
         "SELECT store, account_id, customer_id, request_fingerprint, tier_key,
@@ -81,33 +140,29 @@ async fn find_matching_account(
                ($2::bigint IS NOT NULL AND account_id = $2)
                OR ($3::bigint IS NOT NULL AND customer_id = $3)
            )
-         ORDER BY account_id ASC"
+         ORDER BY (account_id = $2) DESC, account_id ASC LIMIT $4"
     };
     let rows = sqlx::query_as::<_, AccountRow>(sql)
         .bind(store_i)
         .bind(account_i)
         .bind(customer_i)
+        // Lock only the requested account. A customer-only lookup must detect ambiguity.
+        .bind(if account_i.is_some() { 1_i64 } else { 2 })
         .fetch_all(&mut **tx)
         .await?;
 
-    match rows.len() {
-        0 => Ok(None),
-        1 => {
-            let row = rows.into_iter().next().ok_or(Error::Invalid)?;
-            if let Some(aid) = account_i
-                && row.account_id != aid
-            {
-                return Err(Error::Invalid);
-            }
-            if let Some(cid) = customer_i
-                && row.customer_id != cid
-            {
-                return Err(Error::Invalid);
-            }
-            Ok(Some(CustomerAccount::try_from(row)?))
-        }
-        _ => Err(Error::Invalid),
+    if account_i.is_none() && rows.len() > 1 {
+        return Err(Error::Invalid);
     }
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    if account_i.is_some_and(|id| row.account_id != id)
+        || customer_i.is_some_and(|id| row.customer_id != id)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(CustomerAccount::try_from(row)?))
 }
 
 async fn erase_locked_account(
@@ -179,7 +234,7 @@ async fn erase_locked_account(
 ///
 /// Requires at least one positive identifier (`account_id` or `customer_id`). When both are
 /// supplied, verifies that they resolve to the same account and returns `Err(Error::Invalid)`
-/// otherwise.
+/// otherwise. A customer alone must identify at most one account.
 pub async fn export_account_personal_data(
     tx: &mut Tx<'_>,
     store: u64,

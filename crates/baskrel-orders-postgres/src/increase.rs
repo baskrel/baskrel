@@ -103,9 +103,36 @@ pub async fn increase_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i64>
     map: impl FnMut(u64, U) -> Key,
     lines: &LineChoices,
 ) -> Result<IncreaseReceipt, Error> {
+    increase_described(
+        tx,
+        id,
+        currency,
+        key,
+        stock_revision,
+        command,
+        map,
+        lines,
+        &[],
+    )
+    .await
+}
+
+/// Like `increase_selected`, retaining the reviewed name of the new line.
+#[allow(clippy::too_many_arguments)]
+pub async fn increase_described<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    key: &str,
+    stock_revision: i64,
+    command: Command<C, U>,
+    map: impl FnMut(u64, U) -> Key,
+    lines: &LineChoices,
+    labels: &[crate::PurchaseLabel],
+) -> Result<IncreaseReceipt, Error> {
     let order = load_backfilled(tx, id, currency).await?;
     let change = stock_change(&order, &command, stock_revision, map)?;
-    let order = apply_stock_edit(tx, id, order, command, lines, change.add).await?;
+    let order = apply_stock_edit(tx, id, order, command, lines, labels, change.add).await?;
     record_stock(tx, id, key, order, change).await
 }
 

@@ -97,6 +97,33 @@ pub async fn substitute_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i6
     map: impl FnMut(u64, U) -> Key,
     lines: &LineChoices,
 ) -> Result<SubstitutionReceipt, Error> {
+    substitute_described(
+        tx,
+        id,
+        currency,
+        key,
+        stock_revision,
+        command,
+        map,
+        lines,
+        &[],
+    )
+    .await
+}
+
+/// Like `substitute_selected`, retaining the reviewed name of the replacement.
+#[allow(clippy::too_many_arguments)]
+pub async fn substitute_described<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    key: &str,
+    stock_revision: i64,
+    command: Command<C, U>,
+    map: impl FnMut(u64, U) -> Key,
+    lines: &LineChoices,
+    labels: &[crate::PurchaseLabel],
+) -> Result<SubstitutionReceipt, Error> {
     let order = load_backfilled(tx, id, currency).await?;
     let (line, change) = stock_change(&order, &command, stock_revision, map)?;
     if order.history().len() == command.expected {
@@ -109,7 +136,7 @@ pub async fn substitute_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i6
             return Err(Error::Invalid);
         }
     }
-    let order = apply_stock_edit(tx, id, order, command, lines, change.add).await?;
+    let order = apply_stock_edit(tx, id, order, command, lines, labels, change.add).await?;
     record_stock(tx, id, key, order, change).await
 }
 

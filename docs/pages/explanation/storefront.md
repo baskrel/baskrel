@@ -18,8 +18,14 @@ The quantity displayed next to a product can mean two things. The online count d
 
 ## The journal belongs to a particular catalogue
 
-In PostgreSQL mode the starter records accepted pickup orders with the identity of the loaded CSV. At startup it subtracts quantities sold from the source counts and continues numbering for that catalogue. Replaying an order against a different file could deduct stock from a different product or from counts that already include the sale.
+In the [reviewed Storefront version](../reference/storefront.md#reviewed-version), PostgreSQL records accepted pickup orders with the identity of the loaded CSV. At startup the shop subtracts quantities sold from the source counts and continues numbering for that catalogue. Replaying an order against a different file could deduct stock from a different product or from counts that already include the sale.
 
 That is why even changing a description can select a new history. It also explains why a backup must contain the original catalogue bytes as well as the database. If you need routine edits with continuous inventory history, plan [durable stock adjustments](../how-to/products/counts.md) in the store application.
 
 Compose stores its journal in the project’s `orders` volume. A native PostgreSQL preview uses `local/pgdata`. Switching between them changes which journal the shop sees. In memory mode, including the standalone demo, no journal survives a restart. See [check persistence](../how-to/storage.md) or [reproduce a race between two shoppers](../tutorials/last-unit.md).
+
+## Upcoming checkout: one shop per PostgreSQL cluster
+
+The upcoming checkout keeps the shop identity across catalogue edits. Each new durable purchase saves a Core order with the purchased names and a pickup journal entry in one transaction. The two records serve different purposes: Core preserves what the buyer accepted, while only the journal restores stock. A restart therefore deducts the sale once.
+
+Legacy receipts retain their original CSV fingerprint and number. Neither identifies a buyer. The [upgrade](../how-to/storage.md#prepare-the-upcoming-core-checkout) does not turn those receipts into customer orders. Browser sessions still end on restart.
