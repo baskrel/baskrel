@@ -1117,15 +1117,36 @@ async fn staff_inquiry_claims_only_the_reviewed_authorization_operation() {
     .await
     .unwrap();
     assert_eq!(empty, Default::default());
+    // Saturating elapsed time keeps the age exactly at the inclusive limit.
+    let at_limit = PaymentInquiryPolicy {
+        max_age_ms: Some(i64::MAX - 100),
+        ..policy
+    };
     let timeout = reconcile_authorization_op(
-        &mut db, &gateway, account, "CAD", 1, 400, policy, &mut token, second,
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        i64::MAX,
+        at_limit,
+        &mut token,
+        second,
     )
     .await
     .unwrap();
     assert_eq!(timeout.errors, 1);
     assert!(timeout.escalated.is_empty());
     let exhausted = reconcile_authorization_op(
-        &mut db, &gateway, account, "CAD", 1, 500, policy, &mut token, second,
+        &mut db,
+        &gateway,
+        account,
+        "CAD",
+        1,
+        i64::MAX,
+        policy,
+        &mut token,
+        second,
     )
     .await
     .unwrap();
@@ -4945,28 +4966,15 @@ async fn reconcile_pending_authorization_ops_revalidates_age_after_slow_token_lo
 async fn run_age_expires_during_update_test(opts: sqlx::postgres::PgConnectOptions) {
     let mut db = PgConnection::connect_with(&opts).await.unwrap();
     migrate(&mut db).await.unwrap();
-    let account = "worker-update-age/shop";
-    let op = 59401u64;
-
-    transaction(&mut db, async |tx| {
-        start_authorize(
-            tx,
-            op as i64,
-            op,
-            account,
-            "CAD",
-            cad(500),
-            cad(500),
-            0,
-            "ord-59401",
-            100,
-            10_000,
-        )
-        .await
-    })
-    .await
-    .unwrap();
-
+    // An attempt claim can INSERT before checking age. Block only the actual
+    // counter UPDATE, after all eligibility checks, in this isolated database.
+    sqlx::raw_sql("CREATE FUNCTION pause_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(59401); RETURN NEW; END $$;
+        CREATE TRIGGER pause_claim BEFORE UPDATE OF inquiry_attempts ON baskrel_payments.attempt_inquiries
+        FOR EACH ROW EXECUTE FUNCTION pause_claim();
+        CREATE TRIGGER pause_claim BEFORE UPDATE OF inquiry_attempts ON baskrel_payments.authorization_operations
+        FOR EACH ROW EXECUTE FUNCTION pause_claim();")
+        .execute(&mut db).await.unwrap();
     let worker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut db)
         .await
@@ -4975,120 +4983,215 @@ async fn run_age_expires_during_update_test(opts: sqlx::postgres::PgConnectOptio
         .execute(&mut db)
         .await
         .unwrap();
-
     let mut locker = PgConnection::connect_with(&opts).await.unwrap();
     let mut observer = PgConnection::connect_with(&opts).await.unwrap();
-    sqlx::query("SET lock_timeout = '5s'")
-        .execute(&mut locker)
-        .await
-        .unwrap();
-    // SHARE allows Phase A SELECT and SELECT ... FOR UPDATE (ROW SHARE) to pass
-    // while blocking the claim UPDATE (ROW EXCLUSIVE) until rolled back.
-    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
-    sqlx::query("LOCK TABLE baskrel_payments.authorization_operations IN SHARE MODE")
-        .execute(&mut locker)
-        .await
-        .unwrap();
-
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let gateway = RecordingSharedRefGateway {
-        shared_order_id: "ord-59401".to_string(),
-        shared_txn_number: "txn-59401".to_string(),
-        calls: Arc::clone(&calls),
-    };
-    let policy = PaymentInquiryPolicy {
-        max_inquiries: 1,
-        max_age_ms: Some(400),
-    };
-    let token_calls = AtomicUsize::new(0);
-
-    // Operation age is 50ms at start (150 - 100), leaving 350ms headroom so
-    // SELECT ... FOR UPDATE and token lookup pass before UPDATE blocks.
-    let worker_fut = reconcile_pending_authorization_ops(
-        &mut db,
-        &gateway,
-        account,
-        "CAD",
-        1,
-        150,
-        policy,
-        |id| {
-            assert_eq!(id, op);
-            token_calls.fetch_add(1, Ordering::SeqCst);
-            Some("tok-update-wait-59401".to_string())
-        },
-    );
-
-    let releaser_fut = async {
-        let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut saw_lock_wait = false;
-        while tokio::time::Instant::now() < wait_deadline {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                     SELECT 1 FROM pg_stat_activity
-                     WHERE pid = $1
-                       AND wait_event_type = 'Lock'
-                       AND state = 'active'
-                 )",
-            )
-            .bind(worker_pid)
-            .fetch_one(&mut observer)
+    use GatewayOperation::*;
+    for (kind, op) in [
+        (Capture, 59401u64),
+        (Refund, 59411),
+        (Authorize, 59421),
+        (Void, 59431),
+    ] {
+        let account = op_key(kind);
+        let next = op + 2;
+        for (id, requested) in [(op, 200), (next, 5000)] {
+            let parent = id - 1;
+            if matches!(kind, Capture | Void) {
+                create_open_auth(&mut db, parent, account, 500, 10000).await;
+            }
+            transaction(&mut db, async |tx| {
+                let attempt = |id| Attempt {
+                    id,
+                    account: account.into(),
+                    amount: cad(500),
+                };
+                match kind {
+                    Authorize => {
+                        start_authorize(
+                            tx,
+                            parent as i64,
+                            id,
+                            account,
+                            "CAD",
+                            cad(500),
+                            cad(500),
+                            0,
+                            &format!("ord-{parent}"),
+                            requested,
+                            10000,
+                        )
+                        .await?;
+                    }
+                    Void => {
+                        start_void_authorization(tx, parent, id, "CAD", requested).await?;
+                    }
+                    Capture => {
+                        start_capture_from_authorization(
+                            tx,
+                            parent as i64,
+                            2,
+                            "CAD",
+                            parent,
+                            &attempt(id),
+                            cad(500),
+                            0,
+                            cad(0),
+                            OverCapturePolicy::none(),
+                            requested,
+                        )
+                        .await?;
+                    }
+                    Refund => {
+                        start_payment(tx, parent as i64, 1, "CAD", Kind::Capture, &attempt(parent))
+                            .await?;
+                        resolve_payment(
+                            tx,
+                            parent as i64,
+                            2,
+                            "CAD",
+                            Kind::Capture,
+                            &Resolution {
+                                attempt: attempt(parent),
+                                occurred_ms: 100,
+                                outcome: Outcome::Captured {
+                                    reference: pref(&format!("ord-{parent}"), "parent").encode(),
+                                },
+                            },
+                        )
+                        .await?;
+                        start_payment(
+                            tx,
+                            parent as i64,
+                            3,
+                            "CAD",
+                            Kind::Refund { capture_id: parent },
+                            &attempt(id),
+                        )
+                        .await?;
+                        seed_attempt_inquiry(tx, id, requested).await?;
+                    }
+                }
+                Ok::<_, Error>(())
+            })
             .await
             .unwrap();
-            if waiting {
-                saw_lock_wait = true;
-                break;
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gateway = RecordingSharedRefGateway {
+            shared_order_id: format!("ord-{}", next - 1),
+            shared_txn_number: format!("approved-{next}"),
+            calls: Arc::clone(&calls),
+        };
+        let policy = PaymentInquiryPolicy {
+            max_inquiries: 1,
+            max_age_ms: Some(5300),
+        };
+        let attempts = matches!(kind, Capture | Refund);
+        let mut lock = locker.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(59401)")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let mut lookups = Vec::new();
+        let worker = async {
+            if attempts {
+                let (candidates, report) =
+                    poll_pending_attempts(&mut db, &gateway, account, "CAD", 1, 5000, policy)
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    candidates
+                        .iter()
+                        .map(|c| c.pending.payment_id)
+                        .collect::<Vec<_>>(),
+                    [next]
+                );
+                report
+            } else {
+                reconcile_pending_authorization_ops(
+                    &mut db,
+                    &gateway,
+                    account,
+                    "CAD",
+                    1,
+                    5000,
+                    policy,
+                    |id| {
+                        lookups.push(id);
+                        Some("fictional".into())
+                    },
+                )
+                .await
+                .unwrap()
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let release = async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM pg_locks
+                     WHERE pid = $1 AND locktype = 'advisory' AND objid = 59401 AND NOT granted)",
+                )
+                .bind(worker_pid)
+                .fetch_one(&mut observer)
+                .await
+                .unwrap()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("worker must reach claim UPDATE");
+            // Only the first item has 500 ms left at batch start.
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            lock.rollback().await.unwrap();
+        };
+        let (report, ()) = tokio::join!(worker, release);
+        if kind == Authorize {
+            assert_eq!(lookups, [op, next]);
+        } else {
+            assert!(lookups.is_empty());
         }
-        if saw_lock_wait {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(*calls.lock().unwrap(), [next], "{kind:?}");
+        assert_eq!(
+            report,
+            baskrel_payments_postgres::worker::ReconcileReport {
+                approved: 1,
+                errors: 1,
+                escalated: vec![op],
+                ..Default::default()
+            }
+        );
+        let states: Vec<(i32, bool)> = if attempts {
+            sqlx::query_as(
+                "SELECT inquiry_attempts, resolved_revision IS NULL
+                 FROM baskrel_payments.attempt_inquiries
+                 JOIN baskrel_payments.attempts USING(payment_id)
+                 WHERE account = $1 ORDER BY payment_id",
+            )
+            .bind(account)
+        } else {
+            sqlx::query_as(
+                "SELECT inquiry_attempts, status = 'pending'
+                 FROM baskrel_payments.authorization_operations
+                 WHERE account = $1 AND kind = $2 ORDER BY operation_id",
+            )
+            .bind(account)
+            .bind(op_key(kind))
         }
-        let rollback_res = sqlx::query("ROLLBACK").execute(&mut locker).await;
-        (saw_lock_wait, rollback_res)
-    };
-
-    let (worker_res, (saw_lock_wait, rollback_res)) = tokio::join!(worker_fut, releaser_fut);
-    rollback_res.unwrap();
+        .fetch_all(&mut db)
+        .await
+        .unwrap();
+        // Only authorization and void outcomes are applied by the worker.
+        assert_eq!(states, [(1, true), (1, attempts)]);
+    }
     observer.close().await.unwrap();
     locker.close().await.unwrap();
-
-    assert!(
-        saw_lock_wait,
-        "worker must block on SHARE lock during claim UPDATE"
-    );
-    assert_eq!(
-        token_calls.load(Ordering::SeqCst),
-        1,
-        "token callback must run before claim UPDATE blocks"
-    );
-    let report = worker_res.unwrap();
-    assert_eq!(report.errors, 1);
-    assert_eq!(report.escalated, vec![op]);
-    assert!(
-        calls.lock().unwrap().is_empty(),
-        "expired operation must not dispatch HTTP when age expires during claim UPDATE"
-    );
-
-    let inquiry_attempts: i32 = sqlx::query_scalar(
-        "SELECT inquiry_attempts FROM baskrel_payments.authorization_operations
-         WHERE operation_id = $1::text::numeric",
-    )
-    .bind(op.to_string())
-    .fetch_one(&mut db)
-    .await
-    .unwrap();
-    assert_eq!(
-        inquiry_attempts, 1,
-        "durable inquiry claim remains conservatively retained after post-commit expiry"
-    );
-
     db.close().await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
-async fn reconcile_pending_authorization_ops_skips_dispatch_when_age_expires_during_update() {
+async fn workers_skip_dispatch_when_age_expires_during_update() {
     let base_url =
         std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
     let nanos = std::time::SystemTime::now()

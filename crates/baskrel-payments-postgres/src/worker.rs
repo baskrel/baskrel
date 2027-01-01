@@ -205,6 +205,29 @@ fn age_allowed(requested_ms: i64, now_ms: i64, policy: PaymentInquiryPolicy) -> 
     true
 }
 
+// The claim has committed, so even the last slot may dispatch. Only age
+// can now prevent the call; expiry leaves the claim spent and unresolved.
+async fn dispatch_claimed<C, G: PaymentGateway<C>>(
+    gateway: &G,
+    request: StatusInquiryRequest<C>,
+    requested_ms: i64,
+    now_ms: i64,
+    batch_start: Instant,
+    policy: PaymentInquiryPolicy,
+    report: &mut ReconcileReport,
+) -> Option<Result<StatusResult, GatewayError>> {
+    if !age_allowed(
+        requested_ms,
+        effective_now_ms(now_ms, batch_start.elapsed()),
+        policy,
+    ) {
+        report.errors += 1;
+        report.escalated.push(request.attempt_id);
+        return None;
+    }
+    Some(gateway.inquire_status(request).await)
+}
+
 fn inquiry_allowed(
     requested_ms: i64,
     inquiry_attempts: i32,
@@ -713,13 +736,6 @@ where
                     DbErrorAction::Break => break,
                 },
             };
-            let dispatch_now_ms = effective_now_ms(now_ms, batch_start.elapsed());
-            if !age_allowed(requested_ms, dispatch_now_ms, policy) {
-                report.errors += 1;
-                report.escalated.push(pending.payment_id);
-                continue;
-            }
-
             let operation = match pending.kind {
                 Kind::Capture => GatewayOperation::Capture,
                 Kind::Refund { .. } => GatewayOperation::Refund,
@@ -733,7 +749,20 @@ where
                 amount: Some(pending.amount),
                 token: None,
             };
-            match gateway.inquire_status(request).await {
+            let Some(result) = dispatch_claimed(
+                gateway,
+                request,
+                requested_ms,
+                now_ms,
+                batch_start,
+                policy,
+                &mut report,
+            )
+            .await
+            else {
+                continue;
+            };
+            match result {
                 Ok(StatusResult::Final(outcome @ GatewayOutcome::Approved { .. })) => {
                     let validated = match &outcome {
                         GatewayOutcome::Approved {
@@ -1046,13 +1075,6 @@ where
                 DbErrorAction::Break => break,
             },
         };
-        let dispatch_now_ms = effective_now_ms(now_ms, batch_start.elapsed());
-        if !age_allowed(op.requested_ms, dispatch_now_ms, policy) {
-            report.errors += 1;
-            report.escalated.push(op.operation_id);
-            continue;
-        }
-
         let operation = match op.kind {
             AuthorizationOpKind::Authorize => GatewayOperation::Authorize,
             AuthorizationOpKind::Void => GatewayOperation::Void,
@@ -1066,7 +1088,20 @@ where
             amount: Some(op.amount),
             token,
         };
-        match gateway.inquire_status(request).await {
+        let Some(result) = dispatch_claimed(
+            gateway,
+            request,
+            op.requested_ms,
+            now_ms,
+            batch_start,
+            policy,
+            &mut report,
+        )
+        .await
+        else {
+            continue;
+        };
+        match result {
             Ok(StatusResult::Final(
                 outcome @ (GatewayOutcome::Approved { .. } | GatewayOutcome::Declined { .. }),
             )) => {
