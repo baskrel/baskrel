@@ -26,8 +26,9 @@ pub async fn preference(
 
 async fn saved(tx: &mut Tx<'_>, store: i64, id: i64) -> Result<Option<Choice>, Error> {
     Ok(sqlx::query_as(
-        "SELECT print,email FROM baskrel_pos.receipt_preferences
-        WHERE store_id=$1 AND customer_id=$2",
+        "SELECT receipt_print AS print,receipt_email AS email
+        FROM baskrel_customer_accounts.counter_directory
+        WHERE store=$1 AND customer_id=$2 AND receipt_print IS NOT NULL",
     )
     .bind(store)
     .bind(id)
@@ -64,8 +65,8 @@ pub async fn prepare(
     crate::require_read_committed(tx).await?;
     let store = positive_i64(command.store)?;
     let order_id = positive_i64(command.order_id.ok_or(Error::Invalid)?)?;
-    let buyer: Option<i64> = sqlx::query_scalar(
-        "SELECT counter_buyer FROM baskrel_pos.sales
+    sqlx::query(
+        "SELECT FROM baskrel_pos.sales
          WHERE store_id=$1 AND order_id=$2 AND register_id=$3
          AND completed_session_id=$4 AND state='completed'",
     )
@@ -76,6 +77,24 @@ pub async fn prepare(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::NotFound)?;
+    // Match checkout and erasure: directory before order. Recheck the
+    // assignment after waiting so a correction or erasure wins cleanly.
+    let mut buyer = baskrel_orders_postgres::counter_recipient(tx, store, order_id, false).await?;
+    if let Some(id) = buyer {
+        let entry = sqlx::query(
+            "SELECT FROM baskrel_customer_accounts.counter_directory
+            WHERE store=$1 AND customer_id=$2 FOR UPDATE",
+        )
+        .bind(store)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if entry.is_none()
+            || baskrel_orders_postgres::counter_recipient(tx, store, order_id, true).await? != buyer
+        {
+            buyer = None;
+        }
+    }
     let first = sqlx::query(
         "INSERT INTO baskrel_pos.receipt_decisions(store_id,order_id)
         VALUES ($1,$2) ON CONFLICT DO NOTHING",
@@ -90,9 +109,10 @@ pub async fn prepare(
     let (choice, address) = match request {
         Request::Remember(choice) => {
             sqlx::query(
-                "INSERT INTO baskrel_pos.receipt_preferences(store_id,customer_id,print,email)
-                VALUES ($1,$2,$3,$4) ON CONFLICT (store_id,customer_id)
-                DO UPDATE SET print=excluded.print,email=excluded.email",
+                "UPDATE baskrel_customer_accounts.counter_directory
+                SET receipt_print=$3,receipt_email=$4,
+                    updated_ms=floor(extract(epoch FROM clock_timestamp())*1000)
+                WHERE store=$1 AND customer_id=$2",
             )
             .bind(store)
             .bind(buyer.ok_or(Error::Invalid)?)

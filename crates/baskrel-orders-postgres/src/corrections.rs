@@ -121,7 +121,7 @@ pub async fn correct_buyer(
         (order_id,revision,command_id,actor,reason,recorded_ms,customer_id,account_id,company_id,membership_id)
         SELECT order_id,revision,$3,$4,$5,$6,customer_id,account_id,company_id,membership_id
         FROM baskrel_orders.purchase_buyers
-        WHERE order_id=$1 AND revision=$2 AND customer_id IS NOT NULL")
+        WHERE order_id=$1 AND revision=$2 AND customer_id IS NOT NULL AND NOT pending_counter")
         .bind(c.order_id).bind(c.expected_revision).bind(c.command_id).bind(staff)
         .bind(reason).bind(now_ms).execute(&mut **tx).await?;
     if saved.rows_affected() == 0 {

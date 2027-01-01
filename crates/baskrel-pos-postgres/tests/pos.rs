@@ -1114,6 +1114,47 @@ async fn enroll_counter_buyers(db: &mut PgConnection, store: u64, customers: &[u
     .unwrap();
 }
 
+async fn assert_counter_history(
+    db: &mut PgConnection,
+    store: u64,
+    account: u64,
+    id: i64,
+    variant: i64,
+) {
+    let session = orders::BuyerSession {
+        store,
+        account,
+        revision: 1,
+    };
+    transaction(db, async |tx| {
+        let detail = orders::buyer_detail(tx, session, orders::PurchaseRef::Id(id), Cad)
+            .await?
+            .unwrap();
+        assert_eq!(
+            detail.original.lines[0].label,
+            Some(orders::PurchaseLabel {
+                line_id: 1,
+                name: format!("Item {variant}"),
+                variant: Some(format!("Product {variant}")),
+            })
+        );
+        let page = orders::list_buyer_orders(
+            tx,
+            session,
+            &orders::BuyerQuery {
+                search: Some(format!("item {variant}")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        assert!(page.items.iter().any(|item| item.order_id == id));
+        Ok::<_, orders::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
 async fn personal_sale(
     db: &mut PgConnection,
     store: u64,
@@ -1956,8 +1997,18 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
+    partial_split(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn erased_partial_split_cannot_republish_a_buyer() {
+    partial_split(true).await;
+}
+
+async fn partial_split(erase: bool) {
     let mut db = connect_all().await;
-    let store = 1002;
+    let store = if erase { 901002 } else { 1002 };
     let buyers = counter_buyers(&mut db, store).await;
     let permit = |order, session| {
         mint_permit(
@@ -1977,13 +2028,15 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
     };
     let register_id = 1;
     let location = 1;
-    let variant = 5002;
+    let variant = if erase { 905002 } else { 5002 };
+    let order_id = if erase { 9060001 } else { 60_001 };
+    let payment = if erase { 9060000 } else { 600_000 };
     let cfg = register_cfg(store, register_id);
     let catalog = tender_catalog();
     let coupons = FakeCouponUsage::default();
     let gift_cards = FakeGiftCards::default();
-    let gc_a = digest(0x11);
-    let gc_b = digest(0x22);
+    let gc_a = digest(if erase { 0xab } else { 0x11 });
+    let gc_b = digest(if erase { 0xac } else { 0x22 });
 
     FakeGiftCards::seed(&mut db, 1, store, gc_a, 500).await;
     FakeGiftCards::seed(&mut db, 2, store, gc_b, 500).await;
@@ -2100,7 +2153,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                     session_id: s1.id(),
                     basket_id: Some(101),
                     expected_basket_revision: Some(basket_a.revision()),
-                    order_id: 60_001,
+                    order_id,
                     order_number: None,
                     order: &order_a,
                     line_metadata: &meta_a,
@@ -2122,14 +2175,14 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                             amount_minor: 200,
                             external_ref: None,
                             gift_card_digest: None,
-                            payment_id: 600_001,
+                            payment_id: payment + 1,
                         },
                         TenderSplitEntry {
                             tender_code: "gift_card".into(),
                             amount_minor: 200,
                             external_ref: None,
                             gift_card_digest: Some(gc_a),
-                            payment_id: 600_002,
+                            payment_id: payment + 2,
                         },
                     ],
                     catalog: &catalog,
@@ -2139,11 +2192,11 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                         actor: 7,
                         at_ms: t0 + 1_000,
                     },
-                    request_key: "sale-60001",
+                    request_key: if erase { "sale-erased" } else { "sale-60001" },
                 },
                 &orders::LineChoices::from([(1, None)]),
                 &buyers[index],
-                permit(60_001, 101),
+                permit(order_id as u64, 101),
                 &coupons,
                 &gift_cards,
                 &DenyAllBundles,
@@ -2155,7 +2208,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
     };
     let res_a = sale_a(&mut db, 1).await.unwrap();
     enroll_counter_buyers(&mut db, store, &[777, 778]).await;
-    assert!(personal_sale(&mut db, store, 778, 60_001).await.is_none());
+    assert!(personal_sale(&mut db, store, 778, order_id).await.is_none());
     assert!(sale_a(&mut db, 0).await.is_err());
     assert_eq!(res_a.state, SaleState::OpenPartial);
     assert_eq!(res_a.stock_state, Some(baskrel_inventory::State::Held));
@@ -2167,7 +2220,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
             &PosReturnRequest {
                 store,
                 session_id: s1.id(),
-                order_id: 60_001,
+                order_id,
                 currency: Cad,
                 line_id: 1,
                 quantity: Quantity::from_thousandths(1_000, 1_i64),
@@ -2191,7 +2244,7 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
                 register_id,
                 s1.id(),
                 1,
-                60_001,
+                order_id as u64,
                 1,
                 1_000,
                 ReturnDisposition::Restock,
@@ -2287,44 +2340,86 @@ async fn partial_split_tender_recovers_in_later_session_and_aborts_cleanly() {
     .await
     .unwrap();
 
-    let completed_a = transaction(&mut db, async |tx| {
-        complete_partial_sale::<Cad, i64, _, _>(
-            tx,
-            &CompletePartialRequest {
-                store,
-                session_id: s2.id(),
-                order_id: 60_001,
-                currency: Cad,
-                expected_order_revision: 1,
-                remaining_entries: &[TenderSplitEntry {
-                    tender_code: "card".into(),
-                    amount_minor: 500,
-                    external_ref: Some("TERM-600".into()),
-                    gift_card_digest: None,
-                    payment_id: 600_003,
-                }],
-                catalog: &catalog,
-                rounding: CashRoundingPolicy::Exact,
-                base_command_id: 10,
-                stamp: Stamp {
-                    actor: 7,
-                    at_ms: t0 + 21_000,
-                },
-                request_key: "sale-60001-complete",
-                unit: PhantomData,
-            },
-            &coupons,
-            &gift_cards,
-        )
-        .await
+    let labels = transaction(&mut db, async |tx| {
+        orders::purchase_labels(tx, order_id, 0).await
     })
     .await
     .unwrap();
+    assert_eq!(labels[0].1.name, format!("Item {variant}"));
+    let settle = async |db: &mut PgConnection| {
+        transaction(db, async |tx| {
+            complete_partial_sale::<Cad, i64, _, _>(
+                tx,
+                &CompletePartialRequest {
+                    store,
+                    session_id: s2.id(),
+                    order_id,
+                    currency: Cad,
+                    expected_order_revision: 1,
+                    remaining_entries: &[TenderSplitEntry {
+                        tender_code: "card".into(),
+                        amount_minor: 500,
+                        external_ref: Some("TERM-600".into()),
+                        gift_card_digest: None,
+                        payment_id: payment + 3,
+                    }],
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 10,
+                    stamp: Stamp {
+                        actor: 7,
+                        at_ms: t0 + 21_000,
+                    },
+                    request_key: if erase {
+                        "sale-erased-complete"
+                    } else {
+                        "sale-60001-complete"
+                    },
+                    unit: PhantomData,
+                },
+                &coupons,
+                &gift_cards,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    };
+    let completed_a = if erase {
+        // Start settlement on a second connection with the erasure still
+        // uncommitted. It must respect the order lock and the tombstone.
+        let mut other = PgConnection::connect(&std::env::var("BASKREL_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let mut tx = other.begin().await.unwrap();
+        assert_eq!(
+            orders::export_buyer_assignments(&mut tx, store, 778)
+                .await
+                .unwrap()[0]
+                .order_id,
+            order_id
+        );
+        orders::erase_order_personal_data(&mut tx, store, Some(778), None, 0, t0 + 20_000)
+            .await
+            .unwrap();
+        let (result, commit) = tokio::join!(biased; settle(&mut db), tx.commit());
+        commit.unwrap();
+        result
+    } else {
+        settle(&mut db).await
+    };
     assert_eq!(completed_a.state, SaleState::Completed);
+    if erase {
+        assert!(settle(&mut db).await.replayed);
+        assert!(personal_sale(&mut db, store, 778, order_id).await.is_none());
+        assert!(sale_a(&mut db, 1).await.is_err());
+        return;
+    }
     assert!(sale_a(&mut db, 1).await.unwrap().replayed);
     assert!(sale_a(&mut db, 0).await.is_err());
     assert!(personal_sale(&mut db, store, 777, 60_001).await.is_none());
     let purchase = personal_sale(&mut db, store, 778, 60_001).await.unwrap();
+    assert_counter_history(&mut db, store, 778, 60_001, variant).await;
     assert_eq!(purchase.status, orders::OrderStatus::Completed);
     assert_eq!(purchase.gross_minor, 900);
     assert_eq!(purchase.balance_minor, 0);
@@ -14069,6 +14164,7 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
         500
     );
     assert!(personal_sale(&mut db, store, 778, 990_004).await.is_none());
+    assert_counter_history(&mut db, store, 777, 990_004, variant).await;
 
     use baskrel_companies::{Agreement, Period, Permission, Standing};
     use baskrel_companies_postgres as companies;
@@ -14290,4 +14386,70 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
     })
     .await
     .unwrap();
+    use baskrel_privacy_postgres as privacy;
+    let pool = sqlx::PgPool::connect(&std::env::var("BASKREL_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    privacy::migrate(&pool).await.unwrap();
+    let now = db_now_ms(&mut db).await;
+    let subject = privacy::PrivacySubject {
+        account_id: Some(777),
+        customer_id: None,
+        email: None,
+    };
+    transaction(&mut db, async |tx| {
+        privacy::save_retention_policy(
+            tx,
+            store,
+            &privacy::RetentionPolicyInput {
+                inactive_account_days: Some(1),
+                order_pii_retention_days: 365,
+                forms_retention_days: None,
+                mail_retention_days: None,
+                marketing_retention_days: None,
+            },
+            None,
+            7,
+            now,
+        )
+        .await?;
+        let export = privacy::export_personal_data(tx, store, &subject).await?;
+        assert!(!format!("{export:?}").contains("family@example.test"));
+        let counter = export.counter.unwrap();
+        assert_eq!(counter.display_name, "Alex");
+        assert_eq!(counter.contact, "family@example.test");
+        assert_eq!(counter.receipt_print, Some(false));
+        assert_eq!(counter.receipt_email, Some(false));
+        let report =
+            privacy::erase_personal_data(tx, store, "erase-counter", &subject, 7, now).await?;
+        assert_eq!(report.counter_entries_deleted, 1);
+        assert!(
+            privacy::erase_personal_data(tx, store, "erase-counter", &subject, 7, now)
+                .await?
+                .replayed
+        );
+        let export = privacy::export_personal_data(tx, store, &subject).await?;
+        assert!(export.buyer_assignments.is_empty());
+        assert!(export.counter.is_none());
+        Ok::<_, privacy::Error>(())
+    })
+    .await
+    .unwrap();
+    assert!(sale(&mut db, 7, 0, 990_004).await.is_err());
+    let lookup = async |db: &mut PgConnection| {
+        transaction(db, async |tx| {
+            lookup_customers(tx, permit(), Contact::Email("family@example.test")).await
+        })
+        .await
+        .unwrap()
+    };
+    let remaining = lookup(&mut db).await;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].name(), "Robin");
+    transaction(&mut db, async |tx| {
+        privacy::enforce_retention(tx, store, 7, now + 172_800_000).await
+    })
+    .await
+    .unwrap();
+    assert!(lookup(&mut db).await.is_empty());
 }

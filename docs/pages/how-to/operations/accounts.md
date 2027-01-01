@@ -139,7 +139,7 @@ At checkout, copy the selected `StoredAddress.address` (`PostalAddress`) into an
 
 ## Find a personal order
 
-**Can a customer look up an order by number from a second verified account?** Yes, if both accounts identify the customer who currently holds the personal assignment in that store. After a transfer to another personal customer, the replacement customer's verified accounts gain access and the original buyer loses it. A company assignment gives neither buyer personal access. Erasure removes access.
+**Can a customer look up an order by number from a second verified account?** Yes, if both accounts identify the customer who currently holds the personal assignment in that store and `pending_counter` is false. Partial and aborted counter sales grant no access. After a transfer to another personal customer, the replacement customer's verified accounts gain access and the original buyer loses it. A company assignment gives neither buyer personal access. Erasure removes access.
 
 Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../../reference/transactions.md#acceptance-and-revisions) first. The server authenticates the shopper and builds `BuyerSession { store, account, revision }` from trusted session data. Never accept these fields from a lookup form.
 
@@ -159,11 +159,11 @@ Partition carts by membership. Discard cursors and invalidate old checkout forms
 
 ## Correct the buyer on an order
 
-1. Under the store’s staff authority lock, check the order and the current assignment in `purchase_buyers`. Verify the new customer independently. For a company, verify that the company and membership belong to that store and customer. Core takes these mappings from your server, not a browser or an email match.
+1. Under the store’s staff authority lock, check the order and the current assignment in `purchase_buyers`. Skip pending assignments: `correct_buyer` returns `Stale` when `pending_counter` is true. Verify the new customer independently. For a company, verify that the company and membership belong to that store and customer. Core takes these mappings from your server, not a browser or an email match.
 2. Require `BuyerPermission::Correct` and confirmation through `baskrel-access`. Bind `BuyerCorrection` to the store, order, positive command ID, expected **assignment** revision (starts at zero), target customer, `company` (`None` for personal or `Some((company_id, membership_id))`) and `CorrectionReason::WrongCustomer` or `WrongContext`. Recheck scope and eligibility at execution.
 3. In the same read-committed transaction, call `correct_buyer(tx, permit, now_ms)`. Revoke any links your application issued for that order before committing. Propagate errors. `true` means the assignment revision advanced by one. An exact retry by the same person with fresh confirmation returns `false` while the destination assignment is retained. Erasing that assignment or reusing the command ID with different terms makes the retry return `Conflict`. A stale revision, missing assignment or erased assignment rejects new corrections with `Stale`.
 
-After commit, new lookups check the replacement assignment. A correction changes neither the commercial customer nor charges, stock, payments or reports. Make financial adjustments separately. Never authorize from an old contact, export or audit record. Core cannot recall an in-flight response, a downloaded receipt or an application cache. Bind application links to the live assignment revision and require a non-erased assignment on every use. The order adapter does not manage external links.
+After commit, new lookups check the replacement assignment. A correction changes neither the commercial customer nor charges, stock, payments or reports. Make financial adjustments separately. Never authorize from an old contact, export or audit record. Core cannot recall an in-flight response, a downloaded receipt or an application cache. Bind application links to the live assignment revision and require a non-erased assignment with `pending_counter = false` on every use. The order adapter does not manage external links.
 
 ## Show personal purchase history
 

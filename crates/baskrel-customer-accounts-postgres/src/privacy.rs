@@ -15,6 +15,65 @@ use crate::types::{
 const PERSONAL_DATA_ERASED_REASON: &str = "personal_data_erased";
 const ERASED_REQUEST_FINGERPRINT: [u8; 32] = [0u8; 32];
 
+/// Counter lookup details and optional remembered choices. Never log them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CounterPersonalData {
+    pub display_name: String,
+    pub contact: String,
+    pub receipt_print: Option<bool>,
+    pub receipt_email: Option<bool>,
+    pub updated_ms: i64,
+}
+
+/// Address the verified customer, never a potentially shared contact.
+pub async fn export_counter_data(
+    tx: &mut Tx<'_>,
+    store: u64,
+    customer: u64,
+) -> Result<Option<CounterPersonalData>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT display_name,contact,receipt_print,receipt_email,updated_ms
+        FROM baskrel_customer_accounts.counter_directory WHERE store=$1 AND customer_id=$2",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(to_positive_i64(customer)?)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Delete the directory entry, preserving the customer ID against creation retries.
+pub async fn erase_counter_data(tx: &mut Tx<'_>, store: u64, customer: u64) -> Result<u64, Error> {
+    require_read_committed(tx).await?;
+    Ok(sqlx::query(
+        "DELETE FROM baskrel_customer_accounts.counter_directory
+        WHERE store=$1 AND customer_id=$2",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(to_positive_i64(customer)?)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+/// Age from creation or the last remembered choice, not account activity.
+pub async fn erase_counter_data_older_than(
+    tx: &mut Tx<'_>,
+    store: u64,
+    cutoff_ms: i64,
+) -> Result<u64, Error> {
+    require_read_committed(tx).await?;
+    validate_timestamp(cutoff_ms)?;
+    Ok(sqlx::query(
+        "DELETE FROM baskrel_customer_accounts.counter_directory
+        WHERE store=$1 AND updated_ms < $2",
+    )
+    .bind(to_positive_i64(store)?)
+    .bind(cutoff_ms)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
 /// Exported customer account record and saved billing/shipping addresses with redacted `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountPersonalData {

@@ -76,7 +76,7 @@ impl CustomerMatch {
         }
         sqlx::query(
             "SELECT FROM baskrel_customer_accounts.counter_directory
-            WHERE store=$1 AND customer_id=$2 AND display_name=$3",
+            WHERE store=$1 AND customer_id=$2 AND display_name=$3 FOR UPDATE",
         )
         .bind(positive_i64(store)?)
         .bind(self.customer)
@@ -86,26 +86,6 @@ impl CustomerMatch {
         .ok_or(Error::Stale)?;
         Ok(self.customer)
     }
-}
-
-pub(crate) async fn publish(
-    tx: &mut Tx<'_>,
-    order: i64,
-    customer: Option<i64>,
-    company: Option<(i64, i64)>,
-) -> Result<(), Error> {
-    if let Some(id) = customer {
-        sqlx::query(
-            "INSERT INTO baskrel_orders.purchase_buyers(order_id,customer_id,company_id,membership_id) VALUES ($1,$2,$3,$4)",
-        )
-        .bind(order)
-        .bind(id)
-        .bind(company.map(|c|c.0))
-        .bind(company.map(|c|c.1))
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
 }
 
 pub(crate) fn checkout(permit: impl PosPermit) -> Result<(u64, PosCommand), Error> {

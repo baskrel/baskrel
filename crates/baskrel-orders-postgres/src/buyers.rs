@@ -27,7 +27,7 @@ macro_rules! visible_orders {
     () => {
         "FROM baskrel_orders.orders o
     JOIN baskrel_orders.purchase_buyers b USING (order_id)
-    WHERE o.store_id=$1 AND b.company_id IS NOT DISTINCT FROM $3
+    WHERE o.store_id=$1 AND NOT b.pending_counter AND b.company_id IS NOT DISTINCT FROM $3
     AND (($5 AND b.company_id IS NOT NULL)
          OR (b.customer_id=$2 AND b.membership_id IS NOT DISTINCT FROM $4))"
     };

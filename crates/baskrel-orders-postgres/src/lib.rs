@@ -199,9 +199,8 @@ struct Attribution {
     membership_id: Option<i64>,
 }
 
-/// Accept a POS order without granting history. On a completed replay, require
-/// the original counter buyer. POS checks the first-leg selection separately
-/// (including partial and aborted sales) and publishes it only at settlement.
+/// Accept a POS order without granting history. Require the original
+/// selection on replay, including partial and aborted sales.
 pub async fn accept_counter<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
@@ -210,16 +209,18 @@ pub async fn accept_counter<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     lines: &LineChoices,
     customer_id: i64,
 ) -> Result<bool, Error> {
-    accept_counter_in(tx, id, meta, order, lines, customer_id, None).await
+    accept_counter_in(tx, id, meta, order, lines, &[], customer_id, None).await
 }
 
 /// As `accept_counter`, checking the selected company and membership on replay.
+#[allow(clippy::too_many_arguments)]
 pub async fn accept_counter_in<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
     meta: &OrderMeta,
     order: &Order<C, U>,
     lines: &LineChoices,
+    labels: &[PurchaseLabel],
     customer_id: i64,
     company: Option<(i64, i64)>,
 ) -> Result<bool, Error> {
@@ -232,7 +233,7 @@ pub async fn accept_counter_in<C: Currency, U: Copy + Eq + Into<i64> + From<i64>
         company_id: company.map(|c| c.0),
         membership_id: company.map(|c| c.1),
     };
-    accept_inner(tx, id, meta, order, lines, &[], Some(buyer)).await
+    accept_inner(tx, id, meta, order, lines, labels, Some(buyer)).await
 }
 
 async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
@@ -319,8 +320,7 @@ async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
-        let expected = buyer.filter(|b| b.account_id.is_some() || header.completed_ms.is_some());
-        if original != expected {
+        if original != buyer {
             return Err(Error::Conflict);
         }
         return Ok(false);
@@ -329,20 +329,65 @@ async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     choices::save(tx, id, 0, lines).await?;
     labels::record(tx, id, 0, lines, labels, false).await?;
     // Counter sales may still abort. POS publishes those buyers at completion.
-    if let Some(buyer) = buyer.filter(|b| b.account_id.is_some()) {
+    if let Some(buyer) = buyer {
         sqlx::query(
             "INSERT INTO baskrel_orders.purchase_buyers
-            (order_id, customer_id, account_id, company_id, membership_id) VALUES ($1,$2,$3,$4,$5)",
+            (order_id, customer_id, account_id, company_id, membership_id, pending_counter)
+            VALUES ($1,$2,$3,$4,$5,$6)",
         )
         .bind(id)
         .bind(buyer.customer_id)
         .bind(buyer.account_id)
         .bind(buyer.company_id)
         .bind(buyer.membership_id)
+        .bind(buyer.account_id.is_none())
         .execute(&mut **tx)
         .await?;
     }
     Ok(true)
+}
+
+/// After POS settlement, while holding the order lock, release only a
+/// still-live selection. Never reconstruct a buyer from the payment request.
+pub async fn settle_counter(tx: &mut Tx<'_>, id: i64) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE baskrel_orders.purchase_buyers b SET pending_counter=false
+        FROM baskrel_orders.orders o WHERE b.order_id=$1 AND o.order_id=b.order_id
+        AND o.completed_ms IS NOT NULL AND b.pending_counter AND b.customer_id IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Preview the original uncorrected selection for a POS receipt. Lock the
+/// directory entry first, then recheck with `lock` before releasing data.
+pub async fn counter_recipient(
+    tx: &mut Tx<'_>,
+    store: i64,
+    id: i64,
+    lock: bool,
+) -> Result<Option<i64>, Error> {
+    if lock {
+        sqlx::query(
+            "SELECT FROM baskrel_orders.orders WHERE store_id=$1 AND order_id=$2 FOR SHARE",
+        )
+        .bind(store)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT b.customer_id FROM baskrel_orders.purchase_buyers b
+        JOIN baskrel_orders.orders o USING(order_id)
+        WHERE o.store_id=$1 AND b.order_id=$2 AND b.revision=0 AND b.account_id IS NULL
+        AND NOT b.pending_counter AND b.customer_id IS NOT NULL",
+    )
+    .bind(store)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?)
 }
 
 async fn original_optional<C: Currency, U: Copy + Eq + From<i64>>(

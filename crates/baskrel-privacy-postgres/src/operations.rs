@@ -140,6 +140,13 @@ pub async fn export_personal_data(
         email: normalized.email,
         #[cfg(feature = "accounts")]
         account,
+        #[cfg(feature = "accounts")]
+        counter: match resolved_customer_id {
+            Some(id) => {
+                baskrel_customer_accounts_postgres::export_counter_data(tx, store, id).await?
+            }
+            None => None,
+        },
         #[cfg(feature = "orders")]
         orders,
         #[cfg(feature = "orders")]
@@ -249,7 +256,7 @@ pub async fn erase_personal_data(
         report.addresses_deleted = a.addresses_deleted;
     }
 
-    #[cfg(all(feature = "accounts", feature = "orders"))]
+    #[cfg(feature = "accounts")]
     let resolved_customer_id = if normalized.customer_id.is_some() {
         normalized.customer_id
     } else if let Some(account_id) = normalized.account_id {
@@ -261,6 +268,12 @@ pub async fn erase_personal_data(
     };
     #[cfg(all(not(feature = "accounts"), feature = "orders"))]
     let resolved_customer_id = normalized.customer_id;
+
+    #[cfg(feature = "accounts")]
+    if let Some(customer) = resolved_customer_id {
+        report.counter_entries_deleted =
+            baskrel_customer_accounts_postgres::erase_counter_data(tx, store, customer).await?;
+    }
 
     #[cfg(feature = "orders")]
     if resolved_customer_id.is_some() || normalized.email.is_some() {
@@ -375,6 +388,9 @@ pub async fn enforce_retention(
             tx, store, cutoff_ms, actor, now_ms,
         )
         .await?;
+        report.counter_entries_deleted =
+            baskrel_customer_accounts_postgres::erase_counter_data_older_than(tx, store, cutoff_ms)
+                .await?;
         report.accounts_erased = a.accounts_erased;
         report.addresses_deleted = a.addresses_deleted;
     }

@@ -20,8 +20,9 @@ pub use addresses::{
     load_address, save_address,
 };
 pub use privacy::{
-    AccountErasureReport, AccountPersonalData, erase_account_personal_data,
-    erase_inactive_accounts_older_than, export_account_personal_data,
+    AccountErasureReport, AccountPersonalData, CounterPersonalData, erase_account_personal_data,
+    erase_counter_data, erase_counter_data_older_than, erase_inactive_accounts_older_than,
+    export_account_personal_data, export_counter_data,
 };
 #[cfg(feature = "customer")]
 pub use store::block_account_and_revoke_delegations;
