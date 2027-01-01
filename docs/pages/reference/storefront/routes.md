@@ -35,6 +35,12 @@ Browser forms carry the current revision. A valid cart update changes the revisi
 
 Redirects use 303. In the same active session an exact replay of the latest confirmation returns the same receipt. A different pickup window with an old revision conflicts. The cart cookie is scoped to `/`, HTTP-only and SameSite Strict. Its session data lives in the process. Restarting ends access to the old browser receipt even when stock persists.
 
+### Upcoming Core checkout
+
+The [reviewed version](../storefront.md#reviewed-version) uses the browser session alone. The upcoming checkout also matches the buyer on `POST /checkout` retries and `GET /orders/{number}`. A guest receipt requires a guest request. A signed-in receipt requires the same store, account and account revision in a trusted `BuyerSession` request extension supplied by server middleware, not form fields. A mismatch returns 409 on replay and 404 on receipt lookup.
+
+Only PostgreSQL-backed checkout verifies the supplied account and revision with Core when accepting a new order. Verification failure returns 503 rather than accepting a guest order. Memory previews remain disposable. Headless mode adds no checkout or receipt routes.
+
 ## Application errors
 
 | Status | Meaning |
