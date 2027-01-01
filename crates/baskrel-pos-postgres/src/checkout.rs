@@ -3307,8 +3307,9 @@ where
 }
 
 /// Like [`commit_selected_sale`], with an explicit buyer. Company purchases
-/// require a reviewed tier purchase and settlement in one leg. Consume a
-/// fresh checkout permit for this order and operator, including on retry.
+/// require a reviewed tier purchase and full settlement in one checkout
+/// request, which can combine tenders. Consume a fresh checkout permit
+/// for this order and operator, including on retry.
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_customer_sale<'t, C, U, Coupon, Cards, Bundles, P>(
     tx: &mut Transaction<'t, Postgres>,

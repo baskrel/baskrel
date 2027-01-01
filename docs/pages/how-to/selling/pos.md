@@ -50,7 +50,7 @@ Can two customers share a phone number? Yes. Show matching names and let the cas
 
 ### Sell to a company
 
-After [company setup](../operations/accounts.md#choose-a-company), ask the customer which company to use. Resolve `chosen.company(tx, store, company_id)` on the server. Use the selected customer on the saved basket. Refresh the tier quote and tax treatment, show the new total and pass the reviewed purchase as `tier_purchase`. Settle the full amount in one leg. `commit_customer_sale` rejects partial company payments and rechecks membership, company and agreement revisions. Roll back on any error and ask for a fresh review.
+After [company setup](../operations/accounts.md#choose-a-company), ask the customer which company to use. Resolve `chosen.company(tx, store, company_id)` on the server. Use the selected customer on the saved basket. Refresh the tier quote and tax treatment, show the new total and pass the reviewed purchase as `tier_purchase`. Settle the full amount in one checkout request. You can combine tenders, such as cash and card, in that request. `commit_customer_sale` rejects an outstanding balance on a company sale and rechecks membership, company and agreement revisions. Roll back on any error and ask for a fresh review.
 
 ## Check the amount and change
 
