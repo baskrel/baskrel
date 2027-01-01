@@ -153,6 +153,14 @@ Guest, legacy, company and coupon-only orders stay out of personal lookup. No as
 
 After commit, new lookups check the replacement assignment. A correction changes neither the commercial customer nor charges, stock, payments or reports. Make financial adjustments separately. Never authorize from an old contact, export or audit record. Core cannot recall an in-flight response, a downloaded receipt or an application cache. Bind application links to the live assignment revision and require a non-erased assignment on every use. The order adapter does not manage external links.
 
+## Show personal purchase history
+
+In addition to the permissions for single-order lookup, grant the trusted history reader `SELECT` on `baskrel_orders.purchase_labels`. Every page references this table, even without a search term.
+
+**Where is my latest order?** Start a fresh read-committed transaction with the authenticated session above. Call `list_buyer_orders(tx, session, &BuyerQuery::default(), None)` and commit before showing the first item. Show its number, channel, acceptance date, currency, gross total and lifecycle status. If the list is empty, say “No matching purchases.” An open order is not necessarily unpaid or ready for pickup.
+
+To find an older purchase, set `search` to part of the order number or the product name recorded at purchase. Combine this with a channel, date range or status. Keep `next_cursor` on the server for the next request. Start over when the shopper changes filters or accounts. Recheck the session on every page and never substitute a staff search. See the [personal query contract](../../reference/selling/order-actions.md#personal-purchase-history).
+
 ## Verify the blocked path
 
 From a Core checkout with [PostgreSQL server tools](../postgres.md), run the disposable tests.

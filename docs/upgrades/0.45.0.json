@@ -168,8 +168,10 @@
       "baskrel-orders-postgres adds load_offline_method and ExportedPaymentReference. With payments it adds choose_offline_method, clear_offline_method, record_payment_reference, payment_reference_used and list_payment_references.",
       "baskrel-feeds: tags::TrackingTags (with new and render)",
       "baskrel-orders-postgres: PurchaseLabel, purchase_labels, accept_described, apply_described and, with inventory, increase_described and substitute_described.",
+      "baskrel-orders-postgres: export_buyer_assignments and BuyerAssignment. With buyers: BuyerCorrection, CorrectionReason, BuyerPermission and correct_buyer.",
+      "baskrel-orders-postgres (buyers): BuyerQuery, BuyerPage, BuyerCursor and list_buyer_orders provide verified personal history with historical name search, filtered counts and server-held continuations. In addition to single-order lookup permissions, grant history readers SELECT on baskrel_orders.purchase_labels even without a search term. No additional migration, report or financial change.",
       "baskrel-orders-postgres (buyers): BuyerSession, PurchaseRef, BuyerOrder, accept_for_buyer and buyer_order.",
-      "baskrel-orders-postgres: export_buyer_assignments and BuyerAssignment. With buyers: BuyerCorrection, CorrectionReason, BuyerPermission and correct_buyer."
+      "baskrel-orders-postgres (buyers): buyer_status and buyer_detail return BuyerStatus, BuyerParcel, BuyerDetail, BuyerQuote, BuyerLine, BuyerItem, BuyerRevision and BuyerChange."
     ],
     "changed": [
       {
@@ -617,6 +619,7 @@
     "Before using offline payment methods, grant the new table access and follow docs/pages/how-to/selling/payments.md. For existing open orders waiting for a transfer or cheque, call choose_offline_method before enabling the unpaid timeout. Update clients that call payments.record_manual or orders.list with fixed arguments. Test a disallowed delivery choice, a waiting order past the timeout and a receipt with a reference in a disposable database.",
     "Add currency_scale and name to AnalyticsEvent and AnalyticsItem literals. To use tracking tags, follow docs/pages/how-to/operations/analytics.md. Leave the Meta Pixel ID unset if the Tag Manager container already runs it, and keep tags off staff pages and pages with private tokens in the address.",
     "Switch writers that have reviewed names to the described operations. Show unavailable names as unknown.",
+    "For personal receipts and status, grant order row locking and read access to order history, labels, choices, notes and shipments. Keep payments enabled for payment history. Verify customer-visible notes, parcel tracking, credits and refunds before enabling the reads. Disable the calls to withdraw them. They add no migration and change no order writes, prices, tax, stock, report views or columns.",
     "Grant assignment export, erasure and sweep roles SELECT on buyer_assignments and purchase_buyers. Erasure and sweep roles also need SELECT on buyer_corrections and UPDATE on the four identity columns of both tables. Correction roles require order row locks, SELECT on baskrel_customer_accounts.customers and buyer_assignments, SELECT and INSERT on buyer_corrections and SELECT and UPDATE on purchase_buyers. Require confirmed staff permission. Test two verified accounts, foreign lookups, changed-buyer retries, link revocation and erasure before enabling buyers."
   ]
 }

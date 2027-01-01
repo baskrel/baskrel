@@ -63,6 +63,15 @@ A pending payment prevents another payment and completion. It can coexist with a
 | `LastItem` | `Reduce` would remove the last remaining quantity. |
 | `Payment(..)` | A [payment ledger rule](payment-states.md) refused the entry. |
 
+## Personal purchase history
+
+With `buyers`, call `list_buyer_orders(tx, session, &query, after)` in a fresh read-committed transaction. [Authenticate the session on the server](../../how-to/operations/accounts.md#find-a-personal-order). The adapter locks and checks the account on every call. A stale revision or blocked account returns `Error::Unauthorized`. Commit before releasing the page.
+
+- `BuyerQuery::default()` returns up to 50 purchases. `limit` accepts 1–200. All filters combine. `channel` matches the exact recorded code (1–64 bytes); `status` matches the current lifecycle. Nonnegative acceptance times use milliseconds in `[accepted_from_ms, accepted_to_ms)`. Omit either bound for an open end.
+- `search` matches a literal substring of the order number or a recorded product name, including additions and substitutions. PostgreSQL applies `lower` to both sides. `%` and `_` are literal. A missing label never triggers a catalogue lookup. Use 1–256 bytes. Neither text field accepts control characters or surrounding whitespace. Invalid filters return `Error::Invalid`.
+- `BuyerPage.items` contains `BuyerOrder` summaries sorted by acceptance time then order ID, both descending. `total` counts all matching verified personal purchases for the session’s customer in that store, before paging. This includes verified counter and online purchases but excludes company purchases. A commercial customer ID alone never qualifies. Staff `list_orders` does not enforce these rules.
+- Start with `None`. Keep the opaque `BuyerCursor` on the server and pass `page.next_cursor.as_ref()` only when present. Changing store, account, revision, customer or query (including limit) invalidates it. A mismatched cursor for an otherwise authorized viewer returns `Error::Invalid`. Each page reads a new snapshot: newer purchases can change the count without moving the continuation.
+
 ## Loading and listing orders
 
 For a signed-in shopper, use [`buyer_order` with a verified session](../../how-to/operations/accounts.md#find-a-personal-order). The store-scoped operations below do not check buyer access. In particular, `customer_id` can come from a coupon and is not proof of ownership.

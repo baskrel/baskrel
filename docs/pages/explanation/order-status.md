@@ -12,6 +12,17 @@ The customer’s order is `Open`, `Settled` and in Picking. Each answer can chan
 
 This describes a store built with Core. The starter Storefront takes a simulated pickup order and has no order screen for staff.
 
+## What can the buyer check?
+
+**Is my order ready for pickup, and what do I still owe?** Enable `buyers` on `baskrel-orders-postgres` and use a [verified personal session](../how-to/operations/accounts.md#find-a-personal-order). In a fresh read-committed transaction, call `buyer_status(tx, session, PurchaseRef::Number("A12"))`. You can also use `PurchaseRef::Id(820)`. Both reads below lock the order and recheck access. Commit before displaying the result. Give the same not-found response for every `Ok(None)`.
+
+- `order.status` describes the sale. A positive `order.balance_minor` is due, zero is settled and a negative amount is refundable. `captured_minor` and `refunded_minor` count confirmed money only. Check `pending_capture` and `pending_refund` separately.
+- `parcels` lists actual dispatches with line quantities, carrier and any retained tracking number. A partial shipment says nothing about the rest. For pickup, record a customer-visible note when the store’s workflow reaches Ready or Collected. `notes` contains the recorded times and messages, not the staff workflow. Never infer collection from payment or completion.
+
+For an itemized receipt call `buyer_detail(tx, session, reference, currency)` instead. Supply the order currency and enable `payments` for stores with payment history. The result includes the same status plus the original quote and changes in revision order. Show the saved names and choices, not today’s catalogue. The fixed coupon amount is already included in the discount. The quote does not record a coupon code. Use the stored line taxes, signed credits and revised totals rather than rounding again. A substitution credits the old line and adds a new quote.
+
+Only publish messages and tracking details intended for the buyer. Keep internal notes, addresses and payment evidence out of the response. These personal reads do not grant guest or assistant access.
+
 ## Follow one order
 
 A shopper buys two mugs for $37.80 including tax, collects them and returns one.
