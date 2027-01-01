@@ -135,7 +135,7 @@ At checkout, copy the selected `StoredAddress.address` (`PostalAddress`) into an
 
 ## Find a personal order
 
-**Can a customer look up an order by number from a second verified account?** Yes, if both accounts identify the same customer in the same store and the order was accepted as their personal purchase.
+**Can a customer look up an order by number from a second verified account?** Yes, if both accounts identify the customer who currently holds the personal assignment in that store. After a transfer to another personal customer, the replacement customer's verified accounts gain access and the original buyer loses it. A company assignment gives neither buyer personal access. Erasure removes access.
 
 Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../../reference/transactions.md#acceptance-and-revisions) first. The server authenticates the shopper and builds `BuyerSession { store, account, revision }` from trusted session data. Never accept these fields from a lookup form.
 
@@ -143,7 +143,15 @@ Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../.
 2. Lock the account before company records and the order, then reserve stock. Propagate every error. Keep the original identity, choices and labels on retries. A second verified account can read a personal order but cannot replay the first account’s checkout.
 3. For each lookup start a fresh read-committed transaction and call `buyer_order(tx, session, PurchaseRef::Number("A12"))` or use `PurchaseRef::Id(820)`. Both acceptance and lookup lock the account and check current standing and revision. Return the `BuyerOrder` only after commit. Show the same not-found response for every `Ok(None)`. Never fall back to staff lookup.
 
-Guest, legacy, company and coupon-only orders stay out of personal lookup. No assistant gains access. Treat the new buyer associations as private data: the existing order export and erasure helpers do not cover them. Review retention and access removal before enabling this feature.
+Guest, legacy, company and coupon-only orders stay out of personal lookup. No assistant gains access. Review [buyer export and erasure](profile-retention.md#export-erase-and-retain-personal-data-across-adapters) before enabling this feature.
+
+## Correct the buyer on an order
+
+1. Under the store’s staff authority lock, check the order and the current assignment in `purchase_buyers`. Verify the new customer independently. For a company, verify that the company and membership belong to that store and customer. Core takes these mappings from your server, not a browser or an email match.
+2. Require `BuyerPermission::Correct` and confirmation through `baskrel-access`. Bind `BuyerCorrection` to the store, order, positive command ID, expected **assignment** revision (starts at zero), target customer, `company` (`None` for personal or `Some((company_id, membership_id))`) and `CorrectionReason::WrongCustomer` or `WrongContext`. Recheck scope and eligibility at execution.
+3. In the same read-committed transaction, call `correct_buyer(tx, permit, now_ms)`. Revoke any links your application issued for that order before committing. Propagate errors. `true` means the assignment revision advanced by one. An exact retry by the same person with fresh confirmation returns `false` while the destination assignment is retained. Erasing that assignment or reusing the command ID with different terms makes the retry return `Conflict`. A stale revision, missing assignment or erased assignment rejects new corrections with `Stale`.
+
+After commit, new lookups check the replacement assignment. A correction changes neither the commercial customer nor charges, stock, payments or reports. Make financial adjustments separately. Never authorize from an old contact, export or audit record. Core cannot recall an in-flight response, a downloaded receipt or an application cache. Bind application links to the live assignment revision and require a non-erased assignment on every use. The order adapter does not manage external links.
 
 ## Verify the blocked path
 

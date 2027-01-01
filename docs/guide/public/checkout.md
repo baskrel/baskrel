@@ -62,7 +62,7 @@ Your store can schedule a store-scoped check for unpaid orders. With a 30-minute
 
 ## Can I look up a personal order by number?
 
-A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase it accepted for them. Another verified account for the same customer in that shop can see it too. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.
+A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase currently assigned to them personally. After a transfer to another personal customer, the replacement customer’s verified accounts gain access and the former buyer loses it. A company assignment gives neither buyer personal access. Erasing the assignment removes access. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.
 
 ## Which assigned orders are still open from last week?
 
@@ -93,6 +93,10 @@ Check the order balance, then ask separately for payment history. Preview the am
 ## Which orders are waiting for a bank transfer?
 
 Ask for open orders with the bank transfer method and a balance due. You need access to balances. The saved method shows how the buyer said they would pay, not that the money arrived. These orders are not cancelled automatically, so review old ones and cancel them if the money never comes. The method and its instructions come from the store.
+
+## How do I correct the buyer on an order?
+
+Ask an authorized staff member to verify the customer and whether the purchase was personal or for a company. A store using Core’s buyer corrections can confirm the change with a reason and revoke affected links. After a transfer to a different buyer, the former buyer loses personal access on the next lookup, but the store cannot recall copies already delivered. The correction does not change prices, tax, payments or stock. An address edit alone never transfers access.
 
 ## Does a credit refund the card?
 

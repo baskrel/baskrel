@@ -5,6 +5,10 @@
 use baskrel_orders::{Order, Stamp};
 use sqlx::{PgConnection, Postgres, Transaction};
 #[cfg(feature = "buyers")]
+mod corrections;
+#[cfg(feature = "buyers")]
+pub use corrections::{BuyerCorrection, BuyerPermission, CorrectionReason, correct_buyer};
+#[cfg(feature = "buyers")]
 mod buyers;
 #[cfg(feature = "buyers")]
 pub use buyers::{BuyerOrder, BuyerSession, PurchaseRef, accept_for_buyer, buyer_order};
@@ -42,6 +46,7 @@ pub use offline::{
     record_payment_reference,
 };
 mod privacy;
+pub use privacy::{BuyerAssignment, export_buyer_assignments};
 pub use privacy::{
     ExportedOrderNote, ExportedPaymentReference, ExportedShipment, OrderErasureReport,
     OrderPersonalData, OrderRetentionReason, RetainedOrder, erase_order_personal_data,
@@ -260,8 +265,8 @@ async fn accept_inner<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
         choices::check_replay(tx, id, 0, lines).await?;
         labels::record(tx, id, 0, lines, labels, true).await?;
         let original: Option<Attribution> = sqlx::query_as(
-            "SELECT customer_id, account_id, company_id, membership_id
-             FROM baskrel_orders.purchase_buyers WHERE order_id=$1",
+            "SELECT COALESCE(customer_id, 0) AS customer_id, account_id, company_id, membership_id
+             FROM baskrel_orders.buyer_assignments WHERE order_id=$1 AND revision=0",
         )
         .bind(id)
         .fetch_optional(&mut **tx)
