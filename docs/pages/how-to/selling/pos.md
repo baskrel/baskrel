@@ -16,6 +16,8 @@ If something is refused, [work from the symptom](pos-troubleshoot.md).
 
 ## Open the register
 
+Before deploying any POS writer, including anonymous checkout, back up the database, stop older writers and run `baskrel_pos_postgres::migrate` through `0005_receipts.sql` on a dedicated connection. This applies even if you do not offer receipt preferences.
+
 1. Register the physical device with `register_device` using a stable store, register ID, stock location and currency.
 2. Call `open_session` with the local business day, server timestamp, operator, session ID and unique request key. Enter the opening float now or record a single `FloatOpen` movement before counting the drawer.
 3. Record the operator shift with `record_shift_start`. A shift records attribution. Verify the operator’s current authority separately.
@@ -40,7 +42,7 @@ The register's `BarcodeLookup::lookup(store, code)` is synchronous. Your applica
 
 Can two customers share a phone number? Yes. Show matching names and let the cashier choose or continue anonymously. Do not select a match automatically, even if only one name appears.
 
-1. Apply accounts migration `0005_counter_directory.sql`, orders migrations through `0024_buyer_corrections.sql` and POS migration `0004_counter_buyer.sql` before using this path. Grant settlement writers `INSERT` on `baskrel_orders.purchase_buyers` and `SELECT` on `baskrel_orders.buyer_assignments` for retries. Review [privacy coverage](../operations/profile-retention.md) first.
+1. Verify accounts migration `0005_counter_directory.sql`, orders migrations through `0024_buyer_corrections.sql` and POS migrations through `0005_receipts.sql` before using this path. Grant settlement writers `INSERT` on `baskrel_orders.purchase_buyers` and `SELECT` on `baskrel_orders.buyer_assignments` for retries. Review [privacy coverage](../operations/profile-retention.md) first.
 2. Authorize `PosPermission::Checkout` under current store authority for each operation. Pass a fresh `PosPermit` to `baskrel_pos_postgres::customers::lookup_customers(tx, permit, contact)`. Use `Contact::Email` (case-insensitive ASCII) or `Contact::Phone` (`+` and 7–15 digits, no leading zero). Only counter directory entries match, not account profiles or order contacts. Keep each `CustomerMatch` on the server and display only its escaped `name()`.
 3. For a new customer, allocate a fresh store-local ID on the server. Call `create_customer(tx, permit, id, name, contact)` instead of `record_customer`. Retry with the same ID and details. This creates a customer and directory entry, not an account. It sends no challenge, receipt or marketing message.
 4. For an explicit choice call `checkout::commit_customer_sale(tx, &request, &lines, &chosen, permit, coupons, cards, bundles, override_permit)` in `baskrel_pos_postgres`. Bind the checkout permit to the store, register, session and order ID. Use the authorized cashier as the actor for both stamps. Supply the reviewed line choices below, even for plain items. Do not supply a company tier purchase. For anonymous checkout use `commit_sale` or `commit_selected_sale` instead.
@@ -155,6 +157,16 @@ After a lost response, recheck authority and check for the original sale before 
 - If abandoning a partial sale, call `abort_partial_sale`. Obtain a confirmed `ProcessReturn` permit with `AbortPaid` terms when refunding captured tender. Verify all releases and refunds.
 
 ## Give the customer a receipt
+
+After [migrating the register](#open-the-register), use `baskrel_pos_postgres::receipts` to offer receipt preferences. For a selected buyer, call `preference(tx, permit, &chosen)` with a fresh checkout permit. Ask anonymous customers and anyone without a preference. Offer print, email, both or neither. A `Choice` with both flags false means neither, not “ask again”.
+
+- Use `Request::Saved(choice)` for the displayed preference. If it has changed, roll back the receipt transaction, refresh and ask again.
+- Use `Request::Once(choice, address)` for an explicit override or anonymous request. Supply a single customer-confirmed mailbox for one purchase or `None` to use the selected buyer’s directory email if available.
+- Use `Request::Remember(choice)` only when the selected customer asks to save the choice. This uses the directory contact, not a one-time address. Confirm the destination, particularly for shared contacts. Never treat a receipt request as marketing consent.
+
+After settlement, call `prepare(tx, permit, request)` in a separate `READ COMMITTED` transaction with a fresh checkout permit bound to the store, register, completing session and order. Never call it for a partial or aborted sale. On `Some(delivery)`, enqueue only the requested print job and returned email destination in your application outbox **in that transaction**. If `missing_email` is true, tell the cashier, keep any print job and finish without email. Do not substitute a different address. Roll back on error. Retry the same request after a lost reply. `None` means a decision already committed: enqueue nothing.
+
+Only the application worker contacts providers after commit. Deduplicate by store, order and channel and reconcile uncertain outcomes before retrying. Protect queued addresses and include saved preferences in your customer export and erasure process.
 
 [Render a thermal receipt](../operations/receipts.md) from the committed sale. For configured lines, read `baskrel_orders_postgres::line_history` through the receipt revision. Match the original SKU and display labels by line ID and creation revision. Use that same line ID for returns. To email it, put the rendered HTML in a message's `html_body` and [queue the message](../operations/mail.md). Core does not send it on its own.
 

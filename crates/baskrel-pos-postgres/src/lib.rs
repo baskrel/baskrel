@@ -10,6 +10,7 @@ pub mod authority;
 pub mod baskets;
 pub mod checkout;
 pub mod customers;
+pub mod receipts;
 pub mod reconcile;
 pub mod sessions;
 
