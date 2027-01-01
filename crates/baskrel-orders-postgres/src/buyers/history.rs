@@ -1,7 +1,7 @@
-use super::{BuyerOrder, BuyerSession, Error, Tx, project, summary};
+use super::{BuyerContext, BuyerOrder, Error, Tx, project, summary};
 use sqlx::{FromRow, Row};
 
-/// Personal history only. All supplied filters must match.
+/// All supplied filters must match within one purchase context.
 #[derive(Clone, PartialEq, Eq)]
 pub struct BuyerQuery {
     /// Literal substring of the order number or a recorded merchandise name.
@@ -32,7 +32,7 @@ impl Default for BuyerQuery {
 /// Keep this continuation on the server. It does not confer access.
 #[derive(Clone)]
 pub struct BuyerCursor {
-    session: BuyerSession,
+    session: BuyerContext,
     customer: i64,
     query: BuyerQuery,
     accepted_ms: i64,
@@ -46,16 +46,17 @@ pub struct BuyerPage {
     pub next_cursor: Option<BuyerCursor>,
 }
 
-/// Recheck standing and return personal purchases newest first, breaking
+/// Recheck standing and return the selected purchases newest first, breaking
 /// acceptance-time ties by descending order ID. Start a fresh transaction
 /// for each page and commit before releasing any results.
 pub async fn list_buyer_orders(
     tx: &mut Tx<'_>,
-    session: BuyerSession,
+    session: impl Into<BuyerContext>,
     query: &BuyerQuery,
     after: Option<&BuyerCursor>,
 ) -> Result<BuyerPage, Error> {
-    let customer = session.customer(tx).await?;
+    let session = session.into();
+    let (customer, company, member) = session.authorize(tx).await?;
     if !(1..=200).contains(&query.limit)
         || after
             .is_some_and(|c| c.session != session || c.customer != customer || &c.query != query)
@@ -77,7 +78,8 @@ pub async fn list_buyer_orders(
         "WITH matches AS (
          SELECT o.order_id,o.accepted_ms FROM baskrel_orders.orders o
          JOIN baskrel_orders.purchase_buyers b USING (order_id)
-         WHERE o.store_id=$1 AND b.customer_id=$2 AND b.company_id IS NULL
+         WHERE o.store_id=$1 AND b.customer_id=$2 AND b.company_id IS NOT DISTINCT FROM $11
+         AND b.membership_id IS NOT DISTINCT FROM $12
          AND ($3::text IS NULL OR o.channel=$3)
          AND ($4::text IS NULL OR o.status=$4)
          AND o.accepted_ms >= $5 AND ($6::bigint IS NULL OR o.accepted_ms < $6)
@@ -94,7 +96,7 @@ pub async fn list_buyer_orders(
          LEFT JOIN baskrel_orders.orders o ON o.order_id=page.order_id
          ORDER BY o.accepted_ms DESC,o.order_id DESC",
     )
-    .bind(summary::validate_positive_u64(session.store)?)
+    .bind(summary::validate_positive_u64(session.session.store)?)
     .bind(customer)
     .bind(&query.channel)
     .bind(query.status.map(summary::OrderStatus::as_str))
@@ -104,6 +106,8 @@ pub async fn list_buyer_orders(
     .bind(after.map(|c| c.accepted_ms))
     .bind(after.map(|c| c.order_id))
     .bind(i64::from(query.limit) + 1)
+    .bind(company)
+    .bind(member)
     .fetch_all(&mut **tx)
     .await?;
     let total = rows[0].try_get("total")?;

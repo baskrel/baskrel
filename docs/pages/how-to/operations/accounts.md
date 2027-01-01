@@ -149,6 +149,14 @@ Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../.
 
 Guest, legacy, company and coupon-only orders stay out of personal lookup. Registering the original guest email does not claim a purchase. Use [guest tracking](../../reference/transactions.md#guest-tracking) separately. No assistant gains access. Review [buyer export and erasure](profile-retention.md#export-erase-and-retain-personal-data-across-adapters) before enabling this feature.
 
+## Choose a company
+
+**Where is my latest order for work?** Start with personal shopping. Offer a separate choice for each active membership. Use the store's customer ID as the company person ID. Run `baskrel_companies_postgres::migrate` before enabling company selection. Grant the server access to lock companies and memberships for shared reads.
+
+Pass `session.company(company_id, membership_id)` instead of `session` to `list_buyer_orders`, `buyer_order`, `buyer_status` and `buyer_detail`. Each operation checks the account, company standing and exact live membership. It shows only this buyer's purchases under that membership. Rejoining does not restore old orders. Expired pricing terms stop checkout, not history.
+
+Partition carts by membership. Discard cursors and invalidate old checkout forms on every switch. After locking the account, call `baskrel_companies_postgres::current_purchase` with the verified customer and company. Compare the whole result with the reviewed purchase, reprice and recalculate tax before payment. Pass the matching purchase to `accept_for_buyer` in that transaction. Never silently substitute personal pricing.
+
 ## Correct the buyer on an order
 
 1. Under the store’s staff authority lock, check the order and the current assignment in `purchase_buyers`. Verify the new customer independently. For a company, verify that the company and membership belong to that store and customer. Core takes these mappings from your server, not a browser or an email match.

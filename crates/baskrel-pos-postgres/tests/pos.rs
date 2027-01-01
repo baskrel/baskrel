@@ -14070,6 +14070,146 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
     );
     assert!(personal_sale(&mut db, store, 778, 990_004).await.is_none());
 
+    use baskrel_companies::{Agreement, Period, Permission, Standing};
+    use baskrel_companies_postgres as companies;
+    companies::migrate(&mut db).await.unwrap();
+    let validity = Period {
+        from_ms: 1,
+        until_ms: None,
+    };
+    transaction(&mut db, async |tx| {
+        companies::upsert_company(
+            tx,
+            store,
+            companies::CompanyInput {
+                company_id: 30,
+                standing: Standing::Active,
+                terms: Some(Agreement {
+                    id: 10,
+                    revision: 1,
+                    validity,
+                }),
+            },
+            None,
+            7,
+            1,
+        )
+        .await?;
+        companies::bootstrap_initial_manager(
+            tx,
+            store,
+            companies::BootstrapManagerInput {
+                company_id: 30,
+                membership_id: 44,
+                buyer_person: 777,
+                validity,
+                permissions: vec![Permission::Buy],
+            },
+            7,
+            3,
+            1,
+        )
+        .await?;
+        Ok::<_, companies::Error>(())
+    })
+    .await
+    .unwrap();
+    let mut work = CounterBasket::new(990_050, store, register_id).unwrap();
+    work.add_line(catalog_line(1, variant as u64, 500, 1))
+        .unwrap();
+    work.set_customer(Some(777), None).unwrap();
+    let rev = transaction(&mut db, async |tx| save_basket(tx, &work, None).await)
+        .await
+        .unwrap();
+    let purchase = transaction(&mut db, async |tx| buyers[0].company(tx, store, 30).await)
+        .await
+        .unwrap();
+    let company_sale = async |db: &mut PgConnection, index: usize| {
+        transaction(db, async |tx| {
+            let mut entries = e3.clone();
+            entries[0].payment_id = 990_350;
+            commit_customer_sale(
+                tx,
+                &CommitSaleRequest {
+                    store,
+                    register_id,
+                    session_id,
+                    basket_id: Some(990_050),
+                    expected_basket_revision: Some(rev),
+                    order_id: 990_050,
+                    order_number: Some("POS-990050"),
+                    order: &ord3,
+                    line_metadata: &lm3,
+                    channel: "pos",
+                    stock_lines: &sl1,
+                    bundle_lines: &[],
+                    stock_expires_ms: stock_exp,
+                    shortfall_overrides: &[],
+                    coupon: None,
+                    coupon_rule: None,
+                    tier_purchase: Some(&purchase),
+                    entries: &entries,
+                    catalog: &catalog,
+                    rounding: CashRoundingPolicy::Exact,
+                    base_command_id: 1,
+                    stamp: s3_stamp,
+                    request_key: "rm-sale-990050",
+                },
+                &orders::LineChoices::from([(1, None)]),
+                &buyers[index],
+                cashier(store, 990_050, PosPermission::Checkout),
+                &coupons,
+                &gift_cards,
+                &DenyAllBundles,
+                NO_PERMIT,
+            )
+            .await
+        })
+        .await
+    };
+    assert!(company_sale(&mut db, 1).await.is_err());
+    assert_eq!(
+        company_sale(&mut db, 0).await.unwrap().state,
+        SaleState::Completed
+    );
+    assert!(company_sale(&mut db, 0).await.unwrap().replayed);
+    assert!(personal_sale(&mut db, store, 777, 990_050).await.is_none());
+    let context = orders::BuyerSession {
+        store,
+        account: 777,
+        revision: 1,
+    }
+    .company(30, 44);
+    assert_eq!(
+        transaction(&mut db, async |tx| orders::buyer_order(
+            tx,
+            context,
+            orders::PurchaseRef::Id(990_050)
+        )
+        .await)
+        .await
+        .unwrap()
+        .unwrap()
+        .gross_minor,
+        500
+    );
+    transaction(&mut db, async |tx| {
+        companies::revoke_membership(tx, store, 44, 1, 7, 2).await
+    })
+    .await
+    .unwrap();
+    assert!(company_sale(&mut db, 0).await.is_err());
+    assert!(
+        transaction(&mut db, async |tx| orders::buyer_order(
+            tx,
+            context,
+            orders::PurchaseRef::Id(990_050)
+        )
+        .await)
+        .await
+        .is_err()
+    );
+
     use baskrel_pos_postgres::receipts::{Choice, Request, preference, prepare};
     let both = Choice {
         print: true,

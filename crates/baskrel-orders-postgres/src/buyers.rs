@@ -5,6 +5,54 @@ use baskrel_orders::Order;
 
 pub(crate) mod history;
 
+/// A requested history partition, not authority. Company person IDs here
+/// are the store's customer IDs, never account IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuyerContext {
+    session: BuyerSession,
+    company: Option<(u64, u64)>,
+}
+
+impl From<BuyerSession> for BuyerContext {
+    fn from(session: BuyerSession) -> Self {
+        Self {
+            session,
+            company: None,
+        }
+    }
+}
+
+impl BuyerContext {
+    async fn authorize(self, tx: &mut Tx<'_>) -> Result<(i64, Option<i64>, Option<i64>), Error> {
+        use baskrel_companies_postgres as companies;
+        let customer = self.session.customer(tx).await?;
+        let Some((company, member)) = self.company else {
+            return Ok((customer, None, None));
+        };
+        let snapshot = companies::lock_company_snapshot(tx, self.session.store, company)
+            .await
+            .map_err(|e| match e {
+                companies::Error::Storage(e) => Error::Database(e),
+                _ => Error::Unauthorized,
+            })?
+            .ok_or(Error::Unauthorized)?;
+        let now: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+                .fetch_one(&mut **tx)
+                .await?;
+        if snapshot.company.company.standing != baskrel_companies::Standing::Active
+            || !snapshot.memberships.iter().any(|m| {
+                m.membership_id == member
+                    && m.buyer_person == customer as u64
+                    && companies::membership_active(m, now)
+            })
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok((customer, Some(company as i64), Some(member as i64)))
+    }
+}
+
 /// From a server-authenticated session, never from the order request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuyerSession {
@@ -14,6 +62,13 @@ pub struct BuyerSession {
 }
 
 impl BuyerSession {
+    /// Select this membership's own history. A bare session remains personal.
+    pub fn company(self, company: u64, membership: u64) -> BuyerContext {
+        BuyerContext {
+            session: self,
+            company: Some((company, membership)),
+        }
+    }
     async fn customer(self, tx: &mut Tx<'_>) -> Result<i64, Error> {
         let account =
             accounts::verify_session_revision(tx, self.store, self.account, self.revision)
@@ -72,7 +127,7 @@ pub enum PurchaseRef<'a> {
     Number(&'a str),
 }
 
-/// Personal order facts only. Excludes staff evidence and commercial customer IDs.
+/// Buyer order facts only. Excludes staff evidence and commercial customer IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuyerOrder {
     pub order_id: i64,
@@ -86,23 +141,24 @@ pub struct BuyerOrder {
     pub balance_minor: i64,
 }
 
-/// Returns `None` for both missing and inaccessible purchases.
+/// An invalid or revoked membership returns `Error::Unauthorized`. Within
+/// an authorized context, missing and out-of-scope purchases return `Ok(None)`.
 pub async fn buyer_order(
     tx: &mut Tx<'_>,
-    session: BuyerSession,
+    session: impl Into<BuyerContext>,
     reference: PurchaseRef<'_>,
 ) -> Result<Option<BuyerOrder>, Error> {
-    Ok(authorized_summary(tx, session, reference)
+    Ok(authorized_summary(tx, session.into(), reference)
         .await?
         .map(project))
 }
 
 pub(crate) async fn authorized_summary(
     tx: &mut Tx<'_>,
-    session: BuyerSession,
+    session: BuyerContext,
     reference: PurchaseRef<'_>,
 ) -> Result<Option<summary::OrderSummary>, Error> {
-    let customer = session.customer(tx).await?;
+    let (customer, company, member) = session.authorize(tx).await?;
     let (id, number) = match reference {
         PurchaseRef::Id(id) => (Some(id), None),
         PurchaseRef::Number(number) => (None, Some(number)),
@@ -110,13 +166,16 @@ pub(crate) async fn authorized_summary(
     let row: Option<summary::OrderHeaderRow> = sqlx::query_as(
         "SELECT o.* FROM baskrel_orders.orders o
          JOIN baskrel_orders.purchase_buyers b USING (order_id)
-         WHERE o.store_id=$1 AND b.customer_id=$2 AND b.company_id IS NULL
+         WHERE o.store_id=$1 AND b.customer_id=$2 AND b.company_id IS NOT DISTINCT FROM $5
+         AND b.membership_id IS NOT DISTINCT FROM $6
          AND (o.order_id=$3 OR o.order_number=$4)",
     )
-    .bind(summary::validate_positive_u64(session.store)?)
+    .bind(summary::validate_positive_u64(session.session.store)?)
     .bind(customer)
     .bind(id)
     .bind(number)
+    .bind(company)
+    .bind(member)
     .fetch_optional(&mut **tx)
     .await?;
     row.map(summary::OrderHeaderRow::into_summary).transpose()

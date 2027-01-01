@@ -1,4 +1,4 @@
-use crate::{BuyerOrder, BuyerSession, Currency, Error, PurchaseRef, Tx, buyer_order};
+use crate::{BuyerContext, BuyerOrder, Currency, Error, PurchaseRef, Tx, buyer_order};
 use baskrel_cart::{Applied, Kind, Quote};
 use baskrel_orders::payments::{Kind as Tender, Outcome};
 use baskrel_orders::{Action, Adjustment, Totals};
@@ -132,12 +132,14 @@ impl Descriptions {
     }
 }
 
-/// Return no result for either a missing or an inaccessible purchase.
+/// An invalid or revoked membership returns `Error::Unauthorized`. Within
+/// an authorized context, missing and out-of-scope purchases return `Ok(None)`.
 pub async fn buyer_status(
     tx: &mut Tx<'_>,
-    session: BuyerSession,
+    session: impl Into<BuyerContext>,
     reference: PurchaseRef<'_>,
 ) -> Result<Option<BuyerStatus>, Error> {
+    let session = session.into();
     let Some(order) = buyer_order(tx, session, reference).await? else {
         return Ok(None);
     };
@@ -181,7 +183,7 @@ pub async fn buyer_status(
 /// Replay the authorized purchase using its recorded currency and stored unit IDs.
 pub async fn buyer_detail<C: Currency>(
     tx: &mut Tx<'_>,
-    session: BuyerSession,
+    session: impl Into<BuyerContext>,
     reference: PurchaseRef<'_>,
     currency: C,
 ) -> Result<Option<BuyerDetail<C>>, Error> {
