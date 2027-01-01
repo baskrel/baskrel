@@ -11,6 +11,7 @@ use std::fmt;
 
 pub mod bundles;
 pub mod gallery_store;
+pub mod grouped;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod options_store;
@@ -22,6 +23,7 @@ pub use bundles::{
     PgBundleCatalog, StoredBundle, expand_bundle_from_db, load_bundle, upsert_bundle,
 };
 pub use gallery_store::{apply_gallery_edit, create_gallery, load_gallery};
+pub use grouped::{StoredGrouped, load_active_grouped_graph, load_grouped, upsert_grouped};
 pub use options_store::{
     AttachmentRecord, BoundOptionSelection, StoredAttachment, StoredFeeOverride, StoredOptionGroup,
     load_option_group, load_order_line_attachments, load_product_fee_override,

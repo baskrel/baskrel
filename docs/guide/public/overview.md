@@ -46,6 +46,8 @@ Yes. From a Baskrel Core checkout, run `cargo +stable run --locked -p baskrel-ca
 
 A custom Core integration can check a partial grouped product with `PreparedGrouped::can_complete`, using current channel eligibility and stock after holds and other basket demand. For a finished mix, `maximum_identical` checks how many copies fit the supplied physical stock. A search limit is indeterminate, not sold out. These checks do not reserve stock; the store must recheck and reserve before accepting a sale. The starter Storefront does not provide a grouped-product picker.
 
+The PostgreSQL catalogue can save revisioned grouped definitions and read an active nested graph. A custom integration must still authorize staff changes and check current channel eligibility, prices and stock. Saving a definition does not sell or reserve its contents.
+
 ## How do I build my first store and verify that my assistant reads live stock?
 
 If asked to test checkout, add one beanie to the cart in the running demo. Cart edits leave stock unchanged. Choose a pickup window and confirm a demo order. Repeat the stock check. A fresh sample now has two beanies on hand, one online and one for walk-ins.

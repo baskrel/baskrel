@@ -6,7 +6,15 @@ Use a **custom Core integration** with Pick-N bundle rules when the customer cho
 
 ## Define a nested grouped product in Rust
 
-The in-memory `baskrel_catalog::bundle` API also accepts multiple selection groups and nested grouped products. It can assess availability from host-supplied facts, but does not save, price, reserve or sell them. Existing Pick-N database and sale APIs remain unchanged. Do not use these definitions for checkout until your integration supplies those missing steps.
+The `baskrel_catalog::bundle` API also accepts multiple selection groups and nested grouped products. It can assess availability from host-supplied facts. The PostgreSQL adapter can save these definitions, but does not price, reserve or sell them. Existing Pick-N database and sale APIs remain unchanged. Do not use these definitions for checkout until your integration supplies those missing steps.
+
+### Save and inspect grouped definitions
+
+Run the catalogue migrations through `0009_grouped.sql` after stopping older readers and writers. In a READ COMMITTED transaction, call `upsert_grouped` with a definition, store, active flag, actor and server time. Pass `None` for a new parent or the observed revision for an edit or pause. Save child definitions first; every referenced choice must be a variant in the same store. A missing child, cycle or invalid graph is rejected. On conflict reload and review before trying again.
+
+`load_grouped` reads one definition, including paused entries. `load_active_grouped_graph` returns the active reachable definitions and each revision, or rejects an inactive or missing member. Both operations are trusted Rust APIs, not staff authorization. Check current grants, scope, confirmation and replay in the host before exposing a staff route. No grouped staff MCP tool is provided by this storage increment.
+
+The active graph read and grouped writes take a transaction-scoped advisory lock for the store. Take it before other catalogue locks, keep transactions short and use the returned facts only within that transaction. A graph read does not check product publication, variant status, channel eligibility, prices, tax, stock or holds. The host must check those facts and reserve stock in the same acceptance transaction. The shared bundle row is the single authority for a parent: a grouped definition cannot overwrite a Pick-N definition or vice versa. Do not interpret the legacy price and slot columns of a grouped row as an offer.
 
 1. Create a `GroupedDefinition` for each parent variant. Give each group a positive ID unique within that parent, inclusive slot bounds and choices with positive repeat limits. Set the parent bounds across its immediate groups. An optional group has a zero minimum. Slots and configured products are whole units.
 2. Use `ChoiceTarget::Grouped` to reference another definition by its parent variant ID. For a physical leaf, supply the location, physical stock variant and positive thousandths consumed per slot. Different choices may share a physical stock key.
