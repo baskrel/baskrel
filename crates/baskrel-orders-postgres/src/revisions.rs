@@ -484,6 +484,21 @@ pub async fn apply_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
     command: Command<C, U>,
     lines: &LineChoices,
 ) -> Result<Receipt, Error> {
+    apply_described(tx, id, currency, command, lines, &[]).await
+}
+
+/// Supply labels and choices only for merchandise introduced by this addition.
+pub async fn apply_described<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    command: Command<C, U>,
+    lines: &LineChoices,
+    labels: &[crate::PurchaseLabel],
+) -> Result<Receipt, Error> {
+    if !labels.is_empty() && !matches!(command.action, Action::Add { .. }) {
+        return Err(Error::Invalid);
+    }
     let order = load_backfilled(tx, id, currency).await?;
     if let Action::Return { line_id, .. } = command.action {
         if !lines.is_empty() {
@@ -502,7 +517,7 @@ pub async fn apply_selected<C: Currency, U: Copy + Eq + From<i64> + Into<i64>>(
                 .await?;
         }
     }
-    apply_locked_selected(tx, id, order, command, lines).await
+    apply_locked_selected(tx, id, order, command, lines, labels).await
 }
 
 /// Reconcile a verified provider fact against the latest locked order.
@@ -751,7 +766,7 @@ pub(super) async fn apply_locked<C: Currency, U: Copy + Eq + Into<i64>>(
     command: Command<C, U>,
 ) -> Result<Receipt, Error> {
     let lines = plain_addition(&command);
-    apply_locked_selected(tx, id, order, command, &lines).await
+    apply_locked_selected(tx, id, order, command, &lines, &[]).await
 }
 
 async fn apply_locked_selected<C: Currency, U: Copy + Eq + Into<i64>>(
@@ -760,6 +775,7 @@ async fn apply_locked_selected<C: Currency, U: Copy + Eq + Into<i64>>(
     mut order: Order<C, U>,
     command: Command<C, U>,
     lines: &LineChoices,
+    labels: &[crate::PurchaseLabel],
 ) -> Result<Receipt, Error> {
     if let Action::Add { quote, .. } = &command.action {
         choices::validate(quote, lines)?;
@@ -769,6 +785,7 @@ async fn apply_locked_selected<C: Currency, U: Copy + Eq + Into<i64>>(
     if let Some(revision) = check_replay(tx, id, &order, &command).await? {
         if matches!(command.action, Action::Add { .. }) {
             choices::check_replay(tx, id, revision, lines).await?;
+            crate::labels::record(tx, id, revision, lines, labels, true).await?;
         }
         return Ok(Receipt {
             revision,
@@ -784,6 +801,7 @@ async fn apply_locked_selected<C: Currency, U: Copy + Eq + Into<i64>>(
     }
     let revision = append(tx, id, command.id, &order).await?;
     choices::save(tx, id, revision, lines).await?;
+    crate::labels::record(tx, id, revision, lines, labels, false).await?;
     Ok(Receipt {
         revision,
         replayed: false,
@@ -797,9 +815,10 @@ pub(super) async fn apply_stock_edit<C: Currency, U: Copy + Eq + Into<i64>>(
     order: Order<C, U>,
     command: Command<C, U>,
     lines: &LineChoices,
+    labels: &[crate::PurchaseLabel],
     add: Quantity<baskrel_inventory_postgres::Key>,
 ) -> Result<Receipt, Error> {
-    let receipt = apply_locked_selected(tx, id, order, command, lines).await?;
+    let receipt = apply_locked_selected(tx, id, order, command, lines, labels).await?;
     if !receipt.replayed {
         let component = StockComponent {
             line_id: *lines.keys().next().ok_or(Error::Invalid)?,

@@ -9,9 +9,11 @@ mod cancellation;
 #[cfg(feature = "inventory")]
 mod increase;
 #[cfg(feature = "inventory")]
-pub use increase::{IncreaseReceipt, increase, increase_selected};
+pub use increase::{IncreaseReceipt, increase, increase_described, increase_selected};
 mod choices;
 pub use choices::{LineChoices, Purchase, line_history};
+mod labels;
+pub use labels::{PurchaseLabel, purchase_labels};
 mod contacts;
 pub use contacts::{
     OrderContact, OrderContactCommand, OrderContactPermission, OrderContactReceipt,
@@ -71,13 +73,15 @@ pub use query::{
     BalanceFilter, OrderCursor, OrderFilter, OrderNumberQuery, OrderPage, OrderSort,
     get_order_summary, get_order_summary_by_number, list_orders,
 };
-pub use revisions::{Command, Receipt, apply, apply_selected};
+pub use revisions::{Command, Receipt, apply, apply_described, apply_selected};
 #[cfg(feature = "payments")]
 pub use revisions::{
     reconcile, reconcile_refund, request_authorize, request_capture_from_authorization,
 };
 #[cfg(feature = "inventory")]
-pub use substitution::{SubstitutionReceipt, substitute, substitute_selected};
+pub use substitution::{
+    SubstitutionReceipt, substitute, substitute_described, substitute_selected,
+};
 pub use summary::{OrderMeta, OrderStatus, OrderSummary, rebuild_order_summary};
 
 #[derive(Debug)]
@@ -150,6 +154,19 @@ pub async fn accept_selected<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
     order: &Order<C, U>,
     lines: &LineChoices,
 ) -> Result<bool, Error> {
+    accept_described(tx, id, meta, order, lines, &[]).await
+}
+
+/// Accept reviewed choices and known merchandise labels in the same transaction.
+/// A retry must provide exactly the original labels, in any order.
+pub async fn accept_described<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    meta: &OrderMeta,
+    order: &Order<C, U>,
+    lines: &LineChoices,
+    labels: &[PurchaseLabel],
+) -> Result<bool, Error> {
     if id <= 0 || !order.history().is_empty() {
         return Err(Error::Invalid);
     }
@@ -217,10 +234,12 @@ pub async fn accept_selected<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>(
             return Err(Error::Conflict);
         }
         choices::check_replay(tx, id, 0, lines).await?;
+        labels::record(tx, id, 0, lines, labels, true).await?;
         return Ok(false);
     }
     quote::save(tx, id, 0, order.original()).await?;
     choices::save(tx, id, 0, lines).await?;
+    labels::record(tx, id, 0, lines, labels, false).await?;
     Ok(true)
 }
 

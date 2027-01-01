@@ -8,6 +8,67 @@ use baskrel_tax::{Rate, RoundAt, Treatment};
 use baskrel_values::{Money, Quantity};
 use sqlx::{Connection, PgConnection};
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn purchased_labels_survive_catalogue_removal_and_bind_retries() {
+    use baskrel_orders_postgres::{OrderMeta, PurchaseLabel, accept_described, purchase_labels};
+    let mut db = db().await;
+    let order = basket(1000);
+    let meta = OrderMeta::for_store(1);
+    let lines = LineChoices::from([(10, None), (11, None)]);
+    let mut catalogue = vec![PurchaseLabel {
+        line_id: 10,
+        name: "Tea".into(),
+        variant: Some("Loose".into()),
+    }];
+    let sell = async |db: &mut PgConnection, labels: &[PurchaseLabel]| {
+        transaction(db, async |tx| {
+            accept_described(tx, 13701, &meta, &order, &lines, labels).await
+        })
+        .await
+    };
+    let aborted = transaction(&mut db, async |tx| {
+        accept_described(tx, 13701, &meta, &order, &lines, &catalogue).await?;
+        Err::<(), _>(Error::Stale)
+    })
+    .await;
+    assert!(matches!(aborted, Err(Error::Stale)));
+    assert!(matches!(
+        sell(&mut db, &[catalogue[0].clone(), catalogue[0].clone()]).await,
+        Err(Error::Invalid)
+    ));
+    assert!(sell(&mut db, &catalogue).await.unwrap());
+    assert!(!sell(&mut db, &catalogue).await.unwrap());
+    catalogue[0].name = "Coffee".into();
+    assert!(matches!(
+        sell(&mut db, &catalogue).await,
+        Err(Error::Conflict)
+    ));
+    catalogue.clear();
+    assert!(matches!(
+        sell(&mut db, &catalogue).await,
+        Err(Error::Conflict)
+    ));
+    transaction(&mut db, async |tx| {
+        let stored: Order<Cash, i64> = load(tx, 13701, Cash::A).await?;
+        assert_eq!(stored.original(), order.original());
+        assert_eq!(
+            purchase_labels(tx, 13701, 0).await?,
+            vec![(
+                0,
+                PurchaseLabel {
+                    line_id: 10,
+                    name: "Tea".into(),
+                    variant: Some("Loose".into()),
+                }
+            )]
+        );
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum Cash {
     A,
@@ -340,6 +401,7 @@ async fn settlement_reloads_confirmed_tenders_refunds_and_original_completion_ti
         Balance,
         payments::{Kind, Payment},
     };
+    use baskrel_orders_postgres::{PurchaseLabel, accept_described, purchase_labels};
     let mut a = db().await;
     baskrel_payments_postgres::migrate(&mut a).await.unwrap();
     let pay = |id, kind, n| {
@@ -360,12 +422,19 @@ async fn settlement_reloads_confirmed_tenders_refunds_and_original_completion_ti
             quantity: Quantity::from_thousandths(500, 3),
         },
     ];
+    let labels = [PurchaseLabel {
+        line_id: 11,
+        name: "Tin".into(),
+        variant: None,
+    }];
     transaction(&mut a, async |tx| {
-        accept(
+        accept_described(
             tx,
             10004,
             &baskrel_orders_postgres::OrderMeta::for_store(1),
             &basket(1000),
+            &[(10, None), (11, None)].into(),
+            &labels,
         )
         .await?;
         for (i, event) in events.iter().enumerate() {
@@ -386,6 +455,13 @@ async fn settlement_reloads_confirmed_tenders_refunds_and_original_completion_ti
         .await
         .unwrap();
     assert_eq!(order.status(), Status::Completed(stamp(15)));
+    assert_eq!(order.original(), basket(1000).original());
+    assert_eq!(
+        transaction(&mut b, async |tx| purchase_labels(tx, 10004, 6).await)
+            .await
+            .unwrap(),
+        [(0, labels[0].clone())]
+    );
     assert_eq!(
         order.balance(),
         Balance::Refund(Money::from_minor(525, Cash::A))
@@ -1119,7 +1195,9 @@ async fn concurrent_sizes_bind_one_winner_in_quote_order() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn added_selection_belongs_to_creation_revision() {
-    use baskrel_orders_postgres::apply_selected;
+    use baskrel_orders_postgres::{
+        PurchaseLabel, apply_described, apply_selected, purchase_labels,
+    };
 
     let id = 22416;
     let mut db = db().await;
@@ -1168,8 +1246,13 @@ async fn added_selection_belongs_to_creation_revision() {
         .await;
         assert!(matches!(result, Err(Error::Invalid)));
     }
+    let labels = [PurchaseLabel {
+        line_id: 9,
+        name: "Shirt".into(),
+        variant: Some("Blue XL".into()),
+    }];
     let receipt = transaction(&mut db, async |tx| {
-        apply_selected(tx, id, Cash::A, add(), &lines).await
+        apply_described(tx, id, Cash::A, add(), &lines, &labels).await
     })
     .await
     .unwrap();
@@ -1197,7 +1280,9 @@ async fn added_selection_belongs_to_creation_revision() {
         let at_zero = line_history(tx, id, 0).await?;
         let at_one = line_history(tx, id, 1).await?;
         assert_eq!(line_history(tx, id, 2).await?, at_one);
-        let replay = apply_selected(tx, id, Cash::A, add(), &lines).await?;
+        assert!(purchase_labels(tx, id, 0).await?.is_empty());
+        assert_eq!(purchase_labels(tx, id, 2).await?, [(1, labels[0].clone())]);
+        let replay = apply_described(tx, id, Cash::A, add(), &lines, &labels).await?;
         Ok::<_, Error>((at_zero, at_one, replay))
     })
     .await
@@ -1205,6 +1290,11 @@ async fn added_selection_belongs_to_creation_revision() {
     assert_eq!((replay.revision, replay.replayed), (1, true));
     assert_eq!(at_zero, original);
     assert_eq!(at_one.last().unwrap(), &(1, 9, large));
+    let missing_label = transaction(&mut db, async |tx| {
+        apply_selected(tx, id, Cash::A, add(), &lines).await
+    })
+    .await;
+    assert!(matches!(missing_label, Err(Error::Conflict)));
     let legacy_replay = transaction(&mut db, async |tx| apply(tx, id, Cash::A, add()).await).await;
     assert!(matches!(legacy_replay, Err(Error::Conflict)));
 }
