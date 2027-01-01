@@ -1,6 +1,7 @@
 //! Pure quotes for prices supplied excluding tax. The caller selects the
 //! offers, eligible items, delivery, fees and taxes for this request.
 pub mod grouped;
+pub mod grouped_basket;
 pub mod selections;
 
 use baskrel_pricing::{PricingError, Schedule, Tier};

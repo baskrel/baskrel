@@ -81,6 +81,50 @@ Before merging, pass the full proposed basket to [`review_items`](../../referenc
 
 With the example’s original unrestricted maximum, try adding another red S with `put`. The quantity on line 10 increases, even if S came from the default. To edit line 11, pass ID 11 and its new total. If the shopper switches M to S, resolve it first. The quantities combine on line 10, `put` returns 10 and `remove(11)` now fails. Use the returned ID. Start again with the original two lines for the [checkout example](checkout.md#try-two-sizes-on-one-stock-balance).
 
+## Review grouped recipes with loose merchandise
+
+In a custom Rust integration, use `baskrel_cart::grouped_basket::Basket`
+for in-memory grouped selections. This does not save the cart or enable
+grouped checkout. Configure each recipe with
+[`PreparedGrouped`](../products/bundles.md#define-a-nested-grouped-product-in-rust)
+and obtain the current authorized commercial terms in your application.
+
+1. Record definition and offer revisions, charge quantities and prices,
+   tax treatments and rates, discounts, fixed component weights and rounding
+   in `AcceptedTerms`. Give each composition a distinct line ID. These values
+   are internal evidence; project only fields the reader may see.
+2. Call `put_authorized` with the proposed line and an independently obtained
+   `Authorization` for the **final** composition and quantity. If it merges,
+   retain the returned destination ID. On `Stale`, show the changed terms and
+   obtain explicit acceptance before using the `reaccept` flag. A confirmed
+   discount needs fresh acceptance when the quantity changes.
+3. Requote with `review` using current terms for every grouped line. Supply
+   current channel eligibility and physical stock after holds. `receipt`
+   includes loose product lines and checks their shared demand. The host
+   supplies the authorized loose prices, tax treatments and physical mappings.
+   This receipt accepts line-level tax rounding only; it does not include
+   shipping, fees or loose-line promotions. The result is a quote, not a
+   stock reservation or an order.
+4. Distinct compositions stay on separate financial lines by default. For
+   compatible fixed parents, `receipt_with_sharing` can explicitly combine
+   them. It keeps each unit's selection, stock demand and original allocation.
+   Sharing requires the same parent, charge terms, revisions, discounts and
+   rounding; component weights may differ by recipe. Only a fixed parent with
+   one charge can be shared. Confirmed discounts must reconcile across the
+   shared line. A changed destination definition is rejected as stale; review
+   it and rebuild that line before trying again.
+
+For example, two different five-cent fixed kits taxed at 10% each produce
+two cents of tax when rounded separately. Sharing the fixed financial line
+rounds the ten-cent taxable amount once to one cent of tax. The two original
+recipes and their allocated unit amounts remain distinct. Compare the displayed
+receipt before the shopper accepts this different rounding choice.
+
+These APIs do not save accepted orders or execute credits. Recheck authority,
+offers, eligibility and stock under the host's checkout transaction; do not
+treat the earlier quote as a reservation. Use the original accepted
+allocations for any later credit, rather than today's catalogue.
+
 ## Rebuild the quote
 
 Resolve current catalogue prices, units, stock and [customer discounts](coupons.md). Assign distinct row IDs and a tax treatment to each `Line`. Use tax-exclusive prices. A `Kind::Product` bears stock. A `Kind::Custom` can be discountable or returnable but carries no stock. Use separate `Shipping` and `Fee` rows for charges.

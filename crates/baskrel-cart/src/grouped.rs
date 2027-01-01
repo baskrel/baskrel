@@ -462,7 +462,7 @@ fn selection_node<'a>(
     Ok(node)
 }
 
-fn allocate_charges(
+pub(crate) fn allocate_charges(
     catalog: &PreparedGrouped,
     selection: &GroupedSelection,
     charges: &[Charge],
@@ -647,7 +647,7 @@ fn collect(
         .ok_or(Error::Terms)?;
     match definition.pricing {
         GroupedPricing::Fixed { minor, currency } => {
-            if definition.return_policy != GroupedReturnPolicy::WholeLine
+            if definition.return_policy == GroupedReturnPolicy::Component
                 && !policies.contains(path)
             {
                 return Err(Error::Unsupported);

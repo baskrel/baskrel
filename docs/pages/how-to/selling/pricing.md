@@ -37,7 +37,7 @@ path. Repeated occurrences each use the path's weight. Core splits the
 original settled net and each tax component using cumulative weighted shares,
 in canonical leaf order, including residual cents. Without a policy, a fixed
 node that generates a charge is rejected unless its return policy is
-whole-line. A fixed parent stops charge traversal, so descendant fixed policies
+whole-line or whole-unit. A fixed parent stops charge traversal, so descendant fixed policies
 are not checked by that traversal.
 
 Persist the canonical selection, selected definitions, offer revisions from

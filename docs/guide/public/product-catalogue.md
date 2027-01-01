@@ -56,6 +56,16 @@ must save the accepted evidence and control return policies and prior credits.
 The quote does not reserve stock, save an order or execute a return. Check
 current prices, tax and availability before a sale.
 
+## Can a cart contain two different kits?
+
+A custom Core integration can review distinct grouped recipes beside loose
+goods. The host checks current offers and channel eligibility, and loose and
+grouped goods draw from the same stock. Recipes normally keep separate price
+lines. A store may explicitly share a compatible fixed price line; its tax
+rounding can differ, so show the revised total before acceptance. The quote
+keeps each recipe and its original allocation, but does not reserve stock or
+create an order. The starter Storefront does not sell grouped products.
+
 ## Which variants of product 41 are in stock?
 
 Ask to list every page of variants for product 41, then check each variant at location 4 for the store’s sales channel. Catalogue browsing and stock lookup need separate permissions. Single-product read access alone does not allow browsing. An unassigned location is unavailable. Missing stock is unknown. A blocked channel can show zero available even when goods are on hand.

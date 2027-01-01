@@ -6,6 +6,60 @@ use baskrel_values::Money;
 const CAD: [u8; 3] = *b"CAD";
 
 #[test]
+fn fixed_whole_unit_needs_no_component_allocation() {
+    use baskrel_cart::grouped::{AllocationKind, quote_units};
+    let catalog = PreparedGrouped::new(vec![GroupedDefinition {
+        parent_variant_id: 1,
+        min_slots: 1,
+        max_slots: 1,
+        pricing: GroupedPricing::Fixed {
+            minor: 101,
+            currency: CAD,
+        },
+        return_policy: GroupedReturnPolicy::WholeUnit,
+        groups: vec![SelectionGroup {
+            id: 10,
+            min_slots: 1,
+            max_slots: 1,
+            choices: vec![GroupedChoice {
+                variant_id: 2,
+                max_count: 1,
+                target: ChoiceTarget::Physical {
+                    location_id: 1,
+                    stock_variant_id: 2,
+                    quantity_thousandths: 1000,
+                },
+            }],
+        }],
+    }])
+    .unwrap();
+    let selection = GroupedSelection {
+        parent_variant_id: 1,
+        picks: vec![GroupPick {
+            group_id: 10,
+            variant_id: 2,
+            count: 1,
+            nested: None,
+        }],
+    };
+    let terms = [ChargeTerms {
+        path: vec![],
+        price: Money::from_minor(101, CAD),
+        quantity_thousandths: 1000,
+        treatment: Treatment::ZeroRated,
+    }];
+    let quote = quote_units(&catalog, &selection, 2, &terms, RoundAt::Line).unwrap();
+    assert_eq!(quote.totals.gross.minor, 202);
+    assert_eq!(quote.allocations.len(), 2);
+    assert!(
+        quote
+            .allocations
+            .iter()
+            .all(|a| a.kind == AllocationKind::WholeFixed && a.original.gross.minor == 101)
+    );
+}
+
+#[test]
 fn base_and_parts_are_charged_once_with_their_own_taxes() {
     let catalog = PreparedGrouped::new(vec![GroupedDefinition {
         parent_variant_id: 1,
