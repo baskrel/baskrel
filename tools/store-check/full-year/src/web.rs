@@ -8054,7 +8054,7 @@ mod tests {
         const RESERVE: &str = "boreal-pantry/replay_results/web/order_reserve_guest";
         assert_eq!(replay_seen[GUEST], json!({"inserted": false}));
         assert_eq!(replay_seen[RESERVE], json!({"replayed": true}));
-        let mut report = crate::replay::tests::clean_observations();
+        let report = crate::replay::tests::clean_observations();
         for (key, expected) in &report {
             if let Some(step) = key.strip_prefix("new-data/")
                 && step.starts_with("boreal-pantry/replay_results/web/")
@@ -8130,28 +8130,13 @@ mod tests {
         .unwrap();
         assert!(before == after_refusal);
 
-        let key = format!("new-data/{GUEST}");
-        report.insert(key.clone(), refused[GUEST].clone());
-        let errors = crate::replay::verify_report(&report, &report).unwrap_err();
-        report.remove(&key);
-        let missing = crate::replay::verify_report(&report, &report).unwrap_err();
-        for side in ["old", "new"] {
-            let refusal = format!("{side}: {key}: unexpected replay refusal");
-            let omission = format!("{side}: missing required replay result {key}");
-            assert!(errors.contains(&refusal) && !errors.contains(&omission));
-            assert!(missing.contains(&omission) && !missing.contains(&refusal));
-        }
-        for message in errors.iter().chain(&missing) {
-            assert!(!message.contains("[redacted]"));
-            assert!(!message.contains("https://"));
-            assert!(!message.contains('{'));
-            for secret in secrets
+        crate::replay::tests::assert_refusal_distinct_from_omission(
+            GUEST,
+            &refused[GUEST],
+            secrets
                 .iter()
-                .chain(&mail_before.recorded_secret_substrings)
-            {
-                assert!(!message.contains(secret));
-            }
-        }
+                .chain(&mail_before.recorded_secret_substrings),
+        );
 
         // Checkout-signup Pending account persisted while order rejected.
         assert_eq!(before["customer/pending_signup/status"], "pending");

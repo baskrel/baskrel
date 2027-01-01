@@ -2610,7 +2610,7 @@ mod tests {
         ] {
             check(step, json!({"replayed": true}));
         }
-        for month in [4, 5, 7, 8, 9, 10] {
+        for month in BO_MONTHLY_ORDER_MONTHS {
             check(
                 &format!("monthly_order_{month:02}"),
                 json!({"replayed": true, "inserted": false}),

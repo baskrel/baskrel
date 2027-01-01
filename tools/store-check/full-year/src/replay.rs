@@ -2392,6 +2392,35 @@ pub(crate) mod tests {
         seen
     }
 
+    pub(crate) fn assert_refusal_distinct_from_omission<'a>(
+        step: &str,
+        recorded: &serde_json::Value,
+        secrets: impl Iterator<Item = &'a String>,
+    ) {
+        let mut report = clean_observations();
+        let key = format!("new-data/{step}");
+        report.insert(key.clone(), recorded.clone());
+        let errors = verify_report(&report, &report).unwrap_err();
+        report.remove(&key);
+        let missing = verify_report(&report, &report).unwrap_err();
+        for side in ["old", "new"] {
+            let refusal = format!("{side}: {key}: unexpected replay refusal");
+            let omission = format!("{side}: missing required replay result {key}");
+            assert!(errors.contains(&refusal) && !errors.contains(&omission));
+            assert!(missing.contains(&omission) && !missing.contains(&refusal));
+        }
+        for message in errors.iter().chain(&missing) {
+            assert!(!message.contains("[redacted]"));
+            assert!(!message.contains("https://"));
+            assert!(!message.contains('{'));
+        }
+        for secret in secrets {
+            for message in errors.iter().chain(&missing) {
+                assert!(!message.contains(secret));
+            }
+        }
+    }
+
     #[test]
     fn verify_report_rejects_shared_refusal_in_place_of_revoked_operator_denial() {
         let mut seen = clean_observations();
