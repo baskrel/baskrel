@@ -7,6 +7,8 @@ use sqlx::{PgConnection, Postgres, Transaction};
 #[cfg(feature = "buyers")]
 mod buyers;
 #[cfg(feature = "buyers")]
+pub use buyers::history::{BuyerCursor, BuyerPage, BuyerQuery, list_buyer_orders};
+#[cfg(feature = "buyers")]
 pub use buyers::{BuyerOrder, BuyerSession, PurchaseRef, accept_for_buyer, buyer_order};
 #[cfg(feature = "inventory")]
 mod cancellation;

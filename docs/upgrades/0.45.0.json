@@ -168,6 +168,7 @@
       "baskrel-orders-postgres adds load_offline_method and ExportedPaymentReference. With payments it adds choose_offline_method, clear_offline_method, record_payment_reference, payment_reference_used and list_payment_references.",
       "baskrel-feeds: tags::TrackingTags (with new and render)",
       "baskrel-orders-postgres: PurchaseLabel, purchase_labels, accept_described, apply_described and, with inventory, increase_described and substitute_described.",
+      "baskrel-orders-postgres (buyers): BuyerQuery, BuyerPage, BuyerCursor and list_buyer_orders provide verified personal history with historical name search, filtered counts and server-held continuations. In addition to single-order lookup permissions, grant history readers SELECT on baskrel_orders.purchase_labels even without a search term. No additional migration, report or financial change.",
       "baskrel-orders-postgres (buyers): BuyerSession, PurchaseRef, BuyerOrder, accept_for_buyer and buyer_order."
     ],
     "changed": [
