@@ -95,6 +95,8 @@ After orders migration `0025_guest_tracking.sql`, grant erasure and sweep roles 
 
 Before enabling the [counter directory](../selling/pos.md#choose-a-personal-buyer), include `baskrel_customer_accounts.counter_directory` (names and contacts) and `baskrel_pos.sales.counter_buyer` (including partial and aborted sales) in your own export, erasure and retention process. Core’s existing operations omit both. Reconcile open sales before erasure so later settlement cannot restore an erased link.
 
+If you offer [receipt choices](../selling/pos.md#give-the-customer-a-receipt), your application must also export, erase and apply retention rules to `baskrel_pos.receipt_preferences` by store and customer, and to destinations in your delivery queue. Reconcile outstanding deliveries before corrections or erasure. Keep the `receipt_decisions` store and order keys while a sale can be retried to prevent duplicate delivery.
+
 ### Configure a store retention policy
 
 Before running `enforce_retention`—and before running `erase_personal_data` when the `orders` feature is enabled—save a store retention policy with `save_retention_policy` inside a `READ COMMITTED` transaction (`Error::Isolation` otherwise). `order_pii_retention_days` is required (`1..=36500`); optional domain windows accept `1..=36500` or `None`. Pass `None` for initial creation and `Some(revision)` for optimistic updates.

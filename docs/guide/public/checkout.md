@@ -68,6 +68,10 @@ If your shop offers personal purchase history, sign in and check the first purch
 
 A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase currently assigned to them personally. After a transfer to another personal customer, the replacement customer’s verified accounts gain access and the former buyer loses it. A company assignment gives neither buyer personal access. Erasing the assignment removes access. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.
 
+## Can I choose an emailed receipt at the counter?
+
+If the shop offers receipt preferences, ask for print, email, both or neither. The cashier asks unless you have a saved choice. You can override it for one purchase or ask to save a new choice on your customer record. Anonymous shoppers can give an email address for one receipt. Without an email destination you can still pay. These choices never change marketing consent.
+
 ## Can the cashier add a counter sale to my history?
 
 Yes, if the shop uses the counter directory. An authorized cashier can look up your email or phone, see matching names and choose yours. You can also continue anonymously or have the cashier create a record with your name and one contact. No account, code or message is required at checkout.

@@ -7,6 +7,7 @@
   "api": {
     "added": [
       "baskrel-orders-postgres: guest::Guest, Lifetime, Tracking, Item and Delivery with buyers.",
+      "baskrel-pos-postgres: receipts::{Choice, Request, Delivery, preference, prepare} for optional counter receipt delivery.",
       "baskrel-customer-accounts-postgres: record_customer, register_verified_account and list_accounts_by_customer support customers before signup and multiple independently verified accounts.",
       "baskrel-seo: Error::Schema (#[non_exhaustive])",
       "baskrel-seo: Error::Social (#[non_exhaustive])",
@@ -562,6 +563,11 @@
       "crate": "baskrel-pos-postgres",
       "file": "0004_counter_buyer.sql",
       "effect": "After POS 0003 add nullable sales.counter_buyer for explicit first-leg choices. No backfill or cross-schema migration dependency."
+    },
+    {
+      "crate": "baskrel-pos-postgres",
+      "file": "0005_receipts.sql",
+      "effect": "After POS 0004 create receipt_preferences and receipt_decisions. No historical deliveries, customer opt-ins or marketing changes are inferred."
     }
   ],
   "rollback": {
@@ -603,7 +609,8 @@
     "When using cart selections, validate restored items with Items::from_lines, recheck saved choices before merging and retain the line ID returned by put.",
     "Stop old cart readers and writers. Run baskrel_carts_postgres::migrate through 0002 with a dedicated migration pool (&PgPool). Review column grants and deploy compatible readers and writers together. Verify that a legacy clear cannot erase two sizes on one SKU.",
     "Before merging additions or accepting a new sale, pass complete selections to review_items. Check channel, eligibility, price, tax and available stock in the same transaction. This read adds no migration or report changes. Keep these checks in the host if reverting.",
-    "Back up the database and stop older POS writers. Before deploying any POS writers, including anonymous checkout, run baskrel_pos_postgres::migrate through 0004. Check SELECT and INSERT grants on sales.counter_buyer and deploy compatible readers and writers together. Verify two sizes survive parking, an exact retry and a return of one size.",
+    "Back up and stop affected writers. Before deploying any POS writers, including anonymous checkout, run baskrel_pos_postgres::migrate through 0005. Grant SELECT and INSERT on sales.counter_buyer to POS writers and SELECT to sale readers. Deploy compatible readers and writers together. Verify two sizes survive parking, an exact retry and a return of one size. Older migrators reject the new versions. Reconcile later sales, payments, preferences, queued deliveries, directory writes and erasures before restoring the pre-migration backup with matching binaries and lockfile.",
+    "For receipt choices grant SELECT on sales, INSERT on receipt_decisions, SELECT/INSERT/UPDATE on receipt_preferences and, for selected buyers, SELECT on accounts 0005 counter_directory. Include preferences in host privacy handling. Queue delivery in the same transaction as prepare and dispatch after commit. Test anonymous checkout and duplicate settlement replies. Receipt delivery changes no prices, tax, stock, orders, report views or report columns.",
     "Pass the new quote’s LineChoices on configured edits and retries. Verify that a partial return uses the original stock allocation and leaves both purchase snapshots readable.",
     "To adopt reserve_reviewed, enable inventory, migrate that adapter and test an exact retry and a changed split on two lines sharing a SKU. Use fresh claim and obligation IDs, including on fully deferred sales.",
     "Run RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-checkout-postgres --example variant_checkout to check guest and saved-cart sales. In your host, authenticate every retry and compare the approved payload with an immutable receipt keyed by owner and command before consulting live offers. Give checkout read and insert access to its own receipts. Call reserve_reviewed only on new acceptance. It saves the allocations too. Use load_promises and actual fulfilment records before completing or returning a mixed delivery.",
@@ -638,8 +645,7 @@
     "Switch writers that have reviewed names to the described operations. Show unavailable names as unknown.",
     "For personal receipts and status, grant order row locking and read access to order history, labels, choices, notes and shipments. Keep payments enabled for payment history. Verify customer-visible notes, parcel tracking, credits and refunds before enabling the reads. Disable the calls to withdraw them. They add no migration and change no order writes, prices, tax, stock, report views or columns.",
     "Grant assignment export, erasure and sweep roles SELECT on buyer_assignments and purchase_buyers. Erasure and sweep roles also need SELECT on buyer_corrections and UPDATE on the four identity columns of both tables. Correction roles require order row locks, SELECT on baskrel_customer_accounts.customers and buyer_assignments, SELECT and INSERT on buyer_corrections and SELECT and UPDATE on purchase_buyers. Require confirmed staff permission. Test two verified accounts, foreign lookups, changed-buyer retries, link revocation and erasure before enabling buyers.",
-    "Back up and stop affected writers before accounts 0005 or POS 0004. Run each installed adapter’s migrate. Grant SELECT and INSERT on sales.counter_buyer to POS writers, including anonymous checkout, and SELECT to sale readers. Older migrators reject these versions. To revert, restore the pre-migration backup with matching binaries and lockfile, reconciling later sales, payments, directory writes and erasures first.",
-    "For cashier selection, apply accounts 0005, orders through 0025 and POS 0004 together before use. Grant authorized roles schema USAGE, SELECT on counter_directory, customer creators SELECT and INSERT on customers and INSERT on counter_directory, and settlement writers INSERT on purchase_buyers and SELECT on buyer_assignments for retries. Enable buyers for personal reads. Include counter_directory and sales.counter_buyer in application privacy handling. Test shared contacts, anonymous sales and split payments. Only an explicit personal selection on a completed sale grants history. Prices, taxes, stock deductions, commercial attribution and report views are unchanged. Review custom SELECT * reports for the added sales column.",
+    "Back up and stop affected writers before accounts 0005. Run the accounts migrator. Older migrators reject this version. For cashier selection verify accounts 0005, orders through 0025 and POS through 0005 together before use. Grant authorized roles schema USAGE, SELECT on counter_directory, customer creators SELECT and INSERT on customers and INSERT on counter_directory, and settlement writers INSERT on purchase_buyers and SELECT on buyer_assignments for retries. Enable buyers for personal reads. Include counter_directory and sales.counter_buyer in application privacy handling. Test shared contacts, anonymous sales and split payments. Only an explicit personal selection on a completed sale grants history. Prices, taxes, stock deductions, commercial attribution and report views are unchanged. Review custom SELECT * reports for the added sales column.",
     "Grant erasure and sweep roles SELECT and UPDATE on baskrel_orders.guest_tracking even with buyers disabled. For guest tracking grant SELECT on guest_tracking, orders, purchase_buyers and order_contact_revisions, order locking privileges, INSERT on guest_tracking for checkout and UPDATE for recovery. Readers also need SELECT on quote_lines, purchase_labels and shipments."
   ]
 }

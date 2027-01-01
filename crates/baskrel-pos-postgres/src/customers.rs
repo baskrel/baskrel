@@ -10,7 +10,7 @@ pub enum Contact<'a> {
 }
 
 impl Contact<'_> {
-    fn key(self) -> Result<String, Error> {
+    pub(crate) fn key(self) -> Result<String, Error> {
         match self {
             Self::Phone(raw) => {
                 let digits = raw.trim().strip_prefix('+').ok_or(Error::Invalid)?;

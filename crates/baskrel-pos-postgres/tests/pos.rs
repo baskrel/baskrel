@@ -1171,6 +1171,10 @@ async fn counter_customer_directory_requires_checkout_and_returns_names() {
         }
         let names = lookup_customers(tx, checkout(), phone).await?;
         assert_eq!(
+            baskrel_pos_postgres::receipts::preference(tx, checkout(), &names[0]).await?,
+            None
+        );
+        assert_eq!(
             names.iter().map(|m| m.name()).collect::<Vec<_>>(),
             ["Alex", "Robin"]
         );
@@ -1733,6 +1737,40 @@ async fn full_shift_lifecycle_barcode_custom_coupon_split_rounding_park_dst_and_
     .unwrap();
     assert_eq!(receipt.state, SaleState::Completed);
     assert!(!receipt.replayed);
+    use baskrel_pos_postgres::receipts::{Choice, Request, prepare};
+    let anonymous = transaction(&mut db, async |tx| {
+        let permit = mint_permit(
+            store,
+            7,
+            PosCommand {
+                permission: PosPermission::Checkout,
+                store,
+                register_id,
+                session_id,
+                expected_revision: 0,
+                order_id: Some(50_001),
+                amount_minor: None,
+                effect: None,
+            },
+        );
+        prepare(
+            tx,
+            permit,
+            Request::Once(
+                Choice {
+                    print: false,
+                    email: true,
+                },
+                Some("guest@example.test".into()),
+            ),
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!anonymous.print);
+    assert_eq!(anonymous.email.as_deref(), Some("guest@example.test"));
     assert_eq!(
         receipt.stock_state,
         Some(baskrel_inventory::State::Captured)
@@ -13965,8 +14003,10 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
         .is_none()
     );
 
-    let sale = async |db: &mut PgConnection, actor: u64, index: usize| {
+    let sale = async |db: &mut PgConnection, actor: u64, index: usize, id: u64| {
         transaction(db, async |tx| {
+            let mut entries = e3.clone();
+            entries[0].payment_id = id + 300;
             let order = Order::new(
                 ord3.original().clone(),
                 Stamp {
@@ -13983,8 +14023,8 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
                     session_id,
                     basket_id: None,
                     expected_basket_revision: None,
-                    order_id: 990_004,
-                    order_number: Some("POS-9904"),
+                    order_id: id as i64,
+                    order_number: Some(&format!("POS-{id}")),
                     order: &order,
                     line_metadata: &lm3,
                     channel: "pos",
@@ -13995,16 +14035,16 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
                     coupon: None,
                     coupon_rule: None,
                     tier_purchase: None,
-                    entries: &e3,
+                    entries: &entries,
                     catalog: &catalog,
                     rounding: CashRoundingPolicy::Exact,
                     base_command_id: 1,
                     stamp: s3_stamp,
-                    request_key: "rm-sale-4",
+                    request_key: &format!("rm-sale-{id}"),
                 },
                 &orders::LineChoices::from([(1, None)]),
                 &buyers[index],
-                cashier(store, 990_004, PosPermission::Checkout),
+                cashier(store, id, PosPermission::Checkout),
                 &coupons,
                 &gift_cards,
                 &DenyAllBundles,
@@ -14014,13 +14054,13 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
         })
         .await
     };
-    assert!(sale(&mut db, 8, 0).await.is_err());
+    assert!(sale(&mut db, 8, 0, 990_004).await.is_err());
     assert_eq!(
-        sale(&mut db, 7, 0).await.unwrap().state,
+        sale(&mut db, 7, 0, 990_004).await.unwrap().state,
         SaleState::Completed
     );
-    assert!(sale(&mut db, 7, 0).await.unwrap().replayed);
-    assert!(sale(&mut db, 7, 1).await.is_err());
+    assert!(sale(&mut db, 7, 0, 990_004).await.unwrap().replayed);
+    assert!(sale(&mut db, 7, 1, 990_004).await.is_err());
     assert_eq!(
         personal_sale(&mut db, store, 777, 990_004)
             .await
@@ -14029,4 +14069,85 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
         500
     );
     assert!(personal_sale(&mut db, store, 778, 990_004).await.is_none());
+
+    use baskrel_pos_postgres::receipts::{Choice, Request, preference, prepare};
+    let both = Choice {
+        print: true,
+        email: true,
+    };
+    let permit = || cashier(store, 990_004, PosPermission::Checkout);
+    let mut printer = vec![];
+    let mut mail = vec![];
+    let print = Choice {
+        print: true,
+        email: false,
+    };
+    let email = Choice {
+        print: false,
+        email: true,
+    };
+    let neither = Choice {
+        print: false,
+        email: false,
+    };
+    for (order_id, request, expected) in [
+        (990_002, Request::Once(print, None), Error::NotFound),
+        (990_001, Request::Remember(email), Error::Invalid),
+        (990_004, Request::Saved(email), Error::Stale),
+    ] {
+        let result = transaction(&mut db, async |tx| {
+            prepare(
+                tx,
+                cashier(store, order_id, PosPermission::Checkout),
+                request,
+            )
+            .await
+        })
+        .await;
+        assert_eq!(result.err().unwrap().to_string(), expected.to_string());
+    }
+    for (id, request) in [
+        (990_004, Request::Remember(both)),
+        (990_004, Request::Remember(neither)),
+        (990_005, Request::Saved(both)),
+        (
+            990_006,
+            Request::Once(print, Some("ignored@example.test".into())),
+        ),
+        (990_007, Request::Once(email, None)),
+        (990_008, Request::Remember(neither)),
+        (990_009, Request::Saved(neither)),
+        // Commercial attribution alone must not supply a saved destination.
+        (990_001, Request::Once(both, None)),
+    ] {
+        if id > 990_004 {
+            sale(&mut db, 7, 0, id).await.unwrap();
+        }
+        if let Some(plan) = transaction(&mut db, async |tx| {
+            prepare(tx, cashier(store, id, PosPermission::Checkout), request).await
+        })
+        .await
+        .unwrap()
+        {
+            assert_eq!(plan.missing_email, id == 990_001);
+            if plan.print {
+                printer.push(plan.order_id);
+            }
+            if let Some(to) = plan.email {
+                mail.push((plan.order_id, to));
+            }
+        }
+    }
+    assert_eq!(printer, [990_004, 990_005, 990_006, 990_001]);
+    assert_eq!(
+        mail,
+        [990_004, 990_005, 990_007].map(|id| (id, "family@example.test".to_string()))
+    );
+    transaction(&mut db, async |tx| {
+        assert_eq!(preference(tx, permit(), &buyers[0]).await?, Some(neither));
+        assert_eq!(preference(tx, permit(), &buyers[1]).await?, None);
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
 }
