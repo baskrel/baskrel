@@ -536,7 +536,7 @@ async fn run_replays(
     let mut recorder = StepRecorder::new(effects, &states.web.gift_card_claim_secrets, seen);
     let _ = web::replay(db, pool, scenario, &states.web, effects, &mut recorder).await?;
     let _ = backoffice::replay(db, scenario, &states.backoffice, effects, &mut recorder).await?;
-    let _ = pos::replay(db, scenario, &states.pos, effects, &mut recorder).await?;
+    pos::replay(db, scenario, &states.pos, effects, &mut recorder).await?;
 
     // Explicitly replay a captured reservation transition so capture-replay double
     // decrements are exercised directly across both `new-data` and `existing-data`.
@@ -2350,6 +2350,27 @@ mod tests {
             }
         }
         seen
+    }
+
+    #[test]
+    fn verify_report_rejects_shared_refusal_in_place_of_revoked_operator_denial() {
+        let mut seen = clean_observations();
+        let key = "existing-data/boreal-pantry/replay_results/pos/auth_revoked_operator_denied";
+        assert_eq!(
+            seen[key],
+            json!({"expected_rejection": "denied:Permission"})
+        );
+        verify_report(&seen, &seen).unwrap();
+        seen.insert(key.into(), json!({"refused": "unexpected refusal"}));
+        let errors = verify_report(&seen, &seen).unwrap_err();
+        for side in ["old:", "new:"] {
+            assert!(
+                errors.iter().any(|error| error.contains(side)
+                    && error.contains(key)
+                    && error.contains("unexpected replay refusal")),
+                "{errors:?}"
+            );
+        }
     }
 
     #[test]
