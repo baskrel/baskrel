@@ -462,6 +462,171 @@ mod five_domain_e2e_tests {
 
     #[tokio::test]
     #[ignore]
+    async fn equivalent_order_reports_and_fresh_sweeps() {
+        let (_pool, mut db) = setup_pool_and_conn().await;
+        let base = 100 * DAY_MS;
+        let now = base + 400 * DAY_MS;
+        transaction::<_, Error>(&mut db, async |tx| {
+            for (case, rich) in [(0_i64, false), (1, true)] {
+                for side in 0_i64..2 {
+                    let store = (87_410 + case * 2 + side) as u64;
+                    let id = 87_410_000 + case * 2 + side;
+                    save_retention_policy(
+                        tx,
+                        store,
+                        &RetentionPolicyInput {
+                            inactive_account_days: None,
+                            order_pii_retention_days: 365,
+                            forms_retention_days: None,
+                            mail_retention_days: None,
+                            marketing_retention_days: None,
+                        },
+                        None,
+                        99,
+                        base,
+                    )
+                    .await?;
+                    baskrel_orders_postgres::accept(
+                        tx,
+                        id,
+                        &OrderMeta {
+                            store_id: store,
+                            customer_id: None,
+                            order_number: None,
+                            channel: None,
+                        },
+                        &sample_order(base),
+                    )
+                    .await?;
+                    baskrel_orders_postgres::save_order_contact(
+                        tx,
+                        id,
+                        1,
+                        &sample_order_contact("counts@example.com", "1 Example St"),
+                        99,
+                        base,
+                    )
+                    .await?;
+                    if rich {
+                        // Seed snapshots without coupling this test to edit authorization.
+                        for n in 1..=3_i64 {
+                            sqlx::query(
+                                "INSERT INTO baskrel_orders.order_contact_revisions
+                                 (order_id, revision, command_id, actor, recorded_ms, reason,
+                                  email, name, phone, billing_json, shipping_json)
+                                 SELECT order_id, $2, $2 + 1, actor, recorded_ms + $2,
+                                        'correction', email, name, phone, billing_json, shipping_json
+                                 FROM baskrel_orders.order_contact_revisions
+                                 WHERE order_id = $1 AND revision = 0",
+                            )
+                            .bind(id)
+                            .bind(n)
+                            .execute(&mut **tx)
+                            .await?;
+                        }
+                        for n in 1..=3 {
+                            baskrel_orders_postgres::append_note(
+                                tx,
+                                id,
+                                &OrderNote::new(
+                                    n,
+                                    NoteVisibility::Internal,
+                                    Stamp { actor: 99, at_ms: base + 10 + n as i64 },
+                                    format!("Example note {n}"),
+                                ).unwrap(),
+                            ).await?;
+                        }
+                        baskrel_orders_postgres::record_shipment(
+                            tx, id, Cash::Cad, &parcel(base + 20, "TEST-PARCEL"),
+                        ).await?;
+                        for n in 1..=2_i64 {
+                            sqlx::query(
+                                "INSERT INTO baskrel_orders.payment_references
+                                 (payment_id, order_id, reference)
+                                 VALUES ($1::bigint::numeric, $2, $3)",
+                            )
+                            .bind(id * 10 + n)
+                            .bind(id)
+                            .bind(format!("TEST-{n}"))
+                            .execute(&mut **tx)
+                            .await?;
+                        }
+                    } else {
+                        // Leave only the current contact unscrubbed.
+                        sqlx::query(
+                            "UPDATE baskrel_orders.order_contact_revisions
+                             SET email = NULL, name = NULL, phone = NULL, billing_json = NULL,
+                                 shipping_json = NULL, scrubbed_at_ms = $2
+                             WHERE order_id = $1",
+                        )
+                        .bind(id)
+                        .bind(base + 1)
+                        .execute(&mut **tx)
+                        .await?;
+                    }
+                    baskrel_orders_postgres::apply::<Cash, i64>(
+                        tx,
+                        id,
+                        Cash::Cad,
+                        Command {
+                            id: 10,
+                            expected: 0,
+                            stamp: Stamp { actor: 99, at_ms: base + DAY_MS },
+                            action: Action::Cancel(Reason::CustomerRequest),
+                        },
+                    ).await?;
+                }
+                let erase_store = (87_410 + case * 2) as u64;
+                let sweep_store = erase_store + 1;
+                let subject = PrivacySubject {
+                    customer_id: None,
+                    account_id: None,
+                    email: Some("counts@example.com".into()),
+                };
+                let erased = erase_personal_data(tx, erase_store, "counts", &subject, 99, now).await?;
+                let untouched = export_personal_data(tx, sweep_store, &subject).await?;
+                assert_eq!(untouched.orders.len(), 1);
+                assert!(untouched.orders[0].contact.is_some());
+                let swept = enforce_retention(tx, sweep_store, 99, now).await?;
+                let expected = if rich { (1, 4, 3, 1, 2) } else { (1, 0, 0, 0, 0) };
+                assert_eq!(
+                    (erased.orders_scrubbed, erased.order_contact_revisions_scrubbed,
+                     erased.order_notes_scrubbed, erased.order_shipments_scrubbed,
+                     erased.order_payment_references_scrubbed),
+                    expected,
+                );
+                assert_eq!(
+                    (swept.orders_scrubbed, swept.order_contact_revisions_scrubbed,
+                     swept.order_notes_scrubbed, swept.order_shipments_scrubbed,
+                     swept.order_payment_references_scrubbed),
+                    expected,
+                );
+                let repeated = enforce_retention(tx, sweep_store, 99, now).await?;
+                assert_eq!(
+                    (repeated.orders_scrubbed, repeated.order_contact_revisions_scrubbed,
+                     repeated.order_notes_scrubbed, repeated.order_shipments_scrubbed,
+                     repeated.order_payment_references_scrubbed),
+                    (0, 0, 0, 0, 0),
+                );
+                let normalized = PrivacySubject {
+                    email: Some(" COUNTS@EXAMPLE.COM ".into()),
+                    ..subject.clone()
+                };
+                let replay = erase_personal_data(
+                    tx, erase_store, "counts", &normalized, 99, now,
+                ).await?;
+                let mut original = erased.clone();
+                original.replayed = true;
+                assert_eq!(replay, original);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn five_domain_export_erasure_accounting_retention_and_sweep() {
         let _guard = MAIL_WORKER_LOCK.lock().await;
         let (_pool, mut db) = setup_pool_and_conn().await;

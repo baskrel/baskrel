@@ -573,6 +573,7 @@ mod payments_privacy_tests {
         let id_completed = 87_620_001i64;
         let id_unsettled = 87_620_002i64;
         let id_pending_refund = 87_620_003i64;
+        let id_pending_capture = 87_620_004i64;
 
         transaction::<_, Error>(&mut db, async |tx| {
             let meta = |num: &str| OrderMeta {
@@ -799,6 +800,51 @@ mod payments_privacy_tests {
                 },
             )
             .await?;
+
+            accept(tx, id_pending_capture, &meta("PAY-4"), &sample_order(1_000)).await?;
+            save_order_contact(
+                tx,
+                id_pending_capture,
+                1,
+                &sample_contact("pay@example.com", "4 Pending St"),
+                17,
+                1_000,
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_pending_capture,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 1_400,
+                    },
+                    action: Action::RequestCapture(Attempt {
+                        id: 60,
+                        account: "merchant-1".to_owned(),
+                        amount: Money::from_minor(gross_minor, Cash::Cad),
+                    }),
+                },
+            )
+            .await?;
+            apply::<Cash, i64>(
+                tx,
+                id_pending_capture,
+                Cash::Cad,
+                Command {
+                    id: 11,
+                    expected: 1,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: 2_000,
+                    },
+                    action: Action::Cancel(Reason::CustomerRequest),
+                },
+            )
+            .await?;
             Ok(())
         })
         .await
@@ -827,8 +873,25 @@ mod payments_privacy_tests {
                         order_id: id_pending_refund,
                         reason: OrderRetentionReason::PendingPayment,
                     },
+                    RetainedOrder {
+                        order_id: id_pending_capture,
+                        reason: OrderRetentionReason::PendingPayment,
+                    },
                 ]
             );
+
+            let sweep = scrub_orders_older_than(tx, store, 10_000, 21_000).await?;
+            assert_eq!(sweep.orders_scrubbed, 0);
+            assert!(sweep.retained_orders.is_empty());
+            for id in [id_unsettled, id_pending_refund, id_pending_capture] {
+                assert_eq!(
+                    load_order_contact(tx, store, id)
+                        .await?
+                        .unwrap()
+                        .scrubbed_at_ms,
+                    None
+                );
+            }
 
             // Completed order accounting summary preserved intact.
             let summary = get_order_summary(tx, store, id_completed).await?.unwrap();
@@ -1169,6 +1232,172 @@ async fn scrub_orders_older_than_and_notes_db_check() {
         .await;
         assert!(check_err.is_err());
 
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn sweep_finds_isolated_contact_history_and_note_and_respects_cutoff() {
+    let mut db = connect_fresh().await;
+    #[cfg(not(feature = "payments"))]
+    assert!(
+        sqlx::query_scalar::<_, Option<String>>("SELECT to_regnamespace('baskrel_payments')::text")
+            .fetch_one(&mut db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let store = 87_660;
+    let other_store = 87_661;
+    let customer = 87_660_001;
+    let current_contact = 87_660_001i64;
+    let contact_history = 87_660_002i64;
+    let note_only = 87_660_003i64;
+    let at_cutoff = 87_660_004i64;
+    let after_cutoff = 87_660_005i64;
+    let other_store_order = 87_661_001i64;
+
+    transaction::<_, Error>(&mut db, async |tx| {
+        for (id, order_store, closed) in [
+            (current_contact, store, 9_999),
+            (contact_history, store, 9_999),
+            (note_only, store, 9_999),
+            (at_cutoff, store, 10_000),
+            (after_cutoff, store, 10_001),
+            (other_store_order, other_store, 9_999),
+        ] {
+            let meta = OrderMeta {
+                customer_id: Some(customer),
+                ..OrderMeta::for_store(order_store)
+            };
+            accept(tx, id, &meta, &sample_order(1_000)).await?;
+            if id == note_only {
+                append_note(
+                    tx,
+                    id,
+                    &OrderNote::new(
+                        1,
+                        NoteVisibility::Internal,
+                        Stamp {
+                            actor: 17,
+                            at_ms: 1_100,
+                        },
+                        "private note".to_owned(),
+                    )?,
+                )
+                .await?;
+            } else {
+                save_order_contact(
+                    tx,
+                    id,
+                    1,
+                    &sample_contact("only@example.com", "1 Test St"),
+                    17,
+                    1_000,
+                )
+                .await?;
+            }
+            apply::<Cash, i64>(
+                tx,
+                id,
+                Cash::Cad,
+                Command {
+                    id: 10,
+                    expected: 0,
+                    stamp: Stamp {
+                        actor: 17,
+                        at_ms: closed,
+                    },
+                    action: Action::Cancel(Reason::CustomerRequest),
+                },
+            )
+            .await?;
+        }
+        // Construct legal partial-redaction states to isolate the two contact sources.
+        sqlx::query(
+            "UPDATE baskrel_orders.order_contact_revisions
+             SET email = NULL, name = NULL, phone = NULL, billing_json = NULL,
+                 shipping_json = NULL, scrubbed_at_ms = 9000
+             WHERE order_id = $1",
+        )
+        .bind(current_contact)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "UPDATE baskrel_orders.order_contacts
+             SET email = NULL, email_lower = NULL, name = NULL, phone = NULL,
+                 billing_json = NULL, shipping_json = NULL, scrubbed_at_ms = 9000
+             WHERE order_id = $1",
+        )
+        .bind(contact_history)
+        .execute(&mut **tx)
+        .await?;
+
+        let report = scrub_orders_older_than(tx, store, 10_000, 20_000).await?;
+        assert_eq!(
+            (
+                report.orders_scrubbed,
+                report.contact_revisions_scrubbed,
+                report.notes_scrubbed
+            ),
+            (3, 1, 1),
+        );
+        assert!(report.retained_orders.is_empty());
+        assert_eq!(
+            load_order_contact(tx, store, current_contact)
+                .await?
+                .unwrap()
+                .scrubbed_at_ms,
+            Some(20_000),
+        );
+        assert_eq!(
+            load_order_contact_history(tx, store, contact_history).await?[0].scrubbed_at_ms,
+            Some(20_000),
+        );
+        assert_eq!(list_notes(tx, note_only).await?[0].body, "[redacted]");
+        for id in [at_cutoff, after_cutoff] {
+            assert_eq!(
+                load_order_contact(tx, store, id)
+                    .await?
+                    .unwrap()
+                    .scrubbed_at_ms,
+                None
+            );
+        }
+        assert_eq!(
+            load_order_contact(tx, other_store, other_store_order)
+                .await?
+                .unwrap()
+                .scrubbed_at_ms,
+            None,
+        );
+        let rerun = scrub_orders_older_than(tx, store, 10_000, 21_000).await?;
+        assert_eq!(
+            (
+                rerun.orders_scrubbed,
+                rerun.contact_revisions_scrubbed,
+                rerun.notes_scrubbed
+            ),
+            (0, 0, 0),
+        );
+        let erased =
+            erase_order_personal_data(tx, store, Some(customer), None, 10_000, 22_000).await?;
+        assert_eq!(
+            erased.retained_orders,
+            vec![
+                RetainedOrder {
+                    order_id: at_cutoff,
+                    reason: OrderRetentionReason::AccountingRetentionWindow
+                },
+                RetainedOrder {
+                    order_id: after_cutoff,
+                    reason: OrderRetentionReason::AccountingRetentionWindow
+                },
+            ],
+        );
         Ok(())
     })
     .await

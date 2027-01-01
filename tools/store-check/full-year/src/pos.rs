@@ -5083,7 +5083,7 @@ pub async fn replay(
     state: &PosState,
     _effects: &Effects,
     recorder: &mut StepRecorder<'_>,
-) -> Outcome<Vec<(String, Value)>> {
+) -> Outcome<()> {
     let store = scenario.store_id;
     let loc = scenario.location_id;
     let cfg = register_config(scenario);
@@ -5097,10 +5097,8 @@ pub async fn replay(
     // Strictly after the final Jan 2 05:00 Z-close archive timestamp.
     let replay_now_ms = utc_ms(2025, 1, 2, 6, 0, 0);
 
-    let mut checks = Vec::new();
-
     // 1. Replay register device, session open, shift start, and cash movement in separate tx steps.
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/register_device", async |db| {
             transaction(db, async |tx| {
                 register_device(tx, &cfg).await.map_err(text)?;
@@ -5110,12 +5108,9 @@ pub async fn replay(
             .map_err(|e| format!("replay/register_device: {e}"))?;
             Ok(json!(true))
         })
-        .await?
-    {
-        checks.push(("pos/replay/register_device".to_owned(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/open_session_1", async |db| {
             let session_replayed = transaction(db, async |tx| {
                 let s1 = open_session(
@@ -5138,12 +5133,9 @@ pub async fn replay(
             .map_err(|e| format!("replay/open_session_1: {e}"))?;
             Ok(json!(session_replayed))
         })
-        .await?
-    {
-        checks.push(("pos/replay/open_session_1".to_owned(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/shift_1_start", async |db| {
             transaction(db, async |tx| {
                 record_shift_start(
@@ -5167,12 +5159,9 @@ pub async fn replay(
             .map_err(|e| format!("replay/shift_1_start: {e}"))?;
             Ok(json!(true))
         })
-        .await?
-    {
-        checks.push(("pos/replay/shift_1_start".to_owned(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/cash_movement_1", async |db| {
             transaction(db, async |tx| {
                 record_cash_movement(
@@ -5200,13 +5189,10 @@ pub async fn replay(
             .map_err(|e| format!("replay/cash_movement_1: {e}"))?;
             Ok(json!(true))
         })
-        .await?
-    {
-        checks.push(("pos/replay/cash_movement_1".to_owned(), val));
-    }
+        .await?;
 
     // 2. Replay Shift 1 main split-tender sale with Pick-N bundle, coupon, and multi-card GCs.
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/shift1_main_sale", async |db| {
             let mut basket =
                 CounterBasket::new(BASKET_1_PARKED, store, cfg.register_id).map_err(text)?;
@@ -5316,13 +5302,10 @@ pub async fn replay(
             .map_err(|e| format!("replay/shift1_main_sale: {e}"))?;
             Ok(json!(ok))
         })
-        .await?
-    {
-        checks.push(("pos/replay/shift1_main_sale".to_owned(), val));
-    }
+        .await?;
 
     // 3. Replay Shift 2 shortfall commit.
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/shift2_shortfall_sale", async |db| {
             let mut basket =
                 CounterBasket::new(BASKET_2_SHORTFALL, store, cfg.register_id).map_err(text)?;
@@ -5412,13 +5395,10 @@ pub async fn replay(
             .map_err(|e| format!("replay/shift2_shortfall_sale: {e}"))?;
             Ok(json!(ok))
         })
-        .await?
-    {
-        checks.push(("pos/replay/shift2_shortfall_sale".to_owned(), val));
-    }
+        .await?;
 
     // 4. Replay BOTH legs of Shift 2 partial split-tender completion.
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/shift2_partial_leg1", async |db| {
             let at_ms = utc_ms(2024, 3, 10, 7, 40, 0);
             let mut basket =
@@ -5515,12 +5495,9 @@ pub async fn replay(
             .map_err(|e| format!("replay/shift2_partial_leg1: {e}"))?;
             Ok(json!(ok))
         })
-        .await?
-    {
-        checks.push(("pos/replay/shift2_partial_leg1".to_owned(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/shift2_partial_leg2", async |db| {
             let leg2 = [TenderSplitEntry {
                 tender_code: "card".to_owned(),
@@ -5566,10 +5543,7 @@ pub async fn replay(
             .map_err(|e| format!("replay/shift2_partial_leg2: {e}"))?;
             Ok(json!(ok))
         })
-        .await?
-    {
-        checks.push(("pos/replay/shift2_partial_leg2".to_owned(), val));
-    }
+        .await?;
 
     // 5. Replay protected POS operations through the persisted `baskrel_access_postgres`
     //    authority using independently resolved identities (NEVER reading `baskrel_access.receipts`),
@@ -5592,7 +5566,7 @@ pub async fn replay(
         let expected_ms = binding.last_ms.max(replay_now_ms) + 1;
         let expected_audit =
             expected_audit_for(scenario, cmd_id, &binding, "allowed", expected_ms)?;
-        if let Some(val) = recorder
+        recorder
             .run_allowing_access_audit(db, step, &expected_audit, async |db| {
                 let res =
                     replay_durable_pos_command(db, scenario, cmd_id, &binding, expected_ms).await;
@@ -5604,10 +5578,7 @@ pub async fn replay(
                     Err(err) => Err(format!("{step}: durable replay denied: {err:?}")),
                 }
             })
-            .await?
-        {
-            checks.push((step.to_owned(), val));
-        }
+            .await?;
     }
 
     // 6. Verify revoked/reassigned operator (POS_PROFILE_TEMP_MANAGER stripped of
@@ -5623,7 +5594,7 @@ pub async fn replay(
         "denied:Permission",
         override_expected_ms,
     )?;
-    if let Some(val) = recorder
+    recorder
         .run_allowing_access_audit(
             db,
             "pos/auth_revoked_operator_denied",
@@ -5656,14 +5627,11 @@ pub async fn replay(
                 }
             },
         )
-        .await?
-    {
-        checks.push(("pos/auth_revoked_operator_denied".to_owned(), val));
-    }
+        .await?;
 
     // 6b. Restore direct adapter idempotency replay checks for `abort_partial_sale()` and
     //     `reclassify_tender()` separately from durable `execute()` receipt replay.
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/direct_replay_abort_2", async |db| {
             let abort_cmd = reconstruct_durable_pos_command(scenario, CMD_ACCESS_ABORT_2)?;
             let permit = scoped_adapter_permit(scenario, manager, abort_cmd, replay_now_ms)?;
@@ -5709,12 +5677,9 @@ pub async fn replay(
             }
             Ok(json!({ "replayed": receipt.replayed }))
         })
-        .await?
-    {
-        checks.push(("pos/direct_replay_abort_2".to_owned(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/direct_replay_reclass_2", async |db| {
             let reclass_cmd = reconstruct_durable_pos_command(scenario, CMD_ACCESS_RECLASS_2)?;
             let permit = scoped_adapter_permit(scenario, manager, reclass_cmd, replay_now_ms)?;
@@ -5748,16 +5713,13 @@ pub async fn replay(
             }
             Ok(json!({ "applied": applied }))
         })
-        .await?
-    {
-        checks.push(("pos/direct_replay_reclass_2".to_owned(), val));
-    }
+        .await?;
 
     // 7. Reject duplicate evidence insert and duplicate archive_z_close in separate tx steps.
     let s2_bounds = local_day_bounds_toronto(2024, 3, 10);
     let s2_doc = z_close_doc(SESSION_2, "2024-03-10");
     let mut archive_fp_unchanged = [0u8; 32];
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/evidence_immutability", async |db| {
             let (dup_close_rejected, dup_var_rejected, fp) = transaction(db, async |tx| {
                 let close_rec = evidence::load(
@@ -5821,12 +5783,9 @@ pub async fn replay(
             archive_fp_unchanged = fp;
             Ok(json!(dup_close_rejected && dup_var_rejected))
         })
-        .await?
-    {
-        checks.push(("pos/replay/evidence_immutability".to_owned(), val));
-    }
+        .await?;
 
-    if let Some(val) = recorder
+    recorder
         .run(db, "pos/archive_z_close_conflict", async |db| {
             let archive_dup_rejected = matches!(
                 pg_transaction(db, async |tx| {
@@ -5853,12 +5812,9 @@ pub async fn replay(
             );
             Ok(json!(archive_dup_rejected))
         })
-        .await?
-    {
-        checks.push(("pos/replay/archive_z_close_conflict".to_owned(), val));
-    }
+        .await?;
 
-    Ok(checks)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5922,40 +5878,59 @@ mod tests {
 
         let mut replay_seen = Seen::new();
         let mut recorder = StepRecorder::new(&effects, &[], &mut replay_seen);
-        let replay_checks = replay(&mut db, &scenario, &state, &effects, &mut recorder)
+        replay(&mut db, &scenario, &state, &effects, &mut recorder)
             .await
             .unwrap();
-        assert!(!replay_checks.is_empty());
-        let replay_map: BTreeMap<_, _> = replay_checks.into_iter().collect();
-        assert_eq!(replay_map["pos/replay/register_device"], json!(true));
-        assert_eq!(replay_map["pos/replay/open_session_1"], json!(true));
-        assert_eq!(replay_map["pos/replay/shift_1_start"], json!(true));
-        assert_eq!(replay_map["pos/replay/cash_movement_1"], json!(true));
-        assert_eq!(replay_map["pos/replay/shift1_main_sale"], json!(true));
-        assert_eq!(replay_map["pos/replay/shift2_shortfall_sale"], json!(true));
-        assert_eq!(replay_map["pos/replay/shift2_partial_leg1"], json!(true));
-        assert_eq!(replay_map["pos/replay/shift2_partial_leg2"], json!(true));
-        assert_eq!(replay_map["pos/auth_replay_abort_2"]["replayed"], true);
-        assert_eq!(replay_map["pos/auth_replay_reclass_2"]["replayed"], true);
-        assert_eq!(replay_map["pos/auth_replay_variance_2"]["replayed"], true);
+        let result = |step: &str| &replay_seen[&format!("boreal-pantry/replay_results/{step}")];
+        for step in [
+            "pos/register_device",
+            "pos/open_session_1",
+            "pos/shift_1_start",
+            "pos/cash_movement_1",
+            "pos/shift1_main_sale",
+            "pos/shift2_shortfall_sale",
+            "pos/shift2_partial_leg1",
+            "pos/shift2_partial_leg2",
+            "pos/evidence_immutability",
+            "pos/archive_z_close_conflict",
+        ] {
+            assert_eq!(result(step), &json!(true), "{step}");
+        }
+        let check_audit = |step: &str, outcome: &str| {
+            assert_eq!(
+                replay_seen[&format!("boreal-pantry/auth_audit/{step}")],
+                json!({
+                    "audit_rows_appended": 1,
+                    "audit_outcome": outcome,
+                    "authority_clock_exact": true,
+                    "attempts_updated_exact": true,
+                }),
+                "{step}"
+            );
+        };
+        for step in [
+            "pos/auth_replay_abort_2",
+            "pos/auth_replay_reclass_2",
+            "pos/auth_replay_variance_2",
+            "pos/auth_replay_return_single_3",
+            "pos/auth_replay_return_bundle_3",
+        ] {
+            assert_eq!(result(step), &json!({"replayed": true}), "{step}");
+            check_audit(step, "allowed");
+        }
+        let denied = "pos/auth_revoked_operator_denied";
         assert_eq!(
-            replay_map["pos/auth_replay_return_single_3"]["replayed"],
-            true
+            result(denied),
+            &json!({"expected_rejection": "denied:Permission"})
+        );
+        check_audit(denied, "denied:Permission");
+        assert_eq!(
+            result("pos/direct_replay_abort_2"),
+            &json!({"replayed": true})
         );
         assert_eq!(
-            replay_map["pos/auth_replay_return_bundle_3"]["replayed"],
-            true
-        );
-        assert_eq!(
-            replay_map["pos/auth_revoked_operator_denied"]["expected_rejection"],
-            "denied:Permission"
-        );
-        assert_eq!(replay_map["pos/direct_replay_abort_2"]["replayed"], true);
-        assert_eq!(replay_map["pos/direct_replay_reclass_2"]["applied"], false);
-        assert_eq!(replay_map["pos/replay/evidence_immutability"], json!(true));
-        assert_eq!(
-            replay_map["pos/replay/archive_z_close_conflict"],
-            json!(true)
+            result("pos/direct_replay_reclass_2"),
+            &json!({"applied": false})
         );
         let state_entries: Vec<_> = replay_seen
             .iter()

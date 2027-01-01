@@ -46,6 +46,17 @@ fn accounting_cutoff_for_days(now_ms: i64, days: u32) -> Result<i64, Error> {
 }
 
 #[cfg(feature = "orders")]
+macro_rules! set_order_counts {
+    ($report:ident, $orders:ident) => {{
+        $report.orders_scrubbed = $orders.orders_scrubbed;
+        $report.order_contact_revisions_scrubbed = $orders.contact_revisions_scrubbed;
+        $report.order_notes_scrubbed = $orders.notes_scrubbed;
+        $report.order_shipments_scrubbed = $orders.shipments_scrubbed;
+        $report.order_payment_references_scrubbed = $orders.payment_references_scrubbed;
+    }};
+}
+
+#[cfg(feature = "orders")]
 fn map_order_reason(reason: baskrel_orders_postgres::OrderRetentionReason) -> RetentionReason {
     match reason {
         baskrel_orders_postgres::OrderRetentionReason::OpenOrder => RetentionReason::OpenOrder,
@@ -286,11 +297,7 @@ pub async fn erase_personal_data(
             now_ms,
         )
         .await?;
-        report.orders_scrubbed = o.orders_scrubbed;
-        report.order_contact_revisions_scrubbed = o.contact_revisions_scrubbed;
-        report.order_notes_scrubbed = o.notes_scrubbed;
-        report.order_shipments_scrubbed = o.shipments_scrubbed;
-        report.order_payment_references_scrubbed = o.payment_references_scrubbed;
+        set_order_counts!(report, o);
         for retained in o.retained_orders {
             report.retained_records.push(RetainedRecord {
                 domain: "orders".to_owned(),
@@ -399,11 +406,7 @@ pub async fn enforce_retention(
     if let Some(cutoff_ms) = cutoff_for_days(now_ms, policy.order_pii_retention_days)? {
         let o =
             baskrel_orders_postgres::scrub_orders_older_than(tx, store, cutoff_ms, now_ms).await?;
-        report.orders_scrubbed = o.orders_scrubbed;
-        report.order_contact_revisions_scrubbed = o.contact_revisions_scrubbed;
-        report.order_notes_scrubbed = o.notes_scrubbed;
-        report.order_shipments_scrubbed = o.shipments_scrubbed;
-        report.order_payment_references_scrubbed = o.payment_references_scrubbed;
+        set_order_counts!(report, o);
     }
 
     #[cfg(feature = "forms")]
