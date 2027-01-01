@@ -52,3 +52,9 @@ Only PostgreSQL-backed checkout verifies the supplied account and revision with 
 | 500 during live editing | A registered template could not load or render. |
 
 Malformed requests can also fail during framework parsing before a shop action runs. See [cart recovery](../../how-to/storefront/cart.md) and [startup problems](../../how-to/startup.md).
+
+## Upcoming account preview
+
+These routes are proposed in [#145](https://github.com/baskrel/baskrel/issues/145), **not** in the [reviewed version](../storefront.md#reviewed-version). Ordinary previews and headless shops keep their existing routes.
+
+[The customer history plan](https://github.com/baskrel/baskrel/issues/66) calls for optional My account navigation and order history. [Account preview #145](https://github.com/baskrel/baskrel/issues/145) covers registration, email verification, passkey enrolment, sign-in, recovery, profile and sign-out. Guest checkout must remain available. Signing up after checkout must not transfer earlier guest orders. See [customer identity](../../explanation/customers.md) and [planned template changes](templates.md#upcoming-account-preview). Use the reviewed routes above until a new Storefront revision is published.

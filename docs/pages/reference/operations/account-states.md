@@ -1,6 +1,6 @@
 # Customer account states and field limits
 
-`baskrel-customer-accounts-postgres` stores customer profiles and standing. The host owns credentials, session expiry and field visibility. These states apply to a custom Core integration. The starter Storefront does not provide account enrolment. [Company memberships](../../how-to/operations/companies.md) and [customer delegations](../../how-to/operations/buyer-agents.md) have separate checks.
+`baskrel-customer-accounts-postgres` stores customer profiles and standing. The host owns credentials, session expiry and field visibility. These states apply to a custom Core integration. The [reviewed Storefront](../storefront.md#reviewed-version) does not provide account enrolment. For the [planned account preview](../storefront/routes.md#upcoming-account-preview), check `verify_session_revision` on protected requests. Advance the revision on recovery. A fresh sign-in cannot override a block. [Company memberships](../../how-to/operations/companies.md) and [customer delegations](../../how-to/operations/buyer-agents.md) have separate checks.
 
 ## Standing
 
