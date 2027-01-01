@@ -80,7 +80,9 @@ Yes, if the shop uses the counter directory. An authorized cashier can look up y
 
 Only a completed personal sale appears in personal lookup. To see it online later, verify your right to that customer record separately. A shared phone number alone is not proof.
 
-For work purchases, ask the cashier to select your company before payment. Check the revised total. A settled company sale appears only under the same active membership, never in personal lookup. Switch to that company online to see your own purchases. Expired pricing terms do not hide past orders, but leaving and rejoining does not restore the previous membership’s history.
+For work purchases, ask the cashier to select your company before payment. Check the revised total. Switch to that company online to see your own purchases under the same active membership, never in personal lookup. Expired pricing terms do not hide past orders, but leaving and rejoining does not restore the previous membership’s history.
+
+**Who can review our company’s orders?** Only a current member with explicit `ViewCompanyOrders` permission can review orders across buyers in an active company. This includes former buyers’ company purchases, not their personal orders or purchases for another company.
 
 ## Can I sign up online with only a phone number?
 

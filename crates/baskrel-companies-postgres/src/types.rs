@@ -264,6 +264,7 @@ pub(crate) fn permission_name(permission: Permission) -> &'static str {
         Permission::Buy => "buy",
         Permission::ManageMembers => "manage_members",
         Permission::ViewInvoices => "view_invoices",
+        Permission::ViewCompanyOrders => "view_company_orders",
     }
 }
 
@@ -273,6 +274,7 @@ fn permission_from_name(name: &str) -> Result<Permission, Error> {
         "buy" => Ok(Permission::Buy),
         "manage_members" => Ok(Permission::ManageMembers),
         "view_invoices" => Ok(Permission::ViewInvoices),
+        "view_company_orders" => Ok(Permission::ViewCompanyOrders),
         _ => Err(Error::Invalid),
     }
 }

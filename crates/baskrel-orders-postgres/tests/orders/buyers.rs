@@ -718,6 +718,175 @@ async fn failed_checkout_is_invisible_and_retries_and_reads_recheck_standing() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn review_company_orders_requires_a_live_explicit_grant_on_every_read() {
+    use baskrel_companies::{Period, Permission::*, Standing};
+    use baskrel_companies_postgres as companies;
+    use baskrel_orders_postgres::{BuyerQuery, buyer_detail, buyer_status, list_buyer_orders};
+    let store = 13609;
+    let mut db = setup(store).await;
+    companies::migrate(&mut db).await.unwrap();
+    let validity = Period {
+        from_ms: 1,
+        until_ms: None,
+    };
+    let legacy = [Buy, ManageMembers, ViewInvoices, ApproveOrders];
+    transaction(&mut db, async |tx| {
+        for company_id in [10, 11] {
+            companies::upsert_company(
+                tx,
+                store,
+                companies::CompanyInput {
+                    company_id,
+                    standing: Standing::Active,
+                    terms: None,
+                },
+                None,
+                25,
+                1,
+            )
+            .await?;
+            companies::bootstrap_initial_manager(
+                tx,
+                store,
+                companies::BootstrapManagerInput {
+                    company_id,
+                    membership_id: company_id,
+                    buyer_person: 21,
+                    validity,
+                    permissions: legacy.to_vec(),
+                },
+                25,
+                company_id,
+                1,
+            )
+            .await?;
+        }
+        Ok::<_, companies::Error>(())
+    })
+    .await
+    .unwrap();
+    let a = session(store, 1);
+    let review = a.company_orders(10, 10);
+    let query = BuyerQuery {
+        search: Some("sale".into()),
+        limit: 1,
+        ..Default::default()
+    };
+    transaction(&mut db, async |tx| {
+        for (id, number, customer, scope) in [
+            (136091, "sale-former", 22, Some((10, 7))),
+            (136092, "sale-self", 21, Some((10, 10))),
+            (136093, "sale-other", 22, Some((11, 8))),
+            (136094, "sale-personal", 22, None),
+        ] {
+            accept_for_buyer(
+                tx,
+                id,
+                &OrderMeta {
+                    order_number: Some(number.into()),
+                    ..OrderMeta::for_store(store)
+                },
+                &basket(1000),
+                &LineChoices::from([(10, None), (11, None)]),
+                &[],
+                session(store, customer - 20),
+                None,
+            )
+            .await?;
+            if scope.is_some() {
+                correct_buyer(
+                    tx,
+                    permit(BuyerCorrection {
+                        store_id: store,
+                        order_id: id,
+                        command_id: id,
+                        expected_revision: 0,
+                        customer_id: customer,
+                        company: scope,
+                        reason: CorrectionReason::WrongContext,
+                    }),
+                    123,
+                )
+                .await?;
+            }
+        }
+        assert!(matches!(
+            list_buyer_orders(tx, review, &query, None).await,
+            Err(Error::Unauthorized)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let grant =
+        async |db: &mut PgConnection, revision, permissions: &[baskrel_companies::Permission]| {
+            transaction(db, async |tx| {
+                companies::update_membership(
+                    tx,
+                    store,
+                    10,
+                    revision,
+                    permissions,
+                    validity,
+                    25,
+                    revision as i64 + 1,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        };
+    grant(&mut db, 1, &[ViewCompanyOrders]).await;
+    let cursor = transaction(&mut db, async |tx| {
+        let page = list_buyer_orders(tx, review, &query, None).await?;
+        assert_eq!(page.total, 2);
+        assert_eq!(
+            list_buyer_orders(tx, a.company(10, 10), &query, None)
+                .await?
+                .total,
+            1
+        );
+        assert!(matches!(
+            buyer_order(tx, a.company_orders(11, 11), Id(136093)).await,
+            Err(Error::Unauthorized)
+        ));
+        for (key, visible) in [
+            (Number("sale-former"), true),
+            (Id(136093), false),
+            (Number("sale-personal"), false),
+        ] {
+            assert_eq!(
+                buyer_detail(tx, review, key, Cash::A).await?.is_some(),
+                visible
+            );
+            assert_eq!(buyer_status(tx, review, key).await?.is_some(), visible);
+        }
+        Ok::<_, Error>(page.next_cursor.unwrap())
+    })
+    .await
+    .unwrap();
+    grant(&mut db, 2, &legacy).await;
+    transaction(&mut db, async |tx| {
+        assert!(matches!(
+            list_buyer_orders(tx, review, &query, Some(&cursor)).await,
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            buyer_detail(tx, review, Id(136091), Cash::A).await,
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            buyer_status(tx, review, Id(136091)).await,
+            Err(Error::Unauthorized)
+        ));
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn company_purchases_are_not_personal_and_retries_bind_membership() {
     use baskrel_companies::*;
     let store = 13605;

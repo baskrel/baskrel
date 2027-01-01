@@ -11,6 +11,7 @@ pub(crate) mod history;
 pub struct BuyerContext {
     session: BuyerSession,
     company: Option<(u64, u64)>,
+    company_wide: bool,
 }
 
 impl From<BuyerSession> for BuyerContext {
@@ -18,6 +19,7 @@ impl From<BuyerSession> for BuyerContext {
         Self {
             session,
             company: None,
+            company_wide: false,
         }
     }
 }
@@ -45,6 +47,9 @@ impl BuyerContext {
                 m.membership_id == member
                     && m.buyer_person == customer as u64
                     && companies::membership_active(m, now)
+                    && (!self.company_wide
+                        || m.permissions
+                            .contains(&baskrel_companies::Permission::ViewCompanyOrders))
             })
         {
             return Err(Error::Unauthorized);
@@ -67,6 +72,16 @@ impl BuyerSession {
         BuyerContext {
             session: self,
             company: Some((company, membership)),
+            company_wide: false,
+        }
+    }
+
+    /// Request all buyers' orders in one company. Each read requires the
+    /// selected membership's current `ViewCompanyOrders` permission.
+    pub fn company_orders(self, company: u64, membership: u64) -> BuyerContext {
+        BuyerContext {
+            company_wide: true,
+            ..self.company(company, membership)
         }
     }
     async fn customer(self, tx: &mut Tx<'_>) -> Result<i64, Error> {
@@ -166,8 +181,9 @@ pub(crate) async fn authorized_summary(
     let row: Option<summary::OrderHeaderRow> = sqlx::query_as(
         "SELECT o.* FROM baskrel_orders.orders o
          JOIN baskrel_orders.purchase_buyers b USING (order_id)
-         WHERE o.store_id=$1 AND b.customer_id=$2 AND b.company_id IS NOT DISTINCT FROM $5
-         AND b.membership_id IS NOT DISTINCT FROM $6
+         WHERE o.store_id=$1 AND b.company_id IS NOT DISTINCT FROM $5
+         AND (($7 AND b.company_id IS NOT NULL)
+              OR (b.customer_id=$2 AND b.membership_id IS NOT DISTINCT FROM $6))
          AND (o.order_id=$3 OR o.order_number=$4)",
     )
     .bind(summary::validate_positive_u64(session.session.store)?)
@@ -176,6 +192,7 @@ pub(crate) async fn authorized_summary(
     .bind(number)
     .bind(company)
     .bind(member)
+    .bind(session.company_wide)
     .fetch_optional(&mut **tx)
     .await?;
     row.map(summary::OrderHeaderRow::into_summary).transpose()

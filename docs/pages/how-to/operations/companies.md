@@ -10,9 +10,17 @@ A buyer works for two companies and also orders for home. Keep all three baskets
 
 Use trusted UTC milliseconds. The start of a `Period` is inclusive and its optional end is exclusive. For example, at exactly 14:00 a member valid until 17:00 may still pass `authorize` for `Buy` while `purchase` rejects an agreement ending at 14:00. Use `purchase` to decide whether to offer the terms.
 
+## Review company orders
+
+Run the companies migrator through `0002_company_orders.sql` before granting `Permission::ViewCompanyOrders`. Existing memberships and pending requests keep their permissions. Buying, managing members, approving orders and reading invoices never grant this access.
+
+For [order history](accounts.md#choose-a-company), use the customer ID as the company person ID. Pass `session.company_orders(company_id, membership_id)` to `list_buyer_orders`, `buyer_order`, `buyer_detail` or `buyer_status` for a reviewer. Start a fresh read-committed transaction for each page or lookup. Core checks the account, active company, active membership and explicit permission each time. Commit before returning results. Discard cursors on a context change or denial.
+
+Reviewers can find purchases assigned to the selected company even after the buyer leaves. They cannot see personal orders or another company's orders in that view. Use `session.company` for the member's own purchases, even if they also have review permission.
+
 ## Partition the baskets
 
-1. Check [account standing](accounts.md#review-and-resume) and map the authenticated person to `Buyer { store: 3, person: 24 }`. Resolve this mapping on the server. For example, account 11 can identify customer 101, who maps to person 24 in store 3. Use person 24 for membership lookups and keep the account and customer IDs for account checks and delegation.
+1. Check [account standing](accounts.md#review-and-resume) and map the authenticated person to `Buyer { store: 3, person: 24 }`. Resolve this mapping on the server. For example, account 11 can identify customer 24 in store 3. Use customer ID 24 for membership lookups and keep the account and customer IDs for account checks and delegation.
 2. Offer a deliberate personal choice and the buyer’s eligible companies. Call `list_memberships_for_buyer(tx, 3, 24)` for candidates. It returns revoked and future memberships too. Group them by company so a rejoining buyer sees one choice per company. Check each company with `purchase` before displaying private terms.
 3. On every switch, call `purchase(tx, 3, buyer, choice, now_ms)` again. Use the complete `Purchase::scope()` as the private basket key. Retrieve that basket without copying the old basket or prices.
 

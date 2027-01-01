@@ -68,6 +68,8 @@ pub enum Permission {
     ApproveOrders,
     ManageMembers,
     ViewInvoices,
+    /// Read all purchases of this company, including former buyers' orders.
+    ViewCompanyOrders,
 }
 
 /// One current record per approved membership. Never populate this from

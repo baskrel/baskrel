@@ -78,8 +78,9 @@ pub async fn list_buyer_orders(
         "WITH matches AS (
          SELECT o.order_id,o.accepted_ms FROM baskrel_orders.orders o
          JOIN baskrel_orders.purchase_buyers b USING (order_id)
-         WHERE o.store_id=$1 AND b.customer_id=$2 AND b.company_id IS NOT DISTINCT FROM $11
-         AND b.membership_id IS NOT DISTINCT FROM $12
+         WHERE o.store_id=$1 AND b.company_id IS NOT DISTINCT FROM $11
+         AND (($13 AND b.company_id IS NOT NULL)
+              OR (b.customer_id=$2 AND b.membership_id IS NOT DISTINCT FROM $12))
          AND ($3::text IS NULL OR o.channel=$3)
          AND ($4::text IS NULL OR o.status=$4)
          AND o.accepted_ms >= $5 AND ($6::bigint IS NULL OR o.accepted_ms < $6)
@@ -108,6 +109,7 @@ pub async fn list_buyer_orders(
     .bind(i64::from(query.limit) + 1)
     .bind(company)
     .bind(member)
+    .bind(session.company_wide)
     .fetch_all(&mut **tx)
     .await?;
     let total = rows[0].try_get("total")?;
