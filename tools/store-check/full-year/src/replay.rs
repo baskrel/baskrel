@@ -534,7 +534,7 @@ async fn run_replays(
     seen: &mut Seen,
 ) -> Outcome<()> {
     let mut recorder = StepRecorder::new(effects, &states.web.gift_card_claim_secrets, seen);
-    let _ = web::replay(db, pool, scenario, &states.web, effects, &mut recorder).await?;
+    web::replay(db, pool, scenario, &states.web, effects, &mut recorder).await?;
     backoffice::replay(db, scenario, &states.backoffice, effects, &mut recorder).await?;
     pos::replay(db, scenario, &states.pos, effects, &mut recorder).await?;
 
@@ -2238,7 +2238,7 @@ pub async fn run_probe(args: &[String]) -> Outcome<Seen> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn clean_replay_value(shape: ReplayShape) -> Value {
@@ -2309,7 +2309,7 @@ mod tests {
         Value::Object(map)
     }
 
-    fn clean_observations() -> Seen {
+    pub(crate) fn clean_observations() -> Seen {
         let mut seen = Seen::new();
         for prefix in [
             "new-data/boreal-pantry/",
