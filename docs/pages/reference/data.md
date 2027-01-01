@@ -103,6 +103,7 @@ Created by `baskrel-checkout-postgres`.
 | Table | Columns |
 | --- | --- |
 | `sessions` | `digest`, `namespace`, `revision`, `payload`, `expires_at` |
+| `grouped_receipts` | `order_id`, `expires_ms`, `terms_revision` |
 
 ## baskrel_companies
 

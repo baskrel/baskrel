@@ -23,9 +23,11 @@ Older migration runners reject the new ledger and older writers cannot enforce t
 
 ## Write once and recover a lost reply
 
+For a web sale with stock, [reserve the mixed basket](checkout.md#reserve-a-kit-and-loose-goods-together) with `baskrel_checkout_postgres::grouped::checkout`. It calls the order adapter for you and returns the verified `History` in `outcome.history`. Do not call `accept_grouped` first or reserve the loose items again. The lower-level example below is for hosts that implement their own atomic stock and command receipts.
+
 Inside `baskrel_postgres::transaction`, pass the same borrowed transaction to every adapter. This fragment assumes a trusted `sale`, an application currency and a stable `stamp`:
 
-```rust,ignore
+```rust
 use baskrel_orders_postgres::grouped::{accept_grouped, grouped_history};
 
 let order = sale.order(currency, stamp)?;

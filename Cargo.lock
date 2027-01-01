@@ -264,6 +264,7 @@ version = "0.45.0"
 dependencies = [
  "baskrel-cart",
  "baskrel-carts-postgres",
+ "baskrel-catalog",
  "baskrel-catalog-postgres",
  "baskrel-inventory",
  "baskrel-inventory-postgres",

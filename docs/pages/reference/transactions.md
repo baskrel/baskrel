@@ -13,6 +13,14 @@ A local order command can change several records in one PostgreSQL transaction. 
 
 A failed commit or rollback returns a database error. The helper never retries. A lost acknowledgment leaves the outcome uncertain. A local retry requires current authorization and the original command identity.
 
+## Grouped web checkout
+
+`baskrel_checkout_postgres::grouped::checkout(tx, currency, &command, current)` returns `Result<Outcome, grouped::Error>`. Use [the web procedure](../how-to/selling/checkout.md#reserve-a-kit-and-loose-goods-together) with `READ COMMITTED`. The caller authorizes the buyer. Order ID identifies one command. The order adapter checks the original metadata, stamp, sale inputs and settlement. `grouped_receipts` binds the original expiry and positive host terms revision to that ID. The reservation key is `web:<order_id>`.
+
+`current` takes the same mutable transaction and asynchronously returns `Result<(Sale, i64), grouped::Error>`. It runs only for a new sale after the order and active graph locks. The returned `Sale` must match the reviewed input except for sufficient remaining quantities. `Outcome.history` describes the original purchase. `replayed` distinguishes recovery from creation. A retry checks original reservation demand, not current availability or remaining hold life.
+
+`Review` rejects changed or invalid current facts. `Conflict` rejects an incompatible channel or inconsistent receipts. `Orders` includes original request conflicts. `Catalog`, `Stock` and `Storage` carry adapter or SQL errors. Roll back on all errors. Do not interpret a storage failure as permission to take a new order.
+
 ## Guest tracking
 
 Enable `buyers` in `baskrel-orders-postgres` and migrate orders through `0027_grouped.sql`. Grant checkout `INSERT` and recovery `UPDATE` on `baskrel_orders.guest_tracking`. Both and the reader need `SELECT` on that table, `order_contact_revisions`, `purchase_buyers` and `orders`, plus permission to lock the order (`UPDATE` on at least one order column). The reader also needs `SELECT` on `quote_lines`, `purchase_labels` and `shipments`. Include the [privacy grants](../how-to/operations/profile-retention.md).

@@ -146,6 +146,12 @@ No. Preview reducing a paid CAD 45.00 order to CAD 30.00. That creates CAD 15.00
 
 Ask for a cancellation preview. Unpaid cancellation requires an eligible open order with no prior payment, no open authorization and no unresolved attempt. Any previous payment, even fully refunded, or a live hold on funds or pending attempt requires the separate committed cancellation permission and a passkey. If a new hold appears, stop and review again. On order 820, cancelling with CAD 20.00 collected leaves CAD 20.00 refundable. Cancellation neither voids a payment authorization nor sends a refund.
 
+## How can I reserve a kit and loose goods together?
+
+A custom Core web checkout can reserve grouped and loose goods in one transaction. Review the choices, discounts, tax and total first. A kit containing one tea and a loose tea from the same stock need one hold for two teas. The store checks current offers and eligibility. If the price changes, review the new amount before buying. A shortage leaves neither an order nor a partial hold.
+
+After a lost reply, check access and retry the same approved request. Recovery uses the original receipt even if the kit is paused. It does not extend the hold. A different choice conflicts even at the same price. This is not a Storefront or payment command.
+
 ## How do I reload grouped order history after a catalogue change?
 
 A custom Core checkout can save each kit’s original selections, prices, tax, discounts, stock mapping and return policy with the order. Two recipes can share one fixed financial line. Use the saved unit allocations for the split and count the charge only once. Do not rebuild a packing list from current offers or aggregate stock totals.
