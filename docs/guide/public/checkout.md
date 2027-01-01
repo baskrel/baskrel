@@ -60,6 +60,10 @@ A lost connection after payment can leave a shopper unsure whether to try again.
 
 Your store can schedule a store-scoped check for unpaid orders. With a 30-minute limit, an order accepted at 10:00 becomes eligible at 10:30. The store chooses which orders the policy covers. The check skips partial payments, unresolved payment attempts, open authorizations and orders waiting for a bank transfer or other offline method. Cancellation releases the remaining stock hold. An expired hold stays expired.
 
+## Where is my latest order?
+
+If your shop offers personal purchase history, sign in and check the first purchase in the list. Verified online and counter purchases appear newest first. Filter by channel, date or order status, or search by number or the product name recorded when you bought it. A renamed or discontinued product can still match its old name. Staff order search is separate.
+
 ## Can I look up a personal order by number?
 
 A shop that enables personal order lookup can show a signed-in customer the status, total and balance of a purchase it accepted for them. Another verified account for the same customer in that shop can see it too. A missing order and another shopper’s order give the same result. A coupon, contact match or order number alone does not grant access. Guest, older unattributed and company orders stay separate.
@@ -69,6 +73,10 @@ A shop that enables personal order lookup can show a signed-in customer the stat
 Yes, if the shop uses the counter directory. An authorized cashier can look up your email or phone, see matching names and choose yours. You can also continue anonymously or have the cashier create a record with your name and one contact. No account, code or message is required at checkout.
 
 Only a completed sale appears in personal lookup. To see it online later, verify your right to that customer record separately. A shared phone number alone is not proof.
+
+## Is my order ready for pickup, and what do I still owe?
+
+In a shop with personal order lookup, ask for your order by number. Check the shop’s pickup messages or the quantities and tracking details for each parcel. Payment alone does not mean an order is ready. The receipt can show the original items, discounts, delivery and tax alongside substitutions, returns and payments. A completed purchase can still have a refund due.
 
 ## Which assigned orders are still open from last week?
 
