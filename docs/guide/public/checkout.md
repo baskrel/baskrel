@@ -78,6 +78,12 @@ Yes, if the shop uses the counter directory. An authorized cashier can look up y
 
 Only a completed sale appears in personal lookup. To see it online later, verify your right to that customer record separately. A shared phone number alone is not proof.
 
+## Can I sign up online with only a phone number?
+
+If the shop offers counter enrollment, ask staff for help after the sale. Verify the number by SMS and provide independent proof from your receipt or have staff verify your identity separately. Keep the approval private. If it expires, ask for a new one. Add a passkey for later sign-in. You don’t need an email address or a code at the register.
+
+This gives you access only to purchases assigned to your customer record. It won’t combine records that share a number or claim guest orders.
+
 ## Is my order ready for pickup, and what do I still owe?
 
 In a shop with personal order lookup, ask for your order by number. Check the shop’s pickup messages or the quantities and tracking details for each parcel. Payment alone does not mean an order is ready. The receipt can show the original items, discounts, delivery and tax alongside substitutions, returns and payments. A completed purchase can still have a refund due.

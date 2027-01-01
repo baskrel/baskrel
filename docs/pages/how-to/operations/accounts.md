@@ -28,6 +28,10 @@ Can a customer shop at the counter before signing up? Yes. For the [counter dire
 2. Call `register_verified_account` with the same arguments as `register_account`. Use a fresh account ID and registration key for each additional account. Retry with the same operation and inputs. Ordinary registration, checkout signup and `accounts.register` create new customers only.
 3. Check `verify_session_revision` for the signed-in account. Blocking one account with `block_account_and_revoke_delegations` leaves the others and their grants intact. Do not revoke customer-wide company memberships for an account-only block.
 
+For a phone-only buyer, send an SMS challenge only on request during online enrollment. Bind it to the browser and exact destination. Have authorized staff verify the buyer independently, for example against private receipt evidence. Give the buyer a short-lived, single-use approval separately from the SMS. Bind it to the store, customer and contact. Recheck that directory entry during registration. Never let the browser choose a customer ID.
+
+Offer a passkey. Don’t let someone with a reassigned number bypass the independent check through login or recovery. Use the authenticated `BuyerSession` with `buyer_order` to retrieve a completed sale. Don’t scan purchases by contact or transfer guest receipts.
+
 Before applying accounts migration `0004_customers.sql` in the 0.45.0 minor upgrade, back up the database and review store joins and foreign keys that rely on one account per customer. The migration preserves existing links. Older binaries reject this migration. Restore the backup to roll back.
 
 ## Change one profile field

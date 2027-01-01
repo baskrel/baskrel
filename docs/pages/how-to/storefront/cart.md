@@ -38,6 +38,8 @@ To reproduce a conflict safely, use the [two-browser lesson](../../tutorials/las
 
 The [reviewed version](../../reference/storefront.md#reviewed-version) uses the browser session alone. In the upcoming checkout you can still order as a guest. Retry a guest confirmation as a guest in the original session. If your shop supplies a signed-in buyer, retries and receipt views must also match the original store, account and account revision. Switching accounts does not transfer the receipt.
 
+To add [staff-assisted counter enrollment](../operations/accounts.md#link-another-verified-account) to a custom shop, supply a counter directory and independent approval after checkout. Test email and SMS verification with fictional contacts and a local inbox. Offer a passkey for later sign-in. Don’t allow contact-only recovery for these accounts.
+
 In a fresh PostgreSQL sample, open the same checkout in two tabs. Order one beanie, then submit the unchanged form in the other tab with the same pickup window. Expect the same receipt number and two beanies on hand. Payment and pickup are simulated. [Restart and check stock](../storage.md) again: two should remain, but the old browser receipt should no longer open.
 
 If saving fails, the cart stays intact. Check whether the order committed before retrying. If the shop could not verify a signed-in buyer, resolve that problem rather than resubmitting as a guest.
