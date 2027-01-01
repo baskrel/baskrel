@@ -151,15 +151,17 @@ pub enum OrderRetentionReason {
     AccountingRetentionWindow,
 }
 
-/// Non-PII reference to an order retained during erasure or sweep.
+/// Non-PII reference to an order retained during individual erasure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetainedOrder {
     pub order_id: i64,
     pub reason: OrderRetentionReason,
 }
 
-/// Scrubbing counts and explicitly retained orders from [`erase_order_personal_data`] or
-/// [`scrub_orders_older_than`].
+/// Scrubbing counts from [`erase_order_personal_data`] or [`scrub_orders_older_than`].
+///
+/// Individual erasure reports retained orders and their reasons. A retention sweep
+/// skips ineligible orders without adding them to `retained_orders`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderErasureReport {
     pub orders_scrubbed: u64,
