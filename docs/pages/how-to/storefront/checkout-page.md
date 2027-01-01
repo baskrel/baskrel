@@ -9,7 +9,9 @@ Use these recipes on a [starter project](start.md). Each page is a separate file
 | `/orders/{number}` | [`templates/receipt.html`](https://github.com/baskrel/baskrel-storefront/blob/14d0cdca3d2410244bca402a3636b121f2af8047/templates/receipt.html) | `order.number`, `order.pickup`, `order.quote` |
 | Order lines on the last two | [`templates/summary.html`](https://github.com/baskrel/baskrel-storefront/blob/14d0cdca3d2410244bca402a3636b121f2af8047/templates/summary.html) | `quote` |
 
-This is a demo pickup checkout. It takes no payment and asks for no name, email or address.
+The [reviewed starter](../../reference/storefront.md#reviewed-version) takes no payment and asks for no name, email or address. The [guest checkout plan](https://github.com/baskrel/baskrel/issues/66) requires email for online guests. For a PostgreSQL preview that implements this plan, enter a fictional email such as `guest@example.test` even when tracking is unavailable. Memory demos need no email.
+
+If you add [guest tracking](../../reference/transactions.md#guest-tracking) to your own theme, keep the required guest email input separate from the optional tracking control. For example, show an unchecked checkbox only if delivery is enabled. Test checkout without opting in and confirm that you still receive an immediate receipt.
 
 ## Change the empty cart message
 
