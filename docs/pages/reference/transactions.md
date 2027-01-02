@@ -46,6 +46,10 @@ The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel
 | `payments` | Adds `request_authorize`, `request_capture_from_authorization`, `reconcile` and `reconcile_refund`, plus [`choose_offline_method`, `clear_offline_method`, `record_payment_reference`, `payment_reference_used` and `list_payment_references`](../how-to/selling/payments.md#take-a-bank-transfer-or-cheque). Required for any operation that replays payment revisions, including `load`, `apply`, `apply_selected`, `apply_described`, coupled inventory changes and `rebuild_order_summary`. |
 | `inventory` and `payments` together | Also adds `unpaid_candidates` and `cancel_if_unpaid` for [timed cancellation](../how-to/selling/cancellations.md#cancel-unpaid-orders-after-a-timeout). |
 
+## Product history for reports
+
+For [classification history](operations/reporting.md#product-classification), call `classification::record` in the order transaction at revision zero and again for each new product in an `Action::Add` quote, including a substitution. Use the receipt’s revision and new line ID. Keep the replaced line’s evidence for credits. This optional report snapshot does not replace `PurchaseLabel`, `LineChoices` or `save_line_metadata` and does not change buyer history.
+
 ## Acceptance and revisions
 
 Before authenticated checkout, buyer lookup or corrections, migrate orders through `0028_grouped_returns.sql` even without POS or guest tracking. Every acceptance retry needs `SELECT` on `baskrel_orders.buyer_assignments` and `baskrel_orders.grouped_sales`, even for ordinary orders with `buyers` disabled. Reductions, replacements and returns also need `SELECT` on `baskrel_orders.grouped_lines` for ordinary and grouped orders. Readers replaying [grouped credits](../how-to/selling/grouped-returns.md) need `SELECT` on `grouped_sales`, `grouped_lines` and `grouped_returns`. See [grouped order history](../how-to/selling/grouped-history.md) for writer grants.

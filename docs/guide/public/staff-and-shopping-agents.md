@@ -51,6 +51,12 @@ A $20 December deposit and $80 January settlement are two receipts but one $100 
 
 Ask staff to check the date basis, currency and credit history. Core’s Rust calculator reconciles one authorized order. The store must supply a report before an assistant can run it. Report access alone does not grant access to payment fields or exports.
 
+## Where was this product classified in December?
+
+Ask for December’s accepted lines in store time, grouped by historical category. A tea sold under Christmas stays there even if its SKU changes and the shop moves it to Clearance. Ask separately for current grouping to see Clearance. Missing history stays unknown.
+
+The store must supply the report. Staff need access to the order lines and all product fields used, plus catalogue access for the comparison. Catalogue search alone cannot answer the historical question.
+
 ## How do I run yesterday’s sales report?
 
 List the saved reports available to you. Ask for yesterday’s sales using the current report revision, store day and currency. Check every page. You need both report and source access, even to a discount used only in a calculation. Losing a required field blocks the whole report. A CSV export requires separate permission and uses the same permitted rows.

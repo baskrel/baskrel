@@ -4,6 +4,14 @@ Use this guide to integrate `baskrel-reports` into a store. Your application sel
 
 If you are looking for a particular WooCommerce report, start with [which report answers which question](../../explanation/reports.md).
 
+## Compare past and current categories
+
+**Where was this product classified in December?** Choose December acceptance dates in store time and group by historical primary category. Check the revision date for additions and substitutions. A replacement on a December order might have been accepted in January.
+
+Suppose a $20 tea sold as `OLD` in Christmas and Gifts, with Christmas primary. The shop changes the SKU to `NEW` and moves it from Christmas to Clearance. Historical grouping keeps `OLD` and $20 in Christmas. Choose current grouping with Clearance primary to see `NEW` and $20 in Clearance. Gifts can appear in a membership comparison but must not add another $20 to sales. Neither view changes settled amounts or supplies costs.
+
+Ask staff for the date basis, grouping and number of unknown lines. Keep missing evidence distinct from known products without a primary category. The store must [save and read the classification](../../reference/operations/reporting.md#product-classification) to supply this report.
+
 ## Reconcile one order
 
 A buyer accepts an order in December. Goods cost $100 before a $15 discount. Shipping is $5, fees $1 and tax $9. Net merchandise is $85. The **gross** amount due is $100. Its match with the original merchandise price is a coincidence.

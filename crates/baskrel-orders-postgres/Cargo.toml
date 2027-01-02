@@ -43,6 +43,8 @@ baskrel-values = { path = "../baskrel-values", features = ["serde"] }
 baskrel-pricing = { path = "../baskrel-pricing" }
 
 [dev-dependencies]
+baskrel-catalog-postgres = { path = "../baskrel-catalog-postgres" }
+baskrel-reports-postgres = { path = "../baskrel-reports-postgres" }
 http = "1"
 base64 = "0.23"
 baskrel-access-postgres = { path = "../baskrel-access-postgres" }

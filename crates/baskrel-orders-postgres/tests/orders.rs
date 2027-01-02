@@ -1798,3 +1798,6 @@ mod shipments;
 #[cfg(feature = "buyers")]
 #[path = "orders/buyers.rs"]
 mod buyers;
+
+#[path = "orders/classification.rs"]
+mod classification;

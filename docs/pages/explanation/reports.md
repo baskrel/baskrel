@@ -32,9 +32,9 @@ A revoked source field blocks preview, results and CSV before the fact query. A 
 | --- | --- | --- |
 | Revenue | Your own dataset, one fact per order. Core orders give `Order::summary()`, `totals()` (net, tax, gross), `net_captured()` and a history of credits, and `baskrel_orders_postgres::list_orders` pages a store's orders by acceptance-date range, status and balance. | No built-in revenue report dataset (and the starter Storefront has no reports). |
 | Orders | Same facts, shown without grouping. `baskrel_orders_postgres::list_orders`, `get_order_summary` and `get_order_summary_by_number` support store-scoped listing, filtering, number search and keyset pagination. | No built-in orders report dataset or staff export UI. |
-| Products | Your own dataset, one fact per order line. See the [worked example](../how-to/operations/reports.md#report-on-products-and-tax-from-accepted-orders). | No ready dataset. Keep each line's SKU yourself, or with `save_line_metadata` in `baskrel-orders-postgres`. |
+| Products | Your own dataset, one fact per order line. See the [worked example](../how-to/operations/reports.md#report-on-products-and-tax-from-accepted-orders). | No ready dataset. Use [saved classifications](../reference/operations/reporting.md#product-classification) or a recorded line SKU. |
 | Variations | Same line facts, keyed by variant SKU. | Same as Products. |
-| Categories | Add a category column from your own mapping. | A product in two categories appears twice if you emit two facts, and totals then count it twice. |
+| Categories | Use historical primary categories or explicitly compare current assignments. | A product in two categories appears twice if you emit two facts, and totals then count it twice. |
 | Coupons | Your own dataset over orders that used a coupon. | No ready dataset. An order's quote records the discount, not the coupon code. |
 | Taxes | One fact per line and tax component, grouped by rate revision. | No ready dataset. Use the [saved code](../how-to/selling/tax.md#show-each-tax-on-an-order) when available. Older records may have only the revision ID. |
 | Stock | `location_availability` returns every stock balance at one location. | Use [`low_stock`](../how-to/products/availability.md#find-items-to-reorder) for the reorder list. Add SKUs and names from the catalogue. |

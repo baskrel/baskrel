@@ -2,6 +2,17 @@
 
 The `baskrel-reports` engine consumes one `Schema`, one `Definition`, field authorization and a collection of `Fact` rows. A report definition contains no database query or permission grant.
 
+## Product classification
+
+Use `baskrel_reports_postgres::classification` with the orders and catalogue schemas in the same store database. Apply orders migration `0029_line_classifications.sql` after `0028`. These functions do not require the reports schema.
+
+1. Under the store’s authorization and sale locks, verify the sale mapping and serialize catalogue edits through commit. After saving each new product line and any choices or metadata, call `record(tx, key, link)` before committing the order. Propagate errors. `LineKey` identifies the store, order, introducing revision and line. `Link` supplies the trusted store, product ID, variant ID and optional primary category ID. Never accept this association from a client.
+2. Core checks the store, accepted product line, variant ownership, available choice and metadata SKU evidence and primary membership. It saves the product title, SKU, identities and direct category IDs and labels. Retry with the same link even after edits. A conflicting link or first write after the quote transaction fails.
+3. Call `read(tx, key, Grouping::Historical, allow)` for each authorized line. `allow(LineKey, Field)` must check the active profile’s report task, store, source, record, product, variant, name, SKU, categories and primary access. Deny unknown fields. A denial or invalid association stops the report. Recheck at export and delivery.
+4. For comparison only, use `Grouping::Current { primary }` with the store’s current primary policy and `CurrentCatalogue` access. Core looks up the saved IDs, not the old SKU. `Ok(None)` means missing history or, for comparison, a missing current match. `Some` with `primary: None` means unassigned. `categories` includes the primary if set. Count a line only once in financial totals.
+
+Grant readers `SELECT` on `baskrel_orders.orders`, `quote_lines`, `revisions` and `line_classifications`. Writers also need `INSERT` on `line_classifications` and `SELECT` on `quotes`, `line_choices` and `line_metadata`. Writers and current readers need `SELECT` on `baskrel_catalog.products`, `variants`, `product_terms` and `taxonomy_terms`. No snapshot update or delete grant is needed. Keep staff report grants separate from database privileges.
+
 ## Order history metrics
 
 `baskrel_reports::metrics::reconcile` takes a store, currency code, one `History`, a nonempty half-open millisecond range, `Basis`, `View` and a predicate. It returns a `Report`, not a saved dataset. `allow(store, order, key)` must authorize the current record and **every** `metrics::REQUIRED` key, including revenue, orders, payments, credit components and derived values. Deny unknown keys. Check before reading, again at calculation and again before export or delivery. These keys are application checks, not new MCP grants.
