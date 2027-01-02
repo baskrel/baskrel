@@ -739,6 +739,7 @@ dependencies = [
  "baskrel-cart",
  "baskrel-catalog",
  "baskrel-catalog-postgres",
+ "baskrel-checkout-postgres",
  "baskrel-companies",
  "baskrel-companies-postgres",
  "baskrel-coupons",

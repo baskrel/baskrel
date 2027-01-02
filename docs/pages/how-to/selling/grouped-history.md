@@ -1,5 +1,7 @@
 # Save and reload a grouped order
 
+For grouped counter purchases, [sell and return a kit at the register](grouped-pos.md).
+
 Use `baskrel_orders_postgres::grouped` when a custom checkout or counter needs to tell a packer what went into each kit. This records merchandise, not shipping, fees, holds, payments or returns. It does not enable grouped sales in the starter Storefront.
 
 ## Prepare the store

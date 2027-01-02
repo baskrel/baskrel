@@ -21,6 +21,12 @@ A failed commit or rollback returns a database error. The helper never retries. 
 
 `Review` rejects changed or invalid current facts. `Conflict` rejects an incompatible channel or inconsistent receipts. `Orders` includes original request conflicts. `Catalog`, `Stock` and `Storage` carry adapter or SQL errors. Roll back on all errors. Do not interpret a storage failure as permission to take a new order.
 
+## Grouped counter checkout
+
+`baskrel_pos_postgres::checkout::commit_grouped_sale(tx, request, coupons, cards, bundles, sale, permit, current)` returns `Result<SaleReceipt, Error>`. The host’s async `current(tx)` returns `Result<Sale, Error>` for new orders only. Unlike web checkout, the register requires full settlement and captures physical stock immediately. The sale request key identifies the POS reservation. Never use a web key.
+
+`checkout::grouped::adjust(tx, currency, permit, catalog)` consumes `Authorized<Adjustment>` and returns the order adapter’s `Receipt` with `revision` and `replayed`. Confirm `Effect::Credit` and `Effect::Refund` separately. Both calls require caller-owned read-committed transactions and rollback on error. See [register requirements and limits](../how-to/selling/grouped-pos.md).
+
 ## Guest tracking
 
 Enable `buyers` in `baskrel-orders-postgres` and migrate orders through `0028_grouped_returns.sql`. Grant checkout `INSERT` and recovery `UPDATE` on `baskrel_orders.guest_tracking`. Both and the reader need `SELECT` on that table, `order_contact_revisions`, `purchase_buyers` and `orders`, plus permission to lock the order (`UPDATE` on at least one order column). The reader also needs `SELECT` on `quote_lines`, `purchase_labels` and `shipments`. Include the [privacy grants](../how-to/operations/profile-retention.md).

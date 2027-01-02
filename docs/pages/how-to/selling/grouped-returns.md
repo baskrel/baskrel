@@ -1,5 +1,7 @@
 # Credit a returned kit or component
 
+For grouped counter purchases, [sell and return a kit at the register](grouped-pos.md).
+
 Use this Core integration for a completed [grouped web sale](checkout.md#reserve-a-kit-and-loose-goods-together). Use [ordinary returns](returns.md) for loose goods and legacy Pick-N purchases. Neither Storefront nor the `orders.return` staff tool accepts grouped targets.
 
 ## Check eligibility

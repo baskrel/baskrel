@@ -173,3 +173,9 @@ Ask to preview a quantity change or substitution before editing. Check the line,
 ## Which parcels have left for order 820?
 
 Ask an authorized operator to list the recorded shipments for the order. Check the carrier, tracking number and quantity of each item in each parcel. If two of three mugs shipped, one can still leave in a second parcel. The store can queue one notice per parcel. A queued notice alone does not confirm delivery. If the tracking number shows as redacted, treat it as unavailable. Ask the operator to check the parcel’s erasure time to confirm it was erased. An erased number cannot be recovered.
+
+## How do I sell and return a kit at the counter?
+
+A custom Core register can sell a grouped kit beside loose items. Start the cashier’s shift and check checkout permission. Review the choices, discounts, tax and total. Use commit_grouped_sale for an anonymous sale paid in full with exact cash, external terminal or manual tenders. Get fresh acceptance if terms change. After a lost reply check access and retry the same command. Verify the original receipt before printing. Never charge again to recover a receipt.
+
+In the original open session, verify the goods and confirm a credit for the original line or, if allowed, a unit or nested component. Only restock makes goods available. Confirm the tender refund separately against the original capture. A cash refund changes the drawer; the credit alone does not. These are register operations, not Storefront or staff MCP commands.

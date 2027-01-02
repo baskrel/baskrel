@@ -151,6 +151,7 @@ nav = [
       { "Credit a returned kit" = "how-to/selling/grouped-returns.md" },
     ] },
     { "Point of sale" = [
+      { "Sell and return a kit" = "how-to/selling/grouped-pos.md" },
       { "Split a payment" = "how-to/selling/pos.md" },
       { "Sell a verified extra unit" = "how-to/products/shortfalls.md" },
       { "Return a counter sale" = "how-to/selling/pos-returns.md" },

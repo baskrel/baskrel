@@ -175,6 +175,8 @@ Use `list_products_page` with a limit of 1–500. Supply empty text for the firs
 
 For [variant choices](../../how-to/products/staff-tools.md#review-a-choice-change), use the definition’s own revision. Encode the complete ordered `attributes` and `variants` arrays in one JSON object string. Each choice JSON field has a 32,768 character limit. Keep the whole [HTTP request](mcp.md) within 64 KiB after encoding.
 
+Staff tools do not settle [grouped counter sales](../../how-to/selling/grouped-pos.md), credit their components or approve register refunds.
+
 For grouped definitions, `definition_json` is the complete serialized `GroupedDefinition`, limited to 32,768 characters. The gateway also takes `preview` and `request_key` for replacement and pause. An empty revision creates; pause always needs a positive revision. A read can return a paused record. The host must authorize all referenced variants, physical stock keys and locations and bind nested revisions to the approval. See [grouped staff operations](../../how-to/products/bundles.md#manage-a-grouped-offering-through-staff-mcp).
 
 Include `description` in `variant_json`. For both upserts, an empty string clears a description or purchase note. See [catalogue text limits](../products/catalogue.md#text-limits).

@@ -1,5 +1,7 @@
 # Ring up a split-tender counter sale
 
+For grouped counter purchases, [sell and return a kit at the register](grouped-pos.md).
+
 A customer wants to pay part by terminal and the rest in cash. Use `baskrel-pos` for the tender plan and `baskrel-pos-postgres` for the durable sale. Your register application supplies the screens, [devices and terminal integration](../../reference/selling/register-hardware.md). The pickup demo has no cash drawer.
 
 ## Check a register close with staff tools

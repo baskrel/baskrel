@@ -341,7 +341,7 @@ async fn finish_return(
 
 /// Host-authorized physical receipt. Each tuple is (stock key, verified
 /// thousandths received, unique inventory command ID), sorted by stock key.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupedReturn {
     pub id: i64,
     pub expected: usize,
