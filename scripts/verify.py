@@ -58,11 +58,11 @@ def coverage(lines):
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+    return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=ROOT, text=True).strip()
 
 
 def clean(revision):
-    if git("rev-parse", "HEAD") != revision or git("status", "--porcelain"):
+    if git("rev-parse", "HEAD") != revision or git("status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Core revision changed or checkout is dirty")
 
 
@@ -88,7 +88,7 @@ cargo +stable llvm-cov report --ignore-filename-regex '(^|/)tools/' \
 def verify(report, work, picker):
     source = work / "source"
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("PG", "GIT_", "CARGO_LLVM_COV", "LLVM_PROFILE",
+           if not k.startswith(("PG", "CARGO_LLVM_COV", "LLVM_PROFILE",
                                 "CARGO_BUILD_", "CARGO_TARGET_", "NEXTEST_"))
            and k not in {"DATABASE_URL", "BASKREL_TEST_DATABASE_URL", "RUSTFLAGS",
                          "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTDOCFLAGS"}}
@@ -167,11 +167,16 @@ def main():
     for key in inputs:
         parser.add_argument("--" + key, dest=key)
     args = parser.parse_args()
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            del os.environ[key]
     pins = {key: vars(args)[key] for key in inputs if vars(args)[key] is not None}
     report = dict(passed=False, steps=[], failed_step=None, picker=pins or None)
     work = None
     try:
         with step(report, "revision"):
+            if Path(git("rev-parse", "--show-toplevel")).resolve() != ROOT:
+                raise ValueError("runner must be in the Core checkout root")
             report["revision"] = git("rev-parse", "HEAD")
             report["base"] = git("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}")
             if pins and (len(pins) != len(inputs) or pins["core-commit"] != report["revision"]
@@ -179,9 +184,16 @@ def main():
                 raise ValueError("supply both checkout paths and full commits, including this Core HEAD")
             lock = Path(__file__).open()
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if Path(tempfile.gettempdir()).resolve().is_relative_to(ROOT):
-                raise ValueError("set TMPDIR outside Core")
-            work = Path(tempfile.mkdtemp(prefix="baskrel-verify-")).resolve()
+            # gettempdir() probes candidates by writing a file. Validate first.
+            temp = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
+            roots = [ROOT]
+            if pins:
+                for key in ("core", "storefront"):
+                    pins[key] = str(Path(pins[key]).resolve())
+                roots.append(Path(pins["storefront"]))
+            if any(temp.is_relative_to(root) for root in roots):
+                raise ValueError("set TMPDIR outside both checkouts")
+            work = Path(tempfile.mkdtemp(prefix="baskrel-verify-", dir=temp))
             report["directory"] = str(work)
             print(report["revision"], "against", report["base"], work, file=sys.stderr)
         verify(report, work, [part for k, v in pins.items() for part in ("--" + k, v)])
