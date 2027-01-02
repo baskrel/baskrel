@@ -92,9 +92,19 @@ In a transaction, call `baskrel_reports_postgres::append` with a store-scoped ke
 
 For an edit, pass the revision the editor actually read. If two people edit revision 3, the first successful publication creates revision 4. On `Conflict`, roll back, load revision 4 and compare both edits before publishing again. Recheck the reader’s grants and select fresh authorized rows whenever you run a saved definition.
 
+## Reconcile tax by rate and place
+
+**How much tax did we collect at each rate last month?** Ask for tax detail, not current tax schedules. Pick the previous calendar month in store time. Match the currency, channel and dates in revenue. Start with first full payment and activity. This shows tax on recognized sales, not cash received or a filing decision.
+
+1. For each historical rate, code and place, add tax on goods, shipping and fees. Subtract the corresponding credits. Keep unknown codes and places separate. Compare the sum of net tax with revenue’s tax.
+2. A December sale has $10 goods and $2 shipping. At 5%, tax is $0.50 and $0.10. A second, compound 10% rate adds $1.05 and $0.21. December tax is $1.86.
+3. A January return of all goods credits $1.55 even if the second rate is now 12%. January activity shows −$1.55. Original-order view leaves December with $0.31 shipping tax. A cash refund has no further tax effect.
+
+Your application calls [the tax reader](../../reference/operations/reporting.md#historical-tax) with the revenue query. It supplies the staff interface and checks permissions again before sharing results.
+
 ## Report on products and tax from accepted orders
 
-Core has no ready product or tax report. Turn each accepted order into facts, then run your own schema. This program takes one order in memory through payment, completion and the return of one mug, then reports what is left.
+For a custom in-memory report, turn each accepted order into facts, then run your own schema. This program takes one order through payment, completion and the return of one mug, then reports what is left.
 
 Add `baskrel-cart`, `baskrel-orders`, `baskrel-reports`, `baskrel-tax` and `baskrel-values` to a new project.
 

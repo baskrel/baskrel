@@ -11,6 +11,16 @@ The `baskrel-reports` engine consumes one `Schema`, one `Definition`, field auth
 - `orders` has one row per contributing order, up to 10,000 rows. `snapshot.page(offset, limit)?` slices these rows in ascending order ID with a zero-based offset and positive limit. `revenue` has one aggregate row without the order ID. Use `baskrel_reports::render::csv(&snapshot.orders)` or `csv(&snapshot.revenue)` for complete filtered exports.
 - `sales` counts recognized orders. `aov` divides aggregate net merchandise by sales, rounded to cents with halves away from zero, blank for zero sales. Merchandise precedes discounts. Credit columns are positive reductions; shipping, fees and tax already reflect credits. `payments` counts captures. Receipts equal captures minus refunds. Amounts are minor units in tables and decimal amounts in CSV.
 
+## Historical tax
+
+Enable `revenue` on `baskrel-orders-postgres`. Install the payments schema and orders through `0030_tax_places.sql`. Grant readers `SELECT` on `baskrel_orders.tax_places` in addition to the revenue sources. Writers need `SELECT` on orders, quotes and tax places and `INSERT` on tax places.
+
+After accepting an order or adding a quote, call `tax::record(tx, store, order_id, revision, "CA-QC").await?` in that same transaction. Use revision zero for acceptance and the introducing revision for additions and substitutions. Supply the trusted jurisdiction used for the whole quote, not a street address or customer input. Keys are case-sensitive, 1–64 ASCII letters, digits or `._:-`. Omit the call if unknown. Repeat the same key on retry. Propagate errors: conflicting evidence, another store and late first writes fail.
+
+`tax::read(db, currency, &query, allow).await?` uses the [revenue query](#revenue-and-orders) and returns `Vec<tax::Row>`. Require `metrics::REQUIRED`, `channel` and `tax::REQUIRED` for the store and each matching order before replay. The latter covers `tax_detail`, `ppm`, `compound`, `code`, `place`, `goods`, `goods_credit`, `shipping_credit`, `fee_credit` and `net`. Deny unknown keys. Recheck before export or delivery. No saved dataset or staff MCP tool is installed.
+
+Rows group and sort by parts per million, compound flag, historical code and place. `None` means unknown. Goods include custom lines. `net` is goods, shipping and fee tax (`goods + shipping + fees`) less their positive credits, in minor units. Credits follow the original line’s place and settled components. `metrics::reconcile_with_sale` supplies the recognized sale time, if any, and `View::adjustment_dates` dates additions and credits. Core checks each order against revenue tax and rejects currency mismatches. See the [worked return](../../how-to/operations/reports.md#reconcile-tax-by-rate-and-place).
+
 ## Product classification
 
 Use `baskrel_reports_postgres::classification` with the orders and catalogue schemas in the same store database. Apply orders migration `0029_line_classifications.sql` after `0028`. These functions do not require the reports schema.

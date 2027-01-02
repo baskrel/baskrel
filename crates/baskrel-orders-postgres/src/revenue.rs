@@ -59,7 +59,11 @@ fn charges<C>(quote: &Quote<C, i64>) -> Charges {
         tax: t.tax.minor,
     }
 }
-fn history<C: Currency>(store: u64, id: u64, order: &Order<C, i64>) -> Result<History, Error> {
+pub(crate) fn history<C: Currency>(
+    store: u64,
+    id: u64,
+    order: &Order<C, i64>,
+) -> Result<History, Error> {
     let original = order.original();
     let mut revisions = Vec::new();
     for (i, r) in order.history().iter().enumerate() {
@@ -188,7 +192,7 @@ fn table(facts: Vec<Fact>) -> Result<Table, Error> {
 }
 
 // Unlike command replay this path must never lock the store's orders.
-async fn load_snapshot<C: Currency>(
+pub(crate) async fn load_snapshot<C: Currency>(
     tx: &mut crate::Tx<'_>,
     store: i64,
     id: i64,
@@ -215,19 +219,20 @@ async fn load_snapshot<C: Currency>(
     Ok(order)
 }
 
-/// Check current store-wide (`None`) and individual (`Some`) grants before loading histories.
-pub async fn read<C: Currency>(
-    db: &mut PgConnection,
+pub(crate) async fn begin<'a, C: Currency>(
+    db: &'a mut PgConnection,
     currency: C,
     q: &Query,
-    allow: impl Fn(u64, Option<u64>, &str) -> bool,
-) -> Result<Snapshot, Error> {
+    allow: &impl Fn(u64, Option<u64>, &str) -> bool,
+    keys: &[&str],
+) -> Result<(crate::Tx<'a>, i64, Vec<i64>), Error> {
     let store = crate::summary::validate_positive_u64(q.store)?;
     let permitted = |id| {
         metrics::REQUIRED
             .iter()
             .copied()
-            .chain(["aov", "channel"])
+            .chain(["channel"])
+            .chain(keys.iter().copied())
             .all(|k| allow(q.store, id, k))
     };
     if !permitted(None) {
@@ -251,6 +256,17 @@ pub async fn read<C: Currency>(
     if !ids.iter().all(|id| permitted(Some(*id as u64))) {
         return Err(Error::Unauthorized);
     }
+    Ok((tx, store, ids))
+}
+
+/// Check current store-wide (`None`) and individual (`Some`) grants before loading histories.
+pub async fn read<C: Currency>(
+    db: &mut PgConnection,
+    currency: C,
+    q: &Query,
+    allow: impl Fn(u64, Option<u64>, &str) -> bool,
+) -> Result<Snapshot, Error> {
+    let (mut tx, store, ids) = begin(db, currency, q, &allow, &["aov"]).await?;
     let mut facts = vec![];
     for id in ids {
         let order = load_snapshot(&mut tx, store, id, currency).await?;

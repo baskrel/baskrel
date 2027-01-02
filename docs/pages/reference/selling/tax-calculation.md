@@ -71,6 +71,10 @@ Every call takes an explicit policy. Subtotal mode brings the tax components of 
 
 An `Invoice` contains line assessments plus net, tax and gross totals. Each `Assessment` carries status and components with their original rates. For every settled line, net plus tax equals gross. Currency mismatch, missing rates or inconsistent rounding are errors. Returning a zero tax amount in place of an error would hide the failure.
 
+## Historical components
+
+Use [historical tax](../operations/reporting.md#historical-tax) for collections. Record the jurisdiction when saving each quote. Credits reverse settled component amounts, including rounding and compound rates. Neither a later schedule nor a current address supplies missing evidence.
+
 ## Errors
 
 `baskrel_tax::Error` has these variants. `baskrel-cart` returns them inside `Error::Tax`.

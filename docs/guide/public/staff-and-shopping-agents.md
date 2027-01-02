@@ -57,6 +57,12 @@ Ask for December’s accepted lines in store time, grouped by historical categor
 
 The store must supply the report. Staff need access to the order lines and all product fields used, plus catalogue access for the comparison. Catalogue search alone cannot answer the historical question.
 
+## How much tax did we collect at each rate last month?
+
+Ask for tax detail by rate, code and place for last month in store time. Start with first full payment and activity. Compare goods, shipping and fee tax less credits with the tax in revenue for the same currency and channel. A refund moves cash; it doesn’t reverse tax again. Leave unknown codes and places unassigned.
+
+The store must connect the Rust report to a staff tool and grant access to orders, payments and tax detail, including place. A tax schedule lists rules, not collections.
+
 ## What was our net revenue last week?
 
 Ask for paid sales and activity for last week in store time. Check currency and channel. Net merchandise excludes shipping, fees and tax. It deducts discounts and goods credits, not product costs. Average order value divides net merchandise by sales. A deposit adds receipts but not a sale. To assign a January return to a December sale, choose original order instead of activity. Refunds still count when recorded.

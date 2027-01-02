@@ -106,6 +106,8 @@ Use unique permitted string keys and string values in `profile_json`. The [examp
 
 ### Reporting and exports
 
+For “How much tax did we collect at each rate last month?”, use a store-supplied dataset backed by [historical tax](reporting.md#historical-tax). Check the tax detail, place, order and payment grants before aggregation. Schedule access alone cannot answer this question. There is no standalone tax collection command.
+
 The [revenue and orders reader](reporting.md#revenue-and-orders) is a Rust API, not a new MCP command. The store must expose an authorized saved report for these tools. Check revenue and payment grants as well as `RunReport` or `ExportCsv`.
 
 [Historical classification](reporting.md#product-classification) needs a store-supplied dataset for `reports.run`. Catalogue browsing alone shows only current information. No new staff tool or implicit grant applies.

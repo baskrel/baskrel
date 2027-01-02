@@ -1706,7 +1706,7 @@ async fn renamed_schedule_preserves_the_codes_on_an_accepted_order() {
     import_schedules_csv(&mut tx, b"country,region,postal_prefix,tax_class,kind,effective_from_ms,effective_to_ms,code,ppm,compound,priority
 T39,,,standard,taxable,0,20,local,100000,true,0
 T39,,,standard,taxable,0,20,base,50000,false,1
-T39,,,standard,taxable,20,,renamed,100000,true,0
+T39,,,standard,taxable,20,,renamed,120000,true,0
 T39,,,standard,taxable,20,,base,50000,false,1
 ").await.unwrap();
     let original = resolve(&mut tx, &place, "standard", 10).await.unwrap();
@@ -1736,6 +1736,108 @@ T39,,,standard,taxable,20,,base,50000,false,1
 
     let current = resolve(&mut db, &place, "standard", 20).await.unwrap();
     assert_eq!(current.rates[1].code.as_deref(), Some("RENAMED"));
+    #[cfg(feature = "revenue")]
+    {
+        use baskrel_orders_postgres::{
+            revenue::{Basis, Query, View},
+            tax,
+        };
+        baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+        let shipping = Line {
+            id: 2,
+            kind: Kind::Shipping(Money::from_minor(200, Cash::A)),
+            treatment: original.as_treatment(),
+        };
+        let sale = Order::new(
+            quote(&[line, shipping], Promotion::None, RoundAt::Line).unwrap(),
+            stamp(10),
+        )
+        .unwrap();
+        transaction(&mut db, async |tx| {
+            accept(
+                tx,
+                40393,
+                &baskrel_orders_postgres::OrderMeta::for_store(390),
+                &sale,
+            )
+            .await?;
+            tax::record(tx, 390, 40393, 0, "T39").await?;
+            use baskrel_orders::payments::{Kind, Payment};
+            let mut capture = command(
+                403930,
+                0,
+                Action::Payment(Payment {
+                    id: 403930,
+                    kind: Kind::Capture,
+                    amount: Money::from_minor(1386, Cash::A),
+                }),
+            );
+            capture.stamp = stamp(15);
+            apply(tx, 40393, Cash::A, capture).await?;
+            let mut complete = command(403932, 1, Action::Complete);
+            complete.stamp = stamp(21);
+            apply(tx, 40393, Cash::A, complete).await?;
+            let mut c = command(
+                403931,
+                2,
+                Action::Return {
+                    line_id: 1,
+                    quantity: Quantity::from_thousandths(1000, 3),
+                },
+            );
+            c.stamp = stamp(30);
+            apply(tx, 40393, Cash::A, c).await?;
+            Ok::<_, Error>(())
+        })
+        .await
+        .unwrap();
+        let mut q = Query::new(390, 0..20, 2);
+        q.basis = Basis::Paid;
+        let allow = |s, _, _: &str| s == 390;
+        let rows = tax::read(&mut db, Cash::A, &q, allow).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].ppm, rows[0].goods, rows[0].shipping),
+            (50000, 50, 10)
+        );
+        assert_eq!(
+            (
+                rows[1].code.as_deref(),
+                rows[1].place.as_deref(),
+                rows[1].goods,
+                rows[1].shipping
+            ),
+            (Some("LOCAL"), Some("T39"), 105, 21)
+        );
+        q.view = View::OriginalOrder;
+        let rows = tax::read(&mut db, Cash::A, &q, allow).await.unwrap();
+        assert_eq!(
+            (rows[1].goods, rows[1].goods_credit, rows[1].net),
+            (105, 105, 21)
+        );
+        q.view = View::Activity;
+        q.period = 30..31;
+        let rows = tax::read(&mut db, Cash::A, &q, allow).await.unwrap();
+        assert_eq!((rows[0].net, rows[1].net), (-50, -105));
+        assert_eq!(rows[1].place.as_deref(), Some("T39"));
+        transaction(&mut db, async |tx| {
+            tax::record(tx, 390, 40393, 0, "T39").await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            transaction(&mut db, async |tx| tax::record(tx, 390, 40393, 0, "NEW")
+                .await)
+            .await,
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            tax::read(&mut db, Cash::A, &q, |_, id, k| id.is_none()
+                || k != "place")
+            .await,
+            Err(Error::Unauthorized)
+        ));
+    }
     let saved: Order<Cash, i64> = transaction(&mut db, async |tx| load(tx, 39001, Cash::A).await)
         .await
         .unwrap();
@@ -1801,6 +1903,64 @@ mod buyers;
 
 #[path = "orders/classification.rs"]
 mod classification;
+
+#[cfg(feature = "revenue")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn tax_preserves_unknowns_and_rejects_mixed_currency() {
+    use baskrel_orders_postgres::{
+        OrderMeta,
+        revenue::{Basis, Query},
+        tax,
+    };
+    let mut db = db().await;
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let meta = OrderMeta::for_store(4039);
+    transaction(&mut db, async |tx| {
+        accept(tx, 40391, &meta, &basket(1000)).await
+    })
+    .await
+    .unwrap();
+    let mut q = Query::new(4039, 0..20, 2);
+    q.basis = Basis::Accepted;
+    let allow = |s, _, _: &str| s == 4039;
+    let rows = tax::read(&mut db, Cash::A, &q, allow).await.unwrap();
+    assert_eq!(
+        (&rows[0].place, &rows[0].code, rows[0].net),
+        (&None, &None, 69)
+    );
+    assert!(
+        transaction(&mut db, async |tx| tax::record(tx, 4039, 40391, 0, "NEW")
+            .await)
+        .await
+        .is_err()
+    );
+    let other = Line {
+        id: 1,
+        kind: Kind::Product {
+            unit_price: Money::from_minor(100, Cash::B).per(3i64),
+            quantity: Quantity::from_thousandths(1000, 3),
+            eligible: false,
+        },
+        treatment: Treatment::Exempt,
+    };
+    let order = Order::new(
+        quote(&[other], Promotion::None, RoundAt::Line).unwrap(),
+        stamp(10),
+    )
+    .unwrap();
+    transaction(&mut db, async |tx| accept(tx, 40392, &meta, &order).await)
+        .await
+        .unwrap();
+    assert!(matches!(
+        tax::read(&mut db, Cash::A, &q, allow).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        tax::read(&mut db, Cash::A, &q, |_, _, _| false).await,
+        Err(Error::Unauthorized)
+    ));
+}
 
 #[cfg(feature = "revenue")]
 #[tokio::test]

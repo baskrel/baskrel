@@ -507,3 +507,5 @@ pub async fn load<C: Currency, U: Copy + Eq + From<i64>>(
 
 #[cfg(feature = "revenue")]
 pub mod revenue;
+#[cfg(feature = "revenue")]
+pub mod tax;
