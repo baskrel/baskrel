@@ -79,6 +79,12 @@ Ask to schedule a digest only for authorized recipients. The store checks the au
 
 Ask for register reconciliation for the complete trading day. Check gross and cash differences against every close. Missing access to one close or a required field prevents reconciliation. The comparison leaves the evidence and drawer unchanged.
 
+## Why did sales fall compared with last December?
+
+Ask for daily net merchandise sales for both Decembers in store time. Use the same currency, channel, paid date and activity view. Compare equal portions of each month. A drop from $1,000 to $800 is −$200 or −20%. A zero starting amount has no percentage change.
+
+Check sale counts, discounts and credits. Open the contributing orders for a low day and check every page against its total. The store must connect the comparison reader; the standard staff report tool runs one period at a time. A changed assignment requires a fresh permission check and a new result. This guide cannot read live sales.
+
 ## What do I need to reorder this week?
 
 Ask your staff assistant to list low stock at a specific location. With the inventory tool enabled and permission to use it, you can see which variants have reached or fallen below their thresholds. The store can set a default and choose a different threshold for a variant. A drop across the threshold queues one alert. Stock must rise above it before another drop can queue a new alert. Your store arranges delivery.

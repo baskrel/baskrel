@@ -2,6 +2,7 @@
 use crate::{Currency, Error};
 use baskrel_cart::{Kind as Line, Quote};
 use baskrel_orders::{Action, Order, payments::Kind as Tender};
+use baskrel_reports::comparisons::{self, Baseline, Change, Grain, Series};
 use baskrel_reports::{
     Calculation, Column, Definition, Fact, Kind, Operation, Schema, Table,
     metrics::{self, Charges, Credit, Event, History, Revision},
@@ -11,6 +12,7 @@ pub use baskrel_reports::{
     metrics::{Basis, View},
 };
 use sqlx::{Connection, PgConnection};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub struct Query {
@@ -219,6 +221,61 @@ pub(crate) async fn load_snapshot<C: Currency>(
     Ok(order)
 }
 
+/// Check current store-wide (`None`) and individual (`Some`) grants before loading histories.
+pub async fn read<C: Currency>(
+    db: &mut PgConnection,
+    currency: C,
+    q: &Query,
+    allow: impl Fn(u64, Option<u64>, &str) -> bool,
+) -> Result<Snapshot, Error> {
+    let histories = load(db, currency, q, &allow, &["aov"]).await?;
+    snapshot(&histories, currency, q, q.period.clone(), &allow)
+}
+
+pub struct Comparison {
+    pub current: Series<Snapshot>,
+    pub baseline: Series<Snapshot>,
+    pub unequal: bool,
+    /// Numeric revenue totals available on both sides, keyed by column.
+    pub changes: BTreeMap<String, Change>,
+}
+
+/// Read both series and their contributing orders under one authorization.
+/// Repeat with current authority for each subsequent drill-down request.
+pub async fn compare<C: Currency>(
+    db: &mut PgConnection,
+    currency: C,
+    q: &Query,
+    zone: &str,
+    grain: Grain,
+    baseline: Baseline,
+    allow: impl Fn(u64, Option<u64>, &str) -> bool,
+) -> Result<Comparison, Error> {
+    let plan =
+        comparisons::plan(zone, q.period.clone(), grain, baseline).map_err(|_| Error::Invalid)?;
+    let histories = load(db, currency, q, &allow, &["aov", "comparison"]).await?;
+    let report = |period| snapshot(&histories, currency, q, period, &allow);
+    let current = plan.current.series(report)?;
+    let baseline = plan.baseline.series(report)?;
+    let revenue = &current.total.revenue;
+    let changes = revenue
+        .columns
+        .iter()
+        .zip(&revenue.totals)
+        .zip(&baseline.total.revenue.totals)
+        .filter_map(|((col, a), b)| match (a, b) {
+            (Cell::Number(a), Cell::Number(b)) => Some((col.key.clone(), Change::between(*a, *b))),
+            _ => None,
+        })
+        .collect();
+    Ok(Comparison {
+        current,
+        baseline,
+        unequal: plan.unequal,
+        changes,
+    })
+}
+
 pub(crate) async fn begin<'a, C: Currency>(
     db: &'a mut PgConnection,
     currency: C,
@@ -259,23 +316,38 @@ pub(crate) async fn begin<'a, C: Currency>(
     Ok((tx, store, ids))
 }
 
-/// Check current store-wide (`None`) and individual (`Some`) grants before loading histories.
-pub async fn read<C: Currency>(
+async fn load<C: Currency>(
     db: &mut PgConnection,
     currency: C,
     q: &Query,
-    allow: impl Fn(u64, Option<u64>, &str) -> bool,
-) -> Result<Snapshot, Error> {
-    let (mut tx, store, ids) = begin(db, currency, q, &allow, &["aov"]).await?;
-    let mut facts = vec![];
+    allow: &impl Fn(u64, Option<u64>, &str) -> bool,
+    additional: &[&str],
+) -> Result<Vec<History>, Error> {
+    let (mut tx, store, ids) = begin(db, currency, q, allow, additional).await?;
+    let mut histories = Vec::with_capacity(ids.len());
     for id in ids {
         let order = load_snapshot(&mut tx, store, id, currency).await?;
-        let h = history(q.store, id as u64, &order)?;
+        histories.push(history(q.store, id as u64, &order)?);
+    }
+    tx.commit().await?;
+    Ok(histories)
+}
+
+fn snapshot<C: Currency>(
+    histories: &[History],
+    currency: C,
+    q: &Query,
+    period: Range<i64>,
+    allow: &impl Fn(u64, Option<u64>, &str) -> bool,
+) -> Result<Snapshot, Error> {
+    let mut facts = vec![];
+    for h in histories {
+        let id = h.order;
         let r = metrics::reconcile(
             q.store,
             currency.code(),
-            &h,
-            q.period.clone(),
+            h,
+            period.clone(),
             q.basis,
             q.view,
             |s, i, k| allow(s, Some(i), k),
@@ -312,7 +384,6 @@ pub async fn read<C: Currency>(
             cells,
         });
     }
-    tx.commit().await?;
     let orders = table(facts)?;
     let (columns, totals): (Vec<_>, Vec<_>) = orders
         .columns
