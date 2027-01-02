@@ -222,3 +222,7 @@ Routine bundle upserts also reject a zero fixed price. A fee override accepts a 
 Routine upserts cannot archive products or variants, edit archived records, deactivate active bundles or option groups, or reactivate inactive ones. An option group edit also rejects a change of scope, removal of an existing choice or making a required group optional.
 
 See [catalogue tool calls and denials](../../how-to/products/staff-tools.md) for worked requests.
+
+## Private variant costs
+
+Use [standard costs](../operations/reporting.md#variant-costs) for a variant’s cost per selling unit. A change affects future sales only. Cost is separate from regular and sale prices, variant browse results, feeds and public search.

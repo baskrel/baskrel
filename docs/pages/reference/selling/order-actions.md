@@ -124,3 +124,7 @@ For one authorized order, `line_history(tx, id, through)` returns configured pur
 The [PostgreSQL command](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/src/revisions.rs) adds a command ID unique within the order. Identical retries return the recorded revision with `replayed: true`. On [acceptance and `Add` retries](../transactions.md#acceptance-and-revisions), changing or omitting a saved tax code causes a conflict. For a component without a saved code, the adapter ignores an incoming code and leaves the snapshot unchanged. All other quote terms must match. A changed command needs a new decision. An order-only action cannot change physical stock.
 
 Related operations include [substitution and increase](../../how-to/selling/edits.md), [cancellation](../../how-to/selling/cancellations.md), [returns](../../how-to/selling/returns.md) and [fulfilment stages](../../how-to/selling/fulfilment.md).
+
+## Cost history
+
+Use the [original or corrected cost](../operations/reporting.md#variant-costs) of each accepted or added variant. Record corrections separately from order edits. Neither a cost change nor a correction changes the amount the customer owes.

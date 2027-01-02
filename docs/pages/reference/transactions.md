@@ -50,6 +50,8 @@ The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel
 
 For [classification history](operations/reporting.md#product-classification), call `classification::record` in the order transaction at revision zero and again for each new product in an `Action::Add` quote, including a substitution. Use the receipt’s revision and new line ID. Keep the replaced line’s evidence for credits. This optional report snapshot does not replace `PurchaseLabel`, `LineChoices` or `save_line_metadata` and does not change buyer history.
 
+For [variant costs](operations/reporting.md#variant-costs), follow classification with `costs::snapshot` before committing each new line. Include retries. A later catalogue edit cannot replace the accepted amount.
+
 ## Acceptance and revisions
 
 Before authenticated checkout, buyer lookup or corrections, migrate orders through `0028_grouped_returns.sql` even without POS or guest tracking. Every acceptance retry needs `SELECT` on `baskrel_orders.buyer_assignments` and `baskrel_orders.grouped_sales`, even for ordinary orders with `buyers` disabled. Reductions, replacements and returns also need `SELECT` on `baskrel_orders.grouped_lines` for ordinary and grouped orders. Readers replaying [grouped credits](../how-to/selling/grouped-returns.md) need `SELECT` on `grouped_sales`, `grouped_lines` and `grouped_returns`. See [grouped order history](../how-to/selling/grouped-history.md) for writer grants.

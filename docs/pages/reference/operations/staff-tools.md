@@ -286,3 +286,7 @@ The `mcp` feature on `baskrel-jobs-postgres` exposes `mcp::tools()`, `mcp::execu
 ## Forms and triage
 
 `baskrel-forms-postgres` exports Rust operations for `submit`, `load`, `list` and `transition_status`. It ships no `forms.*` tool registry. A store exposing these operations to staff owns the permission model, field projection and tool names. The [enquiry workflow](../../how-to/operations/forms.md) covers status transitions and the mail integration.
+
+## Private cost access
+
+`catalog.get_variant` and `catalog.list_variants` do not expose costs. Neither `Browse` nor a price edit grants cost access. Use separate store actions for [cost reads, writes and audited corrections](reporting.md#variant-costs). There is no built-in cost MCP command. For a store-supplied `reports.run` dataset, enforce line, cost and profit permissions before returning any result, including exports.

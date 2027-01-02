@@ -22,6 +22,17 @@ Suppose a $20 tea sold as `OLD` in Christmas and Gifts, with Christmas primary. 
 
 Ask staff for the date basis, grouping and number of unknown lines. Keep missing evidence distinct from known products without a primary category. The store must [save and read the classification](../../reference/operations/reporting.md#product-classification) to supply this report.
 
+## Check what goods cost when sold
+
+**What did these mugs cost when sold?** Ask for the original unit cost in order history, not today’s catalogue cost. Use the corrected view to include approved fixes. Ask for the reason, previous amount and staff member if the figures differ.
+
+1. Set the variant’s **standard cost** per selling unit in the sale currency. Leave an unknown cost unset. Enter zero only for goods known to cost nothing.
+2. Sell two mugs at $10 each with a $3 standard cost. Change the standard to $4 and add another $10 mug. The first pair still costs $6. The new line costs $4.
+3. Return one of the first pair for a $10 merchandise credit. The two mugs kept by the buyer account for $20 net merchandise and $7 cost, leaving $13. A refund alone does not establish that the returned mug is fit for resale. This comparison does not measure stock losses.
+4. If the first pair was donated, correct that line to zero with a reason. The corrected comparison shows $16 left; the original still shows $13. Do not change the catalogue to fix a past sale.
+
+Your store must [record costs at sale time](../../reference/operations/reporting.md#variant-costs) and provide the staff controls. If a cost is unknown, show the gap rather than claiming profit for that line.
+
 ## Reconcile one order
 
 A buyer accepts an order in December. Goods cost $100 before a $15 discount. Shipping is $5, fees $1 and tax $9. Net merchandise is $85. The **gross** amount due is $100. Its match with the original merchandise price is a coincidence.

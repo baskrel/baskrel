@@ -46,7 +46,7 @@ baskrel-pricing = { path = "../baskrel-pricing" }
 
 [dev-dependencies]
 baskrel-catalog-postgres = { path = "../baskrel-catalog-postgres" }
-baskrel-reports-postgres = { path = "../baskrel-reports-postgres" }
+baskrel-reports-postgres = { path = "../baskrel-reports-postgres", features = ["line-costs"] }
 http = "1"
 base64 = "0.23"
 baskrel-access-postgres = { path = "../baskrel-access-postgres" }

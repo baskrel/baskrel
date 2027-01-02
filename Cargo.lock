@@ -862,6 +862,7 @@ dependencies = [
  "baskrel-mail",
  "baskrel-mail-postgres",
  "baskrel-mcp",
+ "baskrel-orders-postgres",
  "baskrel-postgres",
  "baskrel-reports",
  "hmac",

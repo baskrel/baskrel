@@ -90,3 +90,9 @@ These examples require a store with the corresponding tools enabled. In the loca
 - “Montre-moi les formats disponibles pour moins de 20 $.”
 
 Copying an example does not run it. Ask your agent which tools are available to your profile first.
+
+## What did these mugs cost when sold?
+
+Ask authorized staff for the original unit costs on the order lines. Two $10 mugs sold at a $3 cost keep that cost even after a third sells at a $4 cost. Return one of the first two and the remaining mugs cost $7 against $20 net merchandise. Ask for the corrected view and audit reason separately. A missing cost is not zero.
+
+The store must record the costs and provide a protected report. Catalogue browsing cannot reveal them. Reading and changing costs require separate grants. Never use a shopper assistant for this task.
