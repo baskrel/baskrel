@@ -14,6 +14,30 @@ Keep Cargo registry publishing disabled. Source contributions should exclude bui
 
 For grouped catalogue or credit arithmetic changes, see the isolated [fuzz checks](fuzz/README.md) for bounded runs and failure replay.
 
+## Compare the Grouped Product picker with Core
+
+Run this extra comparison when a change crosses the optional Storefront picker and Core's composition, cart or checkout interfaces. For Core alone, start with the [workspace checks](README.md#verify-changes) and [grouped regression tests](fuzz/README.md).
+
+Use a non-root Unix account, Python 3.9+, Git, stable Rust through rustup and PostgreSQL 15+ server tools (`initdb` and `pg_ctl` on PATH or available through `pg_config`). Cargo needs the locked registry dependencies in its cache or access to fetch them. Use two trusted, clean checkout roots. Storefront must include `custom/grouped-picker` with independent occurrences; Core must include the grouped checkout example and test seed. Keep both checkouts unchanged throughout the run.
+
+From the Core checkout containing the runner, replace the paths and expected commits below with the pair under review. The example pins identify one compatible pair; the Core input can predate the runner. Use full IDs from the review, not branch names or IDs calculated from whatever is currently checked out.
+
+```sh
+python3 -I -B scripts/check-picker.py \
+  --core /absolute/path/to/core \
+  --core-commit c0dbf85d34c94adbadbd767a5faa161d38d420da \
+  --storefront /absolute/path/to/storefront \
+  --storefront-commit b9659e3551a85072cc587f329acad96ab2548947
+```
+
+Expect both IDs, a picker result, a PostgreSQL result and `Picker comparison passed`. Record the runner revision too. The [fixture](scripts/picker/main.rs) sends forms through Axum in process. It checks two sessions, edits that swap nested finishes, a changed offer revision at 100 CAD cents and a rise to 110. Neither stale acceptance may edit the cart. After fresh acceptance, two different recipes and a loose item total 270 cents. A competing hold forces a shortage; releasing it permits checkout. A retry after the catalogue entry is paused must preserve both recipes without a second hold.
+
+The runner uses a temporary Cargo workspace and target outside both inputs, a fresh database and a private Unix socket under `/tmp`. Set `TMPDIR` outside the checkouts with space for a clean build. Do not supply a database URL. The synthetic host uses in-memory sessions, single-use review tokens and fictional stock. It does not exercise browser JavaScript, authentication, payments, production wiring or concurrent store updates.
+
+- For a pin or dirty-checkout error, inspect `git status --short` and `git rev-parse HEAD` in each input. Use a separate clean checkout rather than discarding local work.
+- For a lock or source error, check the selected revisions against [the fixture manifest](scripts/picker/manifest.in) and its [lock](scripts/picker/lock.in). A dependency or Core version change may require a reviewed fixture lock update. Never change a store pin to make the comparison pass.
+- Run `python3 -I -B scripts/test_check_picker.py` to check rejected IDs and cluster cleanup on a failed comparison. For a failing scenario, rerun the same pair and inspect the first failing assertion. See the [design](docs/superpowers/specs/2027-01-02-contributor-verification-design.md) for the boundaries of these checks.
+
 ## Keep Storefront instructions current
 
 Use [Start here](docs/pages/how-to/storefront/start.md) for setup choices and the [CLI reference](docs/pages/reference/storefront.md) for defaults. Link to those pages from shorter guides. When a workflow changes, review the Storefront README and agent instructions, the landing page, the public MCP guide and the affected tutorials together.
