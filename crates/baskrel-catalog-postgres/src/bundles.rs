@@ -191,6 +191,7 @@ pub async fn upsert_bundle(
                      updated_by = $11,
                      updated_at_ms = $12
                  WHERE store = $1 AND parent_variant_id = $2 AND revision = $3
+                   AND grouped_definition IS NULL
                  RETURNING store, parent_variant_id, min_slots, max_slots, currency,
                            fixed_price_minor, tax_class, active, revision, updated_by, updated_at_ms",
             )
@@ -324,7 +325,7 @@ pub async fn load_bundle(
                     WHERE c.store = b.store AND c.parent_variant_id = b.parent_variant_id
                 ), '[]'::jsonb)::text AS children_json
          FROM baskrel_catalog.bundles b
-         WHERE b.store = $1 AND b.parent_variant_id = $2",
+         WHERE b.store = $1 AND b.parent_variant_id = $2 AND b.grouped_definition IS NULL",
     )
     .bind(store_i64)
     .bind(parent_variant_id)
@@ -358,7 +359,8 @@ pub(crate) async fn load_bundle_by_parent(
                     WHERE c.store = b.store AND c.parent_variant_id = b.parent_variant_id
                 ), '[]'::jsonb)::text AS children_json
          FROM baskrel_catalog.bundles b
-         WHERE b.store = $1 AND b.parent_variant_id = $2 AND b.active = true AND b.currency = $3",
+         WHERE b.store = $1 AND b.parent_variant_id = $2 AND b.active = true AND b.currency = $3
+           AND b.grouped_definition IS NULL",
     )
     .bind(store_i64)
     .bind(parent_variant_id)
@@ -431,6 +433,7 @@ impl BundleCatalog<Transaction<'_, Postgres>> for PgBundleCatalog {
                AND b.parent_variant_id = ANY($2)
                AND b.active = true
                AND b.currency = $3
+               AND b.grouped_definition IS NULL
              ORDER BY b.parent_variant_id ASC",
         )
         .bind(store_i64)

@@ -4,6 +4,52 @@ A customer orders two identical boxes. Each box contains three pieces, with up t
 
 Use a **custom Core integration** with Pick-N bundle rules when the customer chooses the contents. The **starter Storefront** import does not create a picker or bundle definitions. A [selling unit](variants.md) is simpler when every box always draws twelve pieces from one SKU.
 
+## Define a nested grouped product in Rust
+
+For a complete workflow, [sell and reconcile a Grouped Product](grouped.md).
+
+The `baskrel_catalog::bundle` API also accepts multiple selection groups and nested grouped products. It can assess availability from host-supplied facts. The PostgreSQL adapter can save these definitions, but does not price, reserve or sell them. Existing Pick-N database and sale APIs remain unchanged. Do not use these definitions for checkout until your integration supplies those missing steps.
+
+### Save and inspect grouped definitions
+
+Run the catalogue migrations through `0009_grouped.sql` after stopping older readers and writers. In a READ COMMITTED transaction, call `upsert_grouped` with a definition, store, active flag, actor and server time. Pass `None` for a new parent or the observed revision for an edit or pause. Save child definitions first; every referenced choice must be a variant in the same store. A missing child, cycle or invalid graph is rejected. On conflict reload and review before trying again.
+
+An edit that changes a child also validates its existing ancestors, so it cannot leave a parent beyond the graph limits. This check is bounded to 255 reverse dependants and 4,096 total graph visits. `TooComplex` means the edit was not accepted; simplify or split the affected definitions and review the result. Pausing an unchanged definition does not run that reverse-dependant check.
+
+`load_grouped` reads one definition, including paused entries. `load_active_grouped_graph` returns the active reachable definitions and each revision, or rejects an inactive or missing member. Both operations are trusted Rust APIs, not staff authorization. Check current grants, scope, confirmation and replay in the host before exposing a staff route.
+
+### Manage a grouped offering through staff MCP
+
+An authorized staff member can ask: “Show grouped variant 50, then prepare to pause revision 1.” The host can register `catalog.get_grouped`, `catalog.replace_grouped` and `catalog.pause_grouped` through the staff gateway. Read requires `CatalogPermission::Read`; replacement requires `ReplaceGrouped` and Read, and pause requires `DeactivateBundle` and Read. The replacement and pause use confirmation in the legacy policy. An adopted policy can require additional approval. Read and write decisions are separate.
+
+For replacement, provide the complete `definition_json` and an empty `expected_revision` to create, or the observed revision to edit. Save child definitions first. Pause takes the parent ID and its revision. Supply `preview` and `request_key` through the gateway; retry the exact request with the same key after a lost reply. A changed payload under that key is rejected. A completed receipt does not reactivate a paused offering. These tools do not reactivate a paused definition.
+
+The example staff host checks scope for the parent, each choice, physical stock variant and location before disclosure or mutation. It stores protected input in the expiring private input table and rechecks authority, scope and nested revisions after approval. Adapt those checks to the store's own assignments and stock-key mapping. Do not expose the trusted raw catalogue writes directly to untrusted clients. See [staff MCP](../operations/staff-mcp.md) for adoption and receipt handling.
+
+The active graph read and grouped writes take a transaction-scoped advisory lock for the store. Take it before other catalogue locks, keep transactions short and use the returned facts only within that transaction. A graph read does not check product publication, variant status, channel eligibility, prices, tax, stock or holds. The host must check those facts and reserve stock in the same acceptance transaction. The shared bundle row is the single authority for a parent: a grouped definition cannot overwrite a Pick-N definition or vice versa. Do not interpret the legacy price and slot columns of a grouped row as an offer.
+
+1. Create a `GroupedDefinition` for each parent variant. Give each group a positive ID unique within that parent, inclusive slot bounds and choices with positive repeat limits. Set the parent bounds across its immediate groups. An optional group has a zero minimum. Slots and configured products are whole units.
+2. Use `ChoiceTarget::Grouped` to reference another definition by its parent variant ID. For a physical leaf, supply the location, physical stock variant and positive thousandths consumed per slot. Different choices may share a physical stock key.
+3. Choose `GroupedPricing::Fixed`, `Dynamic` or `BasePlus` and a `GroupedReturnPolicy`. Choose `WholeLine` unless the store opts into [unit or component returns](../selling/grouped-returns.md). These fields record intended terms only: they do not calculate prices or authorize returns. Persist the accepted terms and revision separately from composition.
+4. Call `PreparedGrouped::new` with the complete definition graph. It rejects missing references, cycles, impossible bounds and excessive definitions or depth. Call `expand` with a complete `GroupedSelection` and a positive whole product quantity in thousandths. Each pick is a per-unit count; nested picks include their own selection.
+5. Keep `ExpandedGrouped::selection` as the canonical composition identity. It includes parent, group, choice, count and recursive selection, but not product quantity, price or revision. Use each leaf's `path` and `selection_path` to retain the original composition; indices refer to the canonical picks at each level. Leaves sharing a stock key remain separate. Aggregate them with checked arithmetic before stock operations.
+
+`PreparedGrouped::from_pick_n` and `GroupedSelection::from_pick_n` adapt an existing three-byte-currency Pick-N definition and selection. They do not change stored data. The grouped API limits a graph to 256 definitions, 4,096 group/choice entries and 32 levels; a selection is limited to 4,096 nodes and picks. Duplicate rows for the same choice and nested composition are rejected rather than combined. Distinct nested compositions of the same choice remain distinct and share that choice's repeat limit.
+
+An ordinary independent item can still be added as a normal cart line. Expansion calculates demand, not a stock promise. Check eligibility, competing demand, price, tax and accepted terms in the host; reserve stock in the order transaction.
+
+## Check a mix against current stock
+
+Ask: “Can this partial mix be completed, and how many copies of the finished mix can I buy?”
+
+1. Gather current channel-eligible parent and choice variant IDs, physical stock remaining after holds, and other basket demand. Pass these as `GroupedStockFacts`. Stock keys are `(location_id, stock_variant_id)` and quantities are thousandths. Missing stock keys mean zero; demand exceeding stock leaves zero for that key.
+2. Pass the partial `GroupedSelection` to `PreparedGrouped::can_complete`. Existing picks are lower bounds, including nested picks. `Ok(true)` means at least one completion fits these facts; it does not return or reserve that completion. `Ok(false)` means none fits. Handle `GroupedCapacityError::LimitExceeded` as indeterminate, not as sold out. Invalid input and arithmetic failures are errors too.
+3. For a **complete** selection, call `maximum_identical`. `GroupedMaximum::Finite(n)` counts whole identical products after combining shared physical stock keys; `Unbounded` means the recipe has no physical stock demand, not that policy allows unlimited sales. Check commercial and order limits separately.
+
+Completion search is deterministic and limited to 50,000 states, 128 additions, 256 selection nodes and picks, and 4,096 stock or demand entries per map. Large or complex requests can return `LimitExceeded` even when a completion exists. Nested picks with a count greater than one share the same eventual child recipe. Repeat a grouped choice in separate picks to express distinct child recipes.
+
+These are read-only estimates for the supplied snapshot. The host owns current eligibility, inventory, other demand and transaction boundaries. Recheck and reserve under the store's normal locking rules before accepting a sale. The decisions do not change prices, tax, orders, report views or columns.
+
 ## Ask your assistant
 
 With [staff tools](../operations/staff-mcp.md) registered by your host, an assistant can prepare a pause for a bundle. Pausing needs a person's confirmation.

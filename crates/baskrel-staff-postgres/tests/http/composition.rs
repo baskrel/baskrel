@@ -108,6 +108,547 @@ fn scope(actor: Actor, store: u64) -> Option<Scope> {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn grouped_replace_is_confirmed_once_and_exact_retry_recovers_receipt() {
+    let store = 891;
+    let (mut db, token, mut device, current) = shop(store, staff::adopt(1, &[]).unwrap()).await;
+    sqlx::query("CREATE SCHEMA staff_grouped_replace_test")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("SET search_path = staff_grouped_replace_test, public")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    staff::install_private_inputs(&mut db).await.unwrap();
+    sqlx::query("UPDATE baskrel_access.profiles SET grants=array_append(grants,$2) WHERE store=$1 AND profile=8")
+        .bind(store as i64)
+        .bind(i64::from(Grant::Catalog(ReplaceGrouped).code()))
+        .execute(&mut db).await.unwrap();
+    sqlx::query("UPDATE baskrel_access.profiles SET grants=array_append(grants,$2) WHERE store=$1 AND profile=8")
+        .bind(store as i64)
+        .bind(i64::from(Grant::Catalog(DeactivateBundle).code()))
+        .execute(&mut db).await.unwrap();
+    let original = json!({
+        "parent_variant_id":10, "min_slots":1, "max_slots":1,
+        "pricing":"Dynamic", "return_policy":"WholeLine",
+        "groups":[{"id":1,"min_slots":1,"max_slots":1,"choices":[
+            {"variant_id":30,"max_count":1,"target":{"Physical":{
+                "location_id":1,"stock_variant_id":30,"quantity_thousandths":1000
+            }}}
+        ]}]
+    });
+    let definition = serde_json::from_value(original.clone()).unwrap();
+    let mut tx = db.begin().await.unwrap();
+    catalog::upsert_grouped(&mut tx, store, &definition, true, None, 7, NOW)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut updated = original.clone();
+    updated["return_policy"] = json!("Component");
+    let gateway = configured::<StaffCommand>(store, || NOW);
+    let tools = staff::registry().unwrap();
+    let allowed = Cell::new(true);
+    let original_location = Cell::new(true);
+    let resolve = |actor| {
+        if allowed.get() {
+            scope(actor, store).map(|mut scope| {
+                if original_location.get() {
+                    scope.channels.insert(1, "web".into());
+                }
+                scope.channels.insert(2, "web".into());
+                scope
+            })
+        } else {
+            None
+        }
+    };
+    let mut host = Store::new(&resolve, &[5; 32]);
+    let args = json!({
+        "definition_json": serde_json::to_string(&updated).unwrap(),
+        "expected_revision": "1", "preview": false, "request_key": "grouped-1"
+    });
+    let call =
+        |arguments: Value, id| question(&token, "catalog.replace_grouped", arguments, id, None);
+    let pending = body(
+        &gateway
+            .mcp_with_policy(&mut db, call(args.clone(), 1), &tools, &mut host)
+            .await,
+    );
+    assert_eq!(
+        pending["result"]["structuredContent"]["status"], "approval_required",
+        "{pending}"
+    );
+    let (_, private) = host.review.take().unwrap();
+    let reviewer = baskrel_staff_postgres::Reviewer {
+        current,
+        binding: browser().binding,
+        reference: &private,
+    };
+    let prompt = gateway
+        .start_approval(&mut db, reviewer, &tools, &mut host)
+        .await
+        .unwrap();
+    let proof = assertion(&mut device, prompt.options);
+    gateway
+        .approve(
+            &mut db,
+            reviewer,
+            prompt.reference,
+            &proof,
+            &tools,
+            &mut host,
+        )
+        .await
+        .unwrap();
+    let first = body(
+        &gateway
+            .mcp_with_policy(&mut db, call(args.clone(), 2), &tools, &mut host)
+            .await,
+    );
+    assert_eq!(
+        first["result"]["structuredContent"]["status"], "committed",
+        "{first}"
+    );
+    let retry = body(
+        &gateway
+            .mcp_with_policy(&mut db, call(args.clone(), 3), &tools, &mut host)
+            .await,
+    );
+    assert_eq!(
+        retry["result"]["structuredContent"],
+        first["result"]["structuredContent"]
+    );
+    let mut different = args.clone();
+    different["definition_json"] = json!(serde_json::to_string(&original).unwrap());
+    rejected(&body(
+        &gateway
+            .mcp_with_policy(&mut db, call(different, 4), &tools, &mut host)
+            .await,
+    ));
+    let mut tx = db.begin().await.unwrap();
+    let saved = catalog::load_grouped(&mut tx, store, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(serde_json::to_value(saved.definition).unwrap(), updated);
+    tx.rollback().await.unwrap();
+    let read = || {
+        question(
+            &token,
+            "catalog.get_grouped",
+            json!({"parent_variant_id":10}),
+            5,
+            None,
+        )
+    };
+    let visible = body(
+        &gateway
+            .mcp_with_policy(&mut db, read(), &tools, &mut host)
+            .await,
+    );
+    assert_eq!(
+        visible["result"]["structuredContent"]["active"], true,
+        "{visible}"
+    );
+    let pause_args = json!({"parent_variant_id":10,"expected_revision":"2","preview":false,"request_key":"pause-1"});
+    let pause = |id| {
+        question(
+            &token,
+            "catalog.pause_grouped",
+            pause_args.clone(),
+            id,
+            None,
+        )
+    };
+    let pending = body(
+        &gateway
+            .mcp_with_policy(&mut db, pause(6), &tools, &mut host)
+            .await,
+    );
+    assert_eq!(
+        pending["result"]["structuredContent"]["status"], "approval_required",
+        "{pending}"
+    );
+    let (_, private) = host.review.take().unwrap();
+    let reviewer = baskrel_staff_postgres::Reviewer {
+        current,
+        binding: browser().binding,
+        reference: &private,
+    };
+    let prompt = gateway
+        .start_approval(&mut db, reviewer, &tools, &mut host)
+        .await
+        .unwrap();
+    let proof = assertion(&mut device, prompt.options);
+    gateway
+        .approve(
+            &mut db,
+            reviewer,
+            prompt.reference,
+            &proof,
+            &tools,
+            &mut host,
+        )
+        .await
+        .unwrap();
+    let paused = body(
+        &gateway
+            .mcp_with_policy(&mut db, pause(7), &tools, &mut host)
+            .await,
+    );
+    assert_eq!(
+        paused["result"]["structuredContent"]["status"], "committed",
+        "{paused}"
+    );
+    let visible = body(
+        &gateway
+            .mcp_with_policy(&mut db, read(), &tools, &mut host)
+            .await,
+    );
+    assert_eq!(
+        visible["result"]["structuredContent"]["active"], false,
+        "{visible}"
+    );
+    let retry = body(
+        &gateway
+            .mcp_with_policy(&mut db, call(args.clone(), 8), &tools, &mut host)
+            .await,
+    );
+    assert_eq!(
+        retry["result"]["structuredContent"], first["result"]["structuredContent"],
+        "{retry}"
+    );
+    let mut tx = db.begin().await.unwrap();
+    let saved = catalog::load_grouped(&mut tx, store, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!saved.active);
+    assert_eq!(saved.revision, 3);
+    assert_eq!(serde_json::to_value(saved.definition).unwrap(), updated);
+    tx.rollback().await.unwrap();
+    let mut different = args.clone();
+    different["definition_json"] = json!(serde_json::to_string(&original).unwrap());
+    rejected(&body(
+        &gateway
+            .mcp_with_policy(&mut db, call(different, 9), &tools, &mut host)
+            .await,
+    ));
+    sqlx::query("UPDATE baskrel_access.profiles SET grants=array_remove(grants,$2) WHERE store=$1 AND profile=8")
+        .bind(store as i64).bind(i64::from(Grant::Catalog(ReplaceGrouped).code())).execute(&mut db).await.unwrap();
+    rejected(&body(
+        &gateway
+            .mcp_with_policy(&mut db, call(args.clone(), 10), &tools, &mut host)
+            .await,
+    ));
+    sqlx::query("UPDATE baskrel_access.profiles SET grants=array_append(grants,$2) WHERE store=$1 AND profile=8")
+        .bind(store as i64).bind(i64::from(Grant::Catalog(ReplaceGrouped).code())).execute(&mut db).await.unwrap();
+    allowed.set(false);
+    rejected(&body(
+        &gateway
+            .mcp_with_policy(&mut db, call(args.clone(), 11), &tools, &mut host)
+            .await,
+    ));
+    allowed.set(true);
+    let mut later = updated.clone();
+    later["groups"][0]["choices"][0]["target"]["Physical"]["location_id"] = json!(2);
+    let later_definition = serde_json::from_value(later).unwrap();
+    let mut tx = db.begin().await.unwrap();
+    catalog::upsert_grouped(
+        &mut tx,
+        store,
+        &later_definition,
+        false,
+        Some(3),
+        7,
+        NOW + 2,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    original_location.set(false);
+    rejected(&body(
+        &gateway
+            .mcp_with_policy(&mut db, call(args.clone(), 12), &tools, &mut host)
+            .await,
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn grouped_creation_binds_nested_revision_at_approval() {
+    let store = 892;
+    let (mut db, token, mut device, current) = shop(store, staff::adopt(1, &[]).unwrap()).await;
+    sqlx::query("CREATE SCHEMA staff_grouped_create_test")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("SET search_path = staff_grouped_create_test, public")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    staff::install_private_inputs(&mut db).await.unwrap();
+    sqlx::query("UPDATE baskrel_access.profiles SET grants=array_append(grants,$2) WHERE store=$1 AND profile=8")
+        .bind(store as i64).bind(i64::from(Grant::Catalog(ReplaceGrouped).code())).execute(&mut db).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    catalog::upsert_variant(
+        &mut tx,
+        store,
+        &catalog::VariantInput {
+            variant_id: 40,
+            product_id: 1,
+            sku: "kit-part".into(),
+            description: String::new(),
+            currency: *b"CAD",
+            regular_price_minor: 100,
+            sale_price_minor: None,
+            shipping_class: "parcel".into(),
+            selling_unit: "unit".into(),
+            step_thousandths: 1000,
+            pieces_per_unit: 1,
+            min_thousandths: 1000,
+            max_thousandths: None,
+            status: catalog::VariantStatus::Active,
+        },
+        None,
+        7,
+        NOW,
+    )
+    .await
+    .unwrap();
+    let child_json = json!({"parent_variant_id":30,"min_slots":1,"max_slots":1,"pricing":"Dynamic","return_policy":"WholeLine",
+        "groups":[{"id":2,"min_slots":1,"max_slots":1,"choices":[{"variant_id":40,"max_count":1,
+            "target":{"Physical":{"location_id":1,"stock_variant_id":40,"quantity_thousandths":1000}}}]}]});
+    let child = serde_json::from_value(child_json.clone()).unwrap();
+    catalog::upsert_grouped(&mut tx, store, &child, true, None, 7, NOW)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let parent = json!({"parent_variant_id":10,"min_slots":1,"max_slots":1,"pricing":"Dynamic","return_policy":"WholeLine",
+        "groups":[{"id":1,"min_slots":1,"max_slots":1,"choices":[{"variant_id":30,"max_count":1,"target":"Grouped"}]}]});
+    let gateway = configured::<StaffCommand>(store, || NOW);
+    let tools = staff::registry().unwrap();
+    let resolve = |actor| {
+        scope(actor, store).map(|mut scope| {
+            scope.channels.insert(1, "web".into());
+            scope
+        })
+    };
+    let mut host = Store::new(&resolve, &[5; 32]);
+    let request = |definition: &Value, revision: &str, key: &str, id| {
+        question(
+            &token,
+            "catalog.replace_grouped",
+            json!({"definition_json":serde_json::to_string(definition).unwrap(),"expected_revision":revision,"preview":false,"request_key":key}),
+            id,
+            None,
+        )
+    };
+    let mut hidden = parent.clone();
+    hidden["groups"][0]["choices"][0]["target"] =
+        json!({"Physical":{"location_id":1,"stock_variant_id":20,"quantity_thousandths":1000}});
+    rejected(&body(
+        &gateway
+            .mcp_with_policy(
+                &mut db,
+                request(&hidden, "", "hidden-stock", 10),
+                &tools,
+                &mut host,
+            )
+            .await,
+    ));
+    hidden["groups"][0]["choices"][0]["target"] =
+        json!({"Physical":{"location_id":99999,"stock_variant_id":40,"quantity_thousandths":1000}});
+    rejected(&body(
+        &gateway
+            .mcp_with_policy(
+                &mut db,
+                request(&hidden, "", "hidden-location", 11),
+                &tools,
+                &mut host,
+            )
+            .await,
+    ));
+    let pending = body(
+        &gateway
+            .mcp_with_policy(
+                &mut db,
+                request(&parent, "", "nested-create", 1),
+                &tools,
+                &mut host,
+            )
+            .await,
+    );
+    assert_eq!(
+        pending["result"]["structuredContent"]["status"], "approval_required",
+        "{pending}"
+    );
+    let (_, private) = host.review.take().unwrap();
+    let reviewer = baskrel_staff_postgres::Reviewer {
+        current,
+        binding: browser().binding,
+        reference: &private,
+    };
+    let prompt = gateway
+        .start_approval(&mut db, reviewer, &tools, &mut host)
+        .await
+        .unwrap();
+    let proof = assertion(&mut device, prompt.options);
+    gateway
+        .approve(
+            &mut db,
+            reviewer,
+            prompt.reference,
+            &proof,
+            &tools,
+            &mut host,
+        )
+        .await
+        .unwrap();
+    let first = body(
+        &gateway
+            .mcp_with_policy(
+                &mut db,
+                request(&parent, "", "nested-create", 2),
+                &tools,
+                &mut host,
+            )
+            .await,
+    );
+    assert_eq!(
+        first["result"]["structuredContent"]["status"], "committed",
+        "{first}"
+    );
+    let mut tx = db.begin().await.unwrap();
+    catalog::upsert_variant(
+        &mut tx,
+        store,
+        &catalog::VariantInput {
+            variant_id: 50,
+            product_id: 1,
+            sku: "second-kit".into(),
+            description: String::new(),
+            currency: *b"CAD",
+            regular_price_minor: 100,
+            sale_price_minor: None,
+            shipping_class: "parcel".into(),
+            selling_unit: "unit".into(),
+            step_thousandths: 1000,
+            pieces_per_unit: 1,
+            min_thousandths: 1000,
+            max_thousandths: None,
+            status: catalog::VariantStatus::Active,
+        },
+        None,
+        7,
+        NOW,
+    )
+    .await
+    .unwrap();
+    let mut second_json = child_json.clone();
+    second_json["parent_variant_id"] = json!(50);
+    let second = serde_json::from_value(second_json).unwrap();
+    catalog::upsert_grouped(&mut tx, store, &second, true, None, 7, NOW)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut changed = parent.clone();
+    changed["return_policy"] = json!("Component");
+    changed["groups"][0]["choices"][0]["variant_id"] = json!(50);
+    let pending = body(
+        &gateway
+            .mcp_with_policy(
+                &mut db,
+                request(&changed, "1", "nested-change", 3),
+                &tools,
+                &mut host,
+            )
+            .await,
+    );
+    assert_eq!(
+        pending["result"]["structuredContent"]["status"], "approval_required",
+        "{pending}"
+    );
+    let (_, private) = host.review.take().unwrap();
+    let reviewer = baskrel_staff_postgres::Reviewer {
+        current,
+        binding: browser().binding,
+        reference: &private,
+    };
+    let prompt = gateway
+        .start_approval(&mut db, reviewer, &tools, &mut host)
+        .await
+        .unwrap();
+    let proof = assertion(&mut device, prompt.options);
+    gateway
+        .approve(
+            &mut db,
+            reviewer,
+            prompt.reference,
+            &proof,
+            &tools,
+            &mut host,
+        )
+        .await
+        .unwrap();
+    let committed = body(
+        &gateway
+            .mcp_with_policy(
+                &mut db,
+                request(&changed, "1", "nested-change", 4),
+                &tools,
+                &mut host,
+            )
+            .await,
+    );
+    assert_eq!(
+        committed["result"]["structuredContent"]["status"], "committed",
+        "{committed}"
+    );
+    let pending = body(
+        &gateway
+            .mcp_with_policy(
+                &mut db,
+                request(&parent, "2", "nested-stale", 5),
+                &tools,
+                &mut host,
+            )
+            .await,
+    );
+    assert_eq!(
+        pending["result"]["structuredContent"]["status"], "approval_required",
+        "{pending}"
+    );
+    let (_, private) = host.review.take().unwrap();
+    let mut tx = db.begin().await.unwrap();
+    catalog::upsert_grouped(&mut tx, store, &child, true, Some(1), 7, NOW + 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let reviewer = baskrel_staff_postgres::Reviewer {
+        current,
+        binding: browser().binding,
+        reference: &private,
+    };
+    assert!(
+        gateway
+            .start_approval(&mut db, reviewer, &tools, &mut host)
+            .await
+            .is_err()
+    );
+    let mut tx = db.begin().await.unwrap();
+    let saved = catalog::load_grouped(&mut tx, store, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(serde_json::to_value(saved.definition).unwrap(), changed);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn one_profile_filters_catalogue_and_stock() {
     let store = 880;
     let (mut db, token, _, _) = shop(store, staff::adopt(1, &[]).unwrap()).await;

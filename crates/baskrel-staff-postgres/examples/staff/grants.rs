@@ -48,6 +48,7 @@ const GRANTS: &[(u32, Grant)] = &[
     (111, Catalog(C::DeactivateOptionGroup)),
     (112, Catalog(C::UpsertFeeOverride)),
     (113, Catalog(C::ReplaceVariantChoices)),
+    (114, Catalog(C::ReplaceGrouped)),
     (201, Inventory(I::ReadStock)),
     (202, Inventory(I::ListLowStock)),
     (301, Accounts(A::Lookup)),
@@ -127,6 +128,7 @@ impl StoredPermission for Grant {
 impl Grant {
     pub fn effect(self) -> u32 {
         match self {
+            Catalog(C::ReplaceGrouped) => Catalog(C::UpsertBundle).code(),
             Coupons(D::ConfirmUpsertRule) => Coupons(D::UpsertRule).code(),
             Coupons(D::ConfirmUpsertTierSchedule) => Coupons(D::UpsertTierSchedule).code(),
             _ => self.code(),

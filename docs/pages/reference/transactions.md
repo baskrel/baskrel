@@ -13,9 +13,23 @@ A local order command can change several records in one PostgreSQL transaction. 
 
 A failed commit or rollback returns a database error. The helper never retries. A lost acknowledgment leaves the outcome uncertain. A local retry requires current authorization and the original command identity.
 
+## Grouped web checkout
+
+`baskrel_checkout_postgres::grouped::checkout(tx, currency, &command, current)` returns `Result<Outcome, grouped::Error>`. Use [the web procedure](../how-to/selling/checkout.md#reserve-a-kit-and-loose-goods-together) with `READ COMMITTED`. The caller authorizes the buyer. Order ID identifies one command. The order adapter checks the original metadata, stamp, sale inputs and settlement. `grouped_receipts` binds the original expiry and positive host terms revision to that ID. The reservation key is `web:<order_id>`.
+
+`current` takes the same mutable transaction and asynchronously returns `Result<(Sale, i64), grouped::Error>`. It runs only for a new sale after the order and active graph locks. The returned `Sale` must match the reviewed input except for sufficient remaining quantities. `Outcome.history` describes the original purchase. `replayed` distinguishes recovery from creation. A retry checks original reservation demand, not current availability or remaining hold life.
+
+`Review` rejects changed or invalid current facts. `Conflict` rejects an incompatible channel or inconsistent receipts. `Orders` includes original request conflicts. `Catalog`, `Stock` and `Storage` carry adapter or SQL errors. Roll back on all errors. Do not interpret a storage failure as permission to take a new order.
+
+## Grouped counter checkout
+
+`baskrel_pos_postgres::checkout::commit_grouped_sale(tx, request, coupons, cards, bundles, sale, permit, current)` returns `Result<SaleReceipt, Error>`. The host’s async `current(tx)` returns `Result<Sale, Error>` for new orders only. Unlike web checkout, the register requires full settlement and captures physical stock immediately. The sale request key identifies the POS reservation. Never use a web key.
+
+`checkout::grouped::adjust(tx, currency, permit, catalog)` consumes `Authorized<Adjustment>` and returns the order adapter’s `Receipt` with `revision` and `replayed`. Confirm `Effect::Credit` and `Effect::Refund` separately. Both calls require caller-owned read-committed transactions and rollback on error. See [register requirements and limits](../how-to/selling/grouped-pos.md).
+
 ## Guest tracking
 
-Enable `buyers` in `baskrel-orders-postgres` and migrate orders through `0026_pending_counter.sql` after `0025_guest_tracking.sql`. Grant checkout `INSERT` and recovery `UPDATE` on `baskrel_orders.guest_tracking`. Both and the reader need `SELECT` on that table, `order_contact_revisions`, `purchase_buyers` and `orders`, plus permission to lock the order (`UPDATE` on at least one order column). The reader also needs `SELECT` on `quote_lines`, `purchase_labels` and `shipments`. Include the [privacy grants](../how-to/operations/profile-retention.md).
+Enable `buyers` in `baskrel-orders-postgres` and migrate orders through `0028_grouped_returns.sql`. Grant checkout `INSERT` and recovery `UPDATE` on `baskrel_orders.guest_tracking`. Both and the reader need `SELECT` on that table, `order_contact_revisions`, `purchase_buyers` and `orders`, plus permission to lock the order (`UPDATE` on at least one order column). The reader also needs `SELECT` on `quote_lines`, `purchase_labels` and `shipments`. Include the [privacy grants](../how-to/operations/profile-retention.md).
 
 1. Accept a new unassigned `online` purchase and call `save_order_contact` with the guest email. Only for an opt-in, call `guest::Guest { store, id }.issue` in that same transaction. Pass `Lifetime::default()` (30 days) or a positive number of days in `Lifetime`, and a trusted Unix millisecond clock. Never issue from a public lookup.
 2. After commit, send the secret only to `Delivery::destination()`. Keep secrets out of request URLs, logs, analytics and caches. Pass the secret to `track` for each read. At the deadline, access ends. Return the same unavailable result for missing and unauthorized purchases.
@@ -23,7 +37,7 @@ Enable `buyers` in `baskrel-orders-postgres` and migrate orders through `0026_pe
 
 ## Order adapter features
 
-The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/Cargo.toml) has optional `inventory`, `payments`, `buyers` and `mcp` features. The table covers inventory and payments. The separate `mcp` feature exposes staff tools. Enable `buyers` for [personal order lookup](../how-to/operations/accounts.md#find-a-personal-order). Each selected adapter has its own embedded migrations.
+The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-orders-postgres/Cargo.toml) has optional `inventory`, `payments`, `buyers`, `assistant` and `mcp` features. The table covers inventory and payments. The separate `mcp` feature exposes staff tools. Enable `buyers` for [personal order lookup](../how-to/operations/accounts.md#find-a-personal-order) or `assistant` for [delegated history](../how-to/operations/buyer-agents.md#where-is-my-latest-order). Each selected adapter has its own embedded migrations.
 
 | Feature selection | Available operations |
 | --- | --- |
@@ -34,7 +48,9 @@ The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel
 
 ## Acceptance and revisions
 
-Before authenticated checkout, buyer lookup or corrections, migrate orders through `0026_pending_counter.sql` even without POS or guest tracking. Every acceptance retry needs `SELECT` on `baskrel_orders.buyer_assignments`, even with `buyers` disabled. Grant `INSERT` on `purchase_buyers` to authenticated checkout and `SELECT` on that table to buyer readers. Retry with the original buyer, account, company and membership, even after a [correction](../how-to/operations/accounts.md#correct-the-buyer-on-an-order). Changing any of these, switching between guest and authenticated acceptance or retrying after erasure of the original assignment returns `Error::Conflict` after authorization.
+Before authenticated checkout, buyer lookup or corrections, migrate orders through `0028_grouped_returns.sql` even without POS or guest tracking. Every acceptance retry needs `SELECT` on `baskrel_orders.buyer_assignments` and `baskrel_orders.grouped_sales`, even for ordinary orders with `buyers` disabled. Reductions, replacements and returns also need `SELECT` on `baskrel_orders.grouped_lines` for ordinary and grouped orders. Readers replaying [grouped credits](../how-to/selling/grouped-returns.md) need `SELECT` on `grouped_sales`, `grouped_lines` and `grouped_returns`. See [grouped order history](../how-to/selling/grouped-history.md) for writer grants.
+
+Grant `INSERT` on `purchase_buyers` to authenticated checkout and `SELECT` on that table to buyer readers. Retry with the original buyer, account, company and membership, even after a [correction](../how-to/operations/accounts.md#correct-the-buyer-on-an-order). Changing any of these, switching between guest and authenticated acceptance or retrying after erasure of the original assignment returns `Error::Conflict` after authorization.
 
 Correction roles need order row locks, `SELECT` on `baskrel_customer_accounts.customers` and `buyer_assignments`, `SELECT, INSERT` on `buyer_corrections` and `SELECT, UPDATE` on `purchase_buyers`. Restrict these grants to trusted services. Never expose correction evidence to shoppers.
 

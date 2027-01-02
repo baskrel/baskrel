@@ -10,7 +10,7 @@ pub use credit::Credit;
 pub use exact_allocation::allocate_exact_discount;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rate {
     /// Positive immutable identifier, unique within a line.
     pub revision_id: i64,
@@ -43,7 +43,7 @@ pub enum Mode {
     /// Exclusive shipping in a two-decimal currency. Round at six major-unit decimals.
     Shipping,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RoundAt {
     /// Per component. Inclusive ties round down, other ties round up.
     Line,
@@ -58,7 +58,7 @@ pub enum Treatment<'a> {
     CustomerExempt,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Status {
     Taxable,
     ZeroRated,
@@ -94,13 +94,13 @@ impl<'a, C> From<Line<'a, C>> for ExactLine<'a, C> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Component<C> {
     pub rate: Rate,
     pub amount: Money<C>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Assessment<C> {
     pub status: Status,
     pub net: Money<C>,

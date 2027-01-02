@@ -1,5 +1,7 @@
 //! Pure quotes for prices supplied excluding tax. The caller selects the
 //! offers, eligible items, delivery, fees and taxes for this request.
+pub mod grouped;
+pub mod grouped_basket;
 pub mod selections;
 
 use baskrel_pricing::{PricingError, Schedule, Tier};
@@ -14,7 +16,7 @@ pub struct LineCapabilities {
     pub stock_bearing: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Kind<C, U> {
     Product {
         unit_price: UnitPrice<C, U>,
@@ -74,7 +76,7 @@ pub enum Applied<C> {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct QuotedLine<C, U> {
     pub id: u64,
     pub kind: Kind<C, U>,
@@ -85,7 +87,7 @@ pub struct QuotedLine<C, U> {
     pub assessment: Assessment<C>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Totals<C> {
     /// Sum of settled product prices before discount. Charges are separate.
     pub merchandise: Money<C>,

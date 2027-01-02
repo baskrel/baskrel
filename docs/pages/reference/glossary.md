@@ -16,6 +16,14 @@ Short meanings for words these guides use in a particular way.
 
 **Storefront.** The [starter shop](../how-to/storefront/start.md) with a catalogue, cart and demo pickup checkout.
 
+## Products
+
+**Grouped Product.** One [configurable product](../how-to/products/grouped.md), not a list of independent items. Each selection group limits how many choices the buyer can make. Mix and Match is one configuration.
+
+**Composition.** The contents of one configured unit, including its parent, nested choices and counts. Different compositions can share one charge without sharing a packing list.
+
+**Pick-N.** A [fixed-price assortment](../how-to/products/bundles.md) with an exact number of picks and whole-line returns.
+
 ## Prices and money
 
 **Basis point.** One hundredth of a percent. A 15% discount is 1,500 basis points.
@@ -69,6 +77,12 @@ Short meanings for words these guides use in a particular way.
 **Transaction.** A group of database changes that all succeed or all fail. See [transactions and retries](transactions.md).
 
 ## Access
+
+**Account.** A store sign-in identity linked to a customer, with its own standing and revision. Several verified accounts can refer to the same customer.
+
+**Buyer assignment.** The recorded personal or company purchase attribution used to determine who can read an order. Current authority and any pending counter selection still matter.
+
+**Customer.** A store-local identity for a shopper, which can exist before an account. A verified account can be linked to that customer; a matching contact alone does not prove the link.
 
 **Grant.** Permission for a person or assistant to do a particular thing.
 

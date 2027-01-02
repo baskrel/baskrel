@@ -212,6 +212,7 @@ dependencies = [
 name = "baskrel-cart"
 version = "0.45.0"
 dependencies = [
+ "baskrel-catalog",
  "baskrel-pricing",
  "baskrel-tax",
  "baskrel-values",
@@ -263,6 +264,7 @@ version = "0.45.0"
 dependencies = [
  "baskrel-cart",
  "baskrel-carts-postgres",
+ "baskrel-catalog",
  "baskrel-catalog-postgres",
  "baskrel-inventory",
  "baskrel-inventory-postgres",
@@ -624,6 +626,7 @@ dependencies = [
  "baskrel-access",
  "baskrel-access-postgres",
  "baskrel-cart",
+ "baskrel-catalog",
  "baskrel-companies",
  "baskrel-companies-postgres",
  "baskrel-customer-accounts-postgres",
@@ -736,6 +739,7 @@ dependencies = [
  "baskrel-cart",
  "baskrel-catalog",
  "baskrel-catalog-postgres",
+ "baskrel-checkout-postgres",
  "baskrel-companies",
  "baskrel-companies-postgres",
  "baskrel-coupons",
@@ -1078,6 +1082,7 @@ dependencies = [
  "baskrel-pricing",
  "baskrel-values",
  "num-bigint",
+ "serde",
 ]
 
 [[package]]

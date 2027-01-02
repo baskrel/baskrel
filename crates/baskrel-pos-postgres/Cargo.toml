@@ -32,6 +32,7 @@ sha2 = "0.11"
 sqlx.workspace = true
 
 [dev-dependencies]
+baskrel-checkout-postgres = { path = "../baskrel-checkout-postgres" }
 baskrel-privacy-postgres = { path = "../baskrel-privacy-postgres", features = ["accounts", "orders"] }
 baskrel-customer-accounts-postgres = { path = "../baskrel-customer-accounts-postgres" }
 baskrel-orders-postgres = { path = "../baskrel-orders-postgres", features = ["buyers"] }

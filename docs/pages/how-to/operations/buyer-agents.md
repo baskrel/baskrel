@@ -4,7 +4,7 @@ Give a customer’s chosen assistant temporary read access to one buying context
 
 ## Where is my latest order?
 
-Enable `assistant` on `baskrel-orders-postgres`. Run the orders, account and delegation migrations, plus the company migrations for work purchases. Use `Server::customer_history(issuer, resource, clients)` and the [customer code flow](customer-oauth.md) with a dedicated registration. An ordinary customer server cannot grant history, even if it already uses the same scope names.
+Enable `assistant` on `baskrel-orders-postgres`. It enables `buyers`, but not `payments`. Enable `payments` separately when using `DelegatedHistory::detail` on orders with payment history: detail replays the order through `load`. Run the orders, account and delegation migrations, plus the company migrations for work purchases. Use `Server::customer_history(issuer, resource, clients)` and the [customer code flow](customer-oauth.md) with a dedicated registration. An ordinary customer server cannot grant history, even if it already uses the same scope names.
 
 1. Show the account, client and selected context. Ask separately for `orders.read` (my purchases here) or `company.orders.read` (all purchases for this company). Verify current membership and, for all buyers, `ViewCompanyOrders`. Issue and exchange one scope per grant as below. List and revoke grants independently, even after membership loss.
 2. Construct `DelegatedHistory::new(store, &server, token)` with the trusted store. Use a fresh transaction for every operation, including `discover` before advertising tools. Roll back errors and commit before returning results. Keep tokens, searches and results private.

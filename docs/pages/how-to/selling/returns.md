@@ -18,7 +18,8 @@ Submit once under the owner’s tier. A credit leaves any [refund](refunds.md) f
 | Original sale | Operation |
 | --- | --- |
 | Loose product with one physical key | Use `return_line` for some or all of the remaining units. Check the standalone classification below. |
-| Bundle, even with one component | Use `return_bundle_line` for the entire untouched line. |
+| Grouped web purchase | [Credit the original kit, unit or part](grouped-returns.md) with `return_grouped`, not the ordinary staff tool. |
+| Pick-N bundle, even with one component | Use `return_bundle_line` for the entire untouched line. |
 | Returnable custom line with no stock | Apply `Action::Return` through the order adapter alone. |
 | Shipping or service fee | Use a net `CreditCharge` as described in [order actions](../../reference/selling/order-actions.md). |
 

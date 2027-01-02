@@ -172,6 +172,7 @@ pub(super) async fn replay<C: Currency, U: Copy + Eq + From<i64>>(
     if usize::try_from(count).ok() != Some(rows.len()) {
         return Err(Error::Invalid);
     }
+    let mut grouped = None;
     for (expected, row) in rows.iter().enumerate() {
         let revision: i64 = row.try_get("revision")?;
         if revision != expected as i64 + 1 {
@@ -182,7 +183,39 @@ pub(super) async fn replay<C: Currency, U: Copy + Eq + From<i64>>(
             at_ms: row.try_get("recorded_ms")?,
         };
         let change = action(tx, row, id, revision, currency).await?;
-        order.apply(expected, stamp, change)?;
+        if let Action::Return { line_id, .. } = &change
+            && matches!(
+                order.line_kind(*line_id)?,
+                LineKind::Custom {
+                    returnable: false,
+                    ..
+                }
+            )
+        {
+            if grouped.is_none() {
+                grouped = crate::grouped::grouped_history(tx, id, currency).await?;
+            }
+            let receipt = &grouped.as_ref().ok_or(Error::Invalid)?.receipt;
+            let saved: String = sqlx::query_scalar(
+                "SELECT target FROM baskrel_orders.grouped_returns
+                 WHERE order_id=$1 AND revision=$2",
+            )
+            .bind(id)
+            .bind(revision)
+            .fetch_one(&mut **tx)
+            .await?;
+            let target = serde_json::from_str(&saved).map_err(|_| Error::Invalid)?;
+            order.return_grouped(expected, stamp, receipt, target)?;
+            if order
+                .history()
+                .last()
+                .is_none_or(|event| event.action != change)
+            {
+                return Err(Error::Invalid);
+            }
+        } else {
+            order.apply(expected, stamp, change)?;
+        }
         let totals = order.totals();
         if order.history().len() != expected + 1
             || (totals.net.minor, totals.tax.minor, totals.gross.minor)
@@ -299,7 +332,7 @@ async fn insert_revision<C: Currency, U: Copy + Eq>(
     Ok(revision)
 }
 
-async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
+pub(super) async fn append<C: Currency, U: Copy + Eq + Into<i64>>(
     tx: &mut Tx<'_>,
     id: i64,
     command: i64,
@@ -737,6 +770,17 @@ pub(super) async fn check_replay<C: Currency, U: Copy + Eq>(
     };
     let index = (revision - 1) as usize;
     let saved = order.history().get(index).ok_or(Error::Invalid)?;
+    if let Action::Return { line_id, .. } = &saved.action
+        && matches!(
+            order.line_kind(*line_id)?,
+            LineKind::Custom {
+                returnable: false,
+                ..
+            }
+        )
+    {
+        return Err(Error::Conflict);
+    }
     let same_action = match (&saved.action, &command.action) {
         (
             Action::Add {
@@ -794,6 +838,25 @@ async fn apply_locked_selected<C: Currency, U: Copy + Eq + Into<i64>>(
     }
     if order.history().len() != command.expected {
         return Err(Error::Stale);
+    }
+    if let Action::Reduce { line_id, .. }
+    | Action::Return { line_id, .. }
+    | Action::Add {
+        replace: Some((line_id, _)),
+        ..
+    } = command.action
+    {
+        let grouped: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM baskrel_orders.grouped_lines
+             WHERE order_id=$1 AND line_id=$2::text::numeric)",
+        )
+        .bind(id)
+        .bind(line_id.to_string())
+        .fetch_one(&mut **tx)
+        .await?;
+        if grouped {
+            return Err(Error::Invalid);
+        }
     }
     order.apply(command.expected, command.stamp, command.action)?;
     if order.history().len() == command.expected {

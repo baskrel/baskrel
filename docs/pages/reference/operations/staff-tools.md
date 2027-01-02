@@ -49,7 +49,7 @@ Except for creation, each order write also requires `id`, `revision` and `ReadOr
 | `orders.credit_charge` | `line_id`, `amount_minor`, `currency`, `reason` | `CreditCharge`, totals and balance |
 | `orders.advance` | `policy_version`, `progress_revision`, `to` | `AdvanceFulfilment`, configured `Transition` grant |
 | `orders.complete` | No additional inputs | `CompleteOrder`, `ReadBalance` |
-| `orders.return` | `line_id`, `quantity_thousandths`, `unit`, `stock_revision`, `disposition` | `ReturnOrder`, totals and balance |
+| `orders.return` (not [grouped returns](../../how-to/selling/grouped-returns.md)) | `line_id`, `quantity_thousandths`, `unit`, `stock_revision`, `disposition` | `ReturnOrder`, totals and balance |
 | `orders.cancel_unpaid` | `stock_revision`, `reason` | `CancelUnpaid`, totals and balance |
 | `orders.cancel_committed` | `stock_revision`, `reason` | `CancelCommitted`, totals and balance, fixed Passkey |
 
@@ -156,6 +156,9 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. For brow
 | `catalog.list_categories` | none | `Browse`, routine |
 | `catalog.get_product` | `product_id` | `Read`, routine |
 | `catalog.get_variant_choices` | `product_id` | `Read`, routine |
+| `catalog.get_grouped` | `parent_variant_id` | `Read`, routine |
+| `catalog.replace_grouped` | `definition_json`, `expected_revision` | `ReplaceGrouped` and `Read`, confirm |
+| `catalog.pause_grouped` | `parent_variant_id`, `expected_revision` | `DeactivateBundle` and `Read`, confirm |
 | `catalog.replace_variant_choices` | `product_id`, `choices_json`, `expected_revision` | `ReplaceVariantChoices`, confirm |
 | `catalog.upsert_product` | `product_id`, `slug`, `title`, `description`, `short_description`, `purchase_note`, `status`, `tax_class`, `expected_revision` | `UpsertProduct`, routine |
 | `catalog.archive_product` | `product_id`, `expected_revision` | `ArchiveProduct`, confirm |
@@ -171,6 +174,10 @@ The `mcp` feature on `baskrel-catalog-postgres` exposes `mcp::tools()`. For brow
 Use `list_products_page` with a limit of 1–500. Supply empty text for the first page or the last positive product ID in decimal (up to 20 digits, within signed 64-bit range). Dispatch the other reads to `list_variants_for_product`, `load_variant` and `list_taxonomy_terms` respectively. Filter terms to `CATEGORY_TAXONOMY`. Apply visibility, parent and field access checks before projecting any results.
 
 For [variant choices](../../how-to/products/staff-tools.md#review-a-choice-change), use the definition’s own revision. Encode the complete ordered `attributes` and `variants` arrays in one JSON object string. Each choice JSON field has a 32,768 character limit. Keep the whole [HTTP request](mcp.md) within 64 KiB after encoding.
+
+Staff tools do not settle [grouped counter sales](../../how-to/selling/grouped-pos.md), credit their components or approve register refunds.
+
+For grouped definitions, `definition_json` is the complete serialized `GroupedDefinition`, limited to 32,768 characters. The gateway also takes `preview` and `request_key` for replacement and pause. An empty revision creates; pause always needs a positive revision. A read can return a paused record. The host must authorize all referenced variants, physical stock keys and locations and bind nested revisions to the approval. See [grouped staff operations](../../how-to/products/bundles.md#manage-a-grouped-offering-through-staff-mcp).
 
 Include `description` in `variant_json`. For both upserts, an empty string clears a description or purchase note. See [catalogue text limits](../products/catalogue.md#text-limits).
 

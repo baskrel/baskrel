@@ -147,7 +147,7 @@ Enable `buyers` on `baskrel-orders-postgres`. Migrate accounts and [orders](../.
 2. Lock the account before company records and the order, then reserve stock. Propagate every error. Keep the original identity, choices and labels on retries. A second verified account can read a personal order but cannot replay the first account’s checkout.
 3. For each lookup start a fresh read-committed transaction and call `buyer_order(tx, session, PurchaseRef::Number("A12"))` or use `PurchaseRef::Id(820)`. Both acceptance and lookup lock the account and check current standing and revision. Return the `BuyerOrder` only after commit. Show the same not-found response for every `Ok(None)`. Never fall back to staff lookup.
 
-Guest, legacy, company and coupon-only orders stay out of personal lookup. Registering the original guest email does not claim a purchase. Use [guest tracking](../../reference/transactions.md#guest-tracking) separately. No assistant gains access. Review [buyer export and erasure](profile-retention.md#export-erase-and-retain-personal-data-across-adapters) before enabling this feature.
+Guest, legacy, company and coupon-only orders stay out of personal lookup. Registering the original guest email does not claim a purchase. Use [guest tracking](../../reference/transactions.md#guest-tracking) separately. Personal lookup alone grants no assistant access; a separately consented [delegated history](buyer-agents.md#where-is-my-latest-order) can allow an assistant to read purchases. Review [buyer export and erasure](profile-retention.md#export-erase-and-retain-personal-data-across-adapters) before enabling this feature.
 
 ## Choose a company
 

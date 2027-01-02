@@ -34,6 +34,10 @@ If the lockfile is out of date, check whether your manifest change was intention
 
 The monetary crates also reject floating-point arithmetic and comparisons flagged by Clippy. For tax or value changes, [run the partial credit check](https://github.com/baskrel/baskrel/blob/main/fuzz/README.md) with the same settings as CI. The weekly job and relevant pull requests use 10,000 libFuzzer runs with seed 42. Short inputs may skip the assertions, and an existing local corpus can change the cases. Replay a saved input to reproduce a specific failure.
 
+For grouped catalogue changes, run the [grouped catalogue fuzz check](https://github.com/baskrel/baskrel/blob/main/fuzz/README.md#grouped-catalogue). Relevant pull requests use 10,000 runs; weekly and manual campaigns use 1,000,000. Both use seed 9159 and an eight-byte input limit. The ordinary grouped property test runs separately on stable Rust. Replay and minimize any failing artifact before retaining it as a regression test.
+
+For grouped return changes, run the [grouped credit checks](https://github.com/baskrel/baskrel/blob/main/fuzz/README.md#grouped-credits) with seed 1652027. The isolated target checks allocation decisions. The disposable PostgreSQL tests also check retries, competing returns and rollback.
+
 ## Exercise the database paths
 
 ```sh

@@ -150,6 +150,30 @@ I want to raise the fixed price of the bundle on parent variant 500 to 30.00 Can
 Prepare to deactivate the bundle on parent variant 500, currently at revision 2, for my review.
 ```
 
+### `catalog.get_grouped`
+
+`Read`, legacy Routine.
+
+```text
+Show the grouped definition and current revision for parent variant 50. Do not change it.
+```
+
+### `catalog.replace_grouped`
+
+`ReplaceGrouped` and `Read`, legacy Confirm.
+
+```text
+Read grouped variant 50 and its nested choices. Propose the complete definition with the requested change at the observed revision. Show the terms and wait for confirmation.
+```
+
+### `catalog.pause_grouped`
+
+`DeactivateBundle` and `Read`, legacy Confirm.
+
+```text
+Prepare to pause grouped variant 50 at its current revision. Show the definition and wait for confirmation.
+```
+
 ### `catalog.upsert_option_group`
 
 `UpsertOptionGroup`, legacy Routine.

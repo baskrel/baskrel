@@ -157,7 +157,7 @@ pub async fn accept_for_buyer<C: Currency, U: Copy + Eq + Into<i64> + From<i64>>
         company_id: company,
         membership_id: membership,
     };
-    crate::accept_inner(tx, id, meta, order, lines, labels, Some(buyer)).await
+    crate::accept_inner(tx, id, meta, order, lines, labels, Some(buyer), None).await
 }
 
 #[derive(Clone, Copy, Debug)]

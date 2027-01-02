@@ -42,6 +42,14 @@ Start with the Baskrel Storefront template above for a working shop. For the und
 
 Yes. From a Baskrel Core checkout, run `cargo +stable run --locked -p baskrel-catalog --example channel_availability` with stable Rust installed through rustup. The example uses a fictional travel mug. It shows why the last unit can be available at the register while online sales are on hold. You can run it without a database, credentials or AI subscription. The guide tools only search documentation. A developer must connect a store application to work with real orders.
 
+## Can a customer complete a grouped product with the remaining stock?
+
+A custom Core integration can check a partial grouped product with `PreparedGrouped::can_complete`, using current channel eligibility and stock after holds and other basket demand. For a finished mix, `maximum_identical` checks how many copies fit the supplied physical stock. A search limit is indeterminate, not sold out. These checks do not reserve stock; the store must recheck and reserve before accepting a sale. The starter Storefront does not provide a grouped-product picker.
+
+The PostgreSQL catalogue can save revisioned grouped definitions and read an active nested graph. A custom integration must still authorize staff changes and check current channel eligibility, prices and stock. Saving a definition does not sell or reserve its contents.
+
+A store can connect staff tools to inspect, propose changes to and pause a grouped offering. The host checks current permissions and scope; changes can require independent confirmation. A lost reply can be recovered with the original request key without repeating the change. The starter Storefront does not provide these grouped staff tools by itself.
+
 ## How do I build my first store and verify that my assistant reads live stock?
 
 If asked to test checkout, add one beanie to the cart in the running demo. Cart edits leave stock unchanged. Choose a pickup window and confirm a demo order. Repeat the stock check. A fresh sample now has two beanies on hand, one online and one for walk-ins.

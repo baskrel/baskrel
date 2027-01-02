@@ -9,7 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-baskrel-values = { path = "../baskrel-values" }
+serde = { version = "1", features = ["derive"] }
+baskrel-values = { path = "../baskrel-values", features = ["serde"] }
 num-bigint = "0.5"
 
 [dev-dependencies]

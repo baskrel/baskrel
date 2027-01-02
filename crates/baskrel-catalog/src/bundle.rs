@@ -3,6 +3,9 @@ use crate::{CatalogError, is_clean_label};
 use baskrel_values::Money;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod grouped;
+pub use grouped::*;
+
 /// One eligible child SKU for a Pick-N bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllowedChild {
@@ -124,12 +127,10 @@ pub fn expand_bundle<C: Copy>(
             return Err(CatalogError::ChildLimitExceeded);
         }
         total_slots = total_slots.saturating_add(u64::from(pick.slots));
-        let per_bundle = i64::from(pick.slots)
-            .checked_mul(child.unit_quantity_thousandths)
-            .ok_or(CatalogError::Arithmetic)?;
-        let quantity_thousandths = per_bundle
+        let count = i64::from(pick.slots)
             .checked_mul(bundle_count)
             .ok_or(CatalogError::Arithmetic)?;
+        let quantity_thousandths = scale_stock(count, child.unit_quantity_thousandths)?;
         components.push(BundleStockComponent {
             location_id: child.location_id,
             variant_id: child.variant_id,
@@ -149,6 +150,12 @@ pub fn expand_bundle<C: Copy>(
         bundle_quantity_thousandths: selection.bundle_quantity_thousandths,
         components,
     })
+}
+
+fn scale_stock(count: i64, quantity_thousandths: i64) -> Result<i64, CatalogError> {
+    count
+        .checked_mul(quantity_thousandths)
+        .ok_or(CatalogError::Arithmetic)
 }
 
 /// Enforce whole-bundle returns: the entire original quantity must remain and

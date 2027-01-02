@@ -20,6 +20,477 @@ use sqlx::{Connection, PgConnection};
 
 const CAD: [u8; 3] = *b"CAD";
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn nested_child_edit_cannot_invalidate_an_existing_ancestor_depth() {
+    use baskrel_catalog::bundle::{
+        ChoiceTarget, GroupedChoice, GroupedDefinition, GroupedPricing, GroupedReturnPolicy,
+        SelectionGroup,
+    };
+    use baskrel_catalog_postgres::{load_active_grouped_graph, upsert_grouped};
+    let mut db = connect().await;
+    let store = 20_098;
+    seed_product_and_variants(&mut db, store).await;
+    transaction(&mut db, async |tx| {
+        for id in 100..=132 {
+            upsert_variant(
+                tx,
+                store,
+                &VariantInput {
+                    variant_id: id,
+                    product_id: 1,
+                    sku: format!("DEPTH-{id}"),
+                    description: String::new(),
+                    currency: CAD,
+                    regular_price_minor: 100,
+                    sale_price_minor: None,
+                    shipping_class: "parcel".into(),
+                    selling_unit: "unit".into(),
+                    step_thousandths: 1000,
+                    pieces_per_unit: 1,
+                    min_thousandths: 1000,
+                    max_thousandths: None,
+                    status: VariantStatus::Active,
+                },
+                None,
+                1,
+                1000,
+            )
+            .await?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let definition = |parent_variant_id, variant_id, target| GroupedDefinition {
+        parent_variant_id,
+        min_slots: 1,
+        max_slots: 1,
+        pricing: GroupedPricing::Dynamic,
+        return_policy: GroupedReturnPolicy::WholeLine,
+        groups: vec![SelectionGroup {
+            id: 1,
+            min_slots: 1,
+            max_slots: 1,
+            choices: vec![GroupedChoice {
+                variant_id,
+                max_count: 1,
+                target,
+            }],
+        }],
+    };
+    let leaf = || ChoiceTarget::Physical {
+        location_id: 1,
+        stock_variant_id: 11,
+        quantity_thousandths: 1000,
+    };
+    for id in (100..=132).rev() {
+        let item = if id >= 131 {
+            definition(id, 11, leaf())
+        } else {
+            definition(id, id + 1, ChoiceTarget::Grouped)
+        };
+        transaction(&mut db, async |tx| {
+            upsert_grouped(tx, store, &item, true, None, 1, 1000).await
+        })
+        .await
+        .unwrap();
+    }
+    let too_deep = definition(131, 132, ChoiceTarget::Grouped);
+    let result = transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &too_deep, true, Some(1), 1, 1001).await
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(Error::Catalog(CatalogError::InvalidBundle)) | Err(Error::TooComplex)
+    ));
+    let graph = transaction(&mut db, async |tx| {
+        load_active_grouped_graph(tx, store, 100).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(graph.len(), 32);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn grouped_rejects_a_missing_choice() {
+    use baskrel_catalog::bundle::{
+        ChoiceTarget, GroupedChoice, GroupedDefinition, GroupedPricing, GroupedReturnPolicy,
+        SelectionGroup,
+    };
+    use baskrel_catalog_postgres::upsert_grouped;
+    let mut db = connect().await;
+    let store = 20_097;
+    seed_product_and_variants(&mut db, store).await;
+    let definition = GroupedDefinition {
+        parent_variant_id: 10,
+        min_slots: 1,
+        max_slots: 1,
+        pricing: GroupedPricing::Dynamic,
+        return_policy: GroupedReturnPolicy::WholeLine,
+        groups: vec![SelectionGroup {
+            id: 1,
+            min_slots: 1,
+            max_slots: 1,
+            choices: vec![GroupedChoice {
+                variant_id: 999,
+                max_count: 1,
+                target: ChoiceTarget::Physical {
+                    location_id: 1,
+                    stock_variant_id: 999,
+                    quantity_thousandths: 1_000,
+                },
+            }],
+        }],
+    };
+    let result = transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &definition, true, None, 5, 1_000).await
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Missing)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn grouped_rejects_missing_and_cyclic_nested_definitions() {
+    use baskrel_catalog::bundle::{
+        ChoiceTarget, GroupedChoice, GroupedDefinition, GroupedPricing, GroupedReturnPolicy,
+        SelectionGroup,
+    };
+    use baskrel_catalog_postgres::{load_grouped, upsert_grouped};
+    let mut db = connect().await;
+    let store = 20_096;
+    seed_product_and_variants(&mut db, store).await;
+    let definition = |parent_variant_id, variant_id, target| GroupedDefinition {
+        parent_variant_id,
+        min_slots: 1,
+        max_slots: 1,
+        pricing: GroupedPricing::Dynamic,
+        return_policy: GroupedReturnPolicy::WholeLine,
+        groups: vec![SelectionGroup {
+            id: 1,
+            min_slots: 1,
+            max_slots: 1,
+            choices: vec![GroupedChoice {
+                variant_id,
+                max_count: 1,
+                target,
+            }],
+        }],
+    };
+    let parent = definition(10, 11, ChoiceTarget::Grouped);
+    let missing = transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &parent, true, None, 5, 1_000).await
+    })
+    .await;
+    assert!(matches!(missing, Err(Error::Missing)));
+    let child = definition(
+        11,
+        12,
+        ChoiceTarget::Physical {
+            location_id: 1,
+            stock_variant_id: 12,
+            quantity_thousandths: 1_000,
+        },
+    );
+    transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &child, true, None, 5, 1_001).await
+    })
+    .await
+    .unwrap();
+    transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &parent, true, None, 5, 1_002).await
+    })
+    .await
+    .unwrap();
+    let cycle = definition(11, 10, ChoiceTarget::Grouped);
+    let result = transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &cycle, true, Some(1), 5, 1_003).await
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(Error::Catalog(CatalogError::InvalidBundle))
+    ));
+    assert_eq!(
+        transaction(&mut db, async |tx| load_grouped(tx, store, 11).await)
+            .await
+            .unwrap()
+            .unwrap()
+            .definition,
+        child
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn grouped_nested_graph_requires_current_active_children() {
+    use baskrel_catalog::bundle::{
+        ChoiceTarget, GroupedChoice, GroupedDefinition, GroupedPricing, GroupedReturnPolicy,
+        SelectionGroup,
+    };
+    use baskrel_catalog_postgres::{load_active_grouped_graph, upsert_grouped};
+    let mut db = connect().await;
+    let store = 20_095;
+    seed_product_and_variants(&mut db, store).await;
+    let definition = |parent_variant_id, variant_id, target| GroupedDefinition {
+        parent_variant_id,
+        min_slots: 1,
+        max_slots: 1,
+        pricing: GroupedPricing::Dynamic,
+        return_policy: GroupedReturnPolicy::WholeLine,
+        groups: vec![SelectionGroup {
+            id: 1,
+            min_slots: 1,
+            max_slots: 1,
+            choices: vec![GroupedChoice {
+                variant_id,
+                max_count: 1,
+                target,
+            }],
+        }],
+    };
+    let child = definition(
+        11,
+        12,
+        ChoiceTarget::Physical {
+            location_id: 1,
+            stock_variant_id: 12,
+            quantity_thousandths: 1_000,
+        },
+    );
+    let parent = definition(10, 11, ChoiceTarget::Grouped);
+    transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &child, true, None, 5, 1_000).await
+    })
+    .await
+    .unwrap();
+    transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &parent, true, None, 5, 1_001).await
+    })
+    .await
+    .unwrap();
+    let graph = transaction(&mut db, async |tx| {
+        load_active_grouped_graph(tx, store, 10).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        graph
+            .iter()
+            .map(|item| (item.definition.parent_variant_id, item.revision))
+            .collect::<Vec<_>>(),
+        vec![(10, 1), (11, 1)]
+    );
+    transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &child, false, Some(1), 5, 1_002).await
+    })
+    .await
+    .unwrap();
+    let result = transaction(&mut db, async |tx| {
+        load_active_grouped_graph(tx, store, 10).await
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Inactive)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn grouped_and_pick_n_cannot_overwrite_one_another() {
+    use baskrel_catalog::bundle::{
+        ChoiceTarget, GroupedChoice, GroupedDefinition, GroupedPricing, GroupedReturnPolicy,
+        SelectionGroup,
+    };
+    use baskrel_catalog_postgres::{load_grouped, upsert_grouped};
+    let mut db = connect().await;
+    let store = 20_093;
+    seed_product_and_variants(&mut db, store).await;
+    let grouped = GroupedDefinition {
+        parent_variant_id: 10,
+        min_slots: 1,
+        max_slots: 1,
+        pricing: GroupedPricing::Dynamic,
+        return_policy: GroupedReturnPolicy::WholeLine,
+        groups: vec![SelectionGroup {
+            id: 1,
+            min_slots: 1,
+            max_slots: 1,
+            choices: vec![GroupedChoice {
+                variant_id: 11,
+                max_count: 1,
+                target: ChoiceTarget::Physical {
+                    location_id: 1,
+                    stock_variant_id: 11,
+                    quantity_thousandths: 1_000,
+                },
+            }],
+        }],
+    };
+    let legacy = BundleDefinition {
+        parent_variant_id: 10,
+        min_slots: 1,
+        max_slots: 1,
+        fixed_price: Money::from_minor(500, CAD),
+        tax_class: "standard".into(),
+        allowed_children: vec![AllowedChild {
+            variant_id: 11,
+            location_id: 1,
+            unit_quantity_thousandths: 1_000,
+            max_per_bundle: 1,
+        }],
+    };
+    transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &grouped, true, None, 5, 1_000).await
+    })
+    .await
+    .unwrap();
+    assert!(
+        transaction(&mut db, async |tx| load_bundle(tx, store, 10).await)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let result = transaction(&mut db, async |tx| {
+        upsert_bundle(tx, store, &legacy, true, Some(1), 5, 1_001).await
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Conflict)));
+    assert_eq!(
+        transaction(&mut db, async |tx| load_grouped(tx, store, 10).await)
+            .await
+            .unwrap()
+            .unwrap()
+            .definition,
+        grouped
+    );
+    let other = 20_094;
+    seed_product_and_variants(&mut db, other).await;
+    transaction(&mut db, async |tx| {
+        upsert_bundle(tx, other, &legacy, true, None, 5, 1_000).await
+    })
+    .await
+    .unwrap();
+    let result = transaction(&mut db, async |tx| {
+        upsert_grouped(tx, other, &grouped, true, Some(1), 5, 1_001).await
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Conflict)));
+    assert_eq!(
+        transaction(&mut db, async |tx| load_bundle(tx, other, 10).await)
+            .await
+            .unwrap()
+            .unwrap()
+            .definition,
+        legacy
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn grouped_rejects_stale_update_and_can_be_paused() {
+    use baskrel_catalog::bundle::{
+        ChoiceTarget, GroupedChoice, GroupedDefinition, GroupedPricing, GroupedReturnPolicy,
+        SelectionGroup,
+    };
+    use baskrel_catalog_postgres::{load_grouped, upsert_grouped};
+    let mut db = connect().await;
+    let store = 20_092;
+    seed_product_and_variants(&mut db, store).await;
+    let definition = GroupedDefinition {
+        parent_variant_id: 10,
+        min_slots: 1,
+        max_slots: 1,
+        pricing: GroupedPricing::Dynamic,
+        return_policy: GroupedReturnPolicy::WholeLine,
+        groups: vec![SelectionGroup {
+            id: 1,
+            min_slots: 1,
+            max_slots: 1,
+            choices: vec![GroupedChoice {
+                variant_id: 11,
+                max_count: 1,
+                target: ChoiceTarget::Physical {
+                    location_id: 1,
+                    stock_variant_id: 11,
+                    quantity_thousandths: 1_000,
+                },
+            }],
+        }],
+    };
+    transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &definition, true, None, 5, 1_000).await
+    })
+    .await
+    .unwrap();
+    let paused = transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &definition, false, Some(1), 5, 1_001).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(paused.revision, 2);
+    assert!(!paused.active);
+    let stale = transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &definition, true, Some(1), 5, 1_002).await
+    })
+    .await;
+    assert!(matches!(stale, Err(Error::Conflict)));
+    let current = transaction(&mut db, async |tx| load_grouped(tx, store, 10).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current, paused);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn grouped_definition_round_trips_through_catalogue() {
+    use baskrel_catalog::bundle::{
+        ChoiceTarget, GroupedChoice, GroupedDefinition, GroupedPricing, GroupedReturnPolicy,
+        SelectionGroup,
+    };
+    use baskrel_catalog_postgres::{load_grouped, upsert_grouped};
+
+    let mut db = connect().await;
+    let store = 20_091;
+    seed_product_and_variants(&mut db, store).await;
+    let definition = GroupedDefinition {
+        parent_variant_id: 10,
+        min_slots: 1,
+        max_slots: 1,
+        pricing: GroupedPricing::Dynamic,
+        return_policy: GroupedReturnPolicy::WholeLine,
+        groups: vec![SelectionGroup {
+            id: 1,
+            min_slots: 1,
+            max_slots: 1,
+            choices: vec![GroupedChoice {
+                variant_id: 11,
+                max_count: 1,
+                target: ChoiceTarget::Physical {
+                    location_id: 1,
+                    stock_variant_id: 11,
+                    quantity_thousandths: 1_000,
+                },
+            }],
+        }],
+    };
+    let stored = transaction(&mut db, async |tx| {
+        upsert_grouped(tx, store, &definition, true, None, 5, 1_000).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(stored.revision, 1);
+    let loaded = transaction(&mut db, async |tx| load_grouped(tx, store, 10).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.definition, definition);
+    assert!(loaded.active);
+    assert_eq!(loaded.revision, 1);
+}
+
 async fn connect() -> PgConnection {
     let url = std::env::var("BASKREL_TEST_DATABASE_URL").expect("run scripts/check-postgres.sh");
     let mut db = PgConnection::connect(&url).await.unwrap();

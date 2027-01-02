@@ -18,6 +18,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Brands | [Brand hierarchies, descriptions and thumbnails](../how-to/discovery/brands.md) | Core |
 | Product add-ons | [Paid options and artwork](../how-to/products/options.md) | Core |
 | Bundles | [Fixed-price bundles](../how-to/products/bundles.md) | Core |
+| Mix and Match | [Sell and reconcile a Grouped Product](../how-to/products/grouped.md). For a listing of independent products use ordinary lines instead. | Core |
 | Upsells and cross-sells | [Recommendations](../how-to/products/recommendations.md) | Core |
 | Galleries | [Gallery and cover photos](../how-to/products/gallery.md) | Core |
 | Bulk editing | [Bulk price changes](../how-to/products/bulk.md) | Core |
@@ -38,7 +39,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | On-sale product lists | None. [Tracked](https://github.com/baskrel/baskrel/issues/82) | Not included |
 | Automatic related products | None. [Tracked](https://github.com/baskrel/baskrel/issues/30) | Not included |
 | Sorting by popularity | None. [Tracked](https://github.com/baskrel/baskrel/issues/27) | Not included |
-| Grouped products | None. Use [fixed-price bundles](../how-to/products/bundles.md) or link items in your templates. | Not included |
+| Grouped products | Core can manage revisioned definitions through staff tools, [quote prices, discounts and allocations](../how-to/selling/pricing.md#inspect-a-grouped-price), [reserve kits and loose items together](../how-to/selling/checkout.md#reserve-a-kit-and-loose-goods-together) with current host terms and [reload grouped order history](../how-to/selling/grouped-history.md). Custom registers can [settle and return a kit](../how-to/selling/grouped-pos.md) with separate refund approval. Custom web integrations can [credit verified kits, units and components](../how-to/selling/grouped-returns.md). Storefront does not import grouped products or support grouped checkout. | Core (partial) |
 | External products | None. Link out from your storefront templates. | Not included |
 | Low-stock alerts | [Thresholds and queued alerts](../how-to/products/counts.md#set-a-low-stock-threshold). The application delivers staff notices. | Core |
 | Back-in-stock notices | None. Not planned for Core. | Not included |

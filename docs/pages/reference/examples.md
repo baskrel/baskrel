@@ -2,6 +2,10 @@
 
 The Core workspace includes six Cargo example targets. Commands assume the workspace root and the stable Rust toolchain. Use fictional data and disposable databases.
 
+## Shared charge and loose goods
+
+[Run the grouped consumer test](../how-to/products/grouped.md) to check a CAD 2.70 sale, a CAD 1.10 credit and two stock movements without a payment provider. This is a PostgreSQL integration test, not a Cargo example target.
+
 ## Channel availability
 
 ```sh
@@ -37,6 +41,22 @@ The `seed` argument creates `pickup.tickets` and records orders 1 and 2. It is v
 | --- | --- | --- | --- |
 | East | 1 box | $10.00 | $10.50 |
 | West | 2 boxes | $9.00 | $18.90 |
+
+## Mixed web checkout
+
+```sh
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-checkout-postgres --test grouped
+```
+
+The [integration tests](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-checkout-postgres/tests/grouped.rs) use a [shared synthetic basket](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-checkout-postgres/examples/grouped_checkout/case.rs), not a separate Cargo example target. Choice 2 or 3 costs CAD 1.00, plus CAD 0.50 loose, with zero tax and one combined hold of 2,000 thousandths. The tests also cover reapproval at CAD 1.51, rollback, competing orders and 32 retry attempts with seed 16407.
+
+## Mixed counter checkout
+
+```sh
+RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-pos-postgres --test pos grouped_counter
+```
+
+The [counter test](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-pos-postgres/tests/grouped_counter/mod.rs) sells the same CAD 1.50 basket. It compares web and POS receipts, stock, discounts, tax and returns in four cases (seed 1652027), including odd-cent nested kits. It retries credits and a separately confirmed cash refund. See [the register procedure](../how-to/selling/grouped-pos.md).
 
 ## Variant checkout
 

@@ -1,5 +1,7 @@
 # Return an item paid with multiple tenders
 
+For grouped counter purchases, [sell and return a kit at the register](grouped-pos.md).
+
 Use this procedure for a **completed** sale in a Core register integration. An unpaid balance on an `OpenPartial` sale belongs to [partial-sale recovery](pos.md). For web orders use the [ordinary return procedure](returns.md).
 
 ## Identify what to refund

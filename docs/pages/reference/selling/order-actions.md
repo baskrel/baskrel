@@ -28,6 +28,8 @@ An omitted field is unknown. Never substitute the current account profile or exp
 | `Complete` | Open | Requires a settled balance and no pending payment. Status becomes `Completed(stamp)`. |
 | `Return` | Completed | Credits eligible remaining quantity and preserves completed status. |
 
+For [grouped returns](../../how-to/selling/grouped-returns.md), use `Revision::credits` rather than the return action marker for amounts and financial quantities. A partial fixed credit can reduce money with zero financial quantity. Replay requires the original grouped receipt and target, not ordinary `Action::Return`.
+
 `remaining(id)` returns quantity. `remaining_charge(id)` returns remaining net money for a charge. On $5.00 shipping plus 10% tax, crediting $2.00 net reverses $0.20 tax and leaves $3.00 net. Cancellation can credit the remaining charge without duplicating the first adjustment.
 
 `Completed` and `Cancelled` are final. No action reopens an order.

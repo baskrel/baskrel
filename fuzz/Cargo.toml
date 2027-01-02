@@ -10,13 +10,36 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+baskrel-cart = { path = "../crates/baskrel-cart" }
 baskrel-tax = { path = "../crates/baskrel-tax" }
+baskrel-catalog = { path = "../crates/baskrel-catalog" }
 baskrel-values = { path = "../crates/baskrel-values" }
 libfuzzer-sys = "0.4"
 
 [[bin]]
 name = "credit_partition"
 path = "fuzz_targets/credit_partition.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grouped_catalogue"
+path = "fuzz_targets/grouped_catalogue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grouped_pricing"
+path = "fuzz_targets/grouped_pricing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grouped_credit"
+path = "fuzz_targets/grouped_credit.rs"
 test = false
 doc = false
 bench = false

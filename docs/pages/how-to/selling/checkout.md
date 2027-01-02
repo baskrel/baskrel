@@ -2,6 +2,45 @@
 
 Use `baskrel-checkout-postgres` to share a private review between application workers. This applies to a custom Core checkout where a buyer might submit the same review twice. To try a single local pickup instead, [place a sample order](../../tutorials/pickup.md).
 
+For a kit and loose goods, use the grouped transaction below **instead of** accepting an ordinary order and reserving its lines separately. It works without an expiring session.
+
+## Reserve a kit and loose goods together
+
+### Prepare the database
+
+Back up and drain writers. On dedicated connections migrate catalogue through `0009_grouped.sql`, inventory through its latest migration, [orders through 0028](grouped-history.md#prepare-the-store), then run `baskrel_checkout_postgres::migrate` through `0002_grouped.sql`. Session-only stores can still migrate checkout alone. No Pick-N conversion or session backfill is needed.
+
+Grant schema `USAGE` and `SELECT` and `INSERT` on `baskrel_checkout.grouped_receipts`, not update or delete. Keep the grouped order writer and history reader grants, inventory reservation and read grants, catalogue `SELECT` on bundles and variants, and permission for `FOR KEY SHARE` on variants (including `UPDATE` on at least one column). Allow the worker to lock the host's offer records too. Older checkout migrators reject 0002. To disable new sales, keep compatible readers for retries. To revert the schema, restore a matching backup and reconcile later orders and holds first.
+
+### Show what the buyer will get
+
+1. Authenticate the buyer. Load the active grouped graph for each root. Build a [reviewed basket](grouped-history.md#capture-the-reviewed-basket) from trusted store facts. Include the union of reachable definitions once, selected definition revisions, prices, discount revisions, tax treatments, physical mappings and current eligibility. Use a positive host `terms_revision` that changes on every relevant commercial change, including loose offers. Keep availability separate from that revision.
+2. Show `sale.receipt()?` with selections, quantities, discounts, net, tax and gross. For example, a CAD 1.00 fixed box with one tea and a CAD 0.50 loose tea, both zero-rated, costs CAD 1.50. Each takes 1,000 thousandths of variant 4 at the same location. Reserve 2,000 once, not the box parent or an extra loose line.
+3. On approval, keep the exact `Command` privately under the authorized buyer and order ID beyond session expiry. Set `id` to a fresh positive order ID, `meta` to store metadata (channel `web` or absent), `stamp` to the original acceptance stamp, `sale` to the reviewed sale, `terms_revision` to the reviewed revision and `expires_ms` to a fixed future hold deadline in Unix milliseconds. Reserve the inventory key namespace `web:<order_id>` for this workflow.
+
+### Submit or recover
+
+Check authorization and match the incoming request against the original command on **every** attempt. Do not trust shopper-supplied prices or load today's offers first. Here `current` is your async store function, not a copy of `command.sale`:
+
+```rust
+use baskrel_checkout_postgres::grouped::checkout;
+
+let outcome = baskrel_postgres::transaction(db, async |tx| {
+    checkout(tx, currency, &command, current).await
+}).await?;
+let receipt = &outcome.history.receipt;
+```
+
+The adapter locks or tentatively inserts the order first. Only for a new order does it lock and check the active catalogue graph, then call `current(tx)`. In that transaction lock your offer and eligibility records against changes, verify review deadlines and rebuild `(Sale, i64)` for this buyer, store and web channel. Check product and variant status, selection limits, eligibility, offers, discounts, tax and stock mapping for grouped and loose items. Use the same canonical ordering. Return the current host revision with the sale, or fail closed. Do not lock stock or call a provider here.
+
+The adapter checks the current receipt and compares all terms. Remaining quantities may vary if sufficient. Inventory locks the reservation then sorted balances and checks actual capacity. Propagate **every** error to roll back the entire transaction. If you also consume a session, validate it inside `current` and finish its compare-and-swap only for a fresh success before commit. Return the buyer-facing receipt only after commit, not private stock and offer evidence.
+
+- **Changed terms or unavailable stock:** roll back. Show the new selection and total, then get fresh approval. A loose price of CAD 0.51 needs approval for CAD 1.51. Never silently change the sale.
+- **Lost reply:** resubmit the original command unchanged. `outcome.replayed` means the original history and hold evidence matched. Skip all first-sale work. Recovery works after a catalogue pause. It does not renew a hold or prove that it remains live.
+- **Conflict:** stop. Even an equal-price swap with identical stock demand is a different request. An order without its checkout receipt is not proof of a reservation. Investigate incomplete records rather than repairing them on retry.
+
+This path requires physical demand and covers merchandise only. It does not accept a company assignment, charge a provider, perform a return or enable this flow in Storefront. See the [disposable example](../../reference/examples.md#mixed-web-checkout).
+
 ## Save the terms the buyer reviewed
 
 1. After authenticating the buyer, [quote the cart](carts.md). Store the buyer scope, selections, price and tax revisions, delivery choice, gross amount and an absolute acceptance deadline in your own versioned payload. Keep payment credentials out of it.

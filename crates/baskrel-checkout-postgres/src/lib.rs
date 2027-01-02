@@ -4,6 +4,8 @@
 //! remove it after all waits. A conflict requires rollback and a fresh read.
 #![forbid(unsafe_code)]
 
+pub mod grouped;
+
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
 use std::time::Duration;

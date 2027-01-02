@@ -6,6 +6,7 @@
 //! -> `pos.baskets` -> `coupon_usage` -> sorted `gift_cards`
 //! -> `baskrel_payments.events` (sorted by `payment_id`) -> `evidence`.
 
+pub mod grouped;
 use crate::authority::PosPermit;
 use crate::baskets;
 use crate::sessions::{
@@ -2973,14 +2974,29 @@ struct PreparedStock {
     replayed: Option<bool>,
 }
 
+fn stock_quantities(stock_comps: &[StockComponent]) -> Vec<Quantity<StockKey>> {
+    stock_comps
+        .iter()
+        .map(|c| {
+            Quantity::from_thousandths(
+                c.quantity_thousandths,
+                StockKey {
+                    location: c.location_id,
+                    variant: c.variant_id,
+                },
+            )
+        })
+        .collect()
+}
+
 async fn reserve_or_shortfall<'t, C, U>(
     tx: &mut Transaction<'t, Postgres>,
     req: &CommitSaleRequest<'_, C, U>,
-    stock_comps: &[StockComponent],
+    qty: &[Quantity<StockKey>],
     is_full_settlement: bool,
     order_replayed: bool,
 ) -> Result<PreparedStock, Error> {
-    if stock_comps.is_empty() {
+    if qty.is_empty() {
         if !req.shortfall_overrides.is_empty() {
             return Err(Error::Invalid);
         }
@@ -2994,20 +3010,8 @@ async fn reserve_or_shortfall<'t, C, U>(
     }
 
     if req.shortfall_overrides.is_empty() {
-        let qty: Vec<Quantity<StockKey>> = stock_comps
-            .iter()
-            .map(|c| {
-                Quantity::from_thousandths(
-                    c.quantity_thousandths,
-                    StockKey {
-                        location: c.location_id,
-                        variant: c.variant_id,
-                    },
-                )
-            })
-            .collect();
         let inv =
-            stock::reserve(tx, req.request_key, req.channel, req.stock_expires_ms, &qty).await?;
+            stock::reserve(tx, req.request_key, req.channel, req.stock_expires_ms, qty).await?;
         check_replay_parity(order_replayed, inv.replayed)?;
         if !order_replayed && inv.value != StockState::Held {
             return Err(Error::Conflict);
@@ -3295,6 +3299,7 @@ where
         req,
         lines,
         None,
+        None,
         coupon_usage,
         gift_cards,
         bundle_catalog,
@@ -3357,6 +3362,7 @@ where
         req,
         lines,
         Some(id),
+        None,
         coupon_usage,
         gift_cards,
         bundle_catalog,
@@ -3367,12 +3373,127 @@ where
     Ok(receipt)
 }
 
+/// Settle a reviewed anonymous mixed sale in full. Use the original sale and stamp
+/// on retries. Authorize the exact request every time. On first acceptance `current`
+/// must lock and independently rebuild all active definitions, revisions, offers,
+/// discounts, eligibility and availability for this store and register. Propagate
+/// every error to the transaction owner. Do not supply legacy basket fields.
+/// Requires physical demand, active shift, exact rounding and cash, external
+/// terminal or manual-other tenders. Use the accepted tender snapshot on retry.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_grouped_sale<'t, C, Coupon, Cards, Bundles, P>(
+    tx: &mut Transaction<'t, Postgres>,
+    req: &CommitSaleRequest<'_, C, i64>,
+    coupon_usage: &Coupon,
+    gift_cards: &Cards,
+    bundle_catalog: &Bundles,
+    sale: &orders::grouped::Sale,
+    permit: P,
+    current: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<orders::grouped::Sale, Error>,
+) -> Result<SaleReceipt, Error>
+where
+    C: Currency,
+    Coupon: CouponUsageStore<Transaction<'t, Postgres>>
+        + TierScheduleStore<Transaction<'t, Postgres>>
+        + ?Sized,
+    Cards: GiftCardAllocator<Transaction<'t, Postgres>> + ?Sized,
+    Bundles: BundleCatalog<Transaction<'t, Postgres>> + ?Sized,
+    P: PosPermit,
+{
+    require_read_committed(tx).await?;
+    let (actor, cmd) = permit.into_pos_parts();
+    verify_authorized_actor(actor, &cmd)?;
+    if cmd.permission != PosPermission::Checkout
+        || actor.person != req.stamp.actor
+        || cmd.store != req.store
+        || cmd.register_id != req.register_id
+        || cmd.session_id != req.session_id
+        || cmd.order_id != Some(req.order_id as u64)
+        || cmd.expected_revision != 0
+        || cmd.effect.is_some()
+        || cmd
+            .amount_minor
+            .is_some_and(|n| n != req.order.totals().gross.minor)
+    {
+        return Err(Error::Conflict);
+    }
+    let currency = req.order.original().totals.gross.currency;
+    // Sell only tenders the grouped refund path can settle exactly.
+    if req.rounding != CashRoundingPolicy::Exact
+        || req.entries.iter().any(|entry| {
+            !req.catalog
+                .get(&entry.tender_code)
+                .is_some_and(|spec| is_reclassifiable_kind(spec.kind))
+        })
+    {
+        return Err(Error::Invalid);
+    }
+    if req.channel != "pos"
+        || req.request_key.starts_with("web:")
+        || req.basket_id.is_some()
+        || !req.line_metadata.is_empty()
+        || !req.stock_lines.is_empty()
+        || !req.bundle_lines.is_empty()
+        || !req.shortfall_overrides.is_empty()
+        || req.coupon.is_some()
+        || req.tier_purchase.is_some()
+        || req.order.accepted() != req.stamp
+        || !req.order.history().is_empty()
+    {
+        return Err(Error::Invalid);
+    }
+    let meta = orders::OrderMeta {
+        store_id: req.store,
+        customer_id: None,
+        order_number: req.order_number.map(str::to_owned),
+        channel: Some(req.channel.into()),
+    };
+    let fresh =
+        orders::grouped::accept_grouped(tx, req.order_id, &meta, req.order, sale, None).await?;
+    let history = orders::grouped::grouped_history(tx, req.order_id, currency)
+        .await?
+        .ok_or(Error::Conflict)?;
+    if history.receipt.demand.is_empty() || history.sale != *sale {
+        return Err(Error::Conflict);
+    }
+    if fresh {
+        let mut live = current(tx).await?;
+        live.receipt().map_err(|_| Error::Stale)?;
+        live.remaining.clone_from(&sale.remaining);
+        if live != *sale {
+            return Err(Error::Stale);
+        }
+    }
+    let demand = history
+        .receipt
+        .demand
+        .into_iter()
+        .map(|((location, variant), thousandths)| Quantity {
+            unit: StockKey { location, variant },
+            thousandths,
+        })
+        .collect();
+    commit_inner(
+        tx,
+        req,
+        &Default::default(),
+        None,
+        Some((fresh, demand)),
+        coupon_usage,
+        gift_cards,
+        bundle_catalog,
+        None::<P>,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit_inner<'t, C, U, Coupon, Cards, Bundles, P>(
     tx: &mut Transaction<'t, Postgres>,
     req: &CommitSaleRequest<'_, C, U>,
     lines: &orders::LineChoices,
     counter_buyer: Option<i64>,
+    grouped: Option<(bool, Vec<Quantity<StockKey>>)>,
     coupon_usage: &Coupon,
     gift_cards: &Cards,
     bundle_catalog: &Bundles,
@@ -3416,8 +3537,12 @@ where
     if !req.shortfall_overrides.is_empty() && !req.bundle_lines.is_empty() {
         return Err(Error::Invalid);
     }
-    let (non_bundle_comps, bundle_line_ids) =
-        validate_stock_and_bundle_shape(req.order, req.stock_lines, req.bundle_lines, lines)?;
+    let is_grouped = grouped.is_some();
+    let (non_bundle_comps, bundle_line_ids) = if grouped.is_some() {
+        (vec![], vec![])
+    } else {
+        validate_stock_and_bundle_shape(req.order, req.stock_lines, req.bundle_lines, lines)?
+    };
     let configured = lines.values().any(Option::is_some);
     if configured
         && req
@@ -3499,33 +3624,39 @@ where
     };
 
     // 1. Lock/accept order header first.
-    let created = match counter_buyer {
-        Some(id) => {
-            let labels: Vec<_> = req
-                .line_metadata
-                .iter()
-                .map(|line| orders::PurchaseLabel {
-                    line_id: line.line_id,
-                    name: line.description.clone(),
-                    variant: line.label.clone(),
-                })
-                .collect();
-            if labels.len() != lines.len() {
-                return Err(Error::Invalid);
+    let created = if let Some((fresh, _)) = &grouped {
+        *fresh
+    } else {
+        match counter_buyer {
+            Some(id) => {
+                let labels: Vec<_> = req
+                    .line_metadata
+                    .iter()
+                    .map(|line| orders::PurchaseLabel {
+                        line_id: line.line_id,
+                        name: line.description.clone(),
+                        variant: line.label.clone(),
+                    })
+                    .collect();
+                if labels.len() != lines.len() {
+                    return Err(Error::Invalid);
+                }
+                orders::accept_counter_in(
+                    tx,
+                    req.order_id,
+                    &order_meta,
+                    req.order,
+                    lines,
+                    &labels,
+                    id,
+                    company,
+                )
+                .await?
             }
-            orders::accept_counter_in(
-                tx,
-                req.order_id,
-                &order_meta,
-                req.order,
-                lines,
-                &labels,
-                id,
-                company,
-            )
-            .await?
+            None => {
+                orders::accept_selected(tx, req.order_id, &order_meta, req.order, lines).await?
+            }
         }
-        None => orders::accept_selected(tx, req.order_id, &order_meta, req.order, lines).await?,
     };
     let order_replayed = !created;
 
@@ -3549,7 +3680,16 @@ where
         )?;
     }
 
-    let (stock_comps, expanded_bundles) = if created {
+    let (demand, expanded_bundles) = if let Some((_, components)) = grouped {
+        if !plan.is_fully_settled
+            || components
+                .iter()
+                .any(|c| c.unit.location != register_location_id)
+        {
+            return Err(Error::Conflict);
+        }
+        (components, BTreeMap::new())
+    } else if created {
         let expanded_bundles = if let Some(preview) = preview_basket.as_ref() {
             expand_and_verify_bundles(
                 tx,
@@ -3587,7 +3727,7 @@ where
             &bundle_line_ids,
         )
         .await?;
-        (stock_comps, expanded_bundles)
+        (stock_quantities(&stock_comps), expanded_bundles)
     } else {
         if configured {
             let mut metadata = req.line_metadata.to_vec();
@@ -3607,12 +3747,12 @@ where
             &persisted_comps,
             register_location_id,
         )?;
-        (persisted_comps, BTreeMap::new())
+        (stock_quantities(&persisted_comps), BTreeMap::new())
     };
 
     // 2. Lock inventory reservation & sorted balances (or sorted counter shortfalls).
     let mut prepared_stock =
-        reserve_or_shortfall(tx, req, &stock_comps, plan.is_fully_settled, order_replayed).await?;
+        reserve_or_shortfall(tx, req, &demand, plan.is_fully_settled, order_replayed).await?;
 
     // 3. Lock session (and optional basket) in canonical order.
     let session_row = lock_session_row(tx, store_id, session_id).await?;
@@ -3623,6 +3763,9 @@ where
         return Err(Error::Pos(baskrel_pos::Error::InvalidState));
     }
 
+    if is_grouped && created {
+        grouped::require_shift(tx, store_id, register_id, session_id, req.stamp).await?;
+    }
     let existing_sale = lock_sale_row(tx, store_id, req.order_id).await?;
     check_replay_parity(order_replayed, existing_sale.is_some())?;
     let expected_basket_id = req.basket_id.map(positive_i64).transpose()?;
@@ -3710,13 +3853,16 @@ where
         validate_settlement_guards(req.order, &discount_outcome)?;
     }
 
-    validate_manual_override_permit(
-        req,
-        order_id_u64,
-        currency_bytes,
-        basket_locked.as_ref().map(|(_, _, b)| b),
-        manual_override_permit,
-    )?;
+    // Grouped reductions are locked commercial terms, never cashier overrides.
+    if !is_grouped {
+        validate_manual_override_permit(
+            req,
+            order_id_u64,
+            currency_bytes,
+            basket_locked.as_ref().map(|(_, _, b)| b),
+            manual_override_permit,
+        )?;
+    }
 
     let locked_customer_id = basket_locked
         .as_ref()

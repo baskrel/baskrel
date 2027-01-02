@@ -1235,7 +1235,11 @@ async fn counter_customer_directory_requires_checkout_and_returns_names() {
     .unwrap();
 }
 
-fn mint_permit(store: u64, person: u64, command: PosCommand) -> Authorized<PosCommand> {
+fn mint_permit<C: Operation<Permission = PosPermission> + Clone>(
+    store: u64,
+    person: u64,
+    command: C,
+) -> Authorized<C> {
     let mut access = Access::bootstrap(
         store,
         person,
@@ -14453,3 +14457,5 @@ async fn pos_sales_populate_order_read_model_and_enforce_order_number_replay() {
     .unwrap();
     assert!(lookup(&mut db).await.is_empty());
 }
+#[path = "grouped_counter/mod.rs"]
+mod grouped_counter;

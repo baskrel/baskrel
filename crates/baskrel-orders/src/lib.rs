@@ -2,6 +2,7 @@
 //! authorization, persistence and physical handling of edited lines.
 use baskrel_cart::{Kind, Quote, QuotedLine};
 use baskrel_tax::Credit;
+mod grouped;
 pub mod notes;
 pub mod payments;
 use baskrel_values::{Money, Quantity};
@@ -148,7 +149,7 @@ pub struct Summary<C> {
 #[derive(Debug, Clone)]
 pub struct Adjustment<C, U> {
     pub line_id: u64,
-    /// Positive reduction of product quantity. Charges have no stock unit.
+    /// Reduction of product quantity (zero for a partial grouped allocation). Charges have no stock unit.
     pub quantity: Option<Quantity<U>>,
     pub amount: Credit<C>,
 }
@@ -168,6 +169,7 @@ pub struct Order<C, U> {
     accepted: Stamp,
     ledger: Ledger<C>,
     history: Vec<Revision<C, U>>,
+    grouped_returns: Vec<baskrel_cart::grouped_basket::ReturnTarget>,
 }
 
 impl<C: Copy + Eq> Totals<C> {
@@ -205,6 +207,7 @@ impl<C: Copy + Eq, U: Copy + Eq> Order<C, U> {
             accepted,
             ledger,
             history: Vec::new(),
+            grouped_returns: Vec::new(),
         })
     }
     pub fn accepted(&self) -> Stamp {

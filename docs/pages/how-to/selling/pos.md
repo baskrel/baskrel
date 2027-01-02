@@ -1,5 +1,7 @@
 # Ring up a split-tender counter sale
 
+For grouped counter purchases, [sell and return a kit at the register](grouped-pos.md).
+
 A customer wants to pay part by terminal and the rest in cash. Use `baskrel-pos` for the tender plan and `baskrel-pos-postgres` for the durable sale. Your register application supplies the screens, [devices and terminal integration](../../reference/selling/register-hardware.md). The pickup demo has no cash drawer.
 
 ## Check a register close with staff tools
@@ -16,7 +18,9 @@ If something is refused, [work from the symptom](pos-troubleshoot.md).
 
 ## Open the register
 
-Before deploying any POS writer, including anonymous checkout, back up the database, stop older writers and run `baskrel_pos_postgres::migrate` through `0007_directory_preferences.sql` on a dedicated connection. Also migrate orders through `0026_pending_counter.sql`. Even anonymous settlements need `SELECT` and `UPDATE` on `purchase_buyers`. Private preview stores with saved selections or preferences must first follow the 0.45.0 upgrade note.
+Before deploying any POS writer, including anonymous checkout, back up the database, stop older writers and run `baskrel_pos_postgres::migrate` through `0007_directory_preferences.sql` on a dedicated connection. Also migrate orders through `0028_grouped_returns.sql`. Even anonymous settlements need `SELECT` and `UPDATE` on `purchase_buyers`. Private preview stores with saved selections or preferences must first follow the 0.45.0 upgrade note.
+
+Even for ordinary orders, grant `SELECT` on `baskrel_orders.grouped_sales` for every acceptance retry and on `baskrel_orders.grouped_lines` for reductions, replacements and returns.
 
 1. Register the physical device with `register_device` using a stable store, register ID, stock location and currency.
 2. Call `open_session` with the local business day, server timestamp, operator, session ID and unique request key. Enter the opening float now or record a single `FloatOpen` movement before counting the drawer.
@@ -42,9 +46,9 @@ The register's `BarcodeLookup::lookup(store, code)` is synchronous. Your applica
 
 Can two customers share a phone number? Yes. Show matching names and let the cashier choose or continue anonymously. Do not select a match automatically, even if only one name appears.
 
-1. Verify accounts migration `0006_counter_privacy.sql`, orders migrations through `0026_pending_counter.sql` and POS migrations through `0007_directory_preferences.sql` before using this path. Grant checkout `SELECT, UPDATE` on `baskrel_customer_accounts.counter_directory`, `SELECT, INSERT` on `purchase_labels`, `SELECT, INSERT, UPDATE` on `baskrel_orders.purchase_buyers` and `SELECT` on `baskrel_orders.buyer_assignments` for retries. Review [privacy coverage](../operations/profile-retention.md) first.
+1. Verify accounts migration `0006_counter_privacy.sql`, orders migrations through `0028_grouped_returns.sql` and POS migrations through `0007_directory_preferences.sql` before using this path. Grant checkout `SELECT, UPDATE` on `baskrel_customer_accounts.counter_directory`, `SELECT, INSERT` on `purchase_labels`, `SELECT, INSERT, UPDATE` on `baskrel_orders.purchase_buyers` and `SELECT` on `baskrel_orders.buyer_assignments` and `baskrel_orders.grouped_sales` for retries. Review [privacy coverage](../operations/profile-retention.md) first.
 2. Authorize `PosPermission::Checkout` under current store authority for each operation. Pass a fresh `PosPermit` to `baskrel_pos_postgres::customers::lookup_customers(tx, permit, contact)`. Use `Contact::Email` (case-insensitive ASCII) or `Contact::Phone` (`+` and 7–15 digits, no leading zero). Only counter directory entries match, not account profiles or order contacts. Keep each `CustomerMatch` on the server and display only its escaped `name()`.
-3. For a new customer, allocate a fresh store-local ID on the server. Call `create_customer(tx, permit, id, name, contact)` instead of `record_customer`. Retry with the same ID and details. This creates a customer and directory entry, not an account. It sends no challenge, receipt or marketing message.
+3. For a new customer, allocate a fresh store-local ID on the server. Call `create_customer(tx, permit, id, name, contact)` instead of `record_customer`. Customer creators additionally require `SELECT, INSERT` on `baskrel_customer_accounts.customers` and `INSERT` on `baskrel_customer_accounts.counter_directory`. Retry with the same ID and details. This creates a customer and directory entry, not an account. It sends no challenge, receipt or marketing message.
 4. For an explicit choice call `checkout::commit_customer_sale(tx, &request, &lines, &chosen, permit, coupons, cards, bundles, override_permit)` in `baskrel_pos_postgres`. Bind the checkout permit to the store, register, session and order ID. Use the authorized cashier as the actor for both stamps. Supply the reviewed line choices below, even for plain items. Include one `line_metadata` entry per line. Put the public product name in `description` and optional variant text in `label`. Never include personal data or staff notes. The first payment saves this text for purchase details and name search. A changed or missing label fails on retry. Leave `tier_purchase` empty for personal shopping. For anonymous checkout use `commit_sale` or `commit_selected_sale` instead.
 5. Keep the same choice on first-leg retries. A partial payment saves the choice, but only completion grants access. An abort grants none. A customer can use [personal lookup](../operations/accounts.md#find-a-personal-order) through an independently verified account, including one enrolled later. Never treat the lookup contact as proof of identity.
 

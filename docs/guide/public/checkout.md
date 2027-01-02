@@ -146,6 +146,32 @@ No. Preview reducing a paid CAD 45.00 order to CAD 30.00. That creates CAD 15.00
 
 Ask for a cancellation preview. Unpaid cancellation requires an eligible open order with no prior payment, no open authorization and no unresolved attempt. Any previous payment, even fully refunded, or a live hold on funds or pending attempt requires the separate committed cancellation permission and a passkey. If a new hold appears, stop and review again. On order 820, cancelling with CAD 20.00 collected leaves CAD 20.00 refundable. Cancellation neither voids a payment authorization nor sends a refund.
 
+## How do I reconcile a Grouped Product sale without double counting?
+
+Use ordinary lines for independently sold items. Keep Pick-N for an existing fixed assortment. For a configurable kit, review the composition and the final price before accepting it. Even when two different boxes share a charge, pack and credit by original selection.
+
+Run the grouped_consumer integration test in baskrel-checkout-postgres on disposable PostgreSQL. Two boxes at 100 cents each plus 20 cents total tax and a loose item at 50 cents give two financial lines. Sum revision-zero quote_lines once for 270 cents. Returning one box credits 110 and leaves orders.gross_minor at 160. With 270 captured and nothing refunded, the shop owes 110. Check stock_history separately: capture removes three units and restocking restores one. Never count claim_lines as another movement.
+
+## How can I reserve a kit and loose goods together?
+
+A custom Core web checkout can reserve grouped and loose goods in one transaction. Review the choices, discounts, tax and total first. A kit containing one tea and a loose tea from the same stock need one hold for two teas. The store checks current offers and eligibility. If the price changes, review the new amount before buying. A shortage leaves neither an order nor a partial hold.
+
+After a lost reply, check access and retry the same approved request. Recovery uses the original receipt even if the kit is paused. It does not extend the hold. A different choice conflicts even at the same price. This is not a Storefront or payment command.
+
+## How do I reload grouped order history after a catalogue change?
+
+A custom Core checkout can save each kit’s original selections, prices, tax, discounts, stock mapping and return policy with the order. Two recipes can share one fixed financial line. Use the saved unit allocations for the split and count the charge only once. Do not rebuild a packing list from current offers or aggregate stock totals.
+
+The order adapter’s accept_grouped operation records the approved basket in the caller’s transaction. The host must check current terms and secure stock for a new sale. For a lost reply, verify access and retry the original request before looking up new offers. An exact retry does not write another order. A changed recipe conflicts even at the same price. Use grouped_history to read the original evidence. Older purchases without it keep their existing order history. This does not issue returns or refunds.
+
+## How can I sell a kit with a base price and let a customer return one component?
+
+A custom Core store can choose base plus parts and allow component returns before the sale. Set the policy explicitly: choose the whole original line unless the store opts into complete units or components. Only the Pick-N adapter chooses whole lines automatically. Staff must match received goods to the original selection, including the occurrence within a nested kit. The store credits the saved amount and tax, not today's price. Discounts are already reflected. The base stays charged until the unit is complete.
+
+A nested kit's base is credited once its own contents come back. If an optional nested kit had no selected goods, its base and tax wait for the last goods in the containing unit. It cannot be returned on its own.
+
+For web orders use return_grouped with the verified quantities and disposition. After a lost reply retry the same authorized command. Restock only saleable goods; quarantine or discard the others. A credit changes the order balance. A refund needs separate approval. The ordinary staff return tool does not accept kit components.
+
 ## Correct an order
 
 Ask to preview a quantity change or substitution before editing. Check the line, new quote, stock, tax and revised balance. For a shipping or fee credit, select the original charge separately. Follow the owner’s approval policy. Use cancellation for the last item. An edit leaves a history of what changed.
@@ -153,3 +179,9 @@ Ask to preview a quantity change or substitution before editing. Check the line,
 ## Which parcels have left for order 820?
 
 Ask an authorized operator to list the recorded shipments for the order. Check the carrier, tracking number and quantity of each item in each parcel. If two of three mugs shipped, one can still leave in a second parcel. The store can queue one notice per parcel. A queued notice alone does not confirm delivery. If the tracking number shows as redacted, treat it as unavailable. Ask the operator to check the parcel’s erasure time to confirm it was erased. An erased number cannot be recovered.
+
+## How do I sell and return a kit at the counter?
+
+A custom Core register can sell a grouped kit beside loose items. Start the cashier’s shift and check checkout permission. Review the choices, discounts, tax and total. Use commit_grouped_sale for an anonymous sale paid in full with exact cash, external terminal or manual tenders. Get fresh acceptance if terms change. After a lost reply check access and retry the same command. Verify the original receipt before printing. Never charge again to recover a receipt.
+
+In the original open session, verify the goods and confirm a credit for the original line or, if allowed, a unit or nested component. Only restock makes goods available. Confirm the tender refund separately against the original capture. A cash refund changes the drawer; the credit alone does not. These are register operations, not Storefront or staff MCP commands.

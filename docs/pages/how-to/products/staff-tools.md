@@ -20,7 +20,7 @@ Prepare to archive product 41 at its current revision and send it for my confirm
 
 ## Register the allowed actions
 
-Add `baskrel_catalog_postgres::mcp::tools()` to a compatible `baskrel_mcp::Registry`. Use the actor’s authenticated store and selected profile. Start with `CatalogPermission::Read` for a viewer and confirm that discovery returns only `catalog.get_product` and `catalog.get_variant_choices` among the catalogue tools.
+Add `baskrel_catalog_postgres::mcp::tools()` to a compatible `baskrel_mcp::Registry`. Use the actor’s authenticated store and selected profile. Start with `CatalogPermission::Read` for a viewer and confirm that discovery returns only `catalog.get_product`, `catalog.get_variant_choices` and `catalog.get_grouped` among the catalogue tools.
 
 ```rust
 use baskrel_catalog_postgres::mcp::{CatalogCommand, CatalogSnapshot, tools};
