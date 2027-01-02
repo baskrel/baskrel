@@ -849,6 +849,7 @@ dependencies = [
 name = "baskrel-reports"
 version = "0.45.0"
 dependencies = [
+ "jiff 0.2.46",
  "serde",
  "serde_json",
  "sha2",

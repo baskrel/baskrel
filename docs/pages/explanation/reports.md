@@ -30,13 +30,14 @@ A revoked source field blocks preview, results and CSV before the fact query. A 
 
 | WooCommerce report | In Baskrel | What you still supply or lack |
 | --- | --- | --- |
+| Period comparison | [Compare revenue and inspect orders](../how-to/operations/reports.md#compare-trading-periods) by hour through year. | Supply the store zone, current permissions and display. |
 | Revenue | Built-in totals by paid, accepted or completed date, including credits and receipts. | Supply store time, currency and grants. |
 | Orders | Built-in contributing orders, channel filter, pages and CSV. Use `list_orders` for current status. | Supply the staff interface and export policy. |
 | Products | Your own dataset, one fact per order line. See the [worked example](../how-to/operations/reports.md#report-on-products-and-tax-from-accepted-orders). | No ready dataset. Use [saved classifications](../reference/operations/reporting.md#product-classification) or a recorded line SKU. |
 | Variations | Same line facts, keyed by variant SKU. | Same as Products. |
 | Categories | Use historical primary categories or explicitly compare current assignments. | A product in two categories appears twice if you emit two facts, and totals then count it twice. |
 | Coupons | Your own dataset over orders that used a coupon. | No ready dataset. An order's quote records the discount, not the coupon code. |
-| Taxes | One fact per line and tax component, grouped by rate revision. | No ready dataset. Use the [saved code](../how-to/selling/tax.md#show-each-tax-on-an-order) when available. Older records may have only the revision ID. |
+| Taxes | Core’s [`tax::read`](../reference/operations/reporting.md#historical-tax) groups settled tax and credits by rate in ppm, compound flag, historical code and place. Missing codes and places stay unknown. | Supply the staff interface. Storefront has no built-in tax report. |
 | Stock | `location_availability` returns every stock balance at one location. | Use [`low_stock`](../how-to/products/availability.md#find-items-to-reorder) for the reorder list. Add SKUs and names from the catalogue. |
 | Customers | Your own dataset over orders filtered by optional opaque `customer_id` (`OrderMeta` and `list_orders`), with saved account addresses in `baskrel-customer-accounts-postgres` and per-order contact snapshots stored separately in `baskrel_orders.order_contacts` (`load_order_contact`). | No built-in customer spend dataset; exclude or redact `order_contacts` and saved account addresses from financial reports unless authorized, and the starter Storefront has no customer accounts or reports. |
 | Downloads | None. | Core has no downloadable products. |

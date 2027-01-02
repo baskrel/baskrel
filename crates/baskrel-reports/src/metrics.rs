@@ -85,6 +85,16 @@ pub enum View {
     OriginalOrder,
 }
 
+impl View {
+    /// Recording dates for a new charge and a credit on the same revision.
+    pub fn adjustment_dates(self, sale: i64, revision: i64) -> (i64, i64) {
+        match self {
+            Self::Activity => (sale.max(revision), revision),
+            Self::OriginalOrder => (sale, sale),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 /// Merchandise is before discounts and tax. Credits are positive reductions;
 /// shipping, fees and tax already include them. Payments counts captures only.
@@ -225,6 +235,19 @@ pub fn reconcile(
     view: View,
     allow: impl Fn(u64, u64, &str) -> bool,
 ) -> Result<Report, Error> {
+    reconcile_with_sale(store, currency, h, period, basis, view, allow).map(|(report, _)| report)
+}
+
+/// As `reconcile`, also returning the qualifying sale time even outside the period.
+pub fn reconcile_with_sale(
+    store: u64,
+    currency: &str,
+    h: &History,
+    period: Range<i64>,
+    basis: Basis,
+    view: View,
+    allow: impl Fn(u64, u64, &str) -> bool,
+) -> Result<(Report, Option<i64>), Error> {
     if store != h.store || !REQUIRED.iter().all(|key| allow(store, h.order, key)) {
         return Err(Error::Denied);
     }
@@ -302,10 +325,7 @@ pub fn reconcile(
         for rev in &h.revisions {
             if let Some((added, credit)) = rev.event.adjustment() {
                 // New charges cannot precede recognition. Credits retain their issue date.
-                let (charge_at, credit_at) = match view {
-                    View::Activity => (at.max(rev.at_ms), rev.at_ms),
-                    View::OriginalOrder => (at, at),
-                };
+                let (charge_at, credit_at) = view.adjustment_dates(at, rev.at_ms);
                 // A replacement is atomic: never total its new price before its credit.
                 match (period.contains(&charge_at), period.contains(&credit_at)) {
                     (true, true) => r.book(added, credit)?,
@@ -316,5 +336,5 @@ pub fn reconcile(
             }
         }
     }
-    Ok(r)
+    Ok((r, sale))
 }

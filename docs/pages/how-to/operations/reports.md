@@ -4,6 +4,16 @@ Use this guide to integrate `baskrel-reports` into a store. Your application sel
 
 If you are looking for a particular WooCommerce report, start with [which report answers which question](../../explanation/reports.md).
 
+## Compare trading periods
+
+**Why did sales fall compared with last December?**
+
+1. Compare December 1 up to, but not including, January 1 in store time with the prior year. For a month in progress, use custom dates through the same trading day. Check for unequal windows before interpreting the change.
+2. Choose paid sales, activity and net merchandise. Keep currency and channel fixed. If sales fell from $1,000 to $800, the change is −$200 (−20%). With ten sales in both months, average order value fell from $100 to $80. Check discounts and credits before concluding that customers bought less.
+3. Find the days with the biggest drops. Open each day’s contributing orders on both sides and reconcile all pages to that day’s total. Check the payment and credit history for those orders. If access changes, discard the old result and rerun. Never reuse an earlier assignment’s rows.
+
+For the [revenue query below](#reconcile-revenue-and-orders), call `revenue::compare(db, currency, &query, "America/Toronto", Grain::Day, Baseline::PriorYear, allow).await?` with the store’s zone and [comparison grants](../../reference/operations/reporting.md#comparison-periods). Use `current.total` and `baseline.total` for the two summaries. Open `current.buckets[i].snapshot.orders` for detail, not a fresh search by order acceptance date.
+
 ## Reconcile revenue and orders
 
 **What was our net revenue last week?** Choose last week’s boundaries in store time. Start with paid sales and activity. Read **net merchandise** for goods after discounts and merchandise credits. Use gross to include shipping, fees and tax, or receipts for confirmed money movement. None deducts product costs or shows profit.
@@ -28,7 +38,7 @@ Ask staff for the date basis, grouping and number of unknown lines. Keep missing
 
 1. Set the variant’s **standard cost** per selling unit in the sale currency. Leave an unknown cost unset. Enter zero only for goods known to cost nothing.
 2. Sell two mugs at $10 each with a $3 standard cost. Change the standard to $4 and add another $10 mug. The first pair still costs $6. The new line costs $4.
-3. Return one of the first pair for a $10 merchandise credit. The two mugs kept by the buyer account for $20 net merchandise and $7 cost, leaving $13. A refund alone does not establish that the returned mug is fit for resale. This comparison does not measure stock losses.
+3. Return one of the first pair for a $10 merchandise credit. The two mugs kept by the buyer account for $20 net merchandise and $7 cost, leaving $13. A refund alone does not establish that the returned mug is fit for resale. The $13 compares retained goods only. It is not realized profit and does not measure stock losses.
 4. If the first pair was donated, correct that line to zero with a reason. The corrected comparison shows $16 left; the original still shows $13. Do not change the catalogue to fix a past sale.
 
 Your store must [record costs at sale time](../../reference/operations/reporting.md#variant-costs) and provide the staff controls. If a cost is unknown, show the gap rather than claiming profit for that line.
@@ -103,9 +113,19 @@ In a transaction, call `baskrel_reports_postgres::append` with a store-scoped ke
 
 For an edit, pass the revision the editor actually read. If two people edit revision 3, the first successful publication creates revision 4. On `Conflict`, roll back, load revision 4 and compare both edits before publishing again. Recheck the reader’s grants and select fresh authorized rows whenever you run a saved definition.
 
+## Reconcile tax by rate and place
+
+**How much tax did we collect at each rate last month?** Ask for tax detail, not current tax schedules. Pick the previous calendar month in store time. Match the currency, channel and dates in revenue. Start with first full payment and activity. This shows tax on recognized sales, not cash received or a filing decision.
+
+1. For each historical rate, code and place, add tax on goods, shipping and fees. Subtract the corresponding credits. Keep unknown codes and places separate. Compare the sum of net tax with revenue’s tax.
+2. A December sale has $10 goods and $2 shipping. At 5%, tax is $0.50 and $0.10. A second, compound 10% rate adds $1.05 and $0.21. December tax is $1.86.
+3. A January return of all goods credits $1.55 even if the second rate is now 12%. January activity shows −$1.55. Original-order view leaves December with $0.31 shipping tax. A cash refund has no further tax effect.
+
+Your application calls [the tax reader](../../reference/operations/reporting.md#historical-tax) with the revenue query. It supplies the staff interface and checks permissions again before sharing results.
+
 ## Report on products and tax from accepted orders
 
-Core has no ready product or tax report. Turn each accepted order into facts, then run your own schema. This program takes one order in memory through payment, completion and the return of one mug, then reports what is left.
+For a custom in-memory report, turn each accepted order into facts, then run your own schema. This program takes one order through payment, completion and the return of one mug, then reports what is left.
 
 Add `baskrel-cart`, `baskrel-orders`, `baskrel-reports`, `baskrel-tax` and `baskrel-values` to a new project.
 

@@ -57,6 +57,12 @@ Ask for December’s accepted lines in store time, grouped by historical categor
 
 The store must supply the report. Staff need access to the order lines and all product fields used, plus catalogue access for the comparison. Catalogue search alone cannot answer the historical question.
 
+## How much tax did we collect at each rate last month?
+
+Ask for tax detail by rate, code and place for last month in store time. Start with first full payment and activity. Compare goods, shipping and fee tax less credits with the tax in revenue for the same currency and channel. A refund moves cash; it doesn’t reverse tax again. Leave unknown codes and places unassigned.
+
+The store must connect the Rust report to a staff tool and grant access to orders, payments and tax detail, including place. A tax schedule lists rules, not collections.
+
 ## What was our net revenue last week?
 
 Ask for paid sales and activity for last week in store time. Check currency and channel. Net merchandise excludes shipping, fees and tax. It deducts discounts and goods credits, not product costs. Average order value divides net merchandise by sales. A deposit adds receipts but not a sale. To assign a January return to a December sale, choose original order instead of activity. Refunds still count when recorded.
@@ -72,6 +78,12 @@ Ask to schedule a digest only for authorized recipients. The store checks the au
 ## Can I reconcile yesterday’s register close?
 
 Ask for register reconciliation for the complete trading day. Check gross and cash differences against every close. Missing access to one close or a required field prevents reconciliation. The comparison leaves the evidence and drawer unchanged.
+
+## Why did sales fall compared with last December?
+
+Ask for daily net merchandise sales for both Decembers in store time. Use the same currency, channel, paid date and activity view. Compare equal portions of each month. A drop from $1,000 to $800 is −$200 or −20%. A zero starting amount has no percentage change.
+
+Check sale counts, discounts and credits. Open the contributing orders for a low day and check every page against its total. The store must connect the comparison reader; the standard staff report tool runs one period at a time. A changed assignment requires a fresh permission check and a new result. This guide cannot read live sales.
 
 ## What do I need to reorder this week?
 
@@ -93,6 +105,6 @@ Copying an example does not run it. Ask your agent which tools are available to 
 
 ## What did these mugs cost when sold?
 
-Ask authorized staff for the original unit costs on the order lines. Two $10 mugs sold at a $3 cost keep that cost even after a third sells at a $4 cost. Return one of the first two and the remaining mugs cost $7 against $20 net merchandise. Ask for the corrected view and audit reason separately. A missing cost is not zero.
+Ask authorized staff for the original unit costs on the order lines. Two $10 mugs sold at a $3 cost keep that cost even after a third sells at a $4 cost. Return one of the first two and the remaining mugs cost $7 against $20 net merchandise. This compares retained goods, not realized profit. Ask for the corrected view and audit reason separately. A missing cost is not zero.
 
 The store must record the costs and provide a protected report. Catalogue browsing cannot reveal them. Reading and changing costs require separate grants. Never use a shopper assistant for this task.
