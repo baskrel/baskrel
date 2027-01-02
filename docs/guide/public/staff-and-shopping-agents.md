@@ -45,6 +45,30 @@ Ask to preview a change to just the field you may edit at the current account re
 
 Ask for a registration preview or an assignment to an existing tier separately. Applying existing rules follows the owner’s setting. Defining a customer tier changes access rules and needs a passkey. Check the proposed requirements and revision. A new rule leaves existing assignments intact.
 
+## Why do sales differ from receipts?
+
+A $20 December deposit and $80 January settlement are two receipts but one $100 January sale on the paid basis. An $11 March credit reduces sales, not cash. An April refund reduces receipts, not sales. Original-order view attributes the credit to January instead of March. The sale is then worth $89. Changing to accepted or completed changes the sale date, not the receipts.
+
+Ask staff to check the date basis, currency and credit history. Core’s Rust calculator reconciles one authorized order. The store must supply a report before an assistant can run it. Report access alone does not grant access to payment fields or exports.
+
+## Where was this product classified in December?
+
+Ask for December’s accepted lines in store time, grouped by historical category. A tea sold under Christmas stays there even if its SKU changes and the shop moves it to Clearance. Ask separately for current grouping to see Clearance. Missing history stays unknown.
+
+The store must supply the report. Staff need access to the order lines and all product fields used, plus catalogue access for the comparison. Catalogue search alone cannot answer the historical question.
+
+## How much tax did we collect at each rate last month?
+
+Ask for tax detail by rate, code and place for last month in store time. Start with first full payment and activity. Compare goods, shipping and fee tax less credits with the tax in revenue for the same currency and channel. A refund moves cash; it doesn’t reverse tax again. Leave unknown codes and places unassigned.
+
+The store must connect the Rust report to a staff tool and grant access to orders, payments and tax detail, including place. A tax schedule lists rules, not collections.
+
+## What was our net revenue last week?
+
+Ask for paid sales and activity for last week in store time. Check currency and channel. Net merchandise excludes shipping, fees and tax. It deducts discounts and goods credits, not product costs. Average order value divides net merchandise by sales. A deposit adds receipts but not a sale. To assign a January return to a December sale, choose original order instead of activity. Refunds still count when recorded.
+
+Core can read revenue and order detail from stored histories. Compare all pages with the total. The store must connect the report to staff tools and grant revenue, order and payment access. Export CSV only with separate permission.
+
 ## How do I run yesterday’s sales report?
 
 List the saved reports available to you. Ask for yesterday’s sales using the current report revision, store day and currency. Check every page. You need both report and source access, even to a discount used only in a calculation. Losing a required field blocks the whole report. A CSV export requires separate permission and uses the same permitted rows.
@@ -54,6 +78,12 @@ Ask to schedule a digest only for authorized recipients. The store checks the au
 ## Can I reconcile yesterday’s register close?
 
 Ask for register reconciliation for the complete trading day. Check gross and cash differences against every close. Missing access to one close or a required field prevents reconciliation. The comparison leaves the evidence and drawer unchanged.
+
+## Why did sales fall compared with last December?
+
+Ask for daily net merchandise sales for both Decembers in store time. Use the same currency, channel, paid date and activity view. Compare equal portions of each month. A drop from $1,000 to $800 is −$200 or −20%. A zero starting amount has no percentage change.
+
+Check sale counts, discounts and credits. Open the contributing orders for a low day and check every page against its total. The store must connect the comparison reader; the standard staff report tool runs one period at a time. A changed assignment requires a fresh permission check and a new result. This guide cannot read live sales.
 
 ## What do I need to reorder this week?
 
@@ -72,3 +102,9 @@ These examples require a store with the corresponding tools enabled. In the loca
 - “Montre-moi les formats disponibles pour moins de 20 $.”
 
 Copying an example does not run it. Ask your agent which tools are available to your profile first.
+
+## What did these mugs cost when sold?
+
+Ask authorized staff for the original unit costs on the order lines. Two $10 mugs sold at a $3 cost keep that cost even after a third sells at a $4 cost. Return one of the first two and the remaining mugs cost $7 against $20 net merchandise. This compares retained goods, not realized profit. Ask for the corrected view and audit reason separately. A missing cost is not zero.
+
+The store must record the costs and provide a protected report. Catalogue browsing cannot reveal them. Reading and changing costs require separate grants. Never use a shopper assistant for this task.

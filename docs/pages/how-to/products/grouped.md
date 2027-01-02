@@ -2,6 +2,8 @@
 
 Use a Grouped Product when a customer builds one product, such as a tea box with a choice of teas and an optional infuser. If customers simply order independent items from one page, add ordinary lines instead. Keep [Pick-N](bundles.md) for an existing fixed-price assortment. You don't need to convert it or its orders.
 
+For [assortment costs](../operations/reports.md#what-did-this-assortment-cost), record each physical stock rate at acceptance. Add only costs outside the recipe to a parent, even when several boxes share one charge.
+
 ## Try two boxes and a loose item
 
 Use a Core checkout containing the test below, stable Rust through rustup, Bash and local PostgreSQL tools (`initdb` and `pg_ctl` on your path). Run as a non-root user from the repository root. The script creates and removes a private cluster.

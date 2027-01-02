@@ -627,6 +627,7 @@ dependencies = [
  "baskrel-access-postgres",
  "baskrel-cart",
  "baskrel-catalog",
+ "baskrel-catalog-postgres",
  "baskrel-companies",
  "baskrel-companies-postgres",
  "baskrel-customer-accounts-postgres",
@@ -643,6 +644,8 @@ dependencies = [
  "baskrel-payments-postgres",
  "baskrel-postgres",
  "baskrel-pricing",
+ "baskrel-reports",
+ "baskrel-reports-postgres",
  "baskrel-tax",
  "baskrel-tax-postgres",
  "baskrel-values",
@@ -846,6 +849,7 @@ dependencies = [
 name = "baskrel-reports"
 version = "0.45.0"
 dependencies = [
+ "jiff 0.2.46",
  "serde",
  "serde_json",
  "sha2",
@@ -856,9 +860,12 @@ name = "baskrel-reports-postgres"
 version = "0.45.0"
 dependencies = [
  "baskrel-access",
+ "baskrel-cart",
+ "baskrel-catalog",
  "baskrel-mail",
  "baskrel-mail-postgres",
  "baskrel-mcp",
+ "baskrel-orders-postgres",
  "baskrel-postgres",
  "baskrel-reports",
  "hmac",

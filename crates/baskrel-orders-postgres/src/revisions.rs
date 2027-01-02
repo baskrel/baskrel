@@ -193,7 +193,8 @@ pub(super) async fn replay<C: Currency, U: Copy + Eq + From<i64>>(
             )
         {
             if grouped.is_none() {
-                grouped = crate::grouped::grouped_history(tx, id, currency).await?;
+                let original = quote::load(tx, id, 0, currency).await?;
+                grouped = crate::grouped::verified_history(tx, id, currency, &original).await?;
             }
             let receipt = &grouped.as_ref().ok_or(Error::Invalid)?.receipt;
             let saved: String = sqlx::query_scalar(

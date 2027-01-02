@@ -6,6 +6,8 @@
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, Postgres, Transaction};
 
+pub mod classification;
+pub mod costs;
 pub mod digests;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -213,3 +215,6 @@ pub async fn history(
     .await?;
     Ok(rows.into_iter().map(Revision::from).collect())
 }
+
+#[cfg(feature = "line-costs")]
+pub mod composition;

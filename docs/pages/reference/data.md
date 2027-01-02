@@ -248,7 +248,8 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | Table | Columns |
 | --- | --- |
 | `orders` | `order_id`, `currency`, `actor`, `accepted_ms`, `revision`, `store_id`, `customer_id`, `order_number`, `channel`, `summary_revision`, `status`, `updated_ms`, `completed_ms`, `cancelled_ms`, `net_minor`, `tax_minor`, `gross_minor`, `captured_minor`, `refunded_minor`, `net_captured_minor`, `balance_minor`, `has_pending_capture`, `has_pending_refund`, `line_count` |
-| `quotes` | `order_id`, `revision`, `line_count`, `component_count`, `rounding`, `coupon`, `tier_minimum`, `basis_points`, `spend_basis`, `spend_scaled`, `merchandise`, `discount`, `shipping`, `fees`, `net`, `tax`, `gross`, `per_line_scaled`, `per_line_settled` |
+| `quotes` | `order_id`, `revision`, `line_count`, `component_count`, `rounding`, `coupon`, `tier_minimum`, `basis_points`, `spend_basis`, `spend_scaled`, `merchandise`, `discount`, `shipping`, `fees`, `net`, `tax`, `gross`, `per_line_scaled`, `per_line_settled`, `introduced_in` |
+| `line_classifications` | `order_id`, `revision`, `line_id`, `product_id`, `variant_id`, `name`, `sku`, `primary_term`, `categories` |
 | `quote_lines` | `order_id`, `revision`, `line_index`, `line_id`, `kind`, `price`, `unit`, `thousandths`, `eligible`, `base_scaled`, `reduction_scaled`, `discount`, `tax_status`, `net`, `tax`, `gross`, `returnable` |
 | `quote_components` | `order_id`, `revision`, `line_index`, `component_index`, `rate_id`, `ppm`, `compound`, `amount`, `rate_code` |
 | `revisions` | `order_id`, `revision`, `command_id`, `actor`, `recorded_ms`, `kind`, `reason`, `line_id`, `quantity`, `unit`, `net`, `tax`, `gross`, `amount_minor` |
@@ -353,11 +354,14 @@ Created by `baskrel-privacy-postgres`.
 
 ## baskrel_reports
 
-Created by `baskrel-reports-postgres`. Migration 0003 records authority for each staff schedule and binds its runs to the source records and delivery. Existing schedules stay on their original path.
+Created by `baskrel-reports-postgres`. Migration 0003 records authority for each staff schedule and binds its runs to the source records and delivery. Existing schedules stay on their original path. Migration 0004 adds private [variant cost history](operations/reporting.md#variant-costs) without backfilling older orders. Migration 0005 adds private [assortment costs](operations/reporting.md#assortment-costs). Each snapshot keeps the stock and extra parent rates known at acceptance, including missing rates.
 
 | Table | Columns |
 | --- | --- |
 | `revisions` | `store`, `report_key`, `revision`, `actor`, `at_ms`, `definition` |
+| `cost_edits` | `store`, `stream`, `revision`, `request`, `actor`, `amount`, `currency`, `unit`, `reason`, `recorded_at` |
+| `sale_costs` | `store`, `order_id`, `revision`, `line_id`, `variant`, `currency`, `unit`, `standard_revision`, `amount` |
+| `composition_costs` | `store`, `order_id`, `rates` |
 | `digest_schedules` | `store`, `digest_key`, `cadence`, `zone`, `from_email`, `recipients`, `include_csv`, `enabled`, `revision`, `updated_by`, `updated_at_ms`, `staff`, `report_key`, `report_revision`, `author_profile`, `authority` |
 | `digest_runs` | `store`, `digest_key`, `period_key`, `cadence`, `zone`, `start_ms`, `end_ms`, `from_email`, `content_sha256`, `recipients`, `recipient_count`, `outbox_ids`, `recorded_at_ms`, `staff_revision`, `record_digests`, `delivery_binding` |
 

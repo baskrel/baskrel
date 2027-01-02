@@ -106,7 +106,15 @@ Use unique permitted string keys and string values in `profile_json`. The [examp
 
 ### Reporting and exports
 
-All `reports.*` tools also require `ReadSource` and relevant field and record access. See [reporting](reporting.md). Enable the `inventory`, `feeds` and `register` features respectively on `baskrel-staff-postgres` for the last three rows.
+For “How much tax did we collect at each rate last month?”, use a store-supplied dataset backed by [historical tax](reporting.md#historical-tax). Check the tax detail, place, order and payment grants before aggregation. Schedule access alone cannot answer this question. There is no standalone tax collection command.
+
+The [revenue and orders reader](reporting.md#revenue-and-orders) is a Rust API, not a new MCP command. The store must expose an authorized saved report for these tools. Check revenue and payment grants as well as `RunReport` or `ExportCsv`.
+
+`reports.run` accepts one period, not a comparison request. For [period comparisons](reporting.md#comparison-periods), the application must connect the Rust reader and check the active profile’s comparison, input and order permissions again on drill-down. Never serve cached rows after reassignment.
+
+[Historical classification](reporting.md#product-classification) needs a store-supplied dataset for `reports.run`. Catalogue browsing alone shows only current information. No new staff tool or implicit grant applies.
+
+All `reports.*` tools also require `ReadSource` and relevant field and record access. The [one-order calculator](reporting.md#order-history-metrics) has no standalone staff tool. `reports.run` can show its results only through a dataset supplied by the store. Enable the `inventory`, `feeds` and `register` features respectively on `baskrel-staff-postgres` for the last three rows.
 
 | Tool | Inputs | Grants |
 | --- | --- | --- |
@@ -282,3 +290,7 @@ The `mcp` feature on `baskrel-jobs-postgres` exposes `mcp::tools()`, `mcp::execu
 ## Forms and triage
 
 `baskrel-forms-postgres` exports Rust operations for `submit`, `load`, `list` and `transition_status`. It ships no `forms.*` tool registry. A store exposing these operations to staff owns the permission model, field projection and tool names. The [enquiry workflow](../../how-to/operations/forms.md) covers status transitions and the mail integration.
+
+## Private cost access
+
+`catalog.get_variant` and `catalog.list_variants` do not expose costs. Neither `Browse` nor a price edit grants cost access. Use separate store actions for [cost reads, writes and audited corrections](reporting.md#variant-costs). There is no built-in cost MCP command. For a store-supplied `reports.run` dataset, enforce line, cost and profit permissions before returning any result, including exports.

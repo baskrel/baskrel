@@ -4,6 +4,71 @@ Use this guide to integrate `baskrel-reports` into a store. Your application sel
 
 If you are looking for a particular WooCommerce report, start with [which report answers which question](../../explanation/reports.md).
 
+## Compare trading periods
+
+**Why did sales fall compared with last December?**
+
+1. Compare December 1 up to, but not including, January 1 in store time with the prior year. For a month in progress, use custom dates through the same trading day. Check for unequal windows before interpreting the change.
+2. Choose paid sales, activity and net merchandise. Keep currency and channel fixed. If sales fell from $1,000 to $800, the change is −$200 (−20%). With ten sales in both months, average order value fell from $100 to $80. Check discounts and credits before concluding that customers bought less.
+3. Find the days with the biggest drops. Open each day’s contributing orders on both sides and reconcile all pages to that day’s total. Check the payment and credit history for those orders. If access changes, discard the old result and rerun. Never reuse an earlier assignment’s rows.
+
+For the [revenue query below](#reconcile-revenue-and-orders), call `revenue::compare(db, currency, &query, "America/Toronto", Grain::Day, Baseline::PriorYear, allow).await?` with the store’s zone and [comparison grants](../../reference/operations/reporting.md#comparison-periods). Use `current.total` and `baseline.total` for the two summaries. Open `current.buckets[i].snapshot.orders` for detail, not a fresh search by order acceptance date.
+
+## Reconcile revenue and orders
+
+**What was our net revenue last week?** Choose last week’s boundaries in store time. Start with paid sales and activity. Read **net merchandise** for goods after discounts and merchandise credits. Use gross to include shipping, fees and tax, or receipts for confirmed money movement. None deducts product costs or shows profit.
+
+1. Check currency and channel. Compare revenue with the whole orders table, not one page. Switch to accepted to include unpaid orders or completed to count finished orders.
+2. Suppose one December sale has $13.75 goods and $0.69 tax. Another buyer pays a $5 deposit and a third pays nothing. December has one paid sale, $13.75 average order value and $19.44 receipts. A January return credits $5 goods and $0.25 tax. January activity shows −$5 net merchandise and no average if there are no sales. Choose original order to see December net merchandise of $8.75 instead. A January refund changes January receipts in either view.
+3. Export the filtered orders with separate permission. Check that gross totals match revenue. Don’t add the summary to its detail or sum averages.
+
+Enable `revenue` on `baskrel-orders-postgres` and apply the orders and payments migrations. Build `revenue::Query::new(store, start_ms..end_ms, 2)` from trusted settings. Set `query.channel = Some("web".into())` for web sales only. Call `revenue::read(db, currency, &query, allow).await?` with a dedicated connection and [current grants](../../reference/operations/reporting.md#revenue-and-orders). Core reads the histories. The application supplies time zone, presentation and delivery.
+
+## Compare past and current categories
+
+**Where was this product classified in December?** Choose December acceptance dates in store time and group by historical primary category. Check the revision date for additions and substitutions. A replacement on a December order might have been accepted in January.
+
+Suppose a $20 tea sold as `OLD` in Christmas and Gifts, with Christmas primary. The shop changes the SKU to `NEW` and moves it from Christmas to Clearance. Historical grouping keeps `OLD` and $20 in Christmas. Choose current grouping with Clearance primary to see `NEW` and $20 in Clearance. Gifts can appear in a membership comparison but must not add another $20 to sales. Neither view changes settled amounts or supplies costs.
+
+Ask staff for the date basis, grouping and number of unknown lines. Keep missing evidence distinct from known products without a primary category. The store must [save and read the classification](../../reference/operations/reporting.md#product-classification) to supply this report.
+
+## What did this assortment cost?
+
+Choose the accepted contents of the [Grouped Product](../products/grouped.md), not the current recipe or the amount paid. Your store must [save component costs at checkout](../../reference/operations/reporting.md#assortment-costs). This private report is a Core integration, not a built-in staff tool.
+
+1. Compare two $20 boxes. The first contains 0.500 kg of tea at $12/kg and the second 0.500 kg at $22/kg. Add $1 for each box. The costs are **$7 and $12**, leaving $13 and $8 before other expenses. Even with one shared charge, sales are $40, not $40 per component.
+2. Check each nested selection and repeat. Count packaging once: if it’s already a stock component, enter zero extra packaging on the parent. Leave a missing rate unknown. Don’t claim a total when any rate is missing.
+3. Suppose the first box has two 0.250 kg packets. A permitted [component return](../selling/grouped-returns.md) identifies one $3 packet. Check its disposition separately from the credit. Restocking it for resale can recover $3; discarding it cannot. Quarantine is not saleable stock. The original $7 and the cost of the box don’t change.
+
+## Check what goods cost when sold
+
+**What did these mugs cost when sold?** Ask for the original unit cost in order history, not today’s catalogue cost. Use the corrected view to include approved fixes. Ask for the reason, previous amount and staff member if the figures differ.
+
+1. Set the variant’s **standard cost** per selling unit in the sale currency. Leave an unknown cost unset. Enter zero only for goods known to cost nothing.
+2. Sell two mugs at $10 each with a $3 standard cost. Change the standard to $4 and add another $10 mug. The first pair still costs $6. The new line costs $4.
+3. Return one of the first pair for a $10 merchandise credit. The two mugs kept by the buyer account for $20 net merchandise and $7 cost, leaving $13. A refund alone does not establish that the returned mug is fit for resale. The $13 compares retained goods only. It is not realized profit and does not measure stock losses.
+4. If the first pair was donated, correct that line to zero with a reason. The corrected comparison shows $16 left; the original still shows $13. Do not change the catalogue to fix a past sale.
+
+Your store must [record costs at sale time](../../reference/operations/reporting.md#variant-costs) and provide the staff controls. If a cost is unknown, show the gap rather than claiming profit for that line.
+
+## Reconcile one order
+
+A buyer accepts an order in December. Goods cost $100 before a $15 discount. Shipping is $5, fees $1 and tax $9. Net merchandise is $85. The **gross** amount due is $100. Its match with the original merchandise price is a coincidence.
+
+| Activity (USD) | Gross change | Net receipts |
+| --- | ---: | ---: |
+| December deposit | 0 | 20 |
+| January settlement | 100 | 80 |
+| February completion | 0 | 0 |
+| March return: $10 merchandise and $1 tax credited | −11 | 0 |
+| April refund | 0 | −11 |
+
+On the default paid basis, January has one sale. Switch to accepted for December or completed for February. Original-order view puts the $11 credit against that sale: $75 net merchandise + $5 shipping + $1 fees + $8 tax = $89. Cash also totals $89, but in different periods. Check physical receipt separately before restocking.
+
+1. Check the current store, order and all [required permissions](../../reference/operations/reporting.md#order-history-metrics) before loading the full history. Include orders accepted earlier than the period.
+2. Map settled evidence to `baskrel_reports::metrics::History`. Convert store-local boundaries to milliseconds. Call `metrics::reconcile(store, "USD", &history, start..end, Basis::default(), View::Activity, allow)` with the types from `metrics`. Stop on any error.
+3. Compare `gross` with `receipts`, then inspect `credit`, `captures` and `refunds`. Run `cargo +stable test --locked -p baskrel-reports --test metrics` to reproduce the [synthetic example](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-reports/tests/metrics.rs). Your app supplies the reader and presentation. To use saved reports, expose authorized rows through your own schema.
+
 ## Ask your assistant
 
 Ask “Run yesterday’s sales report in the store’s time zone. Show the currency and total, then export the same rows if permitted.” Use the [authenticated staff tools](../../reference/operations/staff-tools.md#reporting-and-exports) with the reports adapter’s `mcp` feature.
@@ -56,9 +121,19 @@ In a transaction, call `baskrel_reports_postgres::append` with a store-scoped ke
 
 For an edit, pass the revision the editor actually read. If two people edit revision 3, the first successful publication creates revision 4. On `Conflict`, roll back, load revision 4 and compare both edits before publishing again. Recheck the reader’s grants and select fresh authorized rows whenever you run a saved definition.
 
+## Reconcile tax by rate and place
+
+**How much tax did we collect at each rate last month?** Ask for tax detail, not current tax schedules. Pick the previous calendar month in store time. Match the currency, channel and dates in revenue. Start with first full payment and activity. This shows tax on recognized sales, not cash received or a filing decision.
+
+1. For each historical rate, code and place, add tax on goods, shipping and fees. Subtract the corresponding credits. Keep unknown codes and places separate. Compare the sum of net tax with revenue’s tax.
+2. A December sale has $10 goods and $2 shipping. At 5%, tax is $0.50 and $0.10. A second, compound 10% rate adds $1.05 and $0.21. December tax is $1.86.
+3. A January return of all goods credits $1.55 even if the second rate is now 12%. January activity shows −$1.55. Original-order view leaves December with $0.31 shipping tax. A cash refund has no further tax effect.
+
+Your application calls [the tax reader](../../reference/operations/reporting.md#historical-tax) with the revenue query. It supplies the staff interface and checks permissions again before sharing results.
+
 ## Report on products and tax from accepted orders
 
-Core has no ready product or tax report. Turn each accepted order into facts, then run your own schema. This program takes one order in memory through payment, completion and the return of one mug, then reports what is left.
+For a custom in-memory report, turn each accepted order into facts, then run your own schema. This program takes one order through payment, completion and the return of one mug, then reports what is left.
 
 Add `baskrel-cart`, `baskrel-orders`, `baskrel-reports`, `baskrel-tax` and `baskrel-values` to a new project.
 

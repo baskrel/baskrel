@@ -125,6 +125,10 @@ Sales share product locks until the transaction ends. Product, variant, measurem
 
 `load_product` and `load_variant` return an optional record regardless of status. `list_product_terms` returns only direct assignments, sorted by taxonomy and slug. An empty term list alone cannot establish whether the product exists.
 
+## Classify a sale
+
+For [historical reports](../operations/reporting.md#product-classification), map the sold variant to its parent in the same store. Choose the primary from direct `category` assignments or leave it unassigned. The catalogue does not infer it from term order, ancestors or brands. Save this mapping with each new order line. Later title, SKU and term edits affect only explicit current comparisons.
+
 ## Taxonomy terms
 
 `StoredTaxonomyTerm.details` holds `TermDetails`. New and migrated terms have no parent, position zero, an empty description and no thumbnail. Ordinary `upsert_taxonomy_term` writes preserve these details. A term with a parent or children cannot change taxonomy.
@@ -218,3 +222,7 @@ Routine bundle upserts also reject a zero fixed price. A fee override accepts a 
 Routine upserts cannot archive products or variants, edit archived records, deactivate active bundles or option groups, or reactivate inactive ones. An option group edit also rejects a change of scope, removal of an existing choice or making a required group optional.
 
 See [catalogue tool calls and denials](../../how-to/products/staff-tools.md) for worked requests.
+
+## Private variant costs
+
+Use [standard costs](../operations/reporting.md#variant-costs) for a variant’s cost per selling unit. A change affects future sales only. Cost is separate from regular and sale prices, variant browse results, feeds and public search.

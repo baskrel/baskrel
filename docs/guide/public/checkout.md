@@ -146,6 +146,10 @@ No. Preview reducing a paid CAD 45.00 order to CAD 30.00. That creates CAD 15.00
 
 Ask for a cancellation preview. Unpaid cancellation requires an eligible open order with no prior payment, no open authorization and no unresolved attempt. Any previous payment, even fully refunded, or a live hold on funds or pending attempt requires the separate committed cancellation permission and a passkey. If a new hold appears, stop and review again. On order 820, cancelling with CAD 20.00 collected leaves CAD 20.00 refundable. Cancellation neither voids a payment authorization nor sends a refund.
 
+## What did this assortment cost?
+
+Ask authorized staff for the costs saved with the accepted Grouped Product. Two $20 boxes with $6 and $11 of goods plus $1 each in packaging cost $7 and $12. Count a shared sale once. A returned packet keeps its original cost; check whether staff restocked, quarantined or discarded it. Missing costs stay unknown. Your application must record and display these private figures. Guide search and the standard staff tools cannot look them up.
+
 ## How do I reconcile a Grouped Product sale without double counting?
 
 Use ordinary lines for independently sold items. Keep Pick-N for an existing fixed assortment. For a configurable kit, review the composition and the final price before accepting it. Even when two different boxes share a charge, pack and credit by original selection.

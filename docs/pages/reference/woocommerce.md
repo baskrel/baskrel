@@ -29,7 +29,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Reviews | None. [Tracked](https://github.com/baskrel/baskrel/issues/14) | Not included |
 | Downloadable products | None. [Tracked](https://github.com/baskrel/baskrel/issues/15) | Not included |
 | Subscriptions | None. WooCommerce sells this as an extension. | Not included |
-| Cost of goods sold | None. [Tracked](https://github.com/baskrel/baskrel/issues/16) | Not included |
+| Cost of goods sold | [Record variant costs and compare retained goods with net merchandise](../how-to/operations/reports.md#check-what-goods-cost-when-sold). Original and corrected simple lines, plus [accepted assortment costs and return identity](../how-to/operations/reports.md#what-did-this-assortment-cost); your application supplies the controls. | Core |
 | Product descriptions and purchase notes | The starter reads a short description from its CSV. Core [saves short and long product descriptions, a purchase note and a description per variant](../how-to/products/publish.md#save-a-draft). | Starter, Core |
 | Attributes and variation choices | [Match a size or colour to a variant](../how-to/products/variants.md#match-a-size-to-a-variant) using shared or local values, defaults and the most specific match. [Manage assignments through staff MCP](prompts.md#manage-product-variations) and [keep sizes on separate lines through checkout and returns](../how-to/selling/checkout.md#try-two-sizes-on-one-stock-balance). | Core |
 | Weight and dimensions | [Record product and variant measurements](products/catalogue.md#weight-and-dimensions) and [print a weight](../how-to/products/publish.md#record-the-weight-of-one-box) | Core |
@@ -104,7 +104,9 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Abandoned-cart reminders | [Scheduled reminders](../how-to/operations/marketing.md) | Core |
 | Product feeds | [CSV, XML and JSON:API exports](../how-to/operations/feeds.md) | Core |
 | Tracking tags | [Google Tag Manager and Meta Pixel](../how-to/operations/analytics.md#add-google-tag-manager-or-meta-pixel), after consent. You supply the banner. | Core |
-| Analytics reports | [Run saved reports, export CSV and schedule digests](../how-to/operations/reports.md). [Your application supplies the rows](../explanation/reports.md). [Ready-made sales reports](https://github.com/baskrel/baskrel/issues/73) are tracked. | Core |
+| Tax reports | [Reconcile historical tax by rate, code and place](../how-to/operations/reports.md#reconcile-tax-by-rate-and-place), including shipping, fees and credits. The store records the jurisdiction with each quote. | Core |
+| Analytics reports | [Compare historical and current product categories](../how-to/operations/reports.md#compare-past-and-current-categories) with saved line evidence. [Reconcile sales, credits and receipts for one order](../how-to/operations/reports.md#reconcile-one-order). [Run saved reports, export CSV and schedule digests](../how-to/operations/reports.md). [Filter revenue and orders and export CSV](../how-to/operations/reports.md#reconcile-revenue-and-orders). Your application supplies the interface. | Core |
+| Analytics date comparison | [Compare trading periods](../how-to/operations/reports.md#compare-trading-periods) against the preceding period, prior year or custom dates. Inspect contributing orders for each interval. | Core |
 | Order attribution | Core’s `OrderMeta` and `list_orders` store and filter an optional sales `channel`; marketing source, medium and campaign attribution are not included. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
 
 ## Site and development

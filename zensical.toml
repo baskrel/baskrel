@@ -206,7 +206,7 @@ nav = [
       { "Allocate document numbers" = "how-to/operations/numbering.md" },
       { "Issue a PDF invoice" = "how-to/operations/invoices.md" },
       { "Print a packing slip" = "how-to/operations/packing-slips.md" },
-      { "Reconcile daily totals" = "how-to/operations/reports.md" },
+      { "Reconcile revenue, orders and daily totals" = "how-to/operations/reports.md" },
       { "Archive corrections" = "how-to/operations/evidence.md" },
     ] },
   ] },

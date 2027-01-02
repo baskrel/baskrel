@@ -9,10 +9,14 @@ repository.workspace = true
 
 [features]
 default = []
+line-costs = ["dep:baskrel-orders-postgres", "dep:baskrel-cart", "dep:baskrel-catalog"]
 mcp = ["dep:baskrel-access", "dep:baskrel-mcp", "dep:hmac", "dep:sha2"]
 mail = ["dep:baskrel-mail", "dep:baskrel-mail-postgres"]
 
 [dependencies]
+baskrel-cart = { path = "../baskrel-cart", optional = true }
+baskrel-catalog = { path = "../baskrel-catalog", optional = true }
+baskrel-orders-postgres = { path = "../baskrel-orders-postgres", optional = true }
 baskrel-access = { path = "../baskrel-access", optional = true }
 baskrel-mcp = { path = "../baskrel-mcp", optional = true }
 hmac = { version = "0.13", optional = true }
