@@ -215,3 +215,6 @@ pub async fn history(
     .await?;
     Ok(rows.into_iter().map(Revision::from).collect())
 }
+
+#[cfg(feature = "line-costs")]
+pub mod composition;

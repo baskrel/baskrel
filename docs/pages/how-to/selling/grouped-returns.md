@@ -4,6 +4,8 @@ For grouped counter purchases, [sell and return a kit at the register](grouped-p
 
 Use this Core integration for a completed [grouped web sale](checkout.md#reserve-a-kit-and-loose-goods-together). Use [ordinary returns](returns.md) for loose goods and legacy Pick-N purchases. Neither Storefront nor the `orders.return` staff tool accepts grouped targets.
 
+To [trace the cost of a return](../operations/reports.md#what-did-this-assortment-cost), keep the original path and occurrence. Check the stock disposition before treating any cost as recovered. A partial credit need not retire a financial line.
+
 ## Check eligibility
 
 1. Authorize the operator for the store, order, location, credit and disposition on every attempt. Check fulfilment and bind an unused physical receipt to the command in your transaction. A matching stock total cannot prove which box came back.

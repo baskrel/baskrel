@@ -354,13 +354,14 @@ Created by `baskrel-privacy-postgres`.
 
 ## baskrel_reports
 
-Created by `baskrel-reports-postgres`. Migration 0003 records authority for each staff schedule and binds its runs to the source records and delivery. Existing schedules stay on their original path. Migration 0004 adds private [variant cost history](operations/reporting.md#variant-costs) without backfilling older orders.
+Created by `baskrel-reports-postgres`. Migration 0003 records authority for each staff schedule and binds its runs to the source records and delivery. Existing schedules stay on their original path. Migration 0004 adds private [variant cost history](operations/reporting.md#variant-costs) without backfilling older orders. Migration 0005 adds private [assortment costs](operations/reporting.md#assortment-costs). Each snapshot keeps the stock and extra parent rates known at acceptance, including missing rates.
 
 | Table | Columns |
 | --- | --- |
 | `revisions` | `store`, `report_key`, `revision`, `actor`, `at_ms`, `definition` |
 | `cost_edits` | `store`, `stream`, `revision`, `request`, `actor`, `amount`, `currency`, `unit`, `reason`, `recorded_at` |
 | `sale_costs` | `store`, `order_id`, `revision`, `line_id`, `variant`, `currency`, `unit`, `standard_revision`, `amount` |
+| `composition_costs` | `store`, `order_id`, `rates` |
 | `digest_schedules` | `store`, `digest_key`, `cadence`, `zone`, `from_email`, `recipients`, `include_csv`, `enabled`, `revision`, `updated_by`, `updated_at_ms`, `staff`, `report_key`, `report_revision`, `author_profile`, `authority` |
 | `digest_runs` | `store`, `digest_key`, `period_key`, `cadence`, `zone`, `start_ms`, `end_ms`, `from_email`, `content_sha256`, `recipients`, `recipient_count`, `outbox_ids`, `recorded_at_ms`, `staff_revision`, `record_digests`, `delivery_binding` |
 

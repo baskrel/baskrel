@@ -812,6 +812,8 @@ async fn generated_interleaved_returns_and_racing_completion() {
     use baskrel_orders_postgres::{Command, GroupedReturn, apply, load, return_grouped};
     use baskrel_values::Quantity;
     let mut db = db().await;
+    use baskrel_reports_postgres::composition as costs;
+    baskrel_reports_postgres::migrate(&mut db).await.unwrap();
     let mut other = PgConnection::connect(&std::env::var("BASKREL_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -874,6 +876,23 @@ async fn generated_interleaved_returns_and_racing_completion() {
         accept_grouped(&mut tx, id, &OrderMeta::for_store(1), &order, &input, None)
             .await
             .unwrap();
+        let basket = costs::Basket {
+            store: 1,
+            order: id,
+        };
+        costs::snapshot(&mut tx, basket, Cad, |s| {
+            Some(costs::Rate {
+                minor: match s {
+                    costs::Source::Stock(4) => 301,
+                    costs::Source::Parent(1) => 100,
+                    _ => 0,
+                },
+                currency: "CAD".into(),
+                unit: "each".into(),
+            })
+        })
+        .await
+        .unwrap();
         let key = Key {
             location: id,
             variant: 4,
@@ -967,6 +986,25 @@ async fn generated_interleaved_returns_and_racing_completion() {
                 saved.push(cmd);
             }
             let mut tx = db.begin().await.unwrap();
+            let report = costs::read(&mut tx, basket, Cad, |_, _| true)
+                .await
+                .unwrap();
+            assert_eq!(report.total, Some(1404));
+            let returned: Vec<_> = report
+                .parts
+                .iter()
+                .filter(|p| p.returned.is_some())
+                .collect();
+            assert_eq!(returned.len(), i + 1);
+            let first = returned
+                .iter()
+                .find(|p| p.returned.as_ref().unwrap().revision == 3)
+                .unwrap();
+            assert_eq!(
+                (first.id.line, first.id.occurrence.as_slice(), first.cost),
+                (a, &[0, n][..], Some(301))
+            );
+            assert_eq!(first.returned.as_ref().unwrap().disposition, "restock");
             let current = load::<_, i64>(&mut tx, id, Cad).await.unwrap();
             if base && i < 2 {
                 assert_eq!(
@@ -1050,4 +1088,149 @@ fn whole_unit_opt_in_does_not_allow_part_credits() {
     let rest = receipt.credit(&[target], &Line(1)).unwrap();
     assert_eq!(rest.goods[&(1, 4)], 2000);
     assert!(rest.shares.iter().all(|s| s.allocation.unit == 0));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn assortment_cost_at_acceptance() {
+    use baskrel_reports_postgres::composition::*;
+    let mut db = db().await;
+    baskrel_reports_postgres::migrate(&mut db).await.unwrap();
+    for (pick, expected) in [(2, 700), (3, 1200)] {
+        let mut tx = db.begin().await.unwrap();
+        let mut input = sale(pick);
+        input.items[0].terms = terms(2000);
+        input.definitions[0].pricing = GroupedPricing::Fixed {
+            minor: 2000,
+            currency: *b"CAD",
+        };
+        for choice in &mut input.definitions[0].groups[0].choices {
+            choice.target = ChoiceTarget::Physical {
+                location_id: 1,
+                stock_variant_id: choice.variant_id,
+                quantity_thousandths: 500,
+            };
+        }
+        input.remaining = vec![((1, 2), 5000), ((1, 3), 5000)];
+        let order = input
+            .order(
+                Cad,
+                Stamp {
+                    actor: 1,
+                    at_ms: 10,
+                },
+            )
+            .unwrap();
+        let key = Basket {
+            store: 1,
+            order: 164090 + pick,
+        };
+        accept_grouped(
+            &mut tx,
+            key.order,
+            &OrderMeta::for_store(1),
+            &order,
+            &input,
+            None,
+        )
+        .await
+        .unwrap();
+        snapshot(&mut tx, key, Cad, |source| {
+            Some(Rate {
+                minor: match source {
+                    Source::Parent(1) => 100,
+                    Source::Stock(2) => 1200,
+                    Source::Stock(3) => 2200,
+                    _ => panic!(),
+                },
+                currency: "CAD".into(),
+                unit: "each".into(),
+            })
+        })
+        .await
+        .unwrap();
+        let result = read(&mut tx, key, Cad, |_, _| true).await.unwrap();
+        assert_eq!(result.total, Some(expected));
+        assert_eq!(result.parts.len(), 2);
+        assert!(
+            read(&mut tx, key, Cad, |_, g| g != Field::Cost)
+                .await
+                .is_err()
+        );
+        assert!(
+            read(&mut tx, Basket { store: 2, ..key }, Cad, |_, _| true)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[cfg(all(feature = "inventory", feature = "payments"))]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn shared_nested_halves_keep_their_cent_and_missing_cost() {
+    use baskrel_reports_postgres::composition::*;
+    let mut db = db().await;
+    baskrel_reports_postgres::migrate(&mut db).await.unwrap();
+    let mut input = discounted_pair(101);
+    input.sharing = vec![vec![1, 2]];
+    for c in &mut input.definitions[1].groups[0].choices {
+        if let ChoiceTarget::Physical {
+            quantity_thousandths,
+            ..
+        } = &mut c.target
+        {
+            *quantity_thousandths = 500;
+        }
+    }
+    let order = input
+        .order(
+            Cad,
+            Stamp {
+                actor: 1,
+                at_ms: 10,
+            },
+        )
+        .unwrap();
+    let key = Basket {
+        store: 1,
+        order: 164095,
+    };
+    let mut tx = db.begin().await.unwrap();
+    accept_grouped(
+        &mut tx,
+        key.order,
+        &OrderMeta::for_store(1),
+        &order,
+        &input,
+        None,
+    )
+    .await
+    .unwrap();
+    let rate = |s| match s {
+        Source::Parent(5) => None,
+        _ => Some(Rate {
+            minor: 1,
+            currency: "CAD".into(),
+            unit: "each".into(),
+        }),
+    };
+    snapshot(&mut tx, key, Cad, rate).await.unwrap();
+    snapshot(&mut tx, key, Cad, rate).await.unwrap();
+    assert!(snapshot(&mut tx, key, Cad, |_| None).await.is_err());
+    let result = read(&mut tx, key, Cad, |_, _| true).await.unwrap();
+    assert_eq!(result.total, None);
+    assert_eq!(
+        result.parts.iter().map(|p| p.cost).collect::<Vec<_>>(),
+        [
+            Some(1),
+            None,
+            Some(1),
+            Some(0),
+            Some(1),
+            None,
+            Some(1),
+            Some(0)
+        ]
+    );
 }

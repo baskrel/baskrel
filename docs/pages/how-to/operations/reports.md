@@ -32,6 +32,14 @@ Suppose a $20 tea sold as `OLD` in Christmas and Gifts, with Christmas primary. 
 
 Ask staff for the date basis, grouping and number of unknown lines. Keep missing evidence distinct from known products without a primary category. The store must [save and read the classification](../../reference/operations/reporting.md#product-classification) to supply this report.
 
+## What did this assortment cost?
+
+Choose the accepted contents of the [Grouped Product](../products/grouped.md), not the current recipe or the amount paid. Your store must [save component costs at checkout](../../reference/operations/reporting.md#assortment-costs). This private report is a Core integration, not a built-in staff tool.
+
+1. Compare two $20 boxes. The first contains 0.500 kg of tea at $12/kg and the second 0.500 kg at $22/kg. Add $1 for each box. The costs are **$7 and $12**, leaving $13 and $8 before other expenses. Even with one shared charge, sales are $40, not $40 per component.
+2. Check each nested selection and repeat. Count packaging once: if it’s already a stock component, enter zero extra packaging on the parent. Leave a missing rate unknown. Don’t claim a total when any rate is missing.
+3. Suppose the first box has two 0.250 kg packets. A permitted [component return](../selling/grouped-returns.md) identifies one $3 packet. Check its disposition separately from the credit. Restocking it for resale can recover $3; discarding it cannot. Quarantine is not saleable stock. The original $7 and the cost of the box don’t change.
+
 ## Check what goods cost when sold
 
 **What did these mugs cost when sold?** Ask for the original unit cost in order history, not today’s catalogue cost. Use the corrected view to include approved fixes. Ask for the reason, previous amount and staff member if the figures differ.

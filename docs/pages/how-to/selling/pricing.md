@@ -51,6 +51,8 @@ track prior credits across unit and part returns, and prevent overlap or
 over-credit. This quote neither records an order nor performs a return. Check
 current offers, tax, stock and eligibility before a sale.
 
+For measured goods, [cost the physical quantity](../operations/reports.md#what-did-this-assortment-cost). A packet priced by the piece that consumes 250 thousandths of a kilogram at $12/kg costs $3, not $12.
+
 ## Ask your assistant
 
 This needs [staff tools](../operations/staff-mcp.md) with the coupon tools registered by your host. They can save a company’s spend discount. No bundled tool edits quantity prices. Ask to see the change first. The original routine tool can save immediately. On an [adopted gateway](../../reference/operations/staff-tools.md#adopting-earlier-tools), both schedule routes share the current action tier.
