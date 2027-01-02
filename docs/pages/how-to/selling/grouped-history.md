@@ -4,7 +4,7 @@ Use `baskrel_orders_postgres::grouped` when a custom checkout or counter needs t
 
 ## Prepare the store
 
-Back up the database and stop older writers. On a dedicated connection, run `baskrel_orders_postgres::migrate` through `0027_grouped.sql` before deploying any order client. Keep the existing order and row-lock grants. No conversion of ordinary orders or Pick-N purchases is needed.
+Back up the database and stop older writers. On a dedicated connection, run `baskrel_orders_postgres::migrate` through `0028_grouped_returns.sql` before deploying any order client. Keep the existing order and row-lock grants. No conversion of ordinary orders or Pick-N purchases is needed.
 
 Grant access by operation, even for stores that only sell ordinary items:
 
@@ -48,7 +48,7 @@ Call `grouped_history` in a short transaction. It locks the order and checks the
 
 Match `history.financial_ids` to `history.receipt.grouped` in order, one ID per charge, then one per `shared` entry. The charge IDs inside individual quotes are local. For shared units use `line_id`, `unit`, selection, charge and allocations to trace the original split. For separate charges follow canonical paths and occurrence indices. Loose products retain their own IDs. The adapter uses unit tag `1` and thousandths for financial quantities; use saved physical leaf keys and consumption for stock, not custom line quantities.
 
-Reports still read the original quote lines and order totals. Count each financial line once, not again for each unit or allocation. Line counts are not box counts. No existing report view or column changes. Ordinary reductions, substitutions and returns cannot split grouped lines. The saved policy and allocations describe what was accepted; they do not issue credits or refunds.
+Reports still read the original quote lines and order totals. Count each financial line once, not again for each unit or allocation. Line counts are not box counts. No existing report view or column changes. Ordinary reductions, substitutions and returns cannot split grouped lines. Use the saved policy and allocations to [credit verified goods](grouped-returns.md). Readers replaying these credits also need `SELECT` on `baskrel_orders.grouped_returns`.
 
 Version 1 records `Allocation::discount` in minor units for separate and shared charges. It is already included in `original.net`: never subtract it again. For a shared parent Core first reconciles each unit, then splits its settled discount by accepted leaf weights in canonical occurrence order. Each share is the difference between successive rounded cumulative amounts (ties up). A 5-cent discount on two equal occurrences gives 3 and 2 cents. Tax components split separately. Keep the original offer applications for audit.
 

@@ -49,7 +49,7 @@ Except for creation, each order write also requires `id`, `revision` and `ReadOr
 | `orders.credit_charge` | `line_id`, `amount_minor`, `currency`, `reason` | `CreditCharge`, totals and balance |
 | `orders.advance` | `policy_version`, `progress_revision`, `to` | `AdvanceFulfilment`, configured `Transition` grant |
 | `orders.complete` | No additional inputs | `CompleteOrder`, `ReadBalance` |
-| `orders.return` | `line_id`, `quantity_thousandths`, `unit`, `stock_revision`, `disposition` | `ReturnOrder`, totals and balance |
+| `orders.return` (not [grouped returns](../../how-to/selling/grouped-returns.md)) | `line_id`, `quantity_thousandths`, `unit`, `stock_revision`, `disposition` | `ReturnOrder`, totals and balance |
 | `orders.cancel_unpaid` | `stock_revision`, `reason` | `CancelUnpaid`, totals and balance |
 | `orders.cancel_committed` | `stock_revision`, `reason` | `CancelCommitted`, totals and balance, fixed Passkey |
 

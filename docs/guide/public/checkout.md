@@ -158,6 +158,12 @@ A custom Core checkout can save each kit’s original selections, prices, tax, d
 
 The order adapter’s accept_grouped operation records the approved basket in the caller’s transaction. The host must check current terms and secure stock for a new sale. For a lost reply, verify access and retry the original request before looking up new offers. An exact retry does not write another order. A changed recipe conflicts even at the same price. Use grouped_history to read the original evidence. Older purchases without it keep their existing order history. This does not issue returns or refunds.
 
+## How can I sell a kit with a base price and let a customer return one component?
+
+A custom Core store can choose base plus parts and allow component returns before the sale. Set the policy explicitly: choose the whole original line unless the store opts into complete units or components. Only the Pick-N adapter chooses whole lines automatically. Staff must match received goods to the original selection, including the occurrence within a nested kit. The store credits the saved amount and tax, not today's price. Discounts are already reflected. The base stays charged until the unit is complete.
+
+For web orders use return_grouped with the verified quantities and disposition. After a lost reply retry the same authorized command. Restock only saleable goods; quarantine or discard the others. A credit changes the order balance. A refund needs separate approval. The ordinary staff return tool does not accept kit components.
+
 ## Correct an order
 
 Ask to preview a quantity change or substitution before editing. Check the line, new quote, stock, tax and revised balance. For a shipping or fee credit, select the original charge separately. Follow the owner’s approval policy. Use cancellation for the last item. An edit leaves a history of what changed.

@@ -1,7 +1,7 @@
 name: Bounded fuzz checks
 on:
   pull_request:
-    paths: ['fuzz/**', 'crates/baskrel-cart/**', 'crates/baskrel-pricing/**', 'crates/baskrel-orders-postgres/**', 'crates/baskrel-tax/**', 'crates/baskrel-values/**', 'crates/baskrel-catalog/**', '.github/workflows/fuzz.yml']
+    paths: ['fuzz/**', 'crates/baskrel-cart/**', 'crates/baskrel-pricing/**', 'crates/baskrel-orders/**', 'crates/baskrel-orders-postgres/**', 'crates/baskrel-tax/**', 'crates/baskrel-values/**', 'crates/baskrel-catalog/**', '.github/workflows/fuzz.yml']
   schedule:
     - cron: '17 6 * * 1'
   workflow_dispatch:
@@ -46,3 +46,16 @@ jobs:
         run: cargo +nightly fuzz run -s none grouped_pricing -- -runs=10000 -seed=1642027 -max_len=8 -len_control=0
       - if: github.event_name != 'pull_request'
         run: cargo +nightly fuzz run -s none grouped_pricing -- -runs=1000000 -seed=1642027 -max_len=8 -len_control=0
+  grouped-credit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install --locked cargo-fuzz --version 0.13.2
+      - if: github.event_name == 'pull_request'
+        run: cargo +nightly fuzz run -s none grouped_credit -- -runs=10000 -seed=1652027 -max_len=8 -len_control=0
+      - if: github.event_name != 'pull_request'
+        run: cargo +nightly fuzz run -s none grouped_credit -- -runs=1000000 -seed=1652027 -max_len=8 -len_control=0

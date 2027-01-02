@@ -267,6 +267,9 @@ Created by `baskrel-orders-postgres`. For [purchase history](selling/order-actio
 | `line_stock_components` | `order_id`, `revision`, `line_id`, `location_id`, `variant_id`, `quantity_thousandths` |
 | `notes` | `order_id`, `note_id`, `visibility`, `actor`, `recorded_ms`, `body`, `scrubbed_at_ms` |
 | `returns` | `order_id`, `revision`, `request_key`, `stock_revision`, `disposition` |
+| `grouped_sales` | `order_id`, `revision`, `format`, `inputs`, `settlement` |
+| `grouped_lines` | `order_id`, `revision`, `line_id` |
+| `grouped_returns` | `order_id`, `revision`, `target` |
 | `return_components` | `order_id`, `revision`, `request_key`, `location_id`, `variant_id`, `stock_revision`, `command_id`, `quantity_thousandths`, `disposition` |
 | `line_bundles` | `order_id`, `revision`, `line_id` |
 | `line_bundle_declarations` | `order_id`, `revision` |

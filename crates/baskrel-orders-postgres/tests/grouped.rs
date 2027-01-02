@@ -267,67 +267,13 @@ async fn wrong_quote_rejected_and_legacy_cannot_gain_evidence() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn shared_discount_and_tax_residuals_reload() {
-    use baskrel_cart::grouped::{Discount, DiscountScope};
     let mut db = db().await;
     let meta = OrderMeta::for_store(1);
     let seed = 1641u32;
     for case in 0..8 {
         let mut tx = db.begin().await.unwrap();
-        let mut input = sale(2);
         let price = i64::from((seed + case * 12) % 80) * 2 + 1;
-        input.definitions[0].pricing = GroupedPricing::Fixed {
-            minor: price,
-            currency: *b"CAD",
-        };
-        let mut second = sale(3).items.remove(0);
-        second.id = 2;
-        input.items.push(second);
-        let mut child = input.definitions[0].clone();
-        child.parent_variant_id = 5;
-        child.pricing = GroupedPricing::Dynamic;
-        child.max_slots = 2;
-        child.groups[0].max_slots = 2;
-        for choice in &mut child.groups[0].choices {
-            choice.max_count = 2;
-        }
-        input.definitions[0].groups[0].choices = vec![GroupedChoice {
-            variant_id: 5,
-            max_count: 1,
-            target: ChoiceTarget::Grouped,
-        }];
-        input.definitions[0].return_policy = GroupedReturnPolicy::Component;
-        input.definitions.push(child);
-        input.eligible.insert(5);
-        for item in &mut input.items {
-            let mut nested = item.selection.clone();
-            nested.parent_variant_id = 5;
-            nested.picks[0].count = 2;
-            item.selection.picks[0].variant_id = 5;
-            item.selection.picks[0].nested = Some(Box::new(nested));
-            let mut t = terms(price);
-            t.revisions.push((5, 1));
-            t.allocations.push(baskrel_cart::grouped::FixedAllocation {
-                path: vec![],
-                weights: vec![baskrel_cart::grouped::LeafWeight {
-                    path: vec![0, 0],
-                    weight: 1,
-                }],
-            });
-            t.discounts.push(Discount {
-                id: 8,
-                scope: DiscountScope::Parent(vec![]),
-                basis_points: 5000,
-                allow_stack: false,
-            });
-            t.offer_revisions.push((8, 2));
-            t.charges[0].treatment = OwnedTreatment::Taxable(vec![baskrel_tax::Rate {
-                revision_id: 4,
-                code: Some("GST".into()),
-                ppm: 100000,
-                compound: false,
-            }]);
-            item.terms = t;
-        }
+        let mut input = discounted_pair(price);
         let stamp = Stamp {
             actor: 1,
             at_ms: 10,
@@ -353,6 +299,25 @@ async fn shared_discount_and_tax_residuals_reload() {
         assert_eq!(h.sale, input);
         let u = &h.receipt.shared[0].units;
         assert_eq!(u.len(), 2);
+        use baskrel_cart::grouped_basket::ReturnTarget;
+        let part = ReturnTarget::Part {
+            line: 2,
+            unit: 0,
+            path: vec![0, 0],
+            occurrence: vec![0, 1],
+        };
+        let credit = h.receipt.credit(&[], &part).unwrap();
+        assert_eq!(credit.goods[&(1, 4)], 1000);
+        assert_eq!(credit.shares.len(), 1);
+        assert_eq!(credit.shares[0].allocation.original.net.minor, price / 4);
+        assert!(
+            h.receipt
+                .credit(std::slice::from_ref(&part), &part)
+                .is_err()
+        );
+        let rest = h.receipt.credit(&[part], &ReturnTarget::Line(2)).unwrap();
+        assert_eq!(rest.goods[&(1, 4)], 1000);
+        assert_eq!(rest.shares[0].quantity, 1000);
         for unit in u {
             let d = unit.charge.quoted.discount.minor;
             assert_eq!(
@@ -522,4 +487,427 @@ fn one_definition_or_offer_cannot_have_two_current_revisions() {
     input.items[1].terms.revisions[0].1 = 1;
     input.items[1].terms.charges[0].offer_revision = Some((10, 2));
     assert!(input.receipt().is_err());
+}
+
+#[cfg(all(feature = "inventory", feature = "payments"))]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn verified_grouped_returns_replay_and_refund_separately() {
+    use baskrel_cart::grouped_basket::ReturnTarget;
+    use baskrel_inventory::{Action as Move, ReturnDisposition};
+    use baskrel_inventory_postgres::{self as stock, Key};
+    use baskrel_orders::{
+        Action, Balance,
+        payments::{Kind, Payment},
+    };
+    use baskrel_orders_postgres::{Command, GroupedReturn, apply, load, return_grouped};
+    use baskrel_values::Quantity;
+    let mut db = db().await;
+    stock::migrate(&mut db).await.unwrap();
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let stamp = Stamp {
+        actor: 7,
+        at_ms: 40,
+    };
+    let mut tx = db.begin().await.unwrap();
+    let id = 165001;
+    let input = sale(2);
+    let order = input.order(Cad, stamp).unwrap();
+    accept_grouped(&mut tx, id, &OrderMeta::for_store(1), &order, &input, None)
+        .await
+        .unwrap();
+    let key = Key {
+        location: 1,
+        variant: 4,
+    };
+    let goods = [Quantity::from_thousandths(1000, key)];
+    stock::load_opening(&mut tx, &goods).await.unwrap();
+    stock::reserve(&mut tx, "web:165001", "web", i64::MAX, &goods)
+        .await
+        .unwrap();
+    let payment = |id, kind| {
+        Action::<Cad, i64>::Payment(Payment {
+            id,
+            kind,
+            amount: Money::from_minor(100, Cad),
+        })
+    };
+    for (expected, action) in [payment(165001, Kind::Capture), Action::Complete]
+        .into_iter()
+        .enumerate()
+    {
+        apply(
+            &mut tx,
+            id,
+            Cad,
+            Command {
+                id: expected as i64 + 1,
+                expected,
+                stamp,
+                action,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mut cmd = GroupedReturn {
+        id: 3,
+        expected: 2,
+        stamp,
+        target: ReturnTarget::Line(1),
+        stock_revision: 0,
+        disposition: ReturnDisposition::Restock,
+        received: vec![(key, 1000, 10)],
+    };
+    assert!(return_grouped(&mut tx, id, Cad, &cmd).await.is_err());
+    stock::transition(&mut tx, "web:165001", Move::Capture)
+        .await
+        .unwrap();
+    cmd.target = ReturnTarget::Unit { line: 1, unit: 0 };
+    assert!(return_grouped(&mut tx, id, Cad, &cmd).await.is_err());
+    cmd.target = ReturnTarget::Line(1);
+    cmd.received[0].1 = 999;
+    assert!(return_grouped(&mut tx, id, Cad, &cmd).await.is_err());
+    cmd.received[0].1 = 1000;
+    assert!(
+        !return_grouped(&mut tx, id, Cad, &cmd)
+            .await
+            .unwrap()
+            .replayed
+    );
+    let after = load::<_, i64>(&mut tx, id, Cad).await.unwrap();
+    assert_eq!(
+        after.balance(),
+        Balance::Refund(Money::from_minor(100, Cad))
+    );
+    apply(
+        &mut tx,
+        id,
+        Cad,
+        Command {
+            id: 4,
+            expected: 3,
+            stamp,
+            action: payment(165002, Kind::Refund { capture_id: 165001 }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        return_grouped(&mut tx, id, Cad, &cmd)
+            .await
+            .unwrap()
+            .replayed
+    );
+    cmd.disposition = ReturnDisposition::Discard;
+    assert!(matches!(
+        return_grouped(&mut tx, id, Cad, &cmd).await,
+        Err(Error::Conflict)
+    ));
+    let after = load::<_, i64>(&mut tx, id, Cad).await.unwrap();
+    assert_eq!(after.history().len(), 4);
+    assert_eq!(after.balance(), Balance::Settled);
+}
+
+fn discounted_pair(price: i64) -> Sale {
+    use baskrel_cart::grouped::{Discount, DiscountScope};
+    let mut input = sale(2);
+
+    input.definitions[0].pricing = GroupedPricing::Fixed {
+        minor: price,
+        currency: *b"CAD",
+    };
+    let mut second = sale(3).items.remove(0);
+    second.id = 2;
+    input.items.push(second);
+    let mut child = input.definitions[0].clone();
+    child.parent_variant_id = 5;
+    child.pricing = GroupedPricing::Dynamic;
+    child.max_slots = 2;
+    child.groups[0].max_slots = 2;
+    for choice in &mut child.groups[0].choices {
+        choice.max_count = 2;
+    }
+    input.definitions[0].groups[0].choices = vec![GroupedChoice {
+        variant_id: 5,
+        max_count: 1,
+        target: ChoiceTarget::Grouped,
+    }];
+    input.definitions[0].return_policy = GroupedReturnPolicy::Component;
+    input.definitions.push(child);
+    input.eligible.insert(5);
+    for item in &mut input.items {
+        let mut nested = item.selection.clone();
+        nested.parent_variant_id = 5;
+        nested.picks[0].count = 2;
+        item.selection.picks[0].variant_id = 5;
+        item.selection.picks[0].nested = Some(Box::new(nested));
+        let mut t = terms(price);
+        t.revisions.push((5, 1));
+        t.allocations.push(baskrel_cart::grouped::FixedAllocation {
+            path: vec![],
+            weights: vec![baskrel_cart::grouped::LeafWeight {
+                path: vec![0, 0],
+                weight: 1,
+            }],
+        });
+        t.discounts.push(Discount {
+            id: 8,
+            scope: DiscountScope::Parent(vec![]),
+            basis_points: 5000,
+            allow_stack: false,
+        });
+        t.offer_revisions.push((8, 2));
+        t.charges[0].treatment = OwnedTreatment::Taxable(vec![baskrel_tax::Rate {
+            revision_id: 4,
+            code: Some("GST".into()),
+            ppm: 100000,
+            compound: false,
+        }]);
+        item.terms = t;
+    }
+    input
+}
+
+#[cfg(all(feature = "inventory", feature = "payments"))]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn generated_interleaved_returns_and_racing_completion() {
+    use baskrel_cart::grouped_basket::{LooseDemand, LooseItem, ReturnTarget::*};
+    use baskrel_inventory::{Action as Move, ReturnDisposition::*};
+    use baskrel_inventory_postgres::{self as stock, Key};
+    use baskrel_orders::{
+        Action,
+        payments::{Kind, Payment},
+    };
+    use baskrel_orders_postgres::{Command, GroupedReturn, apply, load, return_grouped};
+    use baskrel_values::Quantity;
+    let mut db = db().await;
+    let mut other = PgConnection::connect(&std::env::var("BASKREL_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    stock::migrate(&mut db).await.unwrap();
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let stamp = Stamp {
+        actor: 7,
+        at_ms: 40,
+    };
+    let mut seed = 1652027u32;
+    for case in 0..6 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        eprintln!("seed 1652027 case {case} input {seed}");
+        let id = 165100 + case;
+        let request = format!("web:{id}");
+        let price = i64::from(seed % 50) * 2 + 1;
+        let mut input = discounted_pair(price);
+        input.sharing = vec![vec![1, 2]];
+        let base = case % 2 == 1;
+        if base {
+            input.sharing.clear();
+            input.definitions[0].pricing = GroupedPricing::BasePlus {
+                minor: price,
+                currency: *b"CAD",
+            };
+            for item in &mut input.items {
+                let t = &mut item.terms;
+                t.allocations.clear();
+                t.discounts.clear();
+                t.offer_revisions.clear();
+                let mut leaf = t.charges[0].clone();
+                leaf.price.minor = 11;
+                leaf.path = vec![0, 0];
+                leaf.treatment = OwnedTreatment::ZeroRated;
+                t.charges.push(leaf);
+            }
+        }
+        for c in &mut input.definitions[1].groups[0].choices {
+            if let ChoiceTarget::Physical { location_id, .. } = &mut c.target {
+                *location_id = id;
+            }
+        }
+        input.remaining = vec![((id, 4), 5000)];
+        input.loose.push(LooseItem {
+            id: 5,
+            demand: LooseDemand {
+                variant_id: 2,
+                location_id: id,
+                stock_variant_id: 4,
+                quantity_thousandths: 1000,
+            },
+            unit_price: Money::from_minor(19, *b"CAD"),
+            treatment: OwnedTreatment::ZeroRated,
+        });
+        let mut tx = db.begin().await.unwrap();
+        let order = input.order(Cad, stamp).unwrap();
+        accept_grouped(&mut tx, id, &OrderMeta::for_store(1), &order, &input, None)
+            .await
+            .unwrap();
+        let key = Key {
+            location: id,
+            variant: 4,
+        };
+        let goods = [Quantity::from_thousandths(5000, key)];
+        stock::load_opening(&mut tx, &goods).await.unwrap();
+        stock::reserve(&mut tx, &request, "web", i64::MAX, &goods)
+            .await
+            .unwrap();
+        stock::transition(&mut tx, &request, Move::Capture)
+            .await
+            .unwrap();
+        let gross = order.totals().gross;
+        let capture = Action::<Cad, i64>::Payment(Payment {
+            id: id as u64,
+            kind: Kind::Capture,
+            amount: gross,
+        });
+        for (expected, action) in [capture, Action::Complete].into_iter().enumerate() {
+            apply(
+                &mut tx,
+                id,
+                Cad,
+                Command {
+                    id: expected as i64 + 1,
+                    expected,
+                    stamp,
+                    action,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let a = 1 + u64::from((seed >> 5) & 1);
+        let b = 3 - a;
+        let part = |line, n| Part {
+            line,
+            unit: 0,
+            path: vec![0, 0],
+            occurrence: vec![0, n],
+        };
+        let n = seed % 2;
+        let mut saved = vec![];
+        for (i, target) in [
+            part(a, n),
+            part(b, 1 - n),
+            Unit { line: a, unit: 0 },
+            Line(b),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cmd = GroupedReturn {
+                id: i as i64 + 3,
+                expected: i + 2,
+                stamp,
+                target,
+                stock_revision: i as i64,
+                disposition: [Restock, Discard, Quarantine, Restock][i],
+                received: vec![(key, 1000, i as i64 + 1)],
+            };
+            if i == 0 {
+                let mut tx = db.begin().await.unwrap();
+                return_grouped(&mut tx, id, Cad, &cmd).await.unwrap();
+                tx.rollback().await.unwrap();
+                assert_eq!(
+                    stock::availability(&mut db, "web", &[key]).await.unwrap()[&key]
+                        .available
+                        .thousandths,
+                    0
+                );
+            }
+            if i == 3 {
+                let mut rival = cmd.clone();
+                rival.id += 10;
+                rival.received[0].2 += 10;
+                let run = async |db: &mut PgConnection, c: &GroupedReturn| {
+                    baskrel_postgres::transaction(db, async |tx| {
+                        return_grouped(tx, id, Cad, c).await
+                    })
+                    .await
+                };
+                let (x, y) = tokio::join!(run(&mut db, &cmd), run(&mut other, &rival));
+                assert_ne!(x.is_ok(), y.is_ok());
+                saved.push(if x.is_ok() { cmd } else { rival });
+            } else {
+                let mut tx = db.begin().await.unwrap();
+                return_grouped(&mut tx, id, Cad, &cmd).await.unwrap();
+                tx.commit().await.unwrap();
+                saved.push(cmd);
+            }
+            let mut tx = db.begin().await.unwrap();
+            let current = load::<_, i64>(&mut tx, id, Cad).await.unwrap();
+            if base && i < 2 {
+                assert_eq!(
+                    current.totals().gross.minor,
+                    gross.minor - 11 * (i as i64 + 1)
+                );
+            }
+            assert_eq!(current.history().len(), i + 3);
+            assert!(
+                return_grouped(&mut tx, id, Cad, &saved[0])
+                    .await
+                    .unwrap()
+                    .replayed
+            );
+            let mut dup = saved[0].clone();
+            dup.id = 100;
+            dup.expected = i + 3;
+            dup.stock_revision = i as i64 + 1;
+            dup.received[0].2 = 100;
+            assert!(return_grouped(&mut tx, id, Cad, &dup).await.is_err());
+            if i == 3 {
+                assert_eq!(current.totals().gross.minor, 19);
+                let summary = baskrel_orders_postgres::get_order_summary(&mut tx, 1, id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    (summary.net_minor, summary.tax_minor, summary.gross_minor),
+                    (19, 0, 19)
+                );
+                let stock = stock::availability(&mut tx, "web", &[key]).await.unwrap()[&key];
+                assert_eq!(
+                    (stock.available.thousandths, stock.quarantined.thousandths),
+                    (2000, 1000)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_unit_opt_in_does_not_allow_part_credits() {
+    use baskrel_cart::grouped_basket::ReturnTarget::*;
+    let mut input = discounted_pair(101);
+    input.items.truncate(1);
+    input.items[0].units = 2;
+    input.definitions[0].return_policy = GroupedReturnPolicy::WholeUnit;
+    let receipt = input.receipt().unwrap();
+    let target = Unit { line: 1, unit: 1 };
+    assert!(
+        receipt
+            .credit(
+                &[],
+                &Part {
+                    line: 1,
+                    unit: 1,
+                    path: vec![0, 0],
+                    occurrence: vec![0, 0]
+                }
+            )
+            .is_err()
+    );
+    let first = receipt.credit(&[], &target).unwrap();
+    assert_eq!(first.goods[&(1, 4)], 2000);
+    assert_eq!(
+        first
+            .shares
+            .iter()
+            .map(|s| s.allocation.original.gross.minor)
+            .sum::<i64>(),
+        56
+    );
+    let rest = receipt.credit(&[target], &Line(1)).unwrap();
+    assert_eq!(rest.goods[&(1, 4)], 2000);
+    assert!(rest.shares.iter().all(|s| s.allocation.unit == 0));
 }

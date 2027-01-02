@@ -23,7 +23,7 @@ A failed commit or rollback returns a database error. The helper never retries. 
 
 ## Guest tracking
 
-Enable `buyers` in `baskrel-orders-postgres` and migrate orders through `0027_grouped.sql`. Grant checkout `INSERT` and recovery `UPDATE` on `baskrel_orders.guest_tracking`. Both and the reader need `SELECT` on that table, `order_contact_revisions`, `purchase_buyers` and `orders`, plus permission to lock the order (`UPDATE` on at least one order column). The reader also needs `SELECT` on `quote_lines`, `purchase_labels` and `shipments`. Include the [privacy grants](../how-to/operations/profile-retention.md).
+Enable `buyers` in `baskrel-orders-postgres` and migrate orders through `0028_grouped_returns.sql`. Grant checkout `INSERT` and recovery `UPDATE` on `baskrel_orders.guest_tracking`. Both and the reader need `SELECT` on that table, `order_contact_revisions`, `purchase_buyers` and `orders`, plus permission to lock the order (`UPDATE` on at least one order column). The reader also needs `SELECT` on `quote_lines`, `purchase_labels` and `shipments`. Include the [privacy grants](../how-to/operations/profile-retention.md).
 
 1. Accept a new unassigned `online` purchase and call `save_order_contact` with the guest email. Only for an opt-in, call `guest::Guest { store, id }.issue` in that same transaction. Pass `Lifetime::default()` (30 days) or a positive number of days in `Lifetime`, and a trusted Unix millisecond clock. Never issue from a public lookup.
 2. After commit, send the secret only to `Delivery::destination()`. Keep secrets out of request URLs, logs, analytics and caches. Pass the secret to `track` for each read. At the deadline, access ends. Return the same unavailable result for missing and unauthorized purchases.
@@ -42,7 +42,7 @@ The [orders adapter](https://github.com/baskrel/baskrel/blob/main/crates/baskrel
 
 ## Acceptance and revisions
 
-Before authenticated checkout, buyer lookup or corrections, migrate orders through `0027_grouped.sql` even without POS or guest tracking. Every acceptance retry needs `SELECT` on `baskrel_orders.buyer_assignments` and `baskrel_orders.grouped_sales`, even for ordinary orders with `buyers` disabled. Reductions, replacements and returns also need `SELECT` on `baskrel_orders.grouped_lines` for ordinary and grouped orders. See [grouped order history](../how-to/selling/grouped-history.md) for writer grants.
+Before authenticated checkout, buyer lookup or corrections, migrate orders through `0028_grouped_returns.sql` even without POS or guest tracking. Every acceptance retry needs `SELECT` on `baskrel_orders.buyer_assignments` and `baskrel_orders.grouped_sales`, even for ordinary orders with `buyers` disabled. Reductions, replacements and returns also need `SELECT` on `baskrel_orders.grouped_lines` for ordinary and grouped orders. Readers replaying [grouped credits](../how-to/selling/grouped-returns.md) need `SELECT` on `grouped_sales`, `grouped_lines` and `grouped_returns`. See [grouped order history](../how-to/selling/grouped-history.md) for writer grants.
 
 Grant `INSERT` on `purchase_buyers` to authenticated checkout and `SELECT` on that table to buyer readers. Retry with the original buyer, account, company and membership, even after a [correction](../how-to/operations/accounts.md#correct-the-buyer-on-an-order). Changing any of these, switching between guest and authenticated acceptance or retrying after erasure of the original assignment returns `Error::Conflict` after authorization.
 

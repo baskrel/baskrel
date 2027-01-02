@@ -273,6 +273,17 @@ pub async fn return_bundle_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64
         apply_locked(tx, id, order, command).await?
     };
 
+    finish_return(tx, id, key, edits, expected_disp, order_receipt).await
+}
+
+async fn finish_return(
+    tx: &mut Tx<'_>,
+    id: i64,
+    key: &str,
+    edits: Vec<ReturnEdit>,
+    expected_disp: &str,
+    order_receipt: Receipt,
+) -> Result<BundleReturnReceipt, Error> {
     let held = stock::record_returns(tx, key, &edits)
         .await
         .map_err(Error::Stock)?;
@@ -326,4 +337,138 @@ pub async fn return_bundle_line<C: Currency, U: Copy + Eq + From<i64> + Into<i64
             .collect(),
         replayed: order_receipt.replayed,
     })
+}
+
+/// Host-authorized physical receipt. Each tuple is (stock key, verified
+/// thousandths received, unique inventory command ID), sorted by stock key.
+#[derive(Debug, Clone)]
+pub struct GroupedReturn {
+    pub id: i64,
+    pub expected: usize,
+    pub stamp: baskrel_orders::Stamp,
+    pub target: baskrel_cart::grouped_basket::ReturnTarget,
+    pub stock_revision: i64,
+    pub disposition: ReturnDisposition,
+    pub received: Vec<(Key, i64, i64)>,
+}
+
+/// Credit a web sale and record verified goods in one host-owned transaction.
+/// Roll back on any error. No payment or provider action is performed.
+pub async fn return_grouped<C: Currency>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    cmd: &GroupedReturn,
+) -> Result<BundleReturnReceipt, Error> {
+    return_grouped_for_reservation(tx, id, currency, &format!("web:{id}"), cmd).await
+}
+
+/// For counter and custom hosts: pass the original reservation key from
+/// trusted sale records, never a caller-selected claim. Roll back on error.
+pub async fn return_grouped_for_reservation<C: Currency>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    key: &str,
+    cmd: &GroupedReturn,
+) -> Result<BundleReturnReceipt, Error> {
+    let mut order = load_backfilled::<_, i64>(tx, id, currency).await?;
+    let disp = disposition_name(cmd.disposition);
+    let edits: Vec<_> = cmd
+        .received
+        .iter()
+        .map(|&(unit, n, command)| ReturnEdit {
+            command,
+            expected: cmd.stock_revision,
+            quantity: Quantity::from_thousandths(n, unit),
+            disposition: cmd.disposition,
+        })
+        .collect();
+    let saved: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT r.revision,g.target FROM baskrel_orders.revisions r
+         LEFT JOIN baskrel_orders.grouped_returns g USING(order_id,revision)
+         WHERE r.order_id=$1 AND r.command_id=$2",
+    )
+    .bind(id)
+    .bind(cmd.id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let target = serde_json::to_string(&cmd.target).map_err(|_| Error::Invalid)?;
+    if let Some((revision, old)) = saved {
+        if old.as_ref() != Some(&target)
+            || usize::try_from(revision - 1).ok() != Some(cmd.expected)
+            || order
+                .history()
+                .get(cmd.expected)
+                .is_none_or(|e| e.stamp != cmd.stamp)
+        {
+            return Err(Error::Conflict);
+        }
+        verify_bundle_replay(tx, id, revision, key, cmd.stock_revision, disp, &edits).await?;
+        return finish_return(
+            tx,
+            id,
+            key,
+            edits,
+            disp,
+            Receipt {
+                revision,
+                replayed: true,
+            },
+        )
+        .await;
+    }
+    if cmd.id <= 0 || cmd.stock_revision < 0 || cmd.expected != order.history().len() {
+        return Err(Error::Stale);
+    }
+    let history = crate::grouped::grouped_history(tx, id, currency)
+        .await?
+        .ok_or(Error::Invalid)?;
+    let goods = order.return_grouped(
+        cmd.expected,
+        cmd.stamp,
+        &history.receipt,
+        cmd.target.clone(),
+    )?;
+    if !goods.into_iter().eq(cmd
+        .received
+        .iter()
+        .map(|(k, n, _)| ((k.location, k.variant), *n)))
+    {
+        return Err(Error::Invalid);
+    }
+    let claim = stock::reservation_snapshot(tx, key)
+        .await
+        .map_err(Error::Stock)?
+        .ok_or(Error::Invalid)?;
+    if claim.state != baskrel_inventory::State::Captured
+        || !history.receipt.demand.into_iter().eq(claim
+            .demand
+            .iter()
+            .map(|q| ((q.unit.location, q.unit.variant), q.thousandths)))
+    {
+        return Err(Error::Invalid);
+    }
+    let revision = crate::revisions::append(tx, id, cmd.id, &order).await?;
+    let receipt = finish_return(
+        tx,
+        id,
+        key,
+        edits,
+        disp,
+        Receipt {
+            revision,
+            replayed: false,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO baskrel_orders.grouped_returns(order_id,revision,target) VALUES($1,$2,$3)",
+    )
+    .bind(id)
+    .bind(revision)
+    .bind(target)
+    .execute(&mut **tx)
+    .await?;
+    Ok(receipt)
 }

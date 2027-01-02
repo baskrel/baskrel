@@ -36,3 +36,10 @@ path = "fuzz_targets/grouped_pricing.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "grouped_credit"
+path = "fuzz_targets/grouped_credit.rs"
+test = false
+doc = false
+bench = false

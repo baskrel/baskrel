@@ -73,7 +73,10 @@ pub mod quote;
 #[cfg(feature = "inventory")]
 mod returns;
 #[cfg(feature = "inventory")]
-pub use returns::{BundleReturnReceipt, ReturnReceipt, return_bundle_line, return_line};
+pub use returns::{
+    BundleReturnReceipt, GroupedReturn, ReturnReceipt, return_bundle_line, return_grouped,
+    return_grouped_for_reservation, return_line,
+};
 mod query;
 mod revisions;
 mod shipments;

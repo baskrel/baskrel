@@ -148,6 +148,7 @@ nav = [
       { "Pick and hand over goods" = "how-to/selling/fulfilment.md" },
       { "Cancel an order" = "how-to/selling/cancellations.md" },
       { "Process returned stock" = "how-to/selling/returns.md" },
+      { "Credit a returned kit" = "how-to/selling/grouped-returns.md" },
     ] },
     { "Point of sale" = [
       { "Split a payment" = "how-to/selling/pos.md" },

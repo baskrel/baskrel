@@ -8,6 +8,10 @@ use baskrel_tax::{Rate, RoundAt};
 use baskrel_values::Money;
 
 pub fn check(data: [u8; 8]) {
+    check_with(data, |_| ());
+}
+
+pub fn check_with(data: [u8; 8], inspect: impl FnOnce(&Receipt)) {
     let mode = data[0] % 3;
     let fixed = mode == 0;
     let shared = fixed && data[1] & 1 == 1;
@@ -204,4 +208,5 @@ pub fn check(data: [u8; 8]) {
     }
     assert_eq!(allocated, [net, tax, net + tax]);
     assert_eq!(discount, base - net);
+    inspect(&receipt);
 }

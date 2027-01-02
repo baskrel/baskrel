@@ -8,7 +8,7 @@ For a kit and loose goods, use the grouped transaction below **instead of** acce
 
 ### Prepare the database
 
-Back up and drain writers. On dedicated connections migrate catalogue through `0009_grouped.sql`, inventory through its latest migration, [orders through 0027](grouped-history.md#prepare-the-store), then run `baskrel_checkout_postgres::migrate` through `0002_grouped.sql`. Session-only stores can still migrate checkout alone. No Pick-N conversion or session backfill is needed.
+Back up and drain writers. On dedicated connections migrate catalogue through `0009_grouped.sql`, inventory through its latest migration, [orders through 0028](grouped-history.md#prepare-the-store), then run `baskrel_checkout_postgres::migrate` through `0002_grouped.sql`. Session-only stores can still migrate checkout alone. No Pick-N conversion or session backfill is needed.
 
 Grant schema `USAGE` and `SELECT` and `INSERT` on `baskrel_checkout.grouped_receipts`, not update or delete. Keep the grouped order writer and history reader grants, inventory reservation and read grants, catalogue `SELECT` on bundles and variants, and permission for `FOR KEY SHARE` on variants (including `UPDATE` on at least one column). Allow the worker to lock the host's offer records too. Older checkout migrators reject 0002. To disable new sales, keep compatible readers for retries. To revert the schema, restore a matching backup and reconcile later orders and holds first.
 

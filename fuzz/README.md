@@ -62,3 +62,15 @@ with the same seed. Replay an artifact with
 `cargo +nightly fuzz run -s none grouped_pricing PATH`. Replace `PATH` with
 the reported file. Keep the minimized case as an ordinary regression test,
 not a committed corpus.
+
+## Grouped credits
+
+`grouped_credit` uses eight bytes to choose pricing, weights, unit and part order and completion by part, unit or line. It exercises production `Receipt::credit` on at most two recipes of three two-part units. It checks invalid units, repeats, retained bases, stock quantities, discounts and settlement caps without a database. The PostgreSQL test runs six interleaved sequences (seed 1652027), including rollback and a two-client race.
+
+```sh
+RUST_TEST_THREADS=1 RUSTUP_TOOLCHAIN=stable scripts/check-postgres.sh -p baskrel-orders-postgres --features inventory,payments --test grouped
+cargo +nightly fuzz run -s none grouped_credit -- -runs=10000 -seed=1652027 -max_len=8 -len_control=0
+cargo +nightly fuzz run -s none grouped_credit -- -runs=1000000 -seed=1652027 -max_len=8 -len_control=0
+```
+
+Pull requests use the shorter run. Scheduled and manual checks use the longer run. Replay the reported file with `cargo +nightly fuzz run -s none grouped_credit PATH`. Minimize with `cargo +nightly fuzz tmin -s none grouped_credit PATH` and keep a deterministic regression in the ordinary suite. Do not commit corpora or build output.

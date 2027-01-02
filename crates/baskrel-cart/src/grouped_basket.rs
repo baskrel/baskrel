@@ -748,3 +748,6 @@ fn validate_quote(
     }
     Ok(quote)
 }
+
+mod credit;
+pub use credit::{CreditShare, GroupedCredit, ReturnTarget};
