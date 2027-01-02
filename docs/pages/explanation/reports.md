@@ -30,6 +30,7 @@ A revoked source field blocks preview, results and CSV before the fact query. A 
 
 | WooCommerce report | In Baskrel | What you still supply or lack |
 | --- | --- | --- |
+| Period comparison | [Compare revenue and inspect orders](../how-to/operations/reports.md#compare-trading-periods) by hour through year. | Supply the store zone, current permissions and display. |
 | Revenue | Built-in totals by paid, accepted or completed date, including credits and receipts. | Supply store time, currency and grants. |
 | Orders | Built-in contributing orders, channel filter, pages and CSV. Use `list_orders` for current status. | Supply the staff interface and export policy. |
 | Products | Your own dataset, one fact per order line. See the [worked example](../how-to/operations/reports.md#report-on-products-and-tax-from-accepted-orders). | No ready dataset. Use [saved classifications](../reference/operations/reporting.md#product-classification) or a recorded line SKU. |

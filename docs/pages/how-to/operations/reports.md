@@ -4,6 +4,16 @@ Use this guide to integrate `baskrel-reports` into a store. Your application sel
 
 If you are looking for a particular WooCommerce report, start with [which report answers which question](../../explanation/reports.md).
 
+## Compare trading periods
+
+**Why did sales fall compared with last December?**
+
+1. Compare December 1 up to, but not including, January 1 in store time with the prior year. For a month in progress, use custom dates through the same trading day. Check for unequal windows before interpreting the change.
+2. Choose paid sales, activity and net merchandise. Keep currency and channel fixed. If sales fell from $1,000 to $800, the change is −$200 (−20%). With ten sales in both months, average order value fell from $100 to $80. Check discounts and credits before concluding that customers bought less.
+3. Find the days with the biggest drops. Open each day’s contributing orders on both sides and reconcile all pages to that day’s total. Check the payment and credit history for those orders. If access changes, discard the old result and rerun. Never reuse an earlier assignment’s rows.
+
+For the [revenue query below](#reconcile-revenue-and-orders), call `revenue::compare(db, currency, &query, "America/Toronto", Grain::Day, Baseline::PriorYear, allow).await?` with the store’s zone and [comparison grants](../../reference/operations/reporting.md#comparison-periods). Use `current.total` and `baseline.total` for the two summaries. Open `current.buckets[i].snapshot.orders` for detail, not a fresh search by order acceptance date.
+
 ## Reconcile revenue and orders
 
 **What was our net revenue last week?** Choose last week’s boundaries in store time. Start with paid sales and activity. Read **net merchandise** for goods after discounts and merchandise credits. Use gross to include shipping, fees and tax, or receipts for confirmed money movement. None deducts product costs or shows profit.

@@ -105,6 +105,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Product feeds | [CSV, XML and JSON:API exports](../how-to/operations/feeds.md) | Core |
 | Tracking tags | [Google Tag Manager and Meta Pixel](../how-to/operations/analytics.md#add-google-tag-manager-or-meta-pixel), after consent. You supply the banner. | Core |
 | Analytics reports | [Compare historical and current product categories](../how-to/operations/reports.md#compare-past-and-current-categories) with saved line evidence. [Reconcile sales, credits and receipts for one order](../how-to/operations/reports.md#reconcile-one-order). [Run saved reports, export CSV and schedule digests](../how-to/operations/reports.md). [Filter revenue and orders and export CSV](../how-to/operations/reports.md#reconcile-revenue-and-orders). Your application supplies the interface. | Core |
+| Analytics date comparison | [Compare trading periods](../how-to/operations/reports.md#compare-trading-periods) against the preceding period, prior year or custom dates. Inspect contributing orders for each interval. | Core |
 | Order attribution | Core’s `OrderMeta` and `list_orders` store and filter an optional sales `channel`; marketing source, medium and campaign attribution are not included. [Tracked](https://github.com/baskrel/baskrel/issues/80) | Not included |
 
 ## Site and development

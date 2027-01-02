@@ -1913,6 +1913,45 @@ async fn revenue_from_stored_history() {
     assert!(csv.contains("73003") && !csv.contains("73001") && csv.lines().count() == 3);
     assert!(baskrel_reports::render::csv(&pos.revenue).contains("2,13.75,28.88,5.00"));
     q.period = day..2 * day;
+    use baskrel_orders_postgres::revenue::compare;
+    use baskrel_reports::comparisons::{Baseline, Grain};
+    let run = async |db: &mut PgConnection, denied: Option<u64>| {
+        compare(
+            db,
+            Cash::A,
+            &q,
+            "UTC",
+            Grain::Day,
+            Baseline::Previous,
+            |s, id, _| s == 731 && (id.is_none() || id != denied),
+        )
+        .await
+    };
+    let comparison = run(&mut db, None).await.unwrap();
+    assert_eq!(comparison.changes["gross"].absolute, -4332);
+    assert_eq!(comparison.changes["gross"].basis_points, Some(-15000));
+    assert_eq!(comparison.changes["refunds"].basis_points, None);
+    let detail = &comparison.current.buckets[0].snapshot.orders;
+    assert_eq!(detail.rows.len(), 1);
+    assert_eq!(detail.totals[2], Cell::Number(-1444));
+    assert_eq!(comparison.baseline.total.orders.rows, pos.orders.rows);
+    assert!(matches!(
+        run(&mut db, Some(73003)).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        compare(
+            &mut db,
+            Cash::A,
+            &q,
+            "UTC",
+            Grain::Day,
+            Baseline::Previous,
+            |_, _, k| k != "comparison"
+        )
+        .await,
+        Err(Error::Unauthorized)
+    ));
     assert_eq!(
         read(&mut db, Cash::A, &q, allow)
             .await

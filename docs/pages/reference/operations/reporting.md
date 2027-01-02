@@ -11,6 +11,18 @@ The `baskrel-reports` engine consumes one `Schema`, one `Definition`, field auth
 - `orders` has one row per contributing order, up to 10,000 rows. `snapshot.page(offset, limit)?` slices these rows in ascending order ID with a zero-based offset and positive limit. `revenue` has one aggregate row without the order ID. Use `baskrel_reports::render::csv(&snapshot.orders)` or `csv(&snapshot.revenue)` for complete filtered exports.
 - `sales` counts recognized orders. `aov` divides aggregate net merchandise by sales, rounded to cents with halves away from zero, blank for zero sales. Merchandise precedes discounts. Credit columns are positive reductions; shipping, fees and tax already reflect credits. `payments` counts captures. Receipts equal captures minus refunds. Amounts are minor units in tables and decimal amounts in CSV.
 
+## Comparison periods
+
+`baskrel_reports::comparisons::plan(zone, period, grain, baseline)` takes a trusted IANA zone and half-open Unix millisecond bounds. `Grain` supports `Hour`, `Day`, `Week` (Monday), `Month`, `Quarter` (January, April, July, October) and `Year`. The first and last buckets clip to the requested range. Label repeated hours with their UTC offsets. A spring day can have 23 hours and an autumn day 25.
+
+- `Baseline::Previous` ends at the current start. For whole local days it goes back the same number of calendar days; otherwise it uses elapsed time.
+- `PriorYear` shifts both local bounds back one year, clamping February 29 to February 28. Use `Custom(start..end)` for other dates. Empty ranges, unknown zones, unsupported dates and more than 10,000 buckets per side fail.
+- `unequal` flags different elapsed lengths or bucket counts. Compare whole totals without rescaling. Don’t pair unmatched buckets or treat a missing bucket as zero.
+
+For compatible reports, call `series` on each window with a closure that reads the same authorized snapshot for each range, including the whole window. Keep store, filters, date rules, currency and units fixed. `Change::between(current, baseline)` returns the signed difference and its ratio to the absolute baseline in basis points (100 = 1%, nearest with halves away from zero). Zero baseline gives `None` for the percentage.
+
+`baskrel_orders_postgres::revenue::compare` applies this to revenue and orders in one read. It requires the [reader grants](#revenue-and-orders) plus `comparison` for the store and each matching order, covering derived changes. `changes` includes numeric totals present on both sides, not missing averages. Each bucket includes the same `Snapshot` detail and paging as the whole window. Limit the requested detail: every bucket reconciles the matching histories. Rerun with current authority on every new drill-down request and check again before release.
+
 ## Product classification
 
 Use `baskrel_reports_postgres::classification` with the orders and catalogue schemas in the same store database. Apply orders migration `0029_line_classifications.sql` after `0028`. These functions do not require the reports schema.

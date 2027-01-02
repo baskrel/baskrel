@@ -108,6 +108,8 @@ Use unique permitted string keys and string values in `profile_json`. The [examp
 
 The [revenue and orders reader](reporting.md#revenue-and-orders) is a Rust API, not a new MCP command. The store must expose an authorized saved report for these tools. Check revenue and payment grants as well as `RunReport` or `ExportCsv`.
 
+`reports.run` accepts one period, not a comparison request. For [period comparisons](reporting.md#comparison-periods), the application must connect the Rust reader and check the active profile’s comparison, input and order permissions again on drill-down. Never serve cached rows after reassignment.
+
 [Historical classification](reporting.md#product-classification) needs a store-supplied dataset for `reports.run`. Catalogue browsing alone shows only current information. No new staff tool or implicit grant applies.
 
 All `reports.*` tools also require `ReadSource` and relevant field and record access. The [one-order calculator](reporting.md#order-history-metrics) has no standalone staff tool. `reports.run` can show its results only through a dataset supplied by the store. Enable the `inventory`, `feeds` and `register` features respectively on `baskrel-staff-postgres` for the last three rows.
