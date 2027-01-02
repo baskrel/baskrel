@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod close;
 pub mod digest;
+pub mod metrics;
 mod plan;
 pub mod render;
 use plan::Plan;

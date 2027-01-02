@@ -46,6 +46,14 @@ Short meanings for words these guides use in a particular way.
 
 **Reservation.** Units set aside for a checkout or order. Also called a *hold*.
 
+## Reporting
+
+**Paid date.** When payments first cover the order total. A partial deposit alone does not set it.
+
+**Net merchandise sales.** Goods after discounts and merchandise credits, without shipping, fees or tax. **Gross** in [order reconciliation](operations/reporting.md#order-history-metrics) includes all three charges.
+
+**Activity view.** Count credits when issued. **Original-order view** assigns them to the sale period instead. Both count receipts on the order revision’s recording date, not the provider’s transaction date.
+
 ## Orders and payments
 
 **Authorization.** A provider’s approval to collect up to an amount later. It holds money without collecting it.

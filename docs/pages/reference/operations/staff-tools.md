@@ -106,7 +106,7 @@ Use unique permitted string keys and string values in `profile_json`. The [examp
 
 ### Reporting and exports
 
-All `reports.*` tools also require `ReadSource` and relevant field and record access. See [reporting](reporting.md). Enable the `inventory`, `feeds` and `register` features respectively on `baskrel-staff-postgres` for the last three rows.
+All `reports.*` tools also require `ReadSource` and relevant field and record access. The [one-order calculator](reporting.md#order-history-metrics) has no standalone staff tool. `reports.run` can show its results only through a dataset supplied by the store. Enable the `inventory`, `feeds` and `register` features respectively on `baskrel-staff-postgres` for the last three rows.
 
 | Tool | Inputs | Grants |
 | --- | --- | --- |

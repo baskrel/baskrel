@@ -45,6 +45,12 @@ Ask to preview a change to just the field you may edit at the current account re
 
 Ask for a registration preview or an assignment to an existing tier separately. Applying existing rules follows the owner’s setting. Defining a customer tier changes access rules and needs a passkey. Check the proposed requirements and revision. A new rule leaves existing assignments intact.
 
+## Why do sales differ from receipts?
+
+A $20 December deposit and $80 January settlement are two receipts but one $100 January sale on the paid basis. An $11 March credit reduces sales, not cash. An April refund reduces receipts, not sales. Original-order view attributes the credit to January instead of March. The sale is then worth $89. Changing to accepted or completed changes the sale date, not the receipts.
+
+Ask staff to check the date basis, currency and credit history. Core’s Rust calculator reconciles one authorized order. The store must supply a report before an assistant can run it. Report access alone does not grant access to payment fields or exports.
+
 ## How do I run yesterday’s sales report?
 
 List the saved reports available to you. Ask for yesterday’s sales using the current report revision, store day and currency. Check every page. You need both report and source access, even to a discount used only in a calculation. Losing a required field blocks the whole report. A CSV export requires separate permission and uses the same permitted rows.

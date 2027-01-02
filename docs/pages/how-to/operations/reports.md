@@ -4,6 +4,24 @@ Use this guide to integrate `baskrel-reports` into a store. Your application sel
 
 If you are looking for a particular WooCommerce report, start with [which report answers which question](../../explanation/reports.md).
 
+## Reconcile one order
+
+A buyer accepts an order in December. Goods cost $100 before a $15 discount. Shipping is $5, fees $1 and tax $9. Net merchandise is $85. The **gross** amount due is $100. Its match with the original merchandise price is a coincidence.
+
+| Activity (USD) | Gross change | Net receipts |
+| --- | ---: | ---: |
+| December deposit | 0 | 20 |
+| January settlement | 100 | 80 |
+| February completion | 0 | 0 |
+| March return: $10 merchandise and $1 tax credited | −11 | 0 |
+| April refund | 0 | −11 |
+
+On the default paid basis, January has one sale. Switch to accepted for December or completed for February. Original-order view puts the $11 credit against that sale: $75 net merchandise + $5 shipping + $1 fees + $8 tax = $89. Cash also totals $89, but in different periods. Check physical receipt separately before restocking.
+
+1. Check the current store, order and all [required permissions](../../reference/operations/reporting.md#order-history-metrics) before loading the full history. Include orders accepted earlier than the period.
+2. Map settled evidence to `baskrel_reports::metrics::History`. Convert store-local boundaries to milliseconds. Call `metrics::reconcile(store, "USD", &history, start..end, Basis::default(), View::Activity, allow)` with the types from `metrics`. Stop on any error.
+3. Compare `gross` with `receipts`, then inspect `credit`, `captures` and `refunds`. Run `cargo +stable test --locked -p baskrel-reports --test metrics` to reproduce the [synthetic example](https://github.com/baskrel/baskrel/blob/main/crates/baskrel-reports/tests/metrics.rs). Your app supplies the reader and presentation. To use saved reports, expose authorized rows through your own schema.
+
 ## Ask your assistant
 
 Ask “Run yesterday’s sales report in the store’s time zone. Show the currency and total, then export the same rows if permitted.” Use the [authenticated staff tools](../../reference/operations/staff-tools.md#reporting-and-exports) with the reports adapter’s `mcp` feature.

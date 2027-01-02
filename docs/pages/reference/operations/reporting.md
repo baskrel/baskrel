@@ -2,6 +2,25 @@
 
 The `baskrel-reports` engine consumes one `Schema`, one `Definition`, field authorization and a collection of `Fact` rows. A report definition contains no database query or permission grant.
 
+## Order history metrics
+
+`baskrel_reports::metrics::reconcile` takes a store, currency code, one `History`, a nonempty half-open millisecond range, `Basis`, `View` and a predicate. It returns a `Report`, not a saved dataset. `allow(store, order, key)` must authorize the current record and **every** `metrics::REQUIRED` key, including revenue, orders, payments, credit components and derived values. Deny unknown keys. Check before reading, again at calculation and again before export or delivery. These keys are application checks, not new MCP grants.
+
+| Input | Map from trusted order evidence |
+| --- | --- |
+| `History` | Positive store and order IDs, `accepted().at_ms`, `original().totals` including gross. Map discount to `discounts`. Verify every amount has the requested currency and scale **before** stripping currency tags. |
+| `Revision` | Each `history()` entry in order starting at 1, including equal timestamps. Use `stamp.at_ms` and the post-action `totals.gross`. Check the source revision count; a missing suffix cannot be detected from a slice. |
+| `Adjust` or `Cancel` | Sum `Revision::credits` once: net by original product/custom, shipping or fee kind, plus settled tax. Do not add a second return marker. For additions use the new quote’s totals alongside replacement credits in one adjustment. Use zero for absent components. |
+| `Capture` or `Refund` | Confirmed manual payments or successful resolutions only. Preserve positive payment IDs, positive minor amounts and the refund’s original capture ID. Use `Unchanged` for requests and declines, `Complete` for completion. Never use a provider notification as an extra payment. |
+
+Amounts are signed integer minor units. `merchandise − discounts − credit.merchandise = net_merchandise`. Add shipping, fees and tax (each already net of credits) to get tax-inclusive `gross`. `payments` counts captures; `receipts = captures − refunds`. No new rounding or exchange rate applies.
+
+`Paid` recognizes one sale at the first non-cancelled revision where net payments cover gross (at acceptance for zero due). Later edits do not reset it. `Accepted` and `Completed` use their respective stamps. Without the selected milestone only money movements appear. Cancellation credits a recognized sale; cancellation itself and late payment after cancellation never establish a paid date.
+
+For a recognized order, `Activity` counts credits at issue and new charges at the later of addition and recognition. `OriginalOrder` assigns both to the sale, using all supplied revisions. Neither view moves cash. Keep the same history cutoff when comparing periods.
+
+`Denied` precedes financial validation. `Currency` rejects a blank or mismatched code. `Invalid` includes noncontiguous revisions, decreasing times, missing capture capacity, duplicate payment IDs and inconsistent gross. `Overflow` rejects unrepresentable totals. These checks do not replace order authorization or provider verification.
+
 ## Schema and permissions
 
 `Schema::new` accepts a dataset name and 1–64 fields with unique keys. Dataset names, field keys and calculation keys start with a lowercase ASCII letter and contain up to 64 lowercase ASCII letters, digits or underscores. Labels are nonblank, contain no control characters and occupy at most 160 bytes.

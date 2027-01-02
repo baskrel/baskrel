@@ -2,6 +2,12 @@
 
 You want last month's revenue, the best seller or the tax you collected. WooCommerce opens a finished report for each. Baskrel gives you a report engine and leaves the rows to your store. This page shows what exists today and where each WooCommerce report would come from.
 
+## Why do sales differ from receipts?
+
+A deposit increases receipts before the sale. A credit reduces sales before the refund. Subtracting that refund from sales would count the return twice.
+
+Use [order reconciliation](../how-to/operations/reports.md#reconcile-one-order) for one order. Choose **activity** to explain what changed this month or **original order** to see what last month’s sales are worth after later returns. Both count receipts on the order revision’s recording date. If a provider captures money in December but the store records confirmation in January, the receipt counts in January.
+
 ## How reports work in Core
 
 A report has three parts.
@@ -12,7 +18,7 @@ A report has three parts.
 
 `Schema::run` returns a table that you can show as HTML or export as CSV. It never joins datasets. Two facts with the same ID are an error, so build the ID from the sale. The same sale under two IDs still counts twice.
 
-Core has **one built-in dataset**, `register_close_reconciliation`, which compares register closes with the day's completed orders. For every other report you write the schema and build the facts. The starter Storefront has no reports.
+Core has **one built-in dataset**, `register_close_reconciliation`, which compares register closes with the day's completed orders. For other datasets you write the schema and build the facts. The separate `metrics` calculator reconciles one order without a schema. The starter Storefront has no reports.
 
 ## Why a saved report can become unavailable
 
