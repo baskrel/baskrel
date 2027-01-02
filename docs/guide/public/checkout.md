@@ -162,6 +162,8 @@ The order adapter’s accept_grouped operation records the approved basket in th
 
 A custom Core store can choose base plus parts and allow component returns before the sale. Set the policy explicitly: choose the whole original line unless the store opts into complete units or components. Only the Pick-N adapter chooses whole lines automatically. Staff must match received goods to the original selection, including the occurrence within a nested kit. The store credits the saved amount and tax, not today's price. Discounts are already reflected. The base stays charged until the unit is complete.
 
+A nested kit's base is credited once its own contents come back. If an optional nested kit had no selected goods, its base and tax wait for the last goods in the containing unit. It cannot be returned on its own.
+
 For web orders use return_grouped with the verified quantities and disposition. After a lost reply retry the same authorized command. Restock only saleable goods; quarantine or discard the others. A credit changes the order balance. A refund needs separate approval. The ordinary staff return tool does not accept kit components.
 
 ## Correct an order

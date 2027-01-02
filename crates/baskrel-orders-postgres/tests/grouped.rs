@@ -609,6 +609,135 @@ async fn verified_grouped_returns_replay_and_refund_separately() {
     assert_eq!(after.balance(), Balance::Settled);
 }
 
+fn add_empty_base(input: &mut Sale, price: i64) {
+    let mut empty = sale(2).definitions.remove(0);
+    empty.parent_variant_id = 6;
+    empty.min_slots = 0;
+    empty.groups[0].min_slots = 0;
+    empty.pricing = GroupedPricing::BasePlus {
+        minor: price,
+        currency: *b"CAD",
+    };
+    input.definitions.push(empty);
+    input.eligible.insert(6);
+    let root = &mut input.definitions[0];
+    root.max_slots += 1;
+    root.groups[0].max_slots += 1;
+    root.groups[0].choices.push(GroupedChoice {
+        variant_id: 6,
+        max_count: 1,
+        target: ChoiceTarget::Grouped,
+    });
+    for item in &mut input.items {
+        let index = item.selection.picks.len();
+        item.selection.picks.push(GroupPick {
+            group_id: 10,
+            variant_id: 6,
+            count: 1,
+            nested: Some(Box::new(GroupedSelection {
+                parent_variant_id: 6,
+                picks: vec![],
+            })),
+        });
+        item.terms.revisions.push((6, 1));
+        let mut charge = terms(price).charges.remove(0);
+        charge.path = vec![index];
+        charge.treatment = OwnedTreatment::Taxable(vec![baskrel_tax::Rate {
+            revision_id: 4,
+            code: Some("GST".into()),
+            ppm: 100000,
+            compound: false,
+        }]);
+        item.terms.charges.push(charge);
+    }
+}
+
+#[test]
+fn empty_nested_base_follows_unit_completion_not_sibling_completion() {
+    use baskrel_cart::grouped_basket::ReturnTarget::*;
+    let mut input = sale(2);
+    let mut child = sale(3).definitions.remove(0);
+    child.parent_variant_id = 5;
+    child.pricing = GroupedPricing::BasePlus {
+        minor: 7,
+        currency: *b"CAD",
+    };
+    input.definitions.push(child);
+    input.eligible.insert(5);
+    let root = &mut input.definitions[0];
+    root.pricing = GroupedPricing::Dynamic;
+    root.return_policy = GroupedReturnPolicy::Component;
+    root.max_slots = 2;
+    root.groups[0].max_slots = 2;
+    root.groups[0].choices.push(GroupedChoice {
+        variant_id: 5,
+        max_count: 1,
+        target: ChoiceTarget::Grouped,
+    });
+    let item = &mut input.items[0];
+    item.units = 2;
+    let mut nested = sale(3).items.remove(0).selection;
+    nested.parent_variant_id = 5;
+    item.selection.picks.push(GroupPick {
+        group_id: 10,
+        variant_id: 5,
+        count: 1,
+        nested: Some(Box::new(nested)),
+    });
+    item.terms.revisions.push((5, 1));
+    item.terms.charges = [(vec![0], 11), (vec![1], 7), (vec![1, 0], 13)]
+        .into_iter()
+        .map(|(path, n)| {
+            let mut c = terms(n).charges.remove(0);
+            c.path = path;
+            c
+        })
+        .collect();
+    add_empty_base(&mut input, 31);
+    let receipt = input.receipt().unwrap();
+    assert_eq!(
+        (receipt.net.minor, receipt.tax.minor, receipt.gross.minor),
+        (124, 6, 130)
+    );
+    let amounts = |prior: &[_], target| {
+        let credit = receipt.credit(prior, &target).unwrap();
+        let mut result = [0, 0, 0];
+        for share in credit.shares {
+            let a = &share.allocation.original;
+            result[0] += a.net.minor;
+            result[1] += a.tax.minor;
+            result[2] += a.gross.minor;
+        }
+        result
+    };
+    assert_eq!(amounts(&[], Line(1)), [124, 6, 130]);
+    let part = |unit| Part {
+        line: 1,
+        unit,
+        path: vec![1, 0],
+        occurrence: vec![0, 0],
+    };
+    let last = Part {
+        line: 1,
+        unit: 0,
+        path: vec![0],
+        occurrence: vec![0],
+    };
+    // The populated child completes immediately (13+7); the empty one waits.
+    assert_eq!(amounts(&[], part(0)), [20, 0, 20]);
+    assert_eq!(amounts(&[part(0)], part(1)), [20, 0, 20]);
+    assert_eq!(amounts(&[part(0), part(1)], last.clone()), [42, 3, 45]);
+    assert_eq!(
+        amounts(&[part(0), part(1), last.clone()], Line(1)),
+        [42, 3, 45]
+    );
+    assert!(
+        receipt
+            .credit(&[part(0), part(1), last, Line(1)], &Line(1))
+            .is_err()
+    );
+}
+
 fn discounted_pair(price: i64) -> Sale {
     use baskrel_cart::grouped::{Discount, DiscountScope};
     let mut input = sale(2);
@@ -718,6 +847,9 @@ async fn generated_interleaved_returns_and_racing_completion() {
                 leaf.path = vec![0, 0];
                 leaf.treatment = OwnedTreatment::ZeroRated;
                 t.charges.push(leaf);
+            }
+            if case > 1 {
+                add_empty_base(&mut input, 11 + i64::from((seed >> 8) % 40));
             }
         }
         for c in &mut input.definitions[1].groups[0].choices {
@@ -840,6 +972,14 @@ async fn generated_interleaved_returns_and_racing_completion() {
                 assert_eq!(
                     current.totals().gross.minor,
                     gross.minor - 11 * (i as i64 + 1)
+                );
+            }
+            if base && i == 2 {
+                // One of two equal kits completed. Only the other kit's first
+                // leaf has been credited; the 19-cent loose product remains.
+                assert_eq!(
+                    current.totals().gross.minor,
+                    (gross.minor - 19) / 2 - 11 + 19
                 );
             }
             assert_eq!(current.history().len(), i + 3);

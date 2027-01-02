@@ -150,12 +150,20 @@ impl<'a> Source<'a> {
         let mut completed = BTreeSet::new();
         for a in self.allocations {
             if a.kind == AllocationKind::Base {
+                // An optional subtree sold without leaves completes with its unit.
+                // Use original demand, not the remaining set: a populated subtree
+                // that already completed must never fall back to unit completion.
+                let has_leaves = self
+                    .demand
+                    .iter()
+                    .any(|leaf| leaf.selection_path.starts_with(&a.path));
                 let mut descendants = pending
                     .iter()
                     .filter(|p| {
                         p.unit == a.unit
-                            && p.path.starts_with(&a.path)
-                            && p.occurrence.starts_with(&a.occurrence)
+                            && (!has_leaves
+                                || (p.path.starts_with(&a.path)
+                                    && p.occurrence.starts_with(&a.occurrence)))
                     })
                     .peekable();
                 if descendants.peek().is_none() || !descendants.all(|p| target.selects(p)) {

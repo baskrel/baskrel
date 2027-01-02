@@ -47,6 +47,8 @@ After a lost reply, reauthorize and resend the identical command, including the 
 
 A kit has a 31-cent base and two parts settled at 11 cents each after discounts. Only the base attracts 10% tax (3 cents). The sale is 56 cents. Returning one part credits 11 cents and leaves 45. Completing that unit credits the other 11 plus 34 for the base and tax. For a fixed 101-cent net with equal weights, the first occurrence gets 51 cents and the second 50, regardless of return order.
 
+A nested base normally follows its own physical contents. If the shopper chose nothing in an optional child, its base and tax follow the containing unit instead. For example, a kit has an 11-cent item, a 13-cent item in a child with a 7-cent base, and an empty child with a 31-cent base plus 3 cents tax. Returning the 13-cent item completes its child and credits 20 cents. Returning the last item credits 45 cents, not the 7-cent base again. Returning the untouched kit credits all 65 cents. An empty child cannot be returned on its own. A return still requires verified physical goods.
+
 Use `Revision::credits` for actual negative net, tax components and gross. A grouped `Action::Return` marks one event on its first financial line, not a count of goods. Financial quantity stays outstanding until its contribution is complete. Use `Order::grouped_returns()` for targets and `return_components` for physical movements. Reports keep the original quote and line count; the order summary reflects the reduced total and new balance. Do not multiply money by joining stock rows. Obtain [separate refund approval](refunds.md) for the exact tender and amount. No provider call follows a credit.
 
 ## Upgrade and rollback
