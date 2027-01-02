@@ -1,0 +1,28 @@
+[workspace]
+[package]
+name = "picker-comparison"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[[bin]]
+name = "compare"
+path = "main.rs"
+[profile.dev]
+debug = 0
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["form"] }
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+baskrel-grouped-picker = { path = "@storefront@/custom/grouped-picker" }
+baskrel-cart = { path = "@core@/crates/baskrel-cart" }
+baskrel-catalog = { path = "@core@/crates/baskrel-catalog" }
+baskrel-catalog-postgres = { path = "@core@/crates/baskrel-catalog-postgres" }
+baskrel-checkout-postgres = { path = "@core@/crates/baskrel-checkout-postgres" }
+baskrel-inventory = { path = "@core@/crates/baskrel-inventory" }
+baskrel-inventory-postgres = { path = "@core@/crates/baskrel-inventory-postgres" }
+baskrel-orders = { path = "@core@/crates/baskrel-orders" }
+baskrel-orders-postgres = { path = "@core@/crates/baskrel-orders-postgres" }
+baskrel-postgres = { path = "@core@/crates/baskrel-postgres" }
+baskrel-tax = { path = "@core@/crates/baskrel-tax" }
+baskrel-values = { path = "@core@/crates/baskrel-values" }
