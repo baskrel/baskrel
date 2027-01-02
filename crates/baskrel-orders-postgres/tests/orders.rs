@@ -1801,3 +1801,142 @@ mod buyers;
 
 #[path = "orders/classification.rs"]
 mod classification;
+
+#[cfg(feature = "revenue")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn revenue_from_stored_history() {
+    use baskrel_orders::payments::{Kind, Payment};
+    use baskrel_orders_postgres::revenue::{Basis, Cell, Query, View, read};
+    let mut db = db().await;
+    baskrel_payments_postgres::migrate(&mut db).await.unwrap();
+    let day = 86_400_000;
+    transaction(&mut db, async |tx| {
+        for (id, n) in [(73001, 1444), (73002, 500), (73003, 0)] {
+            let mut meta = baskrel_orders_postgres::OrderMeta::for_store(731);
+            meta.channel = Some(if id == 73001 { "web" } else { "pos" }.into());
+            accept(tx, id, &meta, &basket(1000)).await?;
+            let mut events = vec![];
+            if n > 0 {
+                events.push((
+                    20,
+                    Action::Payment(Payment {
+                        id: id as u64,
+                        kind: Kind::Capture,
+                        amount: Money::from_minor(n, Cash::A),
+                    }),
+                ));
+            }
+            if id == 73002 {
+                events.push((day, Action::Cancel(Reason::CustomerRequest)));
+            }
+            if id == 73001 {
+                events.push((30, Action::Complete));
+                events.push((
+                    day,
+                    Action::Return {
+                        line_id: 11,
+                        quantity: Quantity::from_thousandths(500, 3),
+                    },
+                ));
+                events.push((
+                    day + 1,
+                    Action::Payment(Payment {
+                        id: 73004,
+                        kind: Kind::Refund { capture_id: 73001 },
+                        amount: Money::from_minor(525, Cash::A),
+                    }),
+                ));
+            }
+            for (i, (at, event)) in events.into_iter().enumerate() {
+                let mut c = command(id * 10 + i as i64, i, event);
+                c.stamp = stamp(at);
+                apply(tx, id, Cash::A, c).await?;
+            }
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    sqlx::query("SET default_transaction_read_only=on")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let mut q = Query::new(731, 15..day, 2);
+    let allow = |s, _, _: &str| s == 731;
+    let dec = read(&mut db, Cash::A, &q, allow).await.unwrap();
+    assert_eq!(
+        dec.revenue.totals[..4],
+        [
+            Cell::Number(1),
+            Cell::Number(1375),
+            Cell::Number(1444),
+            Cell::Number(1944)
+        ]
+    );
+    assert_eq!(dec.orders.rows.len(), 2);
+    q.period = day..2 * day;
+    let jan = read(&mut db, Cash::A, &q, allow).await.unwrap();
+    assert_eq!(
+        jan.revenue.totals[..4],
+        [
+            Cell::Number(0),
+            Cell::Empty,
+            Cell::Number(-525),
+            Cell::Number(-525)
+        ]
+    );
+    q.period = 0..day;
+    q.view = View::OriginalOrder;
+    q.basis = Basis::Completed;
+    let adjusted = read(&mut db, Cash::A, &q, allow).await.unwrap();
+    assert_eq!(
+        adjusted.revenue.totals[..4],
+        [
+            Cell::Number(1),
+            Cell::Number(875),
+            Cell::Number(919),
+            Cell::Number(1944)
+        ]
+    );
+
+    q.view = View::Activity;
+    q.basis = Basis::Accepted;
+    let accepted = read(&mut db, Cash::A, &q, allow).await.unwrap();
+    assert_eq!(accepted.orders.rows.len(), 3);
+    assert_eq!(accepted.page(1, 1).unwrap(), &accepted.orders.rows[1..2]);
+    assert!(accepted.page(0, 0).is_err());
+    q.channel = Some("pos".into());
+    let pos = read(&mut db, Cash::A, &q, allow).await.unwrap();
+    assert_eq!(pos.revenue.totals[0], Cell::Number(2));
+    let csv = baskrel_reports::render::csv(&pos.orders);
+    assert!(csv.contains("73003") && !csv.contains("73001") && csv.lines().count() == 3);
+    assert!(baskrel_reports::render::csv(&pos.revenue).contains("2,13.75,28.88,5.00"));
+    q.period = day..2 * day;
+    assert_eq!(
+        read(&mut db, Cash::A, &q, allow)
+            .await
+            .unwrap()
+            .revenue
+            .totals[2],
+        Cell::Number(-1444)
+    );
+    for field in ["revenue", "channel", "aov", "tax"] {
+        assert!(matches!(
+            read(&mut db, Cash::A, &q, |_, _, k| k != field).await,
+            Err(Error::Unauthorized)
+        ));
+    }
+    assert!(matches!(
+        read(&mut db, Cash::B, &q, |_, id, _| id != Some(73003)).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(read(&mut db, Cash::B, &q, allow).await.is_err());
+    q.scale = 3;
+    assert!(read(&mut db, Cash::A, &q, allow).await.is_err());
+    q.store = 732;
+    assert!(matches!(
+        read(&mut db, Cash::A, &q, allow).await,
+        Err(Error::Unauthorized)
+    ));
+}

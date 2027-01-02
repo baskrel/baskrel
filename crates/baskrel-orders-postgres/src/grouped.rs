@@ -267,6 +267,16 @@ pub async fn grouped_history<C: Currency>(
     let Some((_, order)) = crate::original_optional::<C, i64>(tx, id, currency).await? else {
         return Ok(None);
     };
+    verified_history(tx, id, currency, order.original()).await
+}
+
+// The caller holds the order lock or reads a repeatable snapshot.
+pub(crate) async fn verified_history<C: Currency>(
+    tx: &mut Tx<'_>,
+    id: i64,
+    currency: C,
+    original: &Quote<C, i64>,
+) -> Result<Option<History>, Error> {
     let saved: Option<(String, String)> = sqlx::query_as(
         "SELECT inputs, settlement FROM baskrel_orders.grouped_sales WHERE order_id=$1 AND format=1",
     ).bind(id).fetch_optional(&mut **tx).await?;
@@ -275,7 +285,7 @@ pub async fn grouped_history<C: Currency>(
     };
     let sale: Sale = serde_json::from_str(&inputs).map_err(invalid)?;
     let receipt = sale.receipt()?;
-    if settlement(&receipt)? != evidence || financial(&receipt, currency)? != *order.original() {
+    if settlement(&receipt)? != evidence || financial(&receipt, currency)? != *original {
         return Err(Error::Invalid);
     }
     let ids: Vec<String> = sqlx::query_scalar(
@@ -286,8 +296,7 @@ pub async fn grouped_history<C: Currency>(
     .bind(id)
     .fetch_all(&mut **tx)
     .await?;
-    let financial_ids: Vec<_> = order
-        .original()
+    let financial_ids: Vec<_> = original
         .lines
         .iter()
         .filter(|l| matches!(l.kind, Kind::Custom { .. }))

@@ -644,6 +644,7 @@ dependencies = [
  "baskrel-payments-postgres",
  "baskrel-postgres",
  "baskrel-pricing",
+ "baskrel-reports",
  "baskrel-reports-postgres",
  "baskrel-tax",
  "baskrel-tax-postgres",

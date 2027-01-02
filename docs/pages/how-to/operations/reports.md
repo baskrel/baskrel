@@ -4,6 +4,16 @@ Use this guide to integrate `baskrel-reports` into a store. Your application sel
 
 If you are looking for a particular WooCommerce report, start with [which report answers which question](../../explanation/reports.md).
 
+## Reconcile revenue and orders
+
+**What was our net revenue last week?** Choose last week’s boundaries in store time. Start with paid sales and activity. Read **net merchandise** for goods after discounts and merchandise credits. Use gross to include shipping, fees and tax, or receipts for confirmed money movement. None deducts product costs or shows profit.
+
+1. Check currency and channel. Compare revenue with the whole orders table, not one page. Switch to accepted to include unpaid orders or completed to count finished orders.
+2. Suppose one December sale has $13.75 goods and $0.69 tax. Another buyer pays a $5 deposit and a third pays nothing. December has one paid sale, $13.75 average order value and $19.44 receipts. A January return credits $5 goods and $0.25 tax. January activity shows −$5 net merchandise and no average if there are no sales. Choose original order to see December net merchandise of $8.75 instead. A January refund changes January receipts in either view.
+3. Export the filtered orders with separate permission. Check that gross totals match revenue. Don’t add the summary to its detail or sum averages.
+
+Enable `revenue` on `baskrel-orders-postgres` and apply the orders and payments migrations. Build `revenue::Query::new(store, start_ms..end_ms, 2)` from trusted settings. Set `query.channel = Some("web".into())` for web sales only. Call `revenue::read(db, currency, &query, allow).await?` with a dedicated connection and [current grants](../../reference/operations/reporting.md#revenue-and-orders). Core reads the histories. The application supplies time zone, presentation and delivery.
+
 ## Compare past and current categories
 
 **Where was this product classified in December?** Choose December acceptance dates in store time and group by historical primary category. Check the revision date for additions and substitutions. A replacement on a December order might have been accepted in January.

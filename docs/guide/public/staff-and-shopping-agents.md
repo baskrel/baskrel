@@ -57,6 +57,12 @@ Ask for December’s accepted lines in store time, grouped by historical categor
 
 The store must supply the report. Staff need access to the order lines and all product fields used, plus catalogue access for the comparison. Catalogue search alone cannot answer the historical question.
 
+## What was our net revenue last week?
+
+Ask for paid sales and activity for last week in store time. Check currency and channel. Net merchandise excludes shipping, fees and tax. It deducts discounts and goods credits, not product costs. Average order value divides net merchandise by sales. A deposit adds receipts but not a sale. To assign a January return to a December sale, choose original order instead of activity. Refunds still count when recorded.
+
+Core can read revenue and order detail from stored histories. Compare all pages with the total. The store must connect the report to staff tools and grant revenue, order and payment access. Export CSV only with separate permission.
+
 ## How do I run yesterday’s sales report?
 
 List the saved reports available to you. Ask for yesterday’s sales using the current report revision, store day and currency. Check every page. You need both report and source access, even to a discount used only in a calculation. Losing a required field blocks the whole report. A CSV export requires separate permission and uses the same permitted rows.

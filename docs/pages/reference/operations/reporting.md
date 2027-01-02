@@ -2,6 +2,15 @@
 
 The `baskrel-reports` engine consumes one `Schema`, one `Definition`, field authorization and a collection of `Fact` rows. A report definition contains no database query or permission grant.
 
+## Revenue and orders
+
+`baskrel_orders_postgres::revenue::read` (feature `revenue`, includes `payments`) returns `Snapshot { revenue, orders }`. Use a connection outside a transaction with read access to order and payment evidence. `Query::new(store, start..end, scale)` takes a positive store ID, nonempty half-open recording times in milliseconds and trusted currency precision. Only scale 2 is supported. Stored amounts carry the order currency code, not separate precision metadata. Keep the code-to-scale mapping stable. Mismatched currencies fail the report.
+
+- `basis`: `Basis::Paid` by default, or `Accepted` or `Completed`. `view`: `View::Activity` by default or `OriginalOrder`. See [date rules](#order-history-metrics). `channel` optionally matches one exact channel. The read-only snapshot replays all matching histories, including orders accepted before the period.
+- `allow(store, None, key)` checks the store before querying. `Some(order_id)` checks each matching record before history loads. Require every `metrics::REQUIRED` group plus `channel` and `aov` from the same active profile. Denial blocks the report. Reauthorize before releasing each page or export; discard stale snapshots.
+- `orders` has one row per contributing order, up to 10,000 rows. `snapshot.page(offset, limit)?` slices these rows in ascending order ID with a zero-based offset and positive limit. `revenue` has one aggregate row without the order ID. Use `baskrel_reports::render::csv(&snapshot.orders)` or `csv(&snapshot.revenue)` for complete filtered exports.
+- `sales` counts recognized orders. `aov` divides aggregate net merchandise by sales, rounded to cents with halves away from zero, blank for zero sales. Merchandise precedes discounts. Credit columns are positive reductions; shipping, fees and tax already reflect credits. `payments` counts captures. Receipts equal captures minus refunds. Amounts are minor units in tables and decimal amounts in CSV.
+
 ## Product classification
 
 Use `baskrel_reports_postgres::classification` with the orders and catalogue schemas in the same store database. Apply orders migration `0029_line_classifications.sql` after `0028`. These functions do not require the reports schema.

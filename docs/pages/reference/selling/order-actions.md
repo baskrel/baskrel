@@ -76,6 +76,8 @@ With `buyers`, call `list_buyer_orders(tx, session, &query, after)` in a fresh r
 
 ## Loading and listing orders
 
+Use the listing for current status and balance. For sales, returns or cash recorded during a period, use [revenue and orders](../../how-to/operations/reports.md#reconcile-revenue-and-orders). Filtering by acceptance alone misses older orders paid or credited this week.
+
 For a signed-in shopper, use [`buyer_order` with a verified session](../../how-to/operations/accounts.md#find-a-personal-order). The store-scoped operations below do not check buyer access. In particular, `customer_id` can come from a coupon and is not proof of ownership.
 
 Use `Order::summary()` to derive the pure domain header summary (status, totals, captured, refunded, net captured, balance, pending payment flags, timestamps and line count).

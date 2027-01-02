@@ -1,6 +1,6 @@
 # Which report answers which question
 
-You want last month's revenue, the best seller or the tax you collected. WooCommerce opens a finished report for each. Baskrel gives you a report engine and leaves the rows to your store. This page shows what exists today and where each WooCommerce report would come from.
+You want last month's revenue, the best seller or the tax you collected. WooCommerce opens a finished report for each. Baskrel provides revenue and order detail from stored histories, plus an engine for custom reports.
 
 ## Why do sales differ from receipts?
 
@@ -18,7 +18,7 @@ A report has three parts.
 
 `Schema::run` returns a table that you can show as HTML or export as CSV. It never joins datasets. Two facts with the same ID are an error, so build the ID from the sale. The same sale under two IDs still counts twice.
 
-Core has **one built-in dataset**, `register_close_reconciliation`, which compares register closes with the day's completed orders. For other datasets you write the schema and build the facts. The separate `metrics` calculator reconciles one order without a schema. The starter Storefront has no reports.
+Core supplies [revenue and contributing orders](../how-to/operations/reports.md#reconcile-revenue-and-orders) and `register_close_reconciliation` for register closes. Your application supplies facts for custom datasets. The starter Storefront has no reports.
 
 ## Why a saved report can become unavailable
 
@@ -30,8 +30,8 @@ A revoked source field blocks preview, results and CSV before the fact query. A 
 
 | WooCommerce report | In Baskrel | What you still supply or lack |
 | --- | --- | --- |
-| Revenue | Your own dataset, one fact per order. Core orders give `Order::summary()`, `totals()` (net, tax, gross), `net_captured()` and a history of credits, and `baskrel_orders_postgres::list_orders` pages a store's orders by acceptance-date range, status and balance. | No built-in revenue report dataset (and the starter Storefront has no reports). |
-| Orders | Same facts, shown without grouping. `baskrel_orders_postgres::list_orders`, `get_order_summary` and `get_order_summary_by_number` support store-scoped listing, filtering, number search and keyset pagination. | No built-in orders report dataset or staff export UI. |
+| Revenue | Built-in totals by paid, accepted or completed date, including credits and receipts. | Supply store time, currency and grants. |
+| Orders | Built-in contributing orders, channel filter, pages and CSV. Use `list_orders` for current status. | Supply the staff interface and export policy. |
 | Products | Your own dataset, one fact per order line. See the [worked example](../how-to/operations/reports.md#report-on-products-and-tax-from-accepted-orders). | No ready dataset. Use [saved classifications](../reference/operations/reporting.md#product-classification) or a recorded line SKU. |
 | Variations | Same line facts, keyed by variant SKU. | Same as Products. |
 | Categories | Use historical primary categories or explicitly compare current assignments. | A product in two categories appears twice if you emit two facts, and totals then count it twice. |

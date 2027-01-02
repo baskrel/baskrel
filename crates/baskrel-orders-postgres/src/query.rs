@@ -188,7 +188,8 @@ const LIST_ORDERS_ASC_SQL: &str = "SELECT order_id, store_id, customer_id, order
     ORDER BY accepted_ms ASC, order_id ASC
     LIMIT $15";
 
-const GET_ORDER_SUMMARY_SQL: &str = "SELECT order_id, store_id, customer_id, order_number, channel,
+pub(crate) const GET_ORDER_SUMMARY_SQL: &str =
+    "SELECT order_id, store_id, customer_id, order_number, channel,
         currency, actor, accepted_ms, revision, summary_revision, status, updated_ms,
         completed_ms, cancelled_ms, net_minor, tax_minor, gross_minor, captured_minor,
         refunded_minor, net_captured_minor, balance_minor, has_pending_capture,
