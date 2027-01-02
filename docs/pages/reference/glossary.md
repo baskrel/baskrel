@@ -16,6 +16,14 @@ Short meanings for words these guides use in a particular way.
 
 **Storefront.** The [starter shop](../how-to/storefront/start.md) with a catalogue, cart and demo pickup checkout.
 
+## Products
+
+**Grouped Product.** One [configurable product](../how-to/products/grouped.md), not a list of independent items. Each selection group limits how many choices the buyer can make. Mix and Match is one configuration.
+
+**Composition.** The contents of one configured unit, including its parent, nested choices and counts. Different compositions can share one charge without sharing a packing list.
+
+**Pick-N.** A [fixed-price assortment](../how-to/products/bundles.md) with an exact number of picks and whole-line returns.
+
 ## Prices and money
 
 **Basis point.** One hundredth of a percent. A 15% discount is 1,500 basis points.

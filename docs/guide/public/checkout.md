@@ -146,6 +146,12 @@ No. Preview reducing a paid CAD 45.00 order to CAD 30.00. That creates CAD 15.00
 
 Ask for a cancellation preview. Unpaid cancellation requires an eligible open order with no prior payment, no open authorization and no unresolved attempt. Any previous payment, even fully refunded, or a live hold on funds or pending attempt requires the separate committed cancellation permission and a passkey. If a new hold appears, stop and review again. On order 820, cancelling with CAD 20.00 collected leaves CAD 20.00 refundable. Cancellation neither voids a payment authorization nor sends a refund.
 
+## How do I reconcile a Grouped Product sale without double counting?
+
+Use ordinary lines for independently sold items. Keep Pick-N for an existing fixed assortment. For a configurable kit, review the composition and the final price before accepting it. Even when two different boxes share a charge, pack and credit by original selection.
+
+Run the grouped_consumer integration test in baskrel-checkout-postgres on disposable PostgreSQL. Two boxes at 100 cents each plus 20 cents total tax and a loose item at 50 cents give two financial lines. Sum revision-zero quote_lines once for 270 cents. Returning one box credits 110 and leaves orders.gross_minor at 160. With 270 captured and nothing refunded, the shop owes 110. Check stock_history separately: capture removes three units and restocking restores one. Never count claim_lines as another movement.
+
 ## How can I reserve a kit and loose goods together?
 
 A custom Core web checkout can reserve grouped and loose goods in one transaction. Review the choices, discounts, tax and total first. A kit containing one tea and a loose tea from the same stock need one hold for two teas. The store checks current offers and eligibility. If the price changes, review the new amount before buying. A shortage leaves neither an order nor a partial hold.

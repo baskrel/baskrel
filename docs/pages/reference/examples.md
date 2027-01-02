@@ -2,6 +2,10 @@
 
 The Core workspace includes six Cargo example targets. Commands assume the workspace root and the stable Rust toolchain. Use fictional data and disposable databases.
 
+## Shared charge and loose goods
+
+[Run the grouped consumer test](../how-to/products/grouped.md) to check a CAD 2.70 sale, a CAD 1.10 credit and two stock movements without a payment provider. This is a PostgreSQL integration test, not a Cargo example target.
+
 ## Channel availability
 
 ```sh

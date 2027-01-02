@@ -6,6 +6,8 @@ Use a **custom Core integration** with Pick-N bundle rules when the customer cho
 
 ## Define a nested grouped product in Rust
 
+For a complete workflow, [sell and reconcile a Grouped Product](grouped.md).
+
 The `baskrel_catalog::bundle` API also accepts multiple selection groups and nested grouped products. It can assess availability from host-supplied facts. The PostgreSQL adapter can save these definitions, but does not price, reserve or sell them. Existing Pick-N database and sale APIs remain unchanged. Do not use these definitions for checkout until your integration supplies those missing steps.
 
 ### Save and inspect grouped definitions

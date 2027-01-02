@@ -119,17 +119,25 @@ fn generated_capacity_matches_small_exhaustive_reference() {
         };
         let available_a = (stock_a - holds_a - loose_a).max(0);
         let available_b = (stock_b - holds_b - loose_b).max(0);
-        let core = mask & 7 == 7;
-        let max_a = if core && mask & 8 != 0 {
-            (available_a / 750) as u64
-        } else {
-            0
-        };
-        let max_b = if core && mask & 16 != 0 {
-            (available_a / 500).min(available_b / 500) as u64
-        } else {
-            0
-        };
+        // Enumerate both recipes and every possible positive copy count.
+        // Even four mandatory 500-unit picks exceed the largest bin (1750).
+        let mut maxima = [0_u64; 2];
+        for (index, leaf) in [11, 12].into_iter().enumerate() {
+            if ![10, 20, 30, leaf].iter().all(|id| eligible.contains(id)) {
+                continue;
+            }
+            for copies in 1..=3 {
+                let (a, b) = if leaf == 11 {
+                    (500 + 250, 0)
+                } else {
+                    (500, 500)
+                };
+                if copies * a <= available_a && copies * b <= available_b {
+                    maxima[index] = copies as u64;
+                }
+            }
+        }
+        let [max_a, max_b] = maxima;
         let partial = GroupedSelection {
             parent_variant_id: 10,
             picks: vec![],
@@ -213,9 +221,15 @@ fn generated_nested_identity_and_invalid_graphs() {
         target: ChoiceTarget::Grouped,
     }];
     assert!(PreparedGrouped::new(cycle).is_err());
+    for depth in 1..=34 {
+        check_chain(depth);
+    }
+}
+
+pub(crate) fn check_chain(depth: i64) {
     let mut chain = Vec::new();
-    for id in 1..=33 {
-        let target = if id == 33 {
+    for id in 1..=depth {
+        let target = if id == depth {
             physical(100, 100, 250)
         } else {
             GroupedChoice {
@@ -238,5 +252,9 @@ fn generated_nested_identity_and_invalid_graphs() {
             }],
         });
     }
-    assert!(PreparedGrouped::new(chain).is_err());
+    assert_eq!(
+        PreparedGrouped::new(chain).is_ok(),
+        depth <= 32,
+        "depth={depth}"
+    );
 }

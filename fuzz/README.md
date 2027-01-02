@@ -4,6 +4,30 @@ The `credit_partition` target splits an exempt sale into two returns. It checks
 half-up rounding of the first return and exact reversal after the second.
 The isolated workspace keeps libFuzzer out of store builds.
 
+## Find a grouped regression in the ordinary suite
+
+The workspace tests run without nightly. CI also runs ignored tests on a
+disposable PostgreSQL cluster with all features. From the repository root:
+
+```sh
+cargo +stable test --locked -p baskrel-catalog --test grouped_properties --test grouped_capacity
+cargo +stable test --locked -p baskrel-cart --test grouped_pricing
+cargo +stable test --locked -p baskrel-orders-postgres --all-features --test grouped empty_nested_base_follows_unit_completion_not_sibling_completion
+export RUSTUP_TOOLCHAIN=stable RUST_TEST_THREADS=1
+scripts/check-postgres.sh -p baskrel-checkout-postgres --test grouped --test grouped_consumer
+scripts/check-postgres.sh -p baskrel-orders-postgres --all-features --test grouped
+scripts/check-postgres.sh -p baskrel-pos-postgres --all-features --test pos grouped_counter
+```
+
+| Property | Where to replay |
+| --- | --- |
+| Nested identity and limits | Catalogue `grouped_properties`: reordered choices, equal demand, invalid counts, cycles and every depth from 1 to 34. |
+| Completion and capacity | Catalogue `grouped_properties`: enumerate both measured recipes and all feasible copy counts; `grouped_capacity` covers competing groups. |
+| Settlement | Cart `grouped_pricing` and orders `shared_discount_and_tax_residuals_reload`. Checkout `grouped_consumer` checks original lines, current totals and stock views. |
+| Retry safety | Orders `retries_bind_the_recipe_even_with_equal_demand_and_money` (seed 164), checkout `competing_retries_then_generated_recovery_after_pause` (16407) and the counter refund replay below. |
+| Return limits | Orders `generated_interleaved_returns_and_racing_completion` and `empty_nested_base_follows_unit_completion_not_sibling_completion`. |
+| Web and register parity | POS `mixed_sale_and_generated_parity` (1652027): one fixed example and three generated cases, including credit and refund retries. |
+
 From the repository root with nightly Rust installed, run
 
 ```sh
@@ -22,7 +46,8 @@ with the artifact path printed by libFuzzer.
 selection and measured capacity decisions. It compares completion and maximum
 identical copies with a small independent reference that accounts for holds,
 eligibility, shared stock and other basket demand. It also checks invalid counts
-and cycles. Inputs are bounded to eight bytes. The ordinary
+and cycles. The eighth byte varies a second graph from one to 34 nested
+definitions (32 accepted, 33 rejected). Inputs are bounded to eight bytes. The ordinary
 `baskrel-catalog` test `grouped_properties` runs 512 deterministic cases with
 seed `0x16502027`, and checks depth limits and distinct recipes sharing demand.
 

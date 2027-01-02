@@ -14,6 +14,7 @@ fuzz_target!(|data: &[u8]| {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&data[..8]);
     let x = u64::from_le_bytes(bytes);
+    cases::check_chain(1 + bytes[7] as i64 % 34);
     let stock_a = ((x & 7) as i64) * 250;
     let stock_b = (((x >> 3) & 7) as i64) * 250;
     let holds_a = (((x >> 6) & 3) as i64) * 250;

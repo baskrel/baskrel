@@ -18,6 +18,7 @@ To move an existing shop, [plan the migration](../how-to/storefront/migrate.md).
 | Brands | [Brand hierarchies, descriptions and thumbnails](../how-to/discovery/brands.md) | Core |
 | Product add-ons | [Paid options and artwork](../how-to/products/options.md) | Core |
 | Bundles | [Fixed-price bundles](../how-to/products/bundles.md) | Core |
+| Mix and Match | [Sell and reconcile a Grouped Product](../how-to/products/grouped.md). For a listing of independent products use ordinary lines instead. | Core |
 | Upsells and cross-sells | [Recommendations](../how-to/products/recommendations.md) | Core |
 | Galleries | [Gallery and cover photos](../how-to/products/gallery.md) | Core |
 | Bulk editing | [Bulk price changes](../how-to/products/bulk.md) | Core |
