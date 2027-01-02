@@ -14,6 +14,31 @@ Keep Cargo registry publishing disabled. Source contributions should exclude bui
 
 For grouped catalogue or credit arithmetic changes, see the isolated [fuzz checks](fuzz/README.md) for bounded runs and failure replay.
 
+## Verify a committed change
+
+Before review, use a clean, trusted, non-shallow Core checkout with the base history and release tags available. Run as a non-root Unix user with Git, tar, Bash, Python 3.11+, PostgreSQL 15+ server tools and the activated [documentation environment](#preview-the-documentation). Put `initdb` and `pg_ctl` on PATH or provide `pg_config`. Install stable and nightly with rustup, then prepare the checks:
+
+```sh
+rustup component add --toolchain stable clippy rustfmt llvm-tools-preview
+cargo +stable install --locked cargo-llvm-cov cargo-nextest
+cargo +nightly install --locked cargo-fuzz --version 0.13.2
+python3 -I -B scripts/verify.py --full --base origin/main
+```
+
+Run from the Core root. `origin/main` is the default; pass `--base` with a reviewed full commit to repeat a comparison. Allow dependency downloads or populate Cargo's cache first. Set `TMPDIR` outside both checkouts on a volume with space for several clean builds. Stop other test and coverage jobs first. The command locks this runner against concurrent invocations, not other clones or manual jobs.
+
+For a change spanning the [picker and Core](#compare-the-grouped-product-picker-with-core), append **all four** options from the example below to `--full`. Use this checkout and its reviewed HEAD for `--core` and `--core-commit`, not the older standalone example pin. Without those options, `picker` is null and no consumer checkout is read.
+
+Expect progress and a private directory path on stderr, and JSON on stdout and in that directory's `report.json`. Check `passed`, `revision`, resolved `base` and each step's status and seconds. A successful run includes release and guide checks, runner tests, formatting, Clippy, the catalogue example, MCP, the timed suite, coverage, strict site and API checks and four seeded [10,000-run fuzz checks](fuzz/README.md).
+
+- `suite.seconds` sums the warm workspace and two successive disposable PostgreSQL runs (all features, then orders without defaults). Exactly 180 seconds passes. Compilation warm-up, instrumentation and fuzzing are separate. Retry on an idle machine if the suite exceeds its budget.
+- `coverage` gives covered lines, total `count` and percentage from the separate CI-style nextest and PostgreSQL run excluding `tools/`. The counts must reach 90% without rounding. Check for missing tests rather than relying on the badge display.
+- Invalid command syntax prints usage instead of JSON. An unresolved base, mismatched Core pin or busy lock fails before directory creation: read JSON from stdout only.
+- On a reported failure, inspect `failed_step`, `error` and the matching `.log` if present. Later checks did not run. Resolve missing tools, dirty inputs or stale pins and rerun. Failed runs retain the archived Core builds and any fuzz artifacts for replay; remove only that run's directory when finished. Successful runs keep reports and logs but discard builds. Treat logs as private.
+- The optional picker builds against both live checkouts in its own temporary workspace, which it removes even on failure. Inspect `picker.log` and rerun `scripts/check-picker.py` as below with the same paths and pins.
+
+This checks contributor tooling and synthetic scenarios, not a running store, Storefront CLI tutorials, release approval or deployment. CI remains authoritative.
+
 ## Compare the Grouped Product picker with Core
 
 Run this extra comparison when a change crosses the optional Storefront picker and Core's composition, cart or checkout interfaces. For Core alone, start with the [workspace checks](README.md#verify-changes) and [grouped regression tests](fuzz/README.md).
